@@ -1,10 +1,11 @@
 import logging
 import math
-from typing import Annotated, Dict, Iterable, List, Optional, Set
+from typing import Annotated, Callable, Dict, Iterable, List, Optional, Set
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import StringConstraints
+from sqlalchemy.orm import load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -14,13 +15,19 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.tenant import (
+    TenantContext,
     assert_org_owned_writable,
     assert_resource_visible,
     tenant_list_conditions,
+    tenant_stream_filter,
 )
+from gpustack.policies.base import Allocated
+from gpustack.policies.resource_view import GPUVram, gpu_vram_usage
 from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.gpu_devices import (
     GPUDevice,
+    GPUDeviceAllocation,
+    GPUDeviceAllocations,
     GPUDeviceLabelOption,
     GPUDeviceLabelsUpdate,
     GPUDeviceListParams,
@@ -28,16 +35,21 @@ from gpustack.schemas.gpu_devices import (
     GPUDevicesPublic,
     GPUDeviceUpdate,
 )
+from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.principals import OrgRole
 from gpustack.schemas.workers import GPUDeviceConfig, GPUDeviceStatus, Worker
 from gpustack.server.bus import Event, EventType, event_bus, event_field
 from gpustack.server.cache import locked_cached
+from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_allocated_cache import (
-    get_worker_vram_allocated,
-    get_workers_vram_allocated,
-    vram_allocated_for_index,
+    get_worker_allocated,
+    get_worker_model_allocated,
+    get_workers_allocated,
+    get_workers_model_allocated,
+    model_bindings_statement,
     worker_gpu_configs_cache_key,
 )
 from gpustack.utils.gpu_config import (
@@ -51,10 +63,70 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def _lookup_vram_allocated(worker_id: int) -> Dict[int, int]:
-    """Cache-backed {gpu_index: vram} lookup for a worker (see
+def _has_unified_memory(worker: Optional[Worker]) -> bool:
+    """Whether host RAM claims limit the GPUs of a Worker (see
+    compute_allocatable), whatever memory each GPU reports for itself."""
+    memory = worker and worker.status and worker.status.memory
+    return bool(memory and memory.is_unified_memory)
+
+
+def _device_vram(
+    device: GPUDevice, worker: Optional[Worker], allocated: Allocated
+) -> GPUVram:
+    """Account for one device, even if its Worker no longer reports it."""
+    return gpu_vram_usage(worker, allocated).get(
+        (device.type or "", device.index),
+        GPUVram(allocated=allocated.vram_for(device.type).get(device.index, 0)),
+    )
+
+
+async def _lookup_device_vram(device: GPUDevice) -> GPUVram:
+    """Cache-backed VRAM accounting of one device (see
     server.worker_allocated_cache)."""
-    return await get_worker_vram_allocated(worker_id)
+    worker = await WorkerService().get_by_id(device.worker_id)
+    # Only unified memory shares its capacity with host RAM claims.
+    lookup = (
+        get_worker_allocated
+        if _has_unified_memory(worker)
+        else get_worker_model_allocated
+    )
+    return _device_vram(device, worker, await lookup(device.worker_id))
+
+
+async def _load_devices_vram(
+    session: AsyncSession, devices: List[GPUDevice]
+) -> Dict[str, GPUVram]:
+    """Map device IDs to their VRAM accounting, reading each Worker once."""
+    worker_ids = {device.worker_id for device in devices}
+    if not worker_ids:
+        return {}
+    workers = await _load_worker_capacity(session, worker_ids)
+    # Only unified memory shares its capacity with host RAM claims.
+    unified = {wid for wid, worker in workers.items() if _has_unified_memory(worker)}
+    allocations = await get_workers_model_allocated(worker_ids - unified)
+    if unified:
+        allocations.update(await get_workers_allocated(unified))
+    usage = {
+        worker_id: gpu_vram_usage(workers.get(worker_id), allocated)
+        for worker_id, allocated in allocations.items()
+    }
+    return {
+        device.id: usage[device.worker_id].get((device.type or "", device.index))
+        or _device_vram(device, None, allocations[device.worker_id])
+        for device in devices
+    }
+
+
+async def _load_worker_capacity(
+    session: AsyncSession, worker_ids: Iterable[int]
+) -> Dict[int, Worker]:
+    """Load the fields that determine what can be allocated on each Worker."""
+    stmt = (
+        select(Worker)
+        .where(Worker.id.in_(sorted(worker_ids)), Worker.deleted_at.is_(None))
+        .options(load_only(Worker.id, Worker.system_reserved, Worker.status))
+    )
+    return {worker.id: worker for worker in (await session.exec(stmt)).all()}
 
 
 async def _load_worker_gpu_configs(
@@ -97,16 +169,17 @@ def _extract_device_config_fields(
 
 def to_gpu_device_public(
     device: GPUDevice,
-    vram: Dict[int, int],
+    vram: GPUVram,
     worker_configs: Optional[Dict[str, GPUDeviceConfig]] = None,
 ) -> GPUDevicePublic:
-    """Override memory.allocated with the value aggregated server-side from
-    current ModelInstance assignments, and merge control-plane GPU labels and
-    maintenance state from the owning Worker."""
+    """Override memory.allocated and memory.allocatable with the values computed
+    server-side from current ModelInstance assignments, and merge control-plane
+    GPU labels and maintenance state from the owning Worker."""
     data = device.model_dump()
     memory = data.get('memory')
     if memory is not None:
-        memory['allocated'] = vram_allocated_for_index(vram, data.get('index'))
+        memory['allocated'] = vram.allocated
+        memory['allocatable'] = vram.allocatable
     labels, maintenance = _extract_device_config_fields(device, worker_configs)
     data['labels'] = labels
     data['maintenance'] = maintenance
@@ -114,7 +187,7 @@ def to_gpu_device_public(
 
 
 async def _inject_allocated_into_event(event: Event):
-    """Populate server-computed allocated VRAM on a GPUDevice watch event."""
+    """Populate server-computed VRAM accounting on a GPUDevice watch event."""
     if event.type == EventType.DELETED:
         return
     device = event.data
@@ -124,12 +197,13 @@ async def _inject_allocated_into_event(event: Event):
     device = device.model_copy(deep=True)
     event.data = device
     if device.memory is not None:
-        vram = await _lookup_vram_allocated(device.worker_id)
-        device.memory.allocated = vram_allocated_for_index(vram, device.index)
+        vram = await _lookup_device_vram(device)
+        device.memory.allocated = vram.allocated
+        device.memory.allocatable = vram.allocatable
 
 
 async def _enrich_device_event(event: Event):
-    """Populate server-computed allocated VRAM, labels, and maintenance on a
+    """Populate server-computed VRAM accounting, labels, and maintenance on a
     GPUDevice watch event."""
     await _inject_allocated_into_event(event)
     if event.type == EventType.DELETED:
@@ -318,14 +392,11 @@ async def _load_filtered_gpu_page(
         end = start + per_page
         page_devices = matched_devices[start:end]
 
-    page_worker_ids = {device.worker_id for device in page_devices}
-    vram_by_worker = (
-        await get_workers_vram_allocated(page_worker_ids) if page_worker_ids else {}
-    )
+    vram_by_device = await _load_devices_vram(session, page_devices)
     page_items = [
         to_gpu_device_public(
             device,
-            vram_by_worker[device.worker_id],
+            vram_by_device[device.id],
             configs_by_worker.get(device.worker_id),
         )
         for device in page_devices
@@ -413,11 +484,11 @@ async def get_gpus(
         )
         worker_ids = {device.worker_id for device in paginated.items}
         configs_by_worker = await _load_worker_gpu_configs(session, worker_ids)
-        vram_by_worker = await get_workers_vram_allocated(worker_ids)
+        vram_by_device = await _load_devices_vram(session, paginated.items)
         items = [
             to_gpu_device_public(
                 device,
-                vram_by_worker[device.worker_id],
+                vram_by_device[device.id],
                 configs_by_worker.get(device.worker_id),
             )
             for device in paginated.items
@@ -533,10 +604,71 @@ async def get_gpu(session: SessionDep, ctx: TenantContextDep, id: str):
     device = await GPUDevice.one_by_id(session, id)
     assert_resource_visible(ctx, device, not_found_message="GPU device not found")
     configs_by_worker = await _load_worker_gpu_configs(session, [device.worker_id])
+    vram_by_device = await _load_devices_vram(session, [device])
     return to_gpu_device_public(
         device,
-        await _lookup_vram_allocated(device.worker_id),
+        vram_by_device[device.id],
         configs_by_worker.get(device.worker_id),
+    )
+
+
+def _visible_holder_filter(ctx: TenantContext) -> Callable[[ModelInstance], bool]:
+    """Admit only the instances the caller could read through the Model routes."""
+    if not ctx.is_platform_admin and ctx.org_role != OrgRole.OWNER:
+        return lambda _: False
+    return tenant_stream_filter(ctx, ModelInstance)
+
+
+@router.get("/{id}/allocations", response_model=GPUDeviceAllocations)
+async def get_gpu_allocations(session: SessionDep, ctx: TenantContextDep, id: str):
+    """Return who holds the VRAM of a GPU device, and what is left to allocate.
+
+    Instances the caller may not view are only summed up in ``hidden_vram``.
+    """
+    device = await GPUDevice.one_by_id(session, id)
+    assert_resource_visible(ctx, device, not_found_message="GPU device not found")
+    worker = await Worker.one_by_id(session, device.worker_id)
+    if worker is not None and worker.deleted_at is not None:
+        worker = None
+    assert_resource_visible(ctx, worker, not_found_message="GPU device not found")
+
+    statement = model_bindings_statement(
+        [worker.id],
+        ModelInstance.id,
+        ModelInstance.name,
+        ModelInstance.state,
+        ModelInstance.model_id,
+        ModelInstance.model_name,
+        ModelInstance.cluster_id,
+        ModelInstance.owner_principal_id,
+    )
+    instances = (await session.exec(statement)).all()
+    view = await load_resource_view(session, instances, worker_ids=[worker.id])
+    vram = _device_vram(device, worker, view.allocated(worker.id))
+
+    visible = _visible_holder_filter(ctx)
+    holders = view.vram_holders(worker.id, device.type or None).get(device.index, [])
+    items = [
+        GPUDeviceAllocation(
+            model_id=instance.model_id,
+            model_name=instance.model_name,
+            model_instance_id=instance.id,
+            model_instance_name=instance.name,
+            state=instance.state,
+            vram=claim,
+        )
+        for instance, claim in holders
+        if visible(instance)
+    ]
+    items.sort(key=lambda item: (-item.vram, item.model_instance_name))
+    reserved = worker.system_reserved
+    return GPUDeviceAllocations(
+        total=device.memory.total if device.memory else None,
+        system_reserved=(reserved.vram if reserved else None) or 0,
+        allocated=vram.allocated,
+        allocatable=vram.allocatable,
+        items=items,
+        hidden_vram=vram.allocated - sum(item.vram for item in items),
     )
 
 
@@ -581,7 +713,7 @@ async def update_gpu(
 
     public_device = to_gpu_device_public(
         device,
-        await _lookup_vram_allocated(device.worker_id),
+        await _lookup_device_vram(device),
         stored_configs,
     )
     await _publish_gpu_device_update(device)

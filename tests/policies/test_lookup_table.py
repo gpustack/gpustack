@@ -819,6 +819,38 @@ async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_size", [None, -1024, True])
+async def test_estimate_model_vram_guards_invalid_weight_size(raw_size):
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": "/missing/model.gguf"}
+    )
+    with patch(
+        "gpustack.policies.utils.get_local_model_weight_size",
+        new=AsyncMock(return_value=raw_size),
+    ):
+        assert await estimate_model_vram(local_model) == 2 * GIB
+
+
+@pytest.mark.asyncio
+async def test_estimate_diffusion_model_vram_guards_none_weight_size():
+    from gpustack.policies.utils import estimate_diffusion_model_vram
+    from gpustack.schemas.models import CategoryEnum
+
+    local_model = model().model_copy(
+        update={
+            "source": SourceEnum.LOCAL_PATH,
+            "local_path": "/missing/diffusion",
+            "categories": [CategoryEnum.IMAGE],
+        }
+    )
+    with patch(
+        "gpustack.policies.utils._estimate_local_diffusion_weight_size",
+        new=AsyncMock(return_value=None),
+    ):
+        assert await estimate_diffusion_model_vram(local_model) == 0
+
+
+@pytest.mark.asyncio
 async def test_declared_vram_has_priority():
     with patch("gpustack.policies.utils.get_model_weight_size") as read:
         assert (
@@ -961,7 +993,7 @@ async def test_ram_refusal_preserves_resource_summary_and_all_worker_reasons(
     summary = "The model requires approximately 16.1 GiB of VRAM and 8.25 GiB of RAM."
     assert message.count(summary) == 1
     assert "at least 17.89 GiB of total VRAM" in message
-    assert "each GPU needs 90% of allocatable VRAM" in message
+    assert "each GPU needs at least 90% of its total VRAM allocatable" in message
     assert "The current available GPU only has" in message
     for worker in workers:
         reason = (

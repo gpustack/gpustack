@@ -168,17 +168,16 @@ async def test_tags_are_bounded_before_any_buffer_holds_the_row():
     # failed flush re-queues what is in it: a value over the cap must not
     # reach a buffer at all. The rollup records no tags, so it carries none.
     oversized = "x" * (_MAX_TAG_VALUE_CHARS + 1)
-    with (
-        patch.object(collector, "gateway_details_buffer", []),
-        patch.object(collector, "gateway_metrics_buffer", {}),
-    ):
+    with patch.object(collector, "gateway_details_buffer", []):
         await collector.accumulate_gateway_metrics(
             [_metric(attributes={"user-agent": oversized, "app_id": "web"})]
         )
 
         (detail,) = collector.gateway_details_buffer
         assert detail.attributes == {"app_id": "web"}
-        (rollup,) = collector.gateway_metrics_buffer.values()
+        (rollup,) = collector._rollups_from_details(
+            list(collector.gateway_details_buffer)
+        )
         assert rollup.attributes is None
 
 

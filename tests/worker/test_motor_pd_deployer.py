@@ -8,7 +8,11 @@ import pytest
 from pydantic import SecretStr
 
 from gpustack.client.motor_client import get_motor_launch_material
-from gpustack.schemas.models import PortBand
+from gpustack.schemas.models import (
+    ModelConfigSnapshot,
+    ModelInstanceLaunchIdentity,
+    PortBand,
+)
 from gpustack.server.pd.motor_config import MOTOR_TOKENIZER_DIR, coordinator_config
 from gpustack.worker.backends import motor
 from gpustack.worker.motor_deployer import (
@@ -134,6 +138,15 @@ def affinity_motor(monkeypatch, tmp_path):
 
 def test_motor_affinity_stages_only_validated_tokenizer_files(affinity_motor, tmp_path):
     server, material, factory, deployer = affinity_motor
+    user_env = {"TZ": "UTC"}
+    launch_env = {**user_env, "ROUTER_SOURCE": "recipe"}
+    server._model.env = launch_env
+    server._model_config_snapshot = ModelConfigSnapshot(
+        env=user_env,
+        launch_identity=ModelInstanceLaunchIdentity(
+            instance_id=1, worker_id=1, pid=1, restart_count=0
+        ),
+    )
     directory = tmp_path / "model"
     directory.mkdir()
     tokenizer_files = {"tokenizer.json": b"{}", "tokenizer_config.json": b"{}"}
@@ -150,11 +163,19 @@ def test_motor_affinity_stages_only_validated_tokenizer_files(affinity_motor, tm
     factory.assert_called_once_with(
         material.management_key,
         material.coordinator_config,
-        {},
+        launch_env,
         tokenizer_files=tokenizer_files,
     )
     (container,) = deployer.create.call_args.kwargs["workload"].containers
     assert not container.mounts
+    assert {item.name: item.value for item in container.envs} == motor_environment(
+        launch_env, tokenizer_offline=True
+    )
+    snapshot = server._update_model_instance.call_args.kwargs["model_config_snapshot"]
+    assert snapshot.env == user_env
+    assert snapshot.injected_env == motor_environment(
+        {"ROUTER_SOURCE": "recipe"}, tokenizer_offline=True
+    )
 
 
 def test_motor_affinity_reports_missing_tokenizer(affinity_motor):

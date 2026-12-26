@@ -24,6 +24,7 @@ from gpustack.utils.usage_requests_export import (
     build_requests_export_columns,
     requests_export_column_keys,
     requests_export_row,
+    requests_export_row_from_record,
 )
 
 RANGE = {"start_date": date(2026, 11, 1), "end_date": date(2026, 11, 30)}
@@ -367,3 +368,79 @@ def test_the_file_row_follows_the_declared_column_order():
     assert not {"route_id", "organization_name", "user_name", "provider_name"} & set(
         values
     )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"operation": "CHAT_COMPLETION"},
+        {"operation": "retired_op"},
+        {"model_route_id": None, "model_route_name": None},
+        {"model_route_name": None, "model_name": "hidden"},
+        {
+            "started_at": None,
+            "completed_at": None,
+            "api_key_id": None,
+            "api_key_name": "stale-key",
+            "tags": {"b": "2", "a": "1"},
+            "prompt_token_count": None,
+            "completion_token_count": None,
+            "image_count": 1,
+            "image_pixel_count": 1024,
+        },
+    ],
+)
+def test_requests_export_row_from_record_matches_item_path(overrides):
+    """Direct record flattening matches the item-model export path cell for cell."""
+    record = _row(**overrides)
+    expected = list(requests_export_row(_build_request_item(record)))
+    actual = list(
+        requests_export_row_from_record(record, usage_requests._shown_model(record))
+    )
+
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_stream_request_rows_skips_enrichment_session_and_offloads_build(
+    monkeypatch,
+):
+    """Own-requests export opens no second session and builds batches off the loop."""
+    import asyncio
+    from gpustack.routes import usage_details
+
+    calls = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    class _PartitionsResult:
+        def partitions(self, size):
+            async def gen():
+                yield [_row(id=1), _row(id=2)]
+
+            return gen()
+
+        async def close(self):
+            pass
+
+    class _Session:
+        async def stream(self, stmt):
+            return _PartitionsResult()
+
+    def _forbid_session():
+        raise AssertionError("own-requests export should not borrow a second session")
+
+    monkeypatch.setattr(usage_details.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(usage_details, "async_session", _forbid_session)
+
+    query = SimpleNamespace(items_statement=None, effective_scope="self")
+    rows = [
+        row async for row in usage_requests._stream_request_rows(_Session(), query, 2)
+    ]
+
+    assert len(rows) == 2
+    assert calls == ["_build_request_export_batch"]

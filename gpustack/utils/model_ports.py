@@ -20,7 +20,7 @@ Key                                  | Width  | Purpose
 _sglang_engine_api                   | 1      | Managed Engine HTTP API.
 _sglang_connecting                   | varies | Internal communication band.
 _sglang_smg_api                      | 1      | SMG HTTP API.
-_sglang_smg_metrics                  | 1      | SMG Prometheus endpoint.
+_sglang_smg_metrics                  | 1      | Legacy or unconfirmed SMG only.
 _vllm_external_api                   | D / 1  | Rank APIs / shared Hybrid API.
 _vllm_external_rpc                   | 1      | DP coordinator RPC.
 _vllm_mp_connecting                  | 10     | MP/DP protection window.
@@ -112,16 +112,14 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.schemas.pd_modes import PDPortScopeEnum
-from gpustack.utils.command import (
-    find_last_int_parameter,
-    find_last_parameter,
-)
+from gpustack.utils.command import find_last_parameter
 from gpustack.utils.sglang_port_layout import sglang_port_layout
 from gpustack.utils.vllm_topology import (
     VLLM_MP_CONNECTING_PORT_COUNT,
     managed_lb_port_requests,
     model_executor_backend,
     parse_user_parallelism,
+    ray_dp_requires_rpc_port,
     validate_multinode_topology,
     vllm_lb_mode,
     manual_dp_enabled,
@@ -273,11 +271,8 @@ def model_port_requests(
                 if topology.shape in ("dp_only", "nested"):
                     connecting = VLLM_MP_CONNECTING_PORT_COUNT
                 cross = 3
-            else:
-                dp = find_last_int_parameter(
-                    parameters, ["data-parallel-size", "dp"], tokenized=True
-                )
-                cross = 1 if dp and dp > 1 else 0
+            elif ray_dp_requires_rpc_port(parameters):
+                cross = 1
     requests = [("_connecting", connecting, None)] if connecting > 1 else []
     requests += bands
     if connecting == 1:

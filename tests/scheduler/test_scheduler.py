@@ -7,13 +7,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from transformers import PretrainedConfig
+from gpustack.policies.base import Allocated
 from gpustack.policies.candidate_selectors import (
     SGLangResourceFitSelector,
     VLLMResourceFitSelector,
 )
+from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.utils import should_skip_gpu_count_check
 from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.scheduler import evaluator, scheduler
+from tests.fixtures.workers.fixtures import (
+    linux_nvidia_1_4090_24gx1,
+    linux_nvidia_4_4080_16gx4,
+)
 from tests.utils.model import make_model, new_model, new_model_instance
 from gpustack.scheduler.scheduler import (
     UNSUPPORTED_MODEL_REMEDY,
@@ -137,6 +143,58 @@ async def test_diffusion_detection_precedes_text_architecture_check(config, back
     )
     assert await evaluate_model_metadata(config, model, []) == (True, [])
     assert model.categories == [CategoryEnum.IMAGE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repo_id,pool_size,tp,category",
+    [
+        ("Tongyi-MAI/Z-Image-Turbo", 2, 4, CategoryEnum.IMAGE),
+        ("Qwen/Qwen2-0.5B-Instruct", 4, 2, CategoryEnum.LLM),
+    ],
+)
+async def test_unselected_backend_sizes_manual_pool_after_classification(
+    config, monkeypatch, repo_id, pool_size, tp, category
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.cluster_id = 1
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id=repo_id,
+        gpu_selector={"gpu_ids": [f"{worker.name}:cuda:{i}" for i in range(pool_size)]},
+        backend_parameters=[f"--tensor-parallel-size={tp}"],
+        distributed_inference_across_workers=True,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.WorkerService.get_by_cluster_id_name",
+        AsyncMock(return_value=worker),
+    )
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(scheduler, "placement_worker_filters", lambda *a, **kw: [])
+    monkeypatch.setattr(scheduler.envs, "SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    result = await evaluator.evaluate_model(
+        config,
+        None,
+        model,
+        [worker],
+        [],
+        cluster_id=1,
+        backend_families={},
+        resource_view=ResourceView([]),
+    )
+    assert result.default_spec.gpu_selector.gpus_per_replica == 2
+    assert model.categories == [category]
+    assert model.backend is None
+    if category == CategoryEnum.IMAGE:
+        assert "parallelism world size (4)" in result.scheduling_messages[0]
+    else:
+        assert result.compatible, result.compatibility_messages
 
 
 @pytest.mark.parametrize(
@@ -544,6 +602,30 @@ def test_set_model_gpus_per_replica_skip_gpu_count_check(case_name, env, expecte
     assert model.gpu_selector.gpus_per_replica == expected, f"case '{case_name}' failed"
 
 
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, "vllm", "vendor-engine"])
+def test_vllm_placement_reads_command_for_resolved_family(backend):
+    from gpustack.utils.context_length import placement_parallelism
+
+    model = make_model(
+        backend=backend,
+        run_command="vllm serve {{model_path}} --tensor-parallel-size 2",
+    )
+    assert scheduler.model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) == 2
+    assert placement_parallelism(model, BackendEnum.VLLM, [4]).tp == 2
+
+
+@pytest.mark.parametrize("family", [BackendEnum.SGLANG, BackendEnum.CUSTOM])
+def test_non_vllm_family_ignores_vllm_placement_flags_in_command(family):
+    from gpustack.utils.context_length import placement_parallelism
+
+    model = make_model(
+        backend="vendor-engine",
+        run_command="serve {{model_path}} --tensor-parallel-size 2",
+    )
+    assert scheduler.model_gpus_per_replica(model, backend_family=family) is None
+    assert placement_parallelism(model, family, [4]).tp == 4
+
+
 def test_pd_default_width_accounts_for_every_engine_sharing_the_pool():
     from gpustack.schemas.models import RoleSpec
 
@@ -609,10 +691,122 @@ def test_set_gpu_count_mismatch_bypassed(flag):
     assert selector._gpu_count == 8
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
+@pytest.mark.parametrize(
+    "reserved_gib,command,parameters,claim_gib",
+    [
+        (12, None, [], None),
+        (0, None, [], 21.6),
+        (12, None, ["--gpu-memory-utilization=0.4"], 9.6),
+        (0, "--gpu-memory-utilization={{GMU}}", [], 22.8),
+        (2, "--gpu-memory-utilization=0.95", [], None),
+        (12, "--gpu-memory-utilization=0.95", ["--gpu-memory-utilization=0.4"], 9.6),
+    ],
+)
+async def test_vllm_reservation_for_existing_deployments(
+    config, backend, reserved_gib, command, parameters, claim_gib
+):
+    worker = linux_nvidia_1_4090_24gx1()
+    gpu = worker.status.gpu_devices[0]
+    gpu.memory.total = 24 * 1024**3
+    model = make_model(
+        repo_id="Qwen/Qwen2-0.5B-Instruct",
+        backend=backend,
+        run_command=command,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3), "GMU": "0.95"},
+    )
+    reserved = Allocated(ram=0, vram={gpu.index: reserved_gib * 1024**3})
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([], {worker.id: reserved})
+    )
+    candidates = await selector.select_candidates([worker])
+
+    assert model.backend == backend
+    if claim_gib is None:
+        assert not candidates
+    else:
+        assert len(candidates) == 1
+        assert candidates[0].computed_resource_claim.vram == {
+            gpu.index: int(claim_gib * 1024**3)
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
+@pytest.mark.parametrize(
+    "command,parameters,tp,pp",
+    [
+        (None, ["--tensor-parallel-size=2"], 2, 1),
+        (
+            "{{model_path}} --tensor-parallel-size={{TP}}",
+            ["--pipeline-parallel-size=2"],
+            2,
+            2,
+        ),
+        ("--tensor-parallel-size=4", ["-tp", "2"], 2, 1),
+        ("--tensor-parallel-size=2", [], 2, 1),
+    ],
+)
+async def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(
+    config, backend, command, parameters, tp, pp
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    model = make_model(
+        repo_id="Qwen/Qwen2-0.5B-Instruct",
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)],
+        gpus_per_replica=None,
+        backend=backend,
+        run_command=command,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3), "TP": "2"},
+    )
+    assert set_model_gpus_per_replica(model)
+    assert model.gpu_selector.gpus_per_replica == tp * pp
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([worker])
+    assert candidates
+    for candidate in candidates:
+        assert len(candidate.gpu_indexes) == tp * pp
+        assert candidate.parallelism == {"tp": tp, "pp": pp, "dp": 1}
+    assert model.backend_parameters == parameters
+    assert model.run_command == command
+    assert model.backend == backend
+
+
+@pytest.mark.asyncio
+async def test_unselected_backend_sizes_pool_when_architecture_check_is_skipped(
+    monkeypatch,
+):
+    model = make_model(
+        gpu_ids=_MANUAL_8_GPU_IDS[:4],
+        gpus_per_replica=None,
+        backend=None,
+        backend_version="custom",
+        backend_parameters=["--tensor-parallel-size=2"],
+        categories=[],
+    )
+    monkeypatch.setattr(
+        scheduler, "evaluate_diffusion_model", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=ValueError),
+    )
+    await scheduler.evaluate_pretrained_config(model)
+    assert model.categories == [CategoryEnum.LLM]
+    assert model.gpu_selector.gpus_per_replica == 2
+
+
 @pytest.mark.parametrize(
     "backend,family",
     [
         (BackendEnum.VLLM, None),
+        (BackendEnum.CUSTOM, None),
         ("vendor-vllm", BackendEnum.VLLM),
         ("vendor-vllm", None),
     ],
@@ -636,7 +830,6 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
     from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
         VLLMOmniResourceFitSelector,
     )
-    from gpustack.policies.resource_view import ResourceView
 
     model = new_model(
         1,
@@ -665,7 +858,6 @@ def test_vllm_family_uses_engine_selector_for_non_omni_models(
 
 @pytest.mark.parametrize("sliced", [False, True])
 def test_independent_backend_gpu_type_selectors_receive_family(config, sliced):
-    from gpustack.policies.resource_view import ResourceView
     from gpustack.schemas.models import GPUTypeSelector
 
     model = new_model(
@@ -814,8 +1006,6 @@ async def test_schedule_backend_resolution_preserves_placement_boundaries(
 
 @pytest.mark.parametrize("category", [CategoryEnum.LLM, CategoryEnum.IMAGE])
 def test_independent_sglang_uses_engine_selector_and_world_size(config, category):
-    from gpustack.policies.resource_view import ResourceView
-
     model = make_model(
         backend="vendor-sglang",
         categories=[category],

@@ -4,6 +4,7 @@ from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
     DisaggregationSpec,
     ModelCreate,
+    ModelSpecBase,
     RoleSpec,
     SourceEnum,
 )
@@ -181,7 +182,7 @@ def test_sglang_epd_rejects_encoder_and_prefill_version_mismatch():
 
 
 def test_epd_rejects_unset_backend_defaulting_to_wrong_family():
-    subject = ModelCreate(
+    subject = ModelSpecBase(
         name="vision",
         source=SourceEnum.LOCAL_PATH,
         local_path="/models/vision",

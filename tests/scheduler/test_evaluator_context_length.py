@@ -106,13 +106,14 @@ async def test_apply_context_length_evaluation_respects_user_cleared_empty_list(
 
 
 @pytest.mark.asyncio
-async def test_apply_context_length_evaluation_preserves_catalog_explicit_length():
+@pytest.mark.parametrize("flag", ["--max-model-len=65536", "--max-model-len 65536"])
+async def test_apply_context_length_evaluation_preserves_catalog_explicit_length(flag):
     model = ModelSpec(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/qwen3-30b-a3b-fp8",
         backend=BackendEnum.VLLM,
         categories=[CategoryEnum.LLM],
-        backend_parameters=["--max-model-len=65536"],
+        backend_parameters=[flag],
     )
     result = ModelEvaluationResult(default_spec=model.model_copy(deep=True))
 
@@ -125,7 +126,7 @@ async def test_apply_context_length_evaluation_preserves_catalog_explicit_length
         backend_families={},
     )
 
-    assert result.default_spec.backend_parameters == ["--max-model-len=65536"]
+    assert result.default_spec.backend_parameters == [flag]
 
 
 @pytest.mark.asyncio
@@ -603,16 +604,30 @@ async def test_apply_context_length_evaluation_honors_backend_version_run_comman
 
 
 @pytest.mark.asyncio
-async def test_apply_context_length_evaluation_respects_non_context_run_command_flags():
-    # A run_command without a context flag still receives a recommendation and
-    # its KV cache dtype flag informs the sizing estimate.
+@pytest.mark.parametrize(
+    "backend,flags,gpus,expected",
+    [
+        (BackendEnum.VLLM, "--kv-cache-dtype fp8", 1, 65536),
+        (BackendEnum.VLLM, '--response-role="user\'s assistant"', 1, 32768),
+        (BackendEnum.VLLM, '--response-role="a --max-model-len=8192"', 1, 32768),
+        (BackendEnum.VLLM, '--response-role="a --config demo"', 1, 32768),
+        (BackendEnum.VLLM, '--response-role="a --kv-cache-dtype fp8"', 1, 32768),
+        (BackendEnum.VLLM, '--response-role="a --kv-cache-memory-bytes=1G"', 1, 32768),
+        (BackendEnum.VLLM, '--response-role="a --tp=1"', 2, 65536),
+        (BackendEnum.SGLANG, '--served-model-name="a --context-length=8192"', 1, 32768),
+        (BackendEnum.SGLANG, '--served-model-name="a --tp=1"', 2, 65536),
+    ],
+)
+async def test_context_length_reads_only_standalone_flags(
+    backend, flags, gpus, expected
+):
     cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
     model = ModelSpec(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/llama-8b-fp8",
-        backend=BackendEnum.VLLM,
+        backend=backend,
         categories=[CategoryEnum.LLM],
-        run_command="vllm serve {{model_path}} --kv-cache-dtype fp8",
+        run_command="{{model_path}} " + flags,
         backend_parameters=None,
     )
     result = ModelEvaluationResult()
@@ -620,15 +635,41 @@ async def test_apply_context_length_evaluation_respects_non_context_run_command_
     await evaluator._apply_context_length_evaluation(
         model=model,
         result=result,
-        candidate=_candidate(vram_gib=24, weight_gib=8.5, pretrained_config=cfg),
+        candidate=_candidate(24, 8.5, num_gpus=gpus, pretrained_config=cfg),
         candidates_by_role=None,
         user_supplied_backend_parameters=False,
         backend_families={},
     )
 
-    # Without fp8 KV cache, 24G fits 32K; with fp8 KV cache from run_command, it fits 64K.
     assert result.default_spec is not None
-    assert result.default_spec.backend_parameters == ["--max-model-len=65536"]
+    flag = "--max-model-len" if backend == BackendEnum.VLLM else "--context-length"
+    assert result.default_spec.backend_parameters == [f"{flag}={expected}"]
+
+
+@pytest.mark.asyncio
+async def test_placed_launch_keeps_entrypoint_tokens_and_excludes_packed_params(
+    monkeypatch,
+):
+    entrypoint = ["vllm", "serve", "--response-role=assistant --config demo"]
+    definition = SimpleNamespace(
+        get_version_config=lambda v: (None, v),
+        get_container_entrypoint=lambda v: entrypoint,
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    model = ModelSpec(
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend=BackendEnum.VLLM,
+        backend_version="0.33.0",
+        run_command="{{model_path}}",
+        backend_parameters=["--tp 2"],
+    )
+    extra = await evaluator._resolve_placed_launch_extra_args(
+        SimpleNamespace(), model, None, _candidate(24, 8.5)
+    )
+    assert extra == [*entrypoint, "/model"]
 
 
 @pytest.mark.asyncio
@@ -2199,6 +2240,35 @@ def test_model_allocations_key_tracks_per_gpu_vram_occupancy():
     assert key_idle != key_gpu0
     assert key_gpu0 != key_gpu1
     assert key_gpu0[1]["vram"] == {"cuda:0": 72 * GIB}
+
+
+@pytest.mark.parametrize(
+    "change", [{"id": 2}, {"name": "renamed"}, {"owner_principal_id": 8}]
+)
+def test_model_allocations_key_tracks_who_holds_vram(change):
+    # Refusal messages name the holders, so an equal claim by another instance
+    # must not reuse the cached message.
+    worker = SimpleNamespace(
+        id=1,
+        status=SimpleNamespace(memory=SimpleNamespace(is_unified_memory=False)),
+    )
+    holder = dict(
+        id=1,
+        name="holder",
+        owner_principal_id=7,
+        worker_id=1,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 8 * GIB}, ram=0),
+        distributed_servers=None,
+    )
+
+    def key(**fields):
+        instance = SimpleNamespace(**{**holder, **fields})
+        return evaluator._model_allocations_key([worker], [instance], include_cpu=False)
+
+    assert key() == key()
+    assert key() != key(**change)
 
 
 @pytest.mark.asyncio

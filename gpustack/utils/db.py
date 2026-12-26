@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 import asyncpg
+from sqlalchemy import Engine, event
 from sqlalchemy.dialects.postgresql import base as pg_base
 
 _pg_version_patched = False
@@ -13,8 +14,10 @@ OPENGAUSS_SHA256_AUTH_HINT = (
     "If you are connecting to openGauss, standard PostgreSQL drivers do not "
     "support openGauss's default sha256-only password format "
     "(password_encryption_type = 2). Configure password_encryption_type = 1 "
-    "(dual sha256 + md5 storage) or 0 (md5) on openGauss and reset the role "
-    "password with ALTER USER <role> WITH PASSWORD '...'."
+    "(dual sha256 + md5 storage) or 0 (md5) via gs_guc reload "
+    '(e.g., gs_guc reload -D <data_dir> -c "password_encryption_type = 1"; '
+    "in-session SET is not supported) and reset the role password with "
+    "ALTER USER <role> WITH PASSWORD '...'."
 )
 
 
@@ -52,6 +55,31 @@ def connect_with_opengauss_auth_hint(connectable):
         if hint:
             raise RuntimeError(f"{exc}\n{hint}") from exc
         raise
+
+
+def _set_autocommit_off(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("SET SESSION autocommit=0")
+    finally:
+        cursor.close()
+
+
+def disable_mysql_autocommit(engine: Engine) -> None:
+    """Turn session autocommit off on every connection a MySQL engine opens.
+
+    asyncmy and PyMySQL only send ``SET AUTOCOMMIT`` when the requested mode
+    differs from the server status they have cached. OceanBase does not report
+    autocommit in its handshake, so the drivers take it for off and leave it
+    on: each statement then commits by itself, rollback undoes nothing and
+    ``FOR UPDATE`` locks end with their statement.
+
+    A connect listener is used rather than the drivers' ``init_command`` so
+    that one given in the database URL still runs. Engines of other dialects
+    are left alone.
+    """
+    if engine.dialect.name == "mysql":
+        event.listen(engine, "connect", _set_autocommit_off)
 
 
 # Query parameters dropped before the probe connects. ``options`` uses libpq's

@@ -199,7 +199,11 @@ class MotorServer(CustomServer):
             fs_group=1000,
             containers=[container],
         )
-        deployer.create(
-            workload=self._transform_workload_plan(plan, accelerator_free=True)
-        )
+        workload = self._transform_workload_plan(plan, accelerator_free=True)
+        # Motor's CPU deployers apply this environment directly. The snapshot
+        # supplies the user inputs before the managed Router adds its defaults.
+        snapshot = getattr(self, "_model_config_snapshot", None)
+        self._configured_launch_env = dict(snapshot.env or {}) if snapshot else {}
+        self._record_workload_env(workload, runtime_env)
+        deployer.create(workload=workload)
         self._motor_management_key = None

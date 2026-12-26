@@ -1076,3 +1076,174 @@ def test_cached_origins_track_revisions_even_when_content_is_restored():
     digest = service.custom_recipe_digest(row)
     row.revision = 3
     assert service.custom_recipe_digest(row) != digest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,mode,router",
+    [
+        ("vLLM", "vllm-nixl", "vLLM Router"),
+        ("SGLang", "sglang-mooncake", "SGLang Model Gateway"),
+        ("SGLang", "sglang-nixl", "SGLang Model Gateway"),
+    ],
+)
+async def test_epd_export_import_renders_the_same_deployment(backend, mode, router):
+    from gpustack.server.recipes import evaluation_spec, spanned_workers
+    from gpustack.validation.pd.roles import validate_roles
+
+    intent = {
+        "mode": mode,
+        "topology": "epd",
+        "vendor": "nvidia",
+        "readiness": "all",
+    }
+    if backend == "vLLM":
+        intent.update(features=["kv_event_routing"], kv_load_failure_policy="recompute")
+    roles = [
+        {
+            "name": "encoder",
+            "replicas": 2,
+            "gpu_count": 4,
+            "worker_count": 2,
+            "env": {"ENGINE": "vision"},
+            "backend_parameters": ["--tp", "4"],
+            "default_suppressions": {"env": ["OPTIONAL"]},
+        },
+        {
+            "name": "prefill",
+            "backend_version": "0.32.0",
+            "extended_kv_cache": {"enabled": True, "ram_size": 32},
+        },
+        {"name": "decode"},
+        {"name": "router", "backend": router, "resources": {"cpu": 3}},
+    ]
+    item = variant(
+        "vision",
+        disaggregation={**intent, "roles": roles},
+        backend_parameters=["--trust-remote-code"],
+        env={"ENGINE": "text"},
+    )
+    item["backend"] = backend
+    if backend == "SGLang":
+        roles[1]["backend_version"] = "0.5.9"
+    recipe = await service.prepare_custom_recipe(recipe_in(item))
+    index = RecipeIndex(recipes={recipe.name: recipe})
+    raw, count = service.export_recipe_document(
+        index, [RecipeVariantRef(recipe_id=recipe.name, name="vision")]
+    )
+    assert count == 1
+    (incoming,) = service.read_recipe_import(raw)
+    restored = await service.prepare_custom_recipe(incoming)
+    assert restored.variants[0].disaggregation == recipe.variants[0].disaggregation
+    selected = restored.variants[0]
+    assert spanned_workers(selected) == 6
+    assert render_variant(restored, selected, {}).fields["disaggregation"] == intent
+    spec = evaluation_spec(restored, selected, None, None, 11, 1)
+    validate_roles(spec)
+    assert spec.distributed_inference_across_workers
+    encoder, prefill, decode, proxy = spec.roles
+    assert encoder.name == "encoder" and encoder.replicas == 2
+    assert encoder.backend_parameters == ["--trust-remote-code", "--tp", "4"]
+    assert encoder.default_suppressions.env == ["OPTIONAL"]
+    assert encoder.env == {"ENGINE": "vision"}
+    assert prefill.env == decode.env == {"ENGINE": "text"}
+    assert prefill.backend_version == roles[1]["backend_version"]
+    assert prefill.extended_kv_cache.ram_size == 32
+    assert proxy.backend == router and proxy.resources.cpu == 3
+    assert not proxy.backend_parameters and not proxy.env
+
+
+@pytest.mark.parametrize(
+    "changes,extra,reason",
+    [
+        ({"topology": "epd"}, [], "encoder"),
+        ({}, [{"name": "encoder"}], "prefill"),
+        ({"topology": "epd"}, [{"name": "encoder"}] * 2, "unique"),
+        (
+            {"topology": "epd"},
+            [
+                {
+                    "name": "encoder",
+                    "backend_parameters": ["--speculative-algorithm=EAGLE"],
+                }
+            ],
+            "speculative",
+        ),
+        ({"features": ["unsupported"]}, [], "feature"),
+        ({"vendor": "ascend"}, [], "vendor"),
+        ({}, [{"name": "router", "extended_kv_cache": {"enabled": True}}], "local KV"),
+        ({"mode": "custom"}, [], "managed PD mode"),
+        ({"mode": "sglang-nixl"}, [], "backend"),
+        ({}, [{"name": "router", "backend": "MindIE-Motor"}], "router"),
+        ({}, [{"name": "kv-conductor"}], "KV Conductor"),
+        ({}, [{"name": "router", "resources": {"memory": 0}}], "positive"),
+        ({}, [{"name": "router", "replicas": 2}], "one replica"),
+        (
+            {"mode": "vllm-ascend-mooncake", "kv_load_failure_policy": "recompute"},
+            [],
+            "recompute",
+        ),
+    ],
+)
+def test_disaggregation_requires_a_deployable_role_set(changes, extra, reason):
+    pd = {
+        "mode": "vllm-nixl",
+        "roles": [{"name": "prefill"}, {"name": "decode"}, *extra],
+        **changes,
+    }
+    with pytest.raises(ValueError, match=reason):
+        service.validate_custom_recipe(
+            recipe_in(variant("incompatible", disaggregation=pd))
+        )
+
+
+@pytest.mark.asyncio
+async def test_motor_conductor_does_not_inherit_engine_settings_or_claim_a_gpu():
+    from gpustack.server.recipes import spanned_workers
+
+    roles = [
+        {"name": "prefill"},
+        {"name": "decode"},
+        {"name": "router", "backend": "MindIE-Motor"},
+        {
+            "name": "kv-conductor",
+            "env": {"OMP_NUM_THREADS": "2"},
+            "resources": {"cpu": 1, "memory": 536870912},
+        },
+    ]
+    pd = {
+        "mode": "vllm-ascend-mooncake",
+        "features": ["kv_event_routing"],
+        "roles": roles,
+    }
+    item = variant(
+        "motor",
+        disaggregation=pd,
+        env={"ENGINE": "text"},
+        backend_parameters=["--tp=8"],
+    )
+    recipe = await service.prepare_custom_recipe(recipe_in(item))
+    selected = recipe.variants[0]
+    assert spanned_workers(selected) == 2
+    assert [r.name for r in selected.disaggregation.members] == ["prefill", "decode"]
+    rendered = render_variant(recipe, selected, {})
+    assert rendered.fields["roles"][-1] == {
+        **roles[-1],
+        "replicas": 1,
+        "backend_parameters": [],
+    }
+
+
+def test_role_cache_service_ids_are_not_portable():
+    from pydantic import ValidationError
+    from gpustack.schemas.recipes import RecipeRole
+
+    with pytest.raises(ValidationError):
+        RecipeRole(
+            name="prefill",
+            extended_kv_cache={
+                "mode": "shared",
+                "enabled": True,
+                "cache_service_id": 19,
+            },
+        )

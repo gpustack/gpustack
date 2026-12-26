@@ -31,7 +31,7 @@ GPUStack поддерживает большинство современных 
 !!! note
 
     - openGauss совместим с PostgreSQL, а OceanBase совместим с MySQL, поэтому они используют схемы URL-адресов `postgresql://` и `mysql://` соответственно.
-    - При использовании openGauss установите `password_encryption_type = 1` (рекомендуется) или `0` перед созданием или обновлением роли базы данных, так как формат паролей `sha256` по умолчанию (`password_encryption_type = 2`) не поддерживается.
+    - При использовании openGauss формат паролей `sha256` по умолчанию (`password_encryption_type = 2`) не поддерживается. Перед созданием или обновлением роли базы данных задайте `password_encryption_type = 1` (рекомендуется) или `0` с помощью `gs_guc reload` (например, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"` или `-N all -I all` для кластера; команда `SET` в сеансе не поддерживается), затем создайте роль или сбросьте пароль существующей роли с помощью `ALTER USER`.
 
 Примеры конфигурации см. в разделе [Использование внешней базы данных](installation.md#using-an-external-database).
 
@@ -43,12 +43,13 @@ GPUStack поддерживает различные ускорители общ
 - [x] Графический процессор AMD
 - [x] Ascend NPU
 - [x] Хайгон DCU
+- [x] T-Head PPU
 - [x] Графический процессор MetaX
 - [x] Графический процессор MThreads (экспериментальный)
 - [x] Графический процессор Илуватара (экспериментальный)
 - [x] Cambricon MLU (экспериментальный)
-- [x] T-Head PPU (экспериментальный)
 - [x] Intel GPU (экспериментальный)
+- [x] Denglin GPU (экспериментальный)
 
 Перед запуском GPUStack убедитесь, что все необходимые драйверы и наборы инструментов установлены.
 
@@ -166,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Пользовательский
 
+### T-Head PPU { #t-head-ppu }
+
+#### Требования { #requirements_8 }
+
+- Драйвер T-Head PPU
+- SDK T-Head PPU
+
+Для проверки выполните следующие команды:
+
+```bash
+sudo ppu-smi
+```
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Пользовательский
+
 ### Графический процессор MetaX { #metax-gpu }
 
 #### Требования { #requirements_4 }
@@ -261,25 +281,6 @@ sudo cnmon
 
 - [x] Пользовательский
 
-### T-Head PPU { #t-head-ppu }
-
-#### Требования { #requirements_8 }
-
-- Драйвер T-Head PPU
-- SDK T-Head PPU
-
-Для проверки выполните следующие команды:
-
-```bash
-sudo ppu-smi
-```
-
-#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
-- [x] Пользовательский
-
 ### Intel GPU { #intel-gpu }
 
 Проверено на Intel Arc Pro B60 (Battlemage) в развёртываниях Docker и Kubernetes.
@@ -322,6 +323,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### Поддерживаемые серверы вывода { #supported-inference-backends_9 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm) (требуется пользовательский образ; встроенного образа раннера пока нет)
+- [x] Пользовательский
+
+### Denglin GPU { #denglin-gpu }
+
+#### Требования { #requirements_10 }
+
+- Набор драйверов Denglin для хоста, включая DL-SMI (`dlsmi`) и DLML (`libdlml.so`).
+- Контейнерная среда выполнения Denglin (DLRT), зарегистрированная в Docker или containerd как OCI runtime `dlrt`.
+- **Docker**: Запускайте воркер с `--runtime dlrt`. Образ воркера GPUStack объявляет `DENGLIN_DEVICES=all`, позволяя DLRT внедрять DLML и все устройства для обнаружения. Контейнеры моделей получают только назначенные им устройства.
+- **Kubernetes**: Зарегистрируйте обработчик `dlrt` в containerd на каждом узле Denglin. GPUStack Operator публикует RuntimeClass `dlrt`, а DaemonSet воркера использует его, когда `worker.gpuVendors` содержит `denglin`. Сведения об установке и проверке конфликтов см. в [требованиях для Denglin](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin).
+
+Драйвер хоста и DLRT являются обязательными компонентами поставщика и не входят в образ GPUStack.
+
+Проверьте драйвер хоста и среду выполнения Docker следующими командами:
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+Для Kubernetes проверьте наличие RuntimeClass:
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (требуется пользовательский образ Denglin; встроенного образа раннера пока нет)
 - [x] Пользовательский
 
 ## Требования к сети { #networking-requirements }

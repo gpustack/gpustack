@@ -85,7 +85,7 @@ const CONFIG = {
                     </li>
                     <li>
                         运行 GPUStack Server 和 Worker 容器时通过 <code class="inline-code">--system-default-container-registry</code> 参数指定镜像源：
-                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    {{registry}}/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry {{registry}}</code></pre>
+                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    --stop-timeout 60 \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    {{registry}}/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry {{registry}}</code></pre>
                     </li>
                 </ol>`,
             'guide_tag_content': `
@@ -96,7 +96,7 @@ const CONFIG = {
                         <pre><code>export PrivateRegistry=&lt;您的私有仓库地址&gt;\n{{tag_push_commands}}</code></pre>
                     </li>
                     <li>运行 GPUStack Server 和 Worker 容器时，通过启动参数指定镜像源：
-                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    $PrivateRegistry/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry $PrivateRegistry</code></pre>
+                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    --stop-timeout 60 \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    $PrivateRegistry/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry $PrivateRegistry</code></pre>
                     </li>
                 </ol>`,
             'guide_auto_content': `
@@ -206,6 +206,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                         GPUStack Server と Worker のコンテナを実行する際は、 <code class="inline-code">--system-default-container-registry</code> パラメーターでコンテナレジストリを指定します：
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -225,6 +226,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                     <li>コンテナの実行時に、起動パラメーターでイメージレジストリを指定します：
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -294,7 +296,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                     </li>
                     <li>
                         When running GPUStack Server and Worker containers, specify the container registry using the <code class="inline-code">--system-default-container-registry</code> parameter:
-                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    {{registry}}/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry {{registry}}</code></pre>
+                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    --stop-timeout 60 \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    {{registry}}/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry {{registry}}</code></pre>
                     </li>
                 </ol>`,
             'guide_tag_content': `
@@ -305,7 +307,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                         <pre><code>export PrivateRegistry=&lt;your-private-registry&gt;\n{{tag_push_commands}}</code></pre>
                     </li>
                     <li>Specify the image registry via start parameters when running containers:
-                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    $PrivateRegistry/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry $PrivateRegistry</code></pre>
+                        <pre><code>sudo docker run -d --name gpustack \\\n    --restart unless-stopped \\\n    --stop-timeout 60 \\\n    -p 80:80 \\\n    -p 10161:10161 \\\n    --volume gpustack-data:/var/lib/gpustack \\\n    $PrivateRegistry/gpustack/gpustack:{{version}} \\\n    --system-default-container-registry $PrivateRegistry</code></pre>
                     </li>
                 </ol>`,
             'guide_auto_content': `
@@ -435,6 +437,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                         При запуске контейнеров GPUStack Server и Worker укажите реестр контейнеров с помощью параметра <code class="inline-code">--system-default-container-registry</code>:
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -454,6 +457,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                     <li>При запуске контейнеров укажите реестр образов в параметрах запуска:
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -564,6 +568,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                         GPUStack Server ve Worker konteynerlerini çalıştırırken imaj kayıt deposunu şu parametreyle belirtin: <code class="inline-code">--system-default-container-registry</code>:
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -583,6 +588,7 @@ docker load -i gpustack-worker-images.tar</code></pre>
                     <li>Konteynerleri çalıştırırken başlangıç parametreleriyle imaj kayıt deposunu belirtin:
                         <pre><code>sudo docker run -d --name gpustack \\
     --restart unless-stopped \\
+    --stop-timeout 60 \\
     -p 80:80 \\
     -p 10161:10161 \\
     --volume gpustack-data:/var/lib/gpustack \\
@@ -1086,11 +1092,11 @@ function renderCardSelector() {
         { id: 'amd', name: cardDict.amd, framework: 'ROCm' },
         { id: 'ascend', name: cardDict.ascend, framework: 'CANN' },
         { id: 'hygon', name: cardDict.hygon, framework: 'DTK' },
+        { id: 't-head', name: cardDict.t_head || cardDict['t-head'], framework: 'HGGC' },
+        { id: 'maca', name: cardDict.maca, framework: 'MACA' },
         { id: 'mthreads', name: cardDict.mthreads, framework: 'MUSA' },
         { id: 'iluvatar', name: cardDict.iluvatar, framework: 'CoreX' },
-        { id: 'cambricon', name: cardDict.cambricon, framework: 'Neuware' },
-        { id: 'maca', name: cardDict.maca, framework: 'MACA' },
-        { id: 't-head', name: cardDict.t_head || cardDict['t-head'], framework: 'HGGC' }
+        { id: 'cambricon', name: cardDict.cambricon, framework: 'Neuware' }
     ];
     allCards.forEach(card => {
         const framework = card.framework.toLowerCase();

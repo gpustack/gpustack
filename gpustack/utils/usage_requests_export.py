@@ -8,7 +8,7 @@ added there would then reach this file by default.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from gpustack.schemas.usage import (
     USAGE_METRIC_IMAGE_COUNT,
@@ -19,6 +19,7 @@ from gpustack.schemas.usage import (
     USAGE_METRIC_TOTAL_TOKENS,
 )
 from gpustack.schemas.usage_requests import UsageRequestItem
+from gpustack.utils.usage_details_export import duration_ms, operation_from_label
 from gpustack.utils.usage_export import export_column_title
 
 # Sheet key: names the CSV member / worksheet (``usage_requests_by_<key>``).
@@ -53,9 +54,12 @@ REQUESTS_EXPORT_COLUMNS = (
 )
 
 
+_REQUESTS_EXPORT_COLUMN_KEYS = tuple(key for key, _ in REQUESTS_EXPORT_COLUMNS)
+
+
 def requests_export_column_keys() -> List[str]:
     """The machine keys behind the header row, in file order."""
-    return [key for key, _ in REQUESTS_EXPORT_COLUMNS]
+    return list(_REQUESTS_EXPORT_COLUMN_KEYS)
 
 
 def build_requests_export_columns() -> List[str]:
@@ -101,4 +105,39 @@ def requests_export_row(item: UsageRequestItem) -> Sequence[Any]:
         USAGE_METRIC_IMAGE_COUNT: item.image_count,
         USAGE_METRIC_IMAGE_PIXELS: item.image_pixels,
     }
-    return [values[key] for key in requests_export_column_keys()]
+    return [values[key] for key in _REQUESTS_EXPORT_COLUMN_KEYS]
+
+
+def requests_export_row_from_record(row: Any, model_name: str) -> Tuple[Any, ...]:
+    """Flatten one projected usage-detail row into own-requests column order.
+
+    Produces the same values as ``requests_export_row(_build_request_item(...))``
+    without per-row Pydantic model instantiation or live key-deletion lookups
+    that the export schema does not include.
+    """
+    input_tokens = int(row.prompt_token_count or 0)
+    output_tokens = int(row.completion_token_count or 0)
+    operation = operation_from_label(row.operation)
+    api_key_id = row.api_key_id
+    return (
+        row.request_time,
+        row.request_id,
+        row.upstream_response_id,
+        row.status_code,
+        bool(row.completed),
+        operation.value if operation is not None else None,
+        row.request_method,
+        row.request_path,
+        _tags_cell(row.tags),
+        duration_ms(row.started_at, row.completed_at),
+        row.ttft_ms,
+        model_name,
+        api_key_id,
+        row.api_key_name if api_key_id is not None else None,
+        input_tokens,
+        int(row.prompt_cached_token_count or 0),
+        output_tokens,
+        input_tokens + output_tokens,
+        int(row.image_count or 0),
+        int(row.image_pixel_count or 0),
+    )

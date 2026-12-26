@@ -19,30 +19,41 @@ from gpustack.schemas.models import (
     RoleEffectiveModel,
     find_role,
     get_backend_family,
+    is_embedding_model,
+    is_llm_model,
     is_omni_model,
+    is_reranker_model,
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.utils.gpu import (
     abbreviate_worker_gpu_indexes,
     group_gpu_ids_by_worker,
     group_gpu_indexes_by_gpu_type_and_worker,
 )
 from gpustack.policies.resource_view import ResourceView
-from gpustack.validation.scheduler import EngineValidation, server_validation
+from gpustack.validation.pd.environment import PDPairingError
+from gpustack.validation.scheduler import (
+    EngineCompatibilityError,
+    EngineValidation,
+    server_validation,
+)
 from gpustack.policies.base import (
     Allocatable,
     MemberResourceClaim,
     ModelInstanceScheduleCandidate,
 )
+from gpustack.policies.blocked_gpus import BlockedGPUs, find_blocked_gpus
 from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
     get_computed_ram_claim,
     get_model_num_attention_heads,
     get_model_vision_num_attention_heads,
+    get_vram_claim_from_model_env,
     get_worker_model_instances,
     gpu_pool_width,
     ram_not_enough,
@@ -51,6 +62,7 @@ from gpustack.policies.utils import (
     sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.utils.context_length import (
+    CandidateParallelism,
     candidate_per_gpu_reserved_vram,
     placement_parallelism,
 )
@@ -69,6 +81,14 @@ EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU = (
     "auto_single_worker_multi_gpu_scheduling_msg"
 )
 EVENT_ACTION_AUTO_SINGLE_GPU = "auto_single_gpu_scheduling_msg"
+
+
+def gpu_utilization_requirement(utilization: float) -> str:
+    """Describe the share of a card an engine reserves, for scheduling messages."""
+    return (
+        f"each GPU needs at least {round(utilization * 100, 1):g}% "
+        "of its total VRAM allocatable"
+    )
 
 
 @dataclass
@@ -327,6 +347,9 @@ class ScheduleCandidatesSelector(ABC):
         self._selected_gpu_indexes_by_gpu_type_and_worker = {}
         self._vram_totals_by_gpu_type_and_worker_and_gpu_idxs = {}
         self._workers_allocatable_resource_by_gpu_type = {}
+        # The workers under evaluation, kept for explaining a refusal.
+        self._evaluated_workers: List[Worker] = []
+        self._blocked_gpus: Optional[BlockedGPUs] = None
 
     @abstractmethod
     def get_messages(self) -> List[str]:
@@ -335,6 +358,18 @@ class ScheduleCandidatesSelector(ABC):
         :return: A list of diagnostic messages.
         """
         pass
+
+    def get_blocked_gpus(self) -> Optional[BlockedGPUs]:
+        """GPUs ruled out by existing allocations, if this selector tracks them."""
+        return self._blocked_gpus
+
+    def get_notes(self) -> List[str]:
+        """The messages without the blocked GPUs.
+
+        A caller that asks about many workers in turn reports those once for
+        all of them, using ``get_blocked_gpus``.
+        """
+        return self.get_messages()
 
     def get_resource_claim(self) -> Optional[MemberResourceClaim]:
         """What one instance of this model costs, as this selector priced it.
@@ -383,18 +418,74 @@ class ScheduleCandidatesSelector(ABC):
         """
         pass
 
+    def _uses_legacy_vllm_defaults(self) -> bool:
+        # An unselected backend can pass metadata evaluation without a config.
+        # Honor explicit validation policies even for those legacy deployments.
+        return (
+            self._backend_family == BackendEnum.VLLM
+            and not self._model.backend
+            and not self._model.scheduler_validation
+            and not server_validation()
+            and not getattr(self._config, "scheduler_validation", None)
+        )
+
+    def _allows_missing_pretrained_config(self) -> bool:
+        return self._uses_legacy_vllm_defaults() and (
+            is_llm_model(self._model)
+            or (
+                (is_embedding_model(self._model) or is_reranker_model(self._model))
+                and (get_vram_claim_from_model_env(self._model) or 0) > 0
+            )
+        )
+
+    def _allows_missing_worker_config(self) -> bool:
+        categories = self._model.categories or []
+        return (
+            self._uses_legacy_vllm_defaults()
+            and (
+                CategoryEnum.SPEECH_TO_TEXT in categories
+                or CategoryEnum.DECISION in categories
+            )
+            and (get_vram_claim_from_model_env(self._model) or 0) > 0
+        )
+
+    async def _load_pretrained_config(
+        self, workers: List[Worker]
+    ) -> Optional[PretrainedConfig]:
+        try:
+            return await get_pretrained_config_with_workers(
+                self._model,
+                workers,
+                backend_family=self._backend_family,
+                allow_missing_worker_config=self._allows_missing_worker_config(),
+            )
+        except (EngineCompatibilityError, PDPairingError):
+            raise
+        except (OSError, ValueError) as e:
+            if not self._allows_missing_pretrained_config():
+                raise
+            unavailable = transient_metadata_error(e)
+            if unavailable is not None:
+                raise unavailable from e
+            return None
+
     async def _init_model_parameters(self, workers: List[Worker]):
         if is_omni_model(self._model, backend_family=self._backend_family):
             # Current model parameters are for llm-like models.
             return
 
         try:
-            pretrained_config = await get_pretrained_config_with_workers(
-                self._model,
-                workers,
-                backend_family=self._backend_family,
-            )
+            pretrained_config = await self._load_pretrained_config(workers)
             self._pretrained_config = pretrained_config
+            if pretrained_config is None and (
+                self._allows_missing_pretrained_config()
+                or self._allows_missing_worker_config()
+            ):
+                logger.warning(
+                    "Pretrained config unavailable for %s. Estimating resources without architecture metadata.",
+                    self._model.name,
+                )
+                return
 
             self._model_params.from_model_pretrained_config(
                 self._model, pretrained_config
@@ -405,10 +496,12 @@ class ScheduleCandidatesSelector(ABC):
             )
             if self._missing_attention_heads():
                 logger.warning(MISSING_ATTENTION_HEADS_MESSAGE)
+        except (EngineCompatibilityError, PDPairingError):
+            raise
         except Exception as e:
             raise ValueError(
                 f"Failed to parse model {self._model.name} hyperparameters: {e}"
-            )
+            ) from e
 
     def _set_gpu_count(
         self,
@@ -433,13 +526,10 @@ class ScheduleCandidatesSelector(ABC):
                 gpu_indexes_by_gpu_type_and_worker
             )
 
-            # Role selectors are projected after the model defaults are
-            # applied. Size their pool using the role's own replica count.
-            if not self._gpu_count and isinstance(model, RoleEffectiveModel):
-                self._gpu_count = world_size or default_manual_gpu_count(
-                    model, backend_family=self._backend_family
+            if not self._gpu_count:
+                self._gpu_count = self._manual_pool_width(
+                    world_size, len(selector.gpu_ids)
                 )
-            self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
         # Only explicit GPU IDs allow manual world-size exceptions.
         if world_size and world_size > 0:
@@ -462,6 +552,25 @@ class ScheduleCandidatesSelector(ABC):
                 )
 
             self._gpu_count = world_size
+
+    def _manual_pool_width(self, world_size: Optional[int], pool_size: int) -> int:
+        # Roles are projected after defaults, with their own replica counts.
+        if isinstance(self._model, RoleEffectiveModel):
+            return world_size or default_manual_gpu_count(
+                self._model, backend_family=self._backend_family
+            )
+        # Metadata evaluation can be skipped. A vLLM pool can still hold
+        # several replicas, each with the width declared by the engine.
+        if (
+            self._backend_family == BackendEnum.VLLM
+            and world_size
+            and 0 < world_size <= pool_size
+            and not should_skip_gpu_count_check(
+                self._model, backend_family=self._backend_family
+            )
+        ):
+            return world_size
+        return pool_size
 
     def _can_span_workers(self, per_node: int) -> bool:
         """Automatic multi-worker allocation uses complete, equal-size nodes."""
@@ -541,23 +650,49 @@ class ScheduleCandidatesSelector(ABC):
             return False
         if not self._fits_tp(candidate, layout.tp):
             return False
-        # DP and prefill-CP duplicate dense weights. Expert placement can
-        # shard the weights differently, so the dense bound does not apply.
-        if layout.dp * layout.pcp > 1 and not self._model_params.is_moe:
-            reserved = candidate_per_gpu_reserved_vram(candidate)
-            if reserved and min(reserved) * layout.weight_shards < self._vram_claim:
-                self._add_message(
-                    f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
-                    f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
-                    f"DP={layout.dp}, PCP={layout.pcp})."
-                )
-                return False
+        # A user may overcommit GPUs on purpose, so those count as if idle.
+        message = self._copy_vram_shortage(
+            layout,
+            (
+                candidate_per_gpu_reserved_vram(candidate)
+                if candidate.overcommit
+                else self._usable_vram_per_gpu(candidate)
+            ),
+        )
+        if message:
+            self._add_message(message)
+            return False
         candidate.parallelism = {"tp": layout.tp, "pp": layout.pp, "dp": layout.dp}
         if layout.pcp > 1:
             candidate.parallelism["pcp"] = layout.pcp
         if layout.attention_dp > 1:
             candidate.parallelism["attention_dp"] = layout.attention_dp
         return True
+
+    def _copy_vram_shortage(
+        self, layout: CandidateParallelism, vram_per_gpu: List[int]
+    ) -> Optional[str]:
+        """Explain why a model copy does not fit its share of the GPUs, if so."""
+        # DP and prefill-CP duplicate dense weights. Expert placement can
+        # shard the weights differently, so the dense bound does not apply.
+        if layout.dp * layout.pcp <= 1 or self._model_params.is_moe:
+            return None
+        if (
+            not vram_per_gpu
+            or min(vram_per_gpu) * layout.weight_shards >= self._vram_claim
+        ):
+            return None
+        return (
+            f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
+            f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
+            f"DP={layout.dp}, PCP={layout.pcp})."
+        )
+
+    def _manual_copy_vram_shortage(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Optional[str]:
+        """Explain why a model copy overcommits manually selected GPUs, if so."""
+        return None
 
     def get_worker_allocatable_resource(
         self, worker: Worker, gpu_type: Optional[str] = None
@@ -614,6 +749,26 @@ class ScheduleCandidatesSelector(ABC):
             worker.name
         ] = vram_by_idxs
         return vram_by_idxs
+
+    def _usable_vram(
+        self, total_vram: int, allocatable_vram: int, gpu_memory_utilization: float
+    ) -> int:
+        """The VRAM an engine can use on one GPU at the given utilization.
+
+        Most engines take the fraction of the whole card. One that takes it of
+        the VRAM free at startup overrides this.
+        """
+        return int(total_vram * gpu_memory_utilization)
+
+    def _usable_vram_per_gpu(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> List[int]:
+        """The VRAM an engine can use on each GPU of a candidate.
+
+        This decides whether the model fits. It can be less than the candidate
+        reserves, for an engine that sizes itself by the VRAM free at startup.
+        """
+        return candidate_per_gpu_reserved_vram(candidate)
 
     def _get_worker_resource_claim(
         self,
@@ -688,6 +843,24 @@ class ScheduleCandidatesSelector(ABC):
         """Allow backends to refine RAM claims using the complete candidate layout."""
         pass
 
+    def _find_blocked_gpus(self, gpu_memory_utilization: Dict[str, float]) -> None:
+        """Record the evaluated GPUs whose existing allocations rule them out."""
+        self._blocked_gpus = find_blocked_gpus(
+            self._evaluated_workers,
+            self._resource_view,
+            gpu_memory_utilization,
+            getattr(self._model, "owner_principal_id", None),
+            self._selected_gpu_indexes_by_gpu_type_and_worker,
+        )
+
+    def _with_blocked_gpus(self, messages: List[str]) -> List[str]:
+        """Add the blocked GPUs to the last message, which explains the refusal."""
+        line = self._blocked_gpus.message() if self._blocked_gpus else None
+        if not line or not messages:
+            return messages
+        last = messages[-1].rstrip("\n")
+        return [*messages[:-1], f"{last}\n{ListMessageBuilder(line)}"]
+
     def _worker_ram_overcommit_message(
         self, worker: Worker, ram: Optional[int], gpu_type: Optional[str] = None
     ) -> str:
@@ -733,6 +906,7 @@ class ScheduleCandidatesSelector(ABC):
         selected_gpu_count = len(self._model.gpu_selector.gpu_ids)
         satisfied_gpus_by_worker = {}
         satisfied_gpus_count = 0
+        satisfied_gpus_usable_vram = 0
         satisfied_gpus_total_allocatable_vram_for_non_llms = 0
         selected_gpus_total_allocatable_vram_for_non_llms = 0
         for (
@@ -770,16 +944,20 @@ class ScheduleCandidatesSelector(ABC):
                             allocatable_vram / total_vram
                         )
                         if allocatable_gpu_memory_utilization >= gpu_memory_utilization:
+                            usable_vram = self._usable_vram(
+                                total_vram, allocatable_vram, gpu_memory_utilization
+                            )
                             satisfied_gpus_count += 1
+                            satisfied_gpus_usable_vram += usable_vram
                             satisfied_gpus_by_worker.setdefault(
                                 gpu_type, {}
-                            ).setdefault(wn, {})[gpu_index] = True
+                            ).setdefault(wn, {})[gpu_index] = usable_vram
 
         # 3. Summarize the total VRAM and the number that meets the utilization for used GPUs.
         used_gpu_count = 0
         used_satisfied_count = 0
+        used_satisfied_usable_vram = 0
         used_gpus_total_allocatable_vram_for_non_llms = 0
-        used_vram_claim_total = 0
         used_ram_claim_total = 0
         ram_messages = []
 
@@ -805,9 +983,6 @@ class ScheduleCandidatesSelector(ABC):
         for wn, gpu_type, indexes, claim in pairs:
             w = worker_set.get(wn)
             wa = self.get_worker_allocatable_resource(w, gpu_type)
-            used_vram_claim_total += (
-                sum(v for k, v in claim.vram.items() if claim.vram is not None) or 0
-            )
             used_ram_claim_total += claim.ram or 0
             if msg := self._worker_ram_overcommit_message(w, claim.ram, gpu_type):
                 ram_messages.append(msg)
@@ -817,20 +992,21 @@ class ScheduleCandidatesSelector(ABC):
                 allocatable_vram = wa.vram.get(idx)
                 used_gpus_total_allocatable_vram_for_non_llms += allocatable_vram or 0
 
-                if (
-                    satisfied_gpus_by_worker.get(gpu_type, {})
-                    .get(wn, {})
-                    .get(idx, None)
-                    is not None
-                ):
+                usable_vram = (
+                    satisfied_gpus_by_worker.get(gpu_type, {}).get(wn, {}).get(idx)
+                )
+                if usable_vram is not None:
                     used_satisfied_count += 1
+                    used_satisfied_usable_vram += usable_vram
 
         # 4. Determine if overcommit occurred.
+        copy_shortage = self._manual_copy_vram_shortage(candidate)
         overcommit = (
-            used_vram_claim_total < request.vram
+            sum(self._usable_vram_per_gpu(candidate)) < request.vram
             or (request.ram > 0 and used_ram_claim_total < request.ram)
             or used_satisfied_count < used_gpu_count
             or bool(ram_messages)
+            or bool(copy_shortage)
         )
 
         if not overcommit:
@@ -877,7 +1053,7 @@ class ScheduleCandidatesSelector(ABC):
                         f"Using {used_devices_msg} out of {selected_gpu_count} selected devices.",
                         f"Used GPUs provide {byte_to_gib(used_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{used_satisfied_count}/{used_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(effective_vram):.2f} GiB of allocatable VRAM.",
+                        f"providing {byte_to_gib(used_satisfied_usable_vram):.2f} GiB of allocatable VRAM.",
                     ]
                 )
             else:
@@ -889,10 +1065,12 @@ class ScheduleCandidatesSelector(ABC):
                     [
                         f"Selected GPUs have {byte_to_gib(selected_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{satisfied_gpus_count}/{selected_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(effective_vram):.2f} GiB of allocatable VRAM."
+                        f"providing {byte_to_gib(satisfied_gpus_usable_vram):.2f} GiB of allocatable VRAM."
                     ]
                 )
 
+        if copy_shortage:
+            scheduling_msg.append(copy_shortage)
         scheduling_msg.extend(ram_messages)
         return (True, str(scheduling_msg), effective_vram)
 
@@ -1286,9 +1464,9 @@ class ScheduleCandidatesSelector(ABC):
 
     def _validate_distributed_limit_per_worker(self, worker: Worker) -> bool:
         """Keep the legacy limit outside port-isolated managed vLLM groups."""
-        if not self._model.backend:
-            return True
         family = self._backend_family
+        if family != BackendEnum.VLLM and not self._model.backend:
+            return True
         instances = get_worker_model_instances(self._model_instances, worker)
         for instance in instances:
             servers = instance.distributed_servers
@@ -1296,7 +1474,9 @@ class ScheduleCandidatesSelector(ABC):
             if not (servers and servers.subordinate_workers and model):
                 continue
             role = find_role(model, getattr(instance, "role", None))
-            if not (model.backend or (role and role.backend)):
+            if family != BackendEnum.VLLM and not (
+                model.backend or (role and role.backend)
+            ):
                 continue
             existing_family = getattr(
                 instance, "backend_family", None

@@ -10,7 +10,7 @@ from gpustack.schemas.model_metrics import (
     ModelMetric,
     ResourceDevice,
 )
-from gpustack.schemas.workers import WorkerPublic
+from gpustack.schemas.workers import RDMAPortStatus, WorkerPublic, WorkerTopology
 
 ClusterMetricStatistic = Literal['current', 'avg', 'max']
 
@@ -46,6 +46,8 @@ class ResourceDetail(BaseModel):
     selected_device_id: Optional[str] = None
     devices: List[ResourceDevice] = Field(default_factory=list)
     instances: List[ResourceAssociation] = Field(default_factory=list)
+    rdma_ports: List[RDMAPortStatus] = Field(default_factory=list)
+    topology: Optional[WorkerTopology] = None
 
 
 class ResourceMetrics(BaseModel):
@@ -60,6 +62,7 @@ class ResourceMetrics(BaseModel):
     last_refreshed_at: FiniteFloat
     history_scope: str = 'owner_qualified_current_resource'
     devices: List[ResourceDevice] = Field(default_factory=list)
+    rdma_ports: List[RDMAPortStatus] = Field(default_factory=list)
     metrics: Dict[str, ModelMetric] = Field(default_factory=dict)
 
 

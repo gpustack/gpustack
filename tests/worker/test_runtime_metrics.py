@@ -656,12 +656,87 @@ async def test_worker_shares_backend_watch_with_runtime_metrics(monkeypatch):
         worker_id_getter=runtime.worker_id,
         clientset=runtime._clientset,
         inference_backend_manager=manager,
+        worker_identity_getter=runtime._shared_worker_identity_snapshot,
     )
     assert runtime._serve_manager._inference_backend_manager is manager
     manager.start_listener.assert_called_once_with()
     worker.run_periodically_in_thread.assert_any_call(
         construct_aggregator.return_value.aggregate, 3, 30
     )
+
+
+def test_bound_vendor_metrics_keep_the_launch_engine_and_ignore_image_keys():
+    from gpustack.schemas.models import RoleSpec
+    from tests.utils.model import make_model
+
+    name = "vendor-custom"
+    instance = _managed_instance(
+        [_rank_task(2, 0)],
+        role="prefill",
+        pd_revision_id=9,
+        backend=name,
+        backend_version="99.0.0",
+        api_detected_backend_version=None,
+    )
+    model = make_model(backend=name, roles=[RoleSpec(name="prefill")])
+    aggregator, client = _source_aggregator(instance, model=model)
+    aggregator._inference_backend_manager = Mock()
+    aggregator._inference_backend_manager.get_backend_by_name.return_value = (
+        SimpleNamespace(backend_name=name, backend_family="vLLM")
+    )
+    read = Mock(
+        return_value=SimpleNamespace(
+            plan=SimpleNamespace(
+                roles={
+                    "prefill": SimpleNamespace(backend=name, backend_family="SGLang")
+                }
+            )
+        )
+    )
+    client.model_instances.get_pd_execution_config = read
+    for _ in range(2):
+        _, sources, _ = aggregator._find_active_model_endpoints(
+            2, get_builtin_metrics_config()
+        )
+        (context,) = sources.values()
+        assert context.runtime == name
+        assert context.runtime_family == "SGLang"
+    read.assert_called_once_with(id=instance.id)
+    aggregator._metrics_client.fetch_runtime_versions = Mock(return_value={})
+    versions = aggregator._fetch_source_versions(sources, {ep: True for ep in sources})
+    assert versions[instance.id] is None
+
+
+def test_bound_router_metrics_ignore_pending_switch_to_builtin_engine():
+    from gpustack.schemas.models import RoleSpec
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role="router",
+        backend="sgl-router",
+        pd_revision_id=11,
+        port=40020,
+        ports=[40020, 40000],
+        named_ports={"prometheus": {"base": 40000}},
+    )
+    model = make_model(
+        backend="vLLM",
+        roles=[RoleSpec(name=name) for name in ("prefill", "decode", "router")],
+    )
+    aggregator, client = _source_aggregator(instance, worker_id=1, model=model)
+    roles = {
+        name: SimpleNamespace(backend="vendor-custom", backend_family="SGLang")
+        for name in ("prefill", "decode")
+    }
+    read = Mock(return_value=SimpleNamespace(plan=SimpleNamespace(roles=roles)))
+    client.model_instances.get_pd_execution_config = read
+    for _ in range(2):
+        _, sources, _ = aggregator._find_active_model_endpoints(
+            1, get_builtin_metrics_config()
+        )
+        (context,) = sources.values()
+        assert context.runtime_family == "SGLang"
+    read.assert_called_once_with(id=instance.id)
 
 
 def test_independent_role_metrics_follow_scoped_backend_watch():
@@ -757,7 +832,7 @@ def test_managed_metrics_discovery_uses_cluster_all_rows_and_real_local_owner():
     assert endpoints == {'10.0.0.2:40001'}
     assert sources['10.0.0.2:40001'].source.dp_rank == 1
     client.model_instances.list.assert_called_once_with(
-        params={'cluster_id': 4}, use_cache=True
+        params={'cluster_id': 4, 'assigned_worker_id': 2}, use_cache=True
     )
     client.models.list.assert_called_once_with(use_cache=True)
 
@@ -1421,11 +1496,72 @@ def test_default_metrics_include_exact_smg_domain_and_scrape_status():
     } == {'success', 'error'}
 
 
+def test_native_sgl_router_scrapes_api_and_unifies_only_inference_intake():
+    from tests.utils.model import make_model
+
+    engine = _component_task('sglang_engine')
+    engine['component'].update(image='runner', router_version='0.1.0')
+    router = _component_task('sglang_smg', attempt=2)
+    router['component']['metrics_port'] = None
+    instance = _managed_instance(
+        [engine, router], backend='SGLang', backend_version='1.0.0'
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    payload = _families(
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n'
+        'sgl_router_requests_total{route="/generate",method="PUT"} 3\n'
+        'sgl_router_requests_total{route="/readyz",method="GET"} 30\n'
+        'sgl_router_requests_total{route="/metrics",method="GET"} 11\n'
+        'sgl_router_requests_total{route="/flush_cache",method="POST"} 2\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="GET"} 1\n'
+        '# TYPE sgl_router_worker_requests_total counter\n'
+        'sgl_router_worker_requests_total{worker_url="http://10.0.0.1:40000",'
+        'model_id="native",mode="plain",outcome="success"} 6\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 4\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator.aggregate()
+
+    assert set(fetch.call_args.args[0]) == {'10.0.0.1:40000', '10.0.0.1:41000'}
+    raw, unified = aggregator._cache['raw'], aggregator._cache['unified']
+    assert len(raw['sgl_router_requests'].samples) == 6
+    dispatch = raw['sgl_router_worker_requests'].samples[0]
+    assert dispatch.labels['native_model_id'] == 'native'
+    assert dispatch.labels['model_id'] == '26'
+    assert set(unified) == {
+        'gpustack:runtime_metrics_scrape_status',
+        'gpustack:smg_router_requests',
+        'gpustack:smg_worker_requests_active',
+    }
+    requests = unified['gpustack:smg_router_requests'].samples
+    assert [(s.labels['endpoint'], s.value) for s in requests] == [
+        ('chat', 7),
+        ('generate', 3),
+    ]
+    active = unified['gpustack:smg_worker_requests_active'].samples[0]
+    assert active.value == 4
+    assert active.labels['worker'] == 'http://10.0.0.1:40000'
+    assert active.labels['component_attempt'] == '2'
+    assert active.labels['exposition_scope'] == 'router'
+    assert 'endpoint_dp_rank' not in active.labels
+    assert 'worker' not in raw['sgl_router_worker_inflight_requests'].samples[0].labels
+
+
 def test_legacy_pd_mapping_and_engine_metrics_keep_their_domain():
     payload = _families(
         '# TYPE smg_router_requests_total counter\nsmg_router_requests_total 3\n'
         '# TYPE smg_worker_selection_total counter\nsmg_worker_selection_total 4\n'
         '# TYPE smg_worker_requests_active gauge\nsmg_worker_requests_active 0\n'
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 8\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 2\n'
         '# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs 2\n',
         None,
     )
@@ -1667,3 +1803,60 @@ def test_worker_identity_forced_refresh_works_when_monotonic_is_below_ttl(monkey
     aggregator._worker_fetched_at = None
     aggregator._list_worker_models(1)
     assert client.workers.get.call_count == 2
+
+
+def test_worker_identity_reuses_shared_snapshot_and_forces_post_scrape_get(monkeypatch):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    instance = _managed_instance(_hybrid_tasks())
+    shared = [
+        (
+            SimpleNamespace(
+                id=1,
+                name="worker-1",
+                ip="10.0.0.1",
+                cluster_id=4,
+                system_principal_id=10,
+                me=True,
+            ),
+            now[0],
+        )
+    ]
+    aggregator, client = _source_aggregator(instance, worker_id=1)
+    aggregator._worker_identity_getter = lambda: shared[0]
+
+    # Steady-state listing uses the piggybacked identity without calling GET.
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 0
+
+    # Advancing the shared snapshot keeps refreshing without GET.
+    now[0] += 30.0
+    shared[0] = (shared[0][0], now[0])
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 0
+
+    # Post-scrape ownership re-check in aggregate() must bypass the shared snapshot.
+    metrics = _families(
+        "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 2\n", None
+    )
+    aggregator._metrics_client.fetch_metrics_from_endpoints = lambda endpoints: {
+        ep: metrics for ep in endpoints
+    }
+    aggregator.aggregate()
+    assert client.workers.get.call_count == 1
+
+    # Once the shared snapshot expires without updates, steady-state falls back to GET.
+    now[0] += 60.0
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 2
+
+    # Shared identity TTL is capped even when status sync interval is large.
+    monkeypatch.setattr(rma.envs, "WORKER_STATUS_SYNC_INTERVAL", 600)
+    shared[0] = (shared[0][0], now[0])
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 2
+    now[0] += rma._MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 3

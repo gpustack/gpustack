@@ -9,15 +9,18 @@ from sqlalchemy.orm import aliased, load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import BadRequestException
 from gpustack.api.tenant import TenantContext, assert_resource_visible
 from gpustack.schemas.models import (
     Model,
     ModelBase,
     ModelInstance,
+    ModelSource,
     PDPlanRoleSummary,
     PDPlanSummary,
     PDRevisionState,
     PDRevisionStatus,
+    default_backend,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackPreview
@@ -131,6 +134,18 @@ def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, An
                 role["scheduler_validation"] = previous.get(name)
             if "volume_mounts" not in role:
                 role["volume_mounts"] = None
+    # A historical default selects the engine for the target source. Replaying
+    # a null would instead ask the update endpoint to clear the live engine.
+    if desired.get("backend") in (None, "") and desired.get("backend") != current.get(
+        "backend"
+    ):
+        try:
+            source = ModelSource.model_validate(desired)
+        except ValidationError as err:
+            raise BadRequestException(
+                message="Historical deployment source is invalid"
+            ) from err
+        desired["backend"] = default_backend(source).value
     return desired
 
 

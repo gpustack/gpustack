@@ -18,7 +18,6 @@ from gpustack.schemas.custom_recipes import (
 )
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
-    ROUTER_ROLE,
     Recipe,
     RecipeModel,
     RecipeOrigin,
@@ -26,7 +25,6 @@ from gpustack.schemas.recipes import (
     RecipeVerificationEnum,
 )
 from gpustack.schemas.workers import Worker
-from gpustack.server.pd.mode_catalog import get_pd_mode
 from gpustack.server.recipes import (
     GENERIC_RECIPE_NAME,
     RecipeIndex,
@@ -34,6 +32,7 @@ from gpustack.server.recipes import (
     recipe_repos,
 )
 from gpustack.server.sources.core import sha256_of
+from gpustack.validation.recipe_disaggregation import validate_recipe_disaggregation
 from gpustack.utils.recipes import (
     MODELSLIM_DESCRIPTION,
     declares_quantization,
@@ -98,23 +97,6 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
         )
 
 
-def _check_disaggregation(variant: RecipeVariant) -> None:
-    """A disaggregated configuration names a PD mode GPUStack has, and one
-    prefill and one decode role, as a deployment must, and at most a router
-    beside them."""
-    pd = variant.disaggregation
-    if pd is None:
-        return
-    if get_pd_mode(pd.mode) is None:
-        raise ValueError(f"{variant.name}: unknown PD mode {pd.mode}.")
-    names = sorted(r.name for r in pd.roles)
-    if names not in (["decode", "prefill"], ["decode", "prefill", ROUTER_ROLE]):
-        raise ValueError(
-            f"{variant.name}: needs one prefill and one decode role, "
-            "and at most one router."
-        )
-
-
 def _check_features(recipe: CustomRecipeIn, variant: RecipeVariant) -> None:
     declared = {f.name: f for f in recipe.features if f.backend == variant.backend}
     selected = set(variant.features)
@@ -133,21 +115,8 @@ def _check_features(recipe: CustomRecipeIn, variant: RecipeVariant) -> None:
             raise ValueError(f"{variant.name}: unknown mode for {name}.")
 
 
-async def prepare_custom_recipe(
-    recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
-) -> Recipe:
-    """A recipe as submitted, as it is stored: every configuration from the
-    UI, shown as custom, and its checkpoints identifiable.
-
-    The recipe named ``*`` holds configurations for any model: they name no
-    checkpoint, and no feature, as features are a model's.
-
-    Raises:
-        ValueError: it names no model or title, or no configuration; two
-            configurations share a name, one of a model's names no
-            checkpoint, one disaggregates in a way GPUStack does not deploy,
-            or a checkpoint's local path cannot be read.
-    """
+def validate_custom_recipe(recipe_in: CustomRecipeIn) -> None:
+    """Check the configuration structure without resolving any checkpoint paths."""
     if not recipe_in.name.strip():
         raise ValueError("A custom recipe names no model.")
     if not recipe_in.title.strip():
@@ -164,9 +133,28 @@ async def prepare_custom_recipe(
             raise ValueError("A configuration needs a name and backend.")
         if not generic:
             _check_features(recipe_in, variant)
-        _check_disaggregation(variant)
+        validate_recipe_disaggregation(variant)
         if not generic and not variant.repo_id.strip():
             raise ValueError(f"{variant.name}: names no model to deploy.")
+
+
+async def prepare_custom_recipe(
+    recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
+) -> Recipe:
+    """A recipe as submitted, as it is stored: every configuration from the
+    UI, shown as custom, and its checkpoints identifiable.
+
+    The recipe named ``*`` holds configurations for any model: they name no
+    checkpoint, and no feature, as features are a model's.
+
+    Raises:
+        ValueError: it names no model or title, or no configuration; two
+            configurations share a name, one of a model's names no
+            checkpoint, one disaggregates in a way GPUStack does not deploy,
+            or a checkpoint's local path cannot be read.
+    """
+    validate_custom_recipe(recipe_in)
+    generic = recipe_in.name == GENERIC_RECIPE_NAME
     data = recipe_in.model_dump()
     data["generic"] = generic
     if generic:

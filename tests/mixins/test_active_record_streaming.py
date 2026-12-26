@@ -395,3 +395,459 @@ async def test_tenant_streaming_disables_indexing_for_transfer_then_delete_tombs
 
 async def _async_empty():
     return []
+
+
+@pytest.mark.asyncio
+async def test_streaming_strips_non_public_and_retyped_changed_fields(monkeypatch):
+    """SSE changed_fields omits non-public columns and retyped secret fields."""
+    from gpustack.schemas.clusters import CloudCredential, ClusterProvider
+    from gpustack.schemas.model_provider import (
+        ModelProvider,
+        ModelProviderTypeEnum,
+        OpenAIConfig,
+    )
+
+    cred = CloudCredential(
+        id=1,
+        name="prod-aws",
+        provider=ClusterProvider.DigitalOcean,
+        key="AKIA_PUBLIC",
+        secret="raw-cloud-secret-value",
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    async def fake_cred_subscribe(*args, **kwargs):
+        yield Event(
+            type=EventType.UPDATED,
+            data=cred,
+            changed_fields={
+                "name": ("old-aws", "prod-aws"),
+                "secret": ("old-secret", "raw-cloud-secret-value"),
+            },
+            id=cred.id,
+        )
+
+    monkeypatch.setattr(CloudCredential, "subscribe", fake_cred_subscribe)
+    cred_frames = [json.loads(frame) async for frame in CloudCredential.streaming()]
+    assert len(cred_frames) == 1
+    assert cred_frames[0]["changed_fields"] == {"name": ["old-aws", "prod-aws"]}
+    assert "raw-cloud-secret-value" not in json.dumps(cred_frames[0])
+
+    provider = ModelProvider(
+        id=2,
+        name="openai-prod",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        api_tokens=["sk-raw-provider-secret-123456"],
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    async def fake_provider_subscribe(*args, **kwargs):
+        yield Event(
+            type=EventType.UPDATED,
+            data=provider,
+            changed_fields={
+                "name": ("old-openai", "openai-prod"),
+                "api_tokens": (
+                    ["sk-old-secret"],
+                    ["sk-raw-provider-secret-123456"],
+                ),
+            },
+            id=provider.id,
+        )
+
+    monkeypatch.setattr(ModelProvider, "subscribe", fake_provider_subscribe)
+    provider_frames = [json.loads(frame) async for frame in ModelProvider.streaming()]
+    assert len(provider_frames) == 1
+    assert provider_frames[0]["changed_fields"] == {
+        "name": ["old-openai", "openai-prod"]
+    }
+    assert "sk-raw-provider-secret-123456" not in json.dumps(provider_frames[0])
+
+
+@pytest.mark.asyncio
+async def test_streaming_strips_relationship_orms_excluded_fields_and_isolates_dict(
+    monkeypatch,
+):
+    """SSE changed_fields strips ORM relationships, Field(exclude=True) fields,
+    ID-only payloads, and avoids sharing a mutable dict with event_transform."""
+    from gpustack.schemas.clusters import Cluster, ClusterProvider
+    from gpustack.schemas.model_routes import ModelRouteTarget
+    from gpustack.schemas.workers import Worker
+
+    worker = Worker(
+        id=11,
+        name="worker-1",
+        hostname="worker-1.local",
+        ip="10.0.0.2",
+        ifname="eth0",
+        port=10150,
+        cluster_id=3,
+        token="raw-worker-secret-token",
+        machine_id="internal-machine-id",
+        worker_uuid="internal-worker-uuid",
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+    cluster = Cluster(
+        id=3,
+        name="prod-cluster",
+        provider=ClusterProvider.Docker,
+        registration_token="raw-cluster-reg-token",
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    # 1. Relationship key carrying raw ORM instances must be stripped while
+    # public scalar keys stay intact.
+    cluster_event = Event(
+        type=EventType.UPDATED,
+        data=cluster,
+        changed_fields={
+            "name": ("old-cluster", "prod-cluster"),
+            "registration_token": ("old-reg", "raw-cluster-reg-token"),
+            "cluster_workers": ([], [worker]),
+        },
+        id=cluster.id,
+    )
+    formatted, _, _ = await Cluster._stream_one_event(
+        cluster_event, None, None, None, None, None, None
+    )
+    cluster_payload = json.loads(formatted)
+    assert cluster_payload["changed_fields"] == {
+        "name": ["old-cluster", "prod-cluster"]
+    }
+    assert "raw-worker-secret-token" not in formatted
+    assert "raw-cluster-reg-token" not in formatted
+
+    # 2. Field(exclude=True) columns on WorkerPublic must be stripped.
+    worker_event = Event(
+        type=EventType.UPDATED,
+        data=worker,
+        changed_fields={
+            "name": ("worker-0", "worker-1"),
+            "machine_id": ("old-mid", "internal-machine-id"),
+            "worker_uuid": ("old-uuid", "internal-worker-uuid"),
+        },
+        id=worker.id,
+    )
+    worker_formatted, _, _ = await Worker._stream_one_event(
+        worker_event, None, None, None, None, None, None
+    )
+    worker_payload = json.loads(worker_formatted)
+    assert worker_payload["changed_fields"] == {"name": ["worker-0", "worker-1"]}
+    assert "internal-machine-id" not in worker_formatted
+    assert "internal-worker-uuid" not in worker_formatted
+
+    # 3. Relationship key holding a plain-dict projected summary is preserved.
+    sanitized_target = ModelRouteTarget._sanitize_public_changed_fields(
+        {
+            "model": ({}, {"id": 5, "ready_replicas": 2}),
+            "provider": (None, worker),
+        },
+        ModelRouteTarget(id=1, name="t1", route_id=2),
+    )
+    assert sanitized_target == {"model": ({}, {"id": 5, "ready_replicas": 2})}
+
+    # 4. ID-only dict payload strips changed_fields completely.
+    assert (
+        Cluster._sanitize_public_changed_fields(
+            {"registration_token": ("a", "b")}, {"id": 3}
+        )
+        == {}
+    )
+
+    # 5. Mutating public_event.changed_fields inside event_transform does not
+    # leak back into the shared source Event.changed_fields.
+    original_changed = {"name": ("a", "b")}
+    shared_event = Event(
+        type=EventType.UPDATED,
+        data=_row(),
+        changed_fields=original_changed,
+        id=7,
+    )
+
+    async def mutate_changed_fields(ev: Event):
+        ev.changed_fields["injected"] = ("x", "y")
+
+    await GPUInstanceType._stream_one_event(
+        shared_event, None, None, None, None, mutate_changed_fields, None
+    )
+    assert shared_event.changed_fields == {"name": ("a", "b")}
+
+
+def test_copy_event_data_preserves_private_summary_counts():
+    from datetime import datetime, timezone
+    from gpustack.mixins.active_record import _copy_event_data
+    from gpustack.schemas.clusters import (
+        Cluster,
+        ClusterPublic,
+        WorkerPool,
+        WorkerPoolPublic,
+    )
+
+    now = datetime.now(timezone.utc)
+    cluster = Cluster(
+        id=1, name="c1", owner_principal_id=1, created_at=now, updated_at=now
+    )
+    cluster._workers = 5
+    cluster._ready_workers = 4
+    cluster._gpus = 32
+    cluster._models = 2
+
+    copied_cluster = _copy_event_data(cluster)
+    public_cluster = ClusterPublic.model_validate(copied_cluster)
+    assert public_cluster.workers == 5
+    assert public_cluster.ready_workers == 4
+    assert public_cluster.gpus == 32
+    assert public_cluster.models == 2
+
+    pool = WorkerPool(
+        id=2,
+        name="p1",
+        cluster_id=1,
+        owner_principal_id=1,
+        instance_type="gpu-1",
+        os_image="ubuntu-22.04",
+        image_name="gpustack/gpustack:dev",
+        created_at=now,
+        updated_at=now,
+    )
+    pool._workers = 3
+    pool._ready_workers = 2
+
+    copied_pool = _copy_event_data(pool)
+    public_pool = WorkerPoolPublic.model_validate(copied_pool)
+    assert public_pool.workers == 3
+    assert public_pool.ready_workers == 2
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_delivers_heartbeats_and_cleans_up_task(monkeypatch):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.03)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    sub = Subscriber(topic="test", source="unit")
+
+    wheel.register(sub)
+    assert wheel._task is not None and not wheel._task.done()
+    try:
+        ev = await asyncio.wait_for(sub.receive(), timeout=1.0)
+        assert ev.type == EventType.HEARTBEAT
+        assert ev.data is None
+    finally:
+        wheel.unregister(sub)
+        await asyncio.sleep(0)
+
+    assert wheel._task is None
+    assert not wheel._deadlines
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_dedupes_pending_and_skips_closed_subscribers(
+    monkeypatch,
+):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.02)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    idle_sub = Subscriber(topic="test", source="idle")
+    closed_sub = Subscriber(topic="test", source="closed")
+    closed_sub.close()
+
+    wheel.register(idle_sub)
+    wheel.register(closed_sub)
+    try:
+        await asyncio.sleep(0.08)
+        # Only one heartbeat is queued while unread (no duplicate buildup).
+        assert idle_sub.queue.qsize() == 1
+        assert (await idle_sub.receive()).type == EventType.HEARTBEAT
+        assert closed_sub.queue.empty()
+    finally:
+        wheel.unregister(idle_sub)
+        wheel.unregister(closed_sub)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_reschedules_to_deadline_after_activity(monkeypatch):
+    import asyncio
+    import time
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.08)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    sub = Subscriber(topic="test", source="reschedule")
+    wheel.register(sub)
+    try:
+        await asyncio.sleep(0.03)
+        activity_at = time.monotonic()
+        wheel.mark_activity(sub)
+
+        ev = await asyncio.wait_for(sub.receive(), timeout=1.0)
+        elapsed = time.monotonic() - activity_at
+        assert ev.type == EventType.HEARTBEAT
+        # Should fire near 1x interval (~0.08s), not wait a full second cycle (~0.16s).
+        assert 0.06 <= elapsed <= 0.12
+    finally:
+        wheel.unregister(sub)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_period", [0.025, 0.065])
+async def test_streaming_heartbeats_not_starved_by_periodic_filtered_events(
+    monkeypatch, filter_period
+):
+    """Periodic events filtered out by streaming() must not reset the
+    heartbeat deadline or starve idle clients of heartbeat frames."""
+    import asyncio
+    import time
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import EventBus
+
+    interval = 0.06
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", interval)
+    monkeypatch.setattr(ar, "_HEARTBEAT_WHEELS", ar.weakref.WeakKeyDictionary())
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(
+        GPUInstanceType, "cached_all", classmethod(lambda cls, **kw: _async_list([]))
+    )
+
+    stream = GPUInstanceType.streaming(filter_func=lambda row: row.cluster_id == 999)
+    frames = []
+    timestamps = []
+    stop_publishing = asyncio.Event()
+
+    async def publish_filtered():
+        while not stop_publishing.is_set():
+            await bus.publish(
+                GPUInstanceType.__name__.lower(),
+                Event(type=EventType.UPDATED, data=_row(cluster_id=1)),
+            )
+            await asyncio.sleep(filter_period)
+
+    pub_task = asyncio.create_task(publish_filtered())
+    start = time.monotonic()
+    try:
+        async for frame in stream:
+            frames.append(frame)
+            timestamps.append(time.monotonic())
+            if len(frames) >= 3:
+                break
+    finally:
+        stop_publishing.set()
+        await pub_task
+        await stream.aclose()
+
+    assert frames == ["\n\n", "\n\n", "\n\n"]
+    gaps = [timestamps[0] - start] + [
+        timestamps[i] - timestamps[i - 1] for i in range(1, len(timestamps))
+    ]
+    assert all(
+        gap <= interval * 2.0 for gap in gaps
+    ), f"heartbeat gaps too large: {gaps}"
+
+
+async def _async_list(items):
+    return items
+
+
+@pytest.mark.asyncio
+async def test_cache_service_instances_worker_id_zero_leaves_route_key_unset(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import cache_service_instances as route
+    from gpustack.schemas.common import ListParams
+    from gpustack.schemas.principals import PrincipalType
+
+    captured = {}
+
+    def fake_tenant_streaming(model, ctx, **kwargs):
+        captured.update(kwargs)
+
+        async def _empty():
+            if False:
+                yield ""
+
+        return _empty()
+
+    monkeypatch.setattr(route, "tenant_streaming", fake_tenant_streaming)
+    ctx = TenantContext(
+        user=SimpleNamespace(id=1, kind=PrincipalType.USER, is_admin=True),
+        is_platform_admin=True,
+        current_principal_id=None,
+        org_role=None,
+    )
+    await route.get_cache_service_instances(
+        ctx=ctx,
+        params=ListParams(watch=True),
+        worker_id=0,
+    )
+    assert captured["fields"] == {}
+    assert captured["route_key"] is None
+
+
+@pytest.mark.asyncio
+async def test_tenant_streaming_honors_explicit_route_key_with_delete_tracking(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from gpustack.api.streaming import tenant_streaming
+    from gpustack.api.tenant import TenantContext
+    from gpustack.schemas.cache_services import CacheServiceInstance
+    from gpustack.schemas.principals import PrincipalType
+
+    captured = []
+
+    async def fake_subscribe(**kwargs):
+        captured.append(kwargs)
+        if False:
+            yield None
+
+    monkeypatch.setattr(CacheServiceInstance, "subscribe", fake_subscribe)
+
+    worker_ctx = TenantContext(
+        user=SimpleNamespace(id=10, kind=PrincipalType.SYSTEM, is_admin=False),
+        is_platform_admin=False,
+        current_principal_id=None,
+        org_role=None,
+        scoped_cluster_id=7,
+        scoped_cluster_owner_id=3,
+    )
+    _ = [
+        frame
+        async for frame in tenant_streaming(
+            CacheServiceInstance,
+            worker_ctx,
+            fields={"worker_id": 42},
+            visibility_filter=lambda _row: True,
+            send_delete_for_previously_delivered=True,
+            route_key=("worker_id", 42),
+        )
+    ]
+    assert captured[-1]["route_key"] == ("worker_id", 42)

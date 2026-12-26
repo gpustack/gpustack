@@ -31,14 +31,17 @@
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+未使用 `--stop-timeout 60` 创建的已有容器不会自动继承 60 秒停止超时；停止旧容器时请使用 `docker stop -t 60`，并在重新创建容器时添加 `--stop-timeout 60`。
 
 ## 升级 Worker { #upgrade-the-workers }
 
@@ -65,3 +68,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    仓库自带的 `docker-compose.server.yaml` 已为 GPUStack Server 服务配置 `stop_grace_period: 60s`，使内嵌服务有足够时间正常退出；自定义 Docker Compose 文件也应配置 `stop_grace_period: 60s`，独立 `docker run` 部署应添加 `--stop-timeout 60`。在容器内部，内嵌 PostgreSQL 服务受 s6 的 `40s` `timeout-kill` 上限约束，仅提高 `--stop-timeout`、`docker stop -t` 或 `stop_grace_period` 不会延长该 40 秒的 PostgreSQL 停止上限。

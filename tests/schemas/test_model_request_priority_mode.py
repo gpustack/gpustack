@@ -33,7 +33,7 @@ def _column():
     return Model.__table__.c.request_priority_mode
 
 
-_SPEC = {"name": "m1", "source": "local_path", "local_path": "/m"}
+_SPEC = {"name": "m1", "source": "local_path", "local_path": "/m", "backend": "vLLM"}
 
 
 def test_the_modes_are_the_four_the_gateway_can_act_on():

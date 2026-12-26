@@ -155,6 +155,7 @@ def test_create_model_audit_correlates_request(
         name="audit-fixture",
         source="huggingface",
         huggingface_repo_id="org/model",
+        backend="vLLM",
         cluster_id=2,
         owner_principal_id=10,
         created_at=now,
@@ -175,6 +176,7 @@ def test_create_model_audit_correlates_request(
                 "name": "audit-fixture",
                 "source": "huggingface",
                 "huggingface_repo_id": "org/model",
+                "backend": "vLLM",
                 "cluster_id": 2,
                 "env": {"TOKEN": "fixture-secret"},
             },
@@ -225,6 +227,7 @@ def test_create_model_audit_correlates_request(
                 "name": "audit-fixture",
                 "source": "huggingface",
                 "huggingface_repo_id": "org/model",
+                "backend": "vLLM",
                 "cluster_id": 2,
             },
         )

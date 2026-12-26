@@ -4,6 +4,7 @@ import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    _bool_flag_on,
     backend_version_in_range,
     build_pypi_packages_install_script,
     is_command_available,
@@ -26,6 +27,8 @@ from gpustack.utils.command import (
     sglang_low_priority_values_first,
     safe_split,
     sanitize_args,
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
 )
 
 
@@ -82,6 +85,49 @@ def test_is_command_available_false(monkeypatch):
 )
 def test_find_parameter(parameters, param_names, expected):
     assert find_parameter(parameters, param_names) == expected
+
+
+@pytest.mark.parametrize(
+    'reader,expected',
+    [
+        (find_parameter, '9000'),
+        (find_last_parameter, '9001'),
+        (find_int_parameter, 9000),
+        (find_last_int_parameter, 9001),
+    ],
+)
+def test_parameter_readers_match_a_string_name_exactly(reader, expected):
+    assert reader(['--port=8000'], 'master-port') is None
+    argv = [
+        '--port=8000',
+        '--master-port=9000',
+        '--master-port',
+        '9001',
+        '--port=8001',
+    ]
+    assert reader(argv, 'master-port', tokenized=True) == expected
+
+
+def test_bool_parameter_ignores_a_substring_of_a_string_name():
+    assert not find_bool_parameter(['--cache'], 'enable-cache')
+
+
+@pytest.mark.parametrize(
+    'parameters,last_wins,expected',
+    [
+        (['--enable-cache'], False, True),
+        (['--enable-cache', '--no-enable-cache'], True, False),
+        (['--no-enable-cache', '--enable-cache'], True, True),
+    ],
+)
+def test_bool_parameter_matches_string_names_exactly(parameters, last_wins, expected):
+    enabled = find_bool_parameter(
+        parameters,
+        'enable-cache',
+        negative_param_names='no-enable-cache',
+        last_wins=last_wins,
+    )
+    assert enabled is expected
 
 
 @pytest.mark.parametrize(
@@ -820,6 +866,7 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     assert find_bool_parameter(parameters, ['foo', 'bar'], last_wins=True) == expected
 
 
+@pytest.mark.parametrize('alias_type', [list, tuple])
 @pytest.mark.parametrize('tokenized', [False, True])
 @pytest.mark.parametrize(
     'parameters,expected',
@@ -833,13 +880,13 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     ],
 )
 def test_find_bool_parameter_resolves_explicit_negative_aliases(
-    parameters, expected, tokenized
+    parameters, expected, tokenized, alias_type
 ):
     assert (
         find_bool_parameter(
             parameters if tokenized else [' '.join(parameters)],
-            ['foo', 'bar'],
-            negative_param_names=['no-foo'],
+            alias_type(('foo', 'bar')),
+            negative_param_names=alias_type(('no-foo',)),
             last_wins=True,
             tokenized=tokenized,
         )
@@ -958,6 +1005,23 @@ def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disab
     assert "ARGS=pip install --system pkg[a] *\n" in recorded
 
 
+@pytest.mark.parametrize(
+    'parameters,argv,expected',
+    [
+        (['--priority'], [], None),
+        ([], ['--priority'], None),
+        (['--priority=false'], ['--enable-priority-scheduling'], True),
+        (
+            ['--enable-priority-scheduling=false'],
+            ['--enable-priority-scheduling'],
+            False,
+        ),
+    ],
+)
+def test_priority_flag_matches_a_string_name_exactly(parameters, argv, expected):
+    assert _bool_flag_on(parameters, argv, 'enable-priority-scheduling') is expected
+
+
 # SGLang's two priority flags are read alike: from the deployment's own
 # parameters, and from the command it seeds only where those do not name the
 # flag, the last value within a source winning.
@@ -1004,3 +1068,30 @@ def test_an_sglang_priority_flag_is_read_from_the_parameters_then_the_command(
     argv = run_command.split() if run_command else None
 
     assert read([spelled(p) for p in parameters or []], argv) is expected
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ("--trust-remote-code /weights/custom-model", True),
+        ("--trust_remote_code './weights/custom model'", True),
+        ("--trust-remote-code Qwen/Qwen3-8B", True),
+        ("--trust-remote-code {{model_path}}", True),
+        ("--trust-remote-code {{model_name}}", True),
+        ("--trust-remote-code -- Qwen/Qwen3-8B", True),
+        ("--trust-remote-code=/weights/custom-model", False),
+        ("--trust-remote-code=Qwen/Qwen3-8B", False),
+        ("--trust-remote-code false /weights/custom-model", False),
+        ("--trust-remote-code /weights/model --no-trust-remote-code", False),
+        ("--trust_remote_code Qwen/Qwen3-8B --no_trust_remote_code", False),
+        ("--trust-remote-code ••••••", False),
+        ("--trust-remote-code [redacted]", False),
+        ("--trust-remote-code /weights/••••••", False),
+        ("--trust-remote-code Qwen/••••••", False),
+        ("--trust-remote-code {{opaque_setting}}", False),
+        ("--trust-remote-code unknown", False),
+    ],
+)
+def test_trust_switch_before_positional_model(arguments, expected):
+    assert run_command_trust_remote_code(f"python serve.py {arguments}") is expected
+    assert trust_remote_code_enabled([arguments]) is expected

@@ -24,7 +24,7 @@
 # - INCLUDE_INTEL_LIBS: Whether to bundle Intel Level Zero libraries on linux/amd64 (set to false to omit ~65 MB).
 ARG PYTHON_VERSION=3.11
 ARG GPUSTACK_BASE_IMAGE=base
-ARG GPUSTACK_OPERATOR_VERSION=v0.13.0
+ARG GPUSTACK_OPERATOR_VERSION=v0.13.4
 ARG GPUSTACK_RUNTIME_ROCM_VERSION=7.0.2
 ARG INCLUDE_INTEL_LIBS=true
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
@@ -746,6 +746,21 @@ ENV CAMBRICON_VISIBLE_DEVICES="all" \
     LD_LIBRARY_PATH="/usr/local/neuware/lib64:${LD_LIBRARY_PATH}" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/neuware;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
 
+## Active all Denglin devices detection,
+## works with (default) Denglin container runtime (dlrt) and privileged mode.
+## DLRT injects libdlml.so and the device nodes only when a device-selection
+## variable is present, so the image declares all devices for detection.
+## See https://github.com/gpustack/gpustack/issues/7066.
+## Runs:
+## - With container runtime installed:
+##   + If installed Denglin container runtime (dlrt) as default runtime, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
+##   + If there are multiple container runtimes installed, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged --runtime dlrt ...
+## - Without container runtime installed:
+##   Denglin detection is unavailable: DLML reaches the container only through dlrt.
+ENV DENGLIN_DEVICES="all"
+
 ## Active all Hygon devices detection,
 ## works with (default) Hygon container runtime and privileged mode.
 ## See https://github.com/Project-HAMi/dcu-dcgm/blob/master/pkg/dcgm/include/rocm_smi.h.
@@ -884,6 +899,7 @@ ENV PPU_HOME="/usr/local/PPU_SDK" \
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 
 ## GPUSTACK_RUNTIME_LOG_EXCEPTION=false: Disable logging exceptions from gpustack-runtime.
+## GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK=false: Enable device health checks during detection.
 ## GPUSTACK_RUNTIME_DEPLOY_CDI_SPECS_DIRECTORY=/var/run/cdi: Set CDI specs directory.
 ## GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT=true: Enable mirrored deployment mode.
 ## GPUSTACK_RUNTIME_DEPLOY_CORRECT_RUNNER_IMAGE=false: Disable auto correction of runner images.
@@ -897,6 +913,7 @@ ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 ##     set on the worker for MIG visibility; they are only legal in a privileged container,
 ##     so keep them out of the non-privileged model pods the deployer mirrors its env into.
 ENV GPUSTACK_RUNTIME_LOG_EXCEPTION="false" \
+    GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK="false" \
     GPUSTACK_RUNTIME_DEPLOY_CDI_SPECS_DIRECTORY="/var/run/cdi" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT="true" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/host;/var/run/cdi;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}" \

@@ -31,7 +31,7 @@ Alternatif olarak, `--database-url` bağımsız değişkenini (veya `GPUSTACK_DA
 !!! note
 
     - openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
-    - openGauss kullanırken, varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmediğinden, veritabanı rolünü oluşturmadan veya güncellemeden önce `password_encryption_type = 1` (önerilen) veya `0` olarak ayarlayın.
+    - openGauss kullanırken varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmez. Veritabanı rolünü oluşturmadan veya güncellemeden önce `gs_guc reload` ile `password_encryption_type = 1` (önerilen) veya `0` olarak yapılandırın (örneğin, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"` veya küme için `-N all -I all`; oturum içi `SET` desteklenmez), ardından rolü oluşturun veya mevcut bir rolün parolasını `ALTER USER` ile sıfırlayın.
 
 Yapılandırma örnekleri için [Harici Veritabanı Kullanma](installation.md#using-an-external-database) konusuna bakın.
 
@@ -43,12 +43,13 @@ GPUStack, çıkarım arka uçları olarak çeşitli Genel Amaçlı Hızlandırı
 - [x] AMD GPU
 - [x] NPU'ya yüksel
 - [x] Hygon DCU
+- [x] T-Head PPU
 - [x] MetaX GPU
 - [x] MThreads GPU (Deneysel)
 - [x] Iluvatar GPU (Deneysel)
 - [x] Cambricon MLU (Deneysel)
-- [x] T-Head PPU (Deneysel)
 - [x] Intel GPU (Deneysel)
+- [x] Denglin GPU (Deneysel)
 
 GPUStack'i çalıştırmadan önce gerekli tüm sürücülerin ve araç setlerinin kurulu olduğundan emin olun.
 
@@ -166,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Özel
 
+### T-Head PPU { #t-head-ppu }
+
+#### Gereksinimler { #requirements_8 }
+
+- T-Head PPU Sürücüsü
+- T-Head PPU SDK'sı
+
+Doğrulamak için aşağıdaki komutları çalıştırın:
+
+```bash
+sudo ppu-smi
+```
+
+#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Özel
+
 ### MetaX GPU { #metax-gpu }
 
 #### Gereksinimler { #requirements_4 }
@@ -261,25 +281,6 @@ sudo cnmon
 
 - [x] Özel
 
-### T-Head PPU { #t-head-ppu }
-
-#### Gereksinimler { #requirements_8 }
-
-- T-Head PPU Sürücüsü
-- T-Head PPU SDK'sı
-
-Doğrulamak için aşağıdaki komutları çalıştırın:
-
-```bash
-sudo ppu-smi
-```
-
-#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
-- [x] Özel
-
 ### Intel GPU { #intel-gpu }
 
 Docker ve Kubernetes dağıtımlarıyla Intel Arc Pro B60 (Battlemage) üzerinde doğrulanmıştır.
@@ -322,6 +323,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_9 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm) (özel görüntü gerektirir; henüz yerleşik runner görüntüsü yok)
+- [x] Özel
+
+### Denglin GPU { #denglin-gpu }
+
+#### Gereksinimler { #requirements_10 }
+
+- DL-SMI (`dlsmi`) ve DLML (`libdlml.so`) içeren Denglin ana makine sürücü paketi.
+- Docker veya containerd içinde OCI çalışma zamanı `dlrt` olarak kaydedilmiş Denglin konteyner çalışma zamanı (DLRT).
+- **Docker**: Çalışanı `--runtime dlrt` ile başlatın. GPUStack çalışan görüntüsü `DENGLIN_DEVICES=all` bildirir; böylece DLRT, algılama için DLML ve tüm aygıtları enjekte edebilir. Model kapsayıcıları yalnızca yetkilendirilmiş aygıtları alır.
+- **Kubernetes**: Her Denglin düğümünde containerd içine `dlrt` işleyicisini kaydedin. GPUStack Operator `dlrt` RuntimeClass nesnesini yayınlar ve `worker.gpuVendors` `denglin` içerdiğinde çalışan DaemonSet bunu kullanır. Kurulum ve çakışma kontrolleri için [Denglin satıcı ön koşullarına](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin) bakın.
+
+Ana makine sürücüsü ve DLRT, satıcı tarafından sağlanan ön koşullardır; GPUStack bunları paketlemez.
+
+Ana makine sürücüsünü ve Docker çalışma zamanını doğrulamak için şu komutları çalıştırın:
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+Kubernetes için RuntimeClass nesnesinin var olduğunu doğrulayın:
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (özel Denglin görüntüsü gerektirir; henüz yerleşik runner görüntüsü yok)
 - [x] Özel
 
 ## Ağ Gereksinimleri { #networking-requirements }

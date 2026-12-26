@@ -54,11 +54,10 @@ from gpustack.utils.command import (
     find_parameter,
     find_last_parameter,
     find_bool_parameter,
-    find_last_int_parameter,
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_vllm_priority_scheduling_arguments,
-    format_backend_parameters,
+    is_parameter_key,
     request_priority_injection_enabled,
     resolve_executor_backend,
 )
@@ -81,7 +80,11 @@ from gpustack.worker.speculative import (
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
+    VLLM_HYBRID_LB_ALIASES,
+    VLLM_HYBRID_LB_NEGATIVE_ALIASES,
+    VLLM_MP_CONNECTING_PORT_COUNT,
     parse_user_parallelism,
+    ray_dp_requires_rpc_port,
     validate_multinode_topology,
     external_lb_parallelism,
     managed_lb_parallelism,
@@ -123,6 +126,17 @@ logger = logging.getLogger(__name__)
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
 _MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
+
+# Topology readers accept either prefix for short aliases. Consume both before
+# rebuilding the managed options with vLLM's canonical long names.
+_MANAGED_PARALLEL_SHORT_OPTIONS = {
+    f"{prefix}{name}"
+    for name in ("dpn", "dpr", "dps", "dp", "dpl", "tp", "pp", "dprl")
+    for prefix in ("-", "--")
+}
+_MANAGED_LB_SHORT_FLAGS = {
+    f"{prefix}{name}" for name in ("dpe", "dpm", "dph") for prefix in ("-", "--")
+}
 
 _DEVICE_TASK_EXEC = """import json, os, sys
 key, count, indexes = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
@@ -261,6 +275,8 @@ class _VLLMArgsContext:
     deployment_metadata: Optional[ModelInstanceDeploymentMetadata]
     generated_arguments: Optional[List[str]] = None
     user_arguments: Optional[List[str]] = None
+    parallelism_arguments: Optional[List[str]] = None
+    uses_default_command: bool = True
 
 
 class VLLMServer(InferenceServer):
@@ -289,14 +305,8 @@ class VLLMServer(InferenceServer):
         if not image:
             raise ValueError("Failed to get vLLM backend image")
 
-        env = self._get_configured_env(
-            is_distributed=deployment_metadata.distributed,
-            deployment_metadata=deployment_metadata,
-        )
-
         command = self._get_configured_entrypoint(["vllm", "serve"])
-
-        command_args, injected = self._build_command_args(
+        ctx = self._make_args_context(
             port=self._get_serving_port(),
             is_distributed=(
                 deployment_metadata.distributed
@@ -304,20 +314,19 @@ class VLLMServer(InferenceServer):
             ),
             entrypoint=command,
             deployment_metadata=deployment_metadata,
-            env=env,
+        )
+        env = self._get_configured_env(
+            is_distributed=deployment_metadata.distributed,
+            deployment_metadata=deployment_metadata,
+            topology=ctx.topology,
+        )
+        command_args, injected = self._build_command_args(
+            ctx.port, ctx.is_distributed, ctx=ctx, env=env
         )
         self._set_epd_nixl_conv_state_layout(env, command_args)
         command_script = self._get_serving_command_script(env)
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(injected) or None,
-            )
-        except Exception as e:
-            logger.warning(
-                f"Failed to persist injected backend parameters for {self._model_instance.name}: {e}"
-            )
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -521,11 +530,13 @@ class VLLMServer(InferenceServer):
                 "external": self._configure_external_workload,
             }[vllm_lb_mode(self._model.backend_parameters)]
             manifest = configure(workload_plan, original_command, original_args)
-            self._workload_plan_callback(
-                [manifest], [self._transform_workload_plan(workload_plan)]
-            )
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            self._workload_plan_callback([manifest], [transformed])
         else:
-            create_workload(self._transform_workload_plan(workload_plan))
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            create_workload(transformed)
 
         logger.info(
             "%s vLLM workload: %s",
@@ -1060,27 +1071,20 @@ class VLLMServer(InferenceServer):
                 "Managed External-LB requires local multiprocessing executors."
             )
         managed_keys = {
+            *_MANAGED_PARALLEL_SHORT_OPTIONS,
             "--port",
             "--host",
             "--data-parallel-rank",
-            "-dpn",
             "--data-parallel-start-rank",
-            "-dpr",
-            "-dps",
             "--data-parallel-supervisor-port",
             "--data-parallel-size",
-            "-dp",
             "--data-parallel-size-local",
-            "-dpl",
             "--tensor-parallel-size",
-            "-tp",
             "--pipeline-parallel-size",
-            "-pp",
             "--data-parallel-address",
             "--data-parallel-rpc-port",
             "--api-server-count",
             "--data-parallel-rank-local",
-            "-dprl",
             "--node-rank",
             "--nnodes",
             "--master-addr",
@@ -1092,23 +1096,24 @@ class VLLMServer(InferenceServer):
         index = 0
         while index < len(argv):
             token = argv[index]
-            key, sep, _ = token.partition("=")
+            key, sep, value = token.partition("=")
             if key in ("--device-ids", "-di"):
                 raise ValueError(
                     "Device selection is managed by GPUStack; use the deployment GPU selector."
                 )
             if key in managed_keys:
+                if not sep and index + 1 < len(argv):
+                    value = argv[index + 1]
+                if not value or is_parameter_key(value):
+                    raise ValueError(f"{key} requires a value.")
                 index += 1 if sep else 2
-            elif key in (
+            elif key in _MANAGED_LB_SHORT_FLAGS or key in (
                 "--data-parallel-external-lb",
                 "--no-data-parallel-external-lb",
-                "-dpe",
                 "--headless",
                 "--data-parallel-multi-port-external-lb",
-                "-dpm",
                 "--data-parallel-hybrid-lb",
                 "--no-data-parallel-hybrid-lb",
-                "-dph",
             ):
                 index += 1
                 if (
@@ -1132,6 +1137,9 @@ class VLLMServer(InferenceServer):
                 ):
                     index += 1
             else:
+                # The managed builders do not re-emit PCP, so keep its value in place.
+                if key == "--pcp":
+                    token = f"--prefill-context-parallel-size{sep}{value}"
                 base.append(token)
                 index += 1
         return base
@@ -1359,7 +1367,7 @@ class VLLMServer(InferenceServer):
         variable = "VLLM_SSM_CONV_STATE_LAYOUT"
         role = self._model_instance.role
         disaggregation = self._model.disaggregation
-        version = self._model.backend_version
+        version = get_engine_version(self._model)
         if (
             variable in env
             or role not in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
@@ -1386,6 +1394,8 @@ class VLLMServer(InferenceServer):
         self,
         is_distributed: bool,
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
+        *,
+        topology: Optional["MultinodeTopology"] = None,
     ) -> Dict[str, str]:
         """
         Get environment variables for vLLM service
@@ -1414,7 +1424,7 @@ class VLLMServer(InferenceServer):
 
         # Apply distributed environment variables
         if is_distributed:
-            self._set_distributed_env(env, deployment_metadata)
+            self._set_distributed_env(env, deployment_metadata, topology=topology)
 
         # Apply Ascend-specific environment variables
         if is_ascend(self._get_selected_gpu_devices()):
@@ -1541,10 +1551,42 @@ class VLLMServer(InferenceServer):
         except ValueError:
             return None
 
+    def _check_mp_port_reservation(
+        self,
+        topology: "MultinodeTopology",
+        deployment_metadata: ModelInstanceDeploymentMetadata,
+    ) -> None:
+        # Port assignment precedes command rendering. A command can turn a
+        # single MP group into multiple DP groups needing a protected range.
+        command_needs_dp_ports = topology.shape != "mp_only"
+        if not command_needs_dp_ports:
+            return
+
+        planned_shape = self._resolve_multinode_shape(deployment_metadata)
+        if planned_shape != "mp_only":
+            return
+
+        instance = self._model_instance
+        band = (instance.named_ports or {}).get("_vllm_mp_connecting")
+        if not (
+            band
+            and instance.ports
+            and band.base == instance.ports[-1]
+            and band.count >= VLLM_MP_CONNECTING_PORT_COUNT
+        ):
+            raise ValueError(
+                "vLLM data parallelism needs more reserved ports. Set the "
+                "parallelism sizes to literal integers in backend_parameters "
+                "so the worker can reserve them before launch. Remove the "
+                "corresponding flags from run_command if present."
+            )
+
     def _set_distributed_env(
         self,
         env: Dict[str, str],
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
+        *,
+        topology: Optional["MultinodeTopology"] = None,
     ):
         """
         Set up environment variables for distributed execution.
@@ -1559,11 +1601,9 @@ class VLLMServer(InferenceServer):
             # VLLM_DP_MASTER_PORT belongs to the DP coordinator path
             # (vllm-project/vllm#42585). mp_only has dp=1 and no DP master,
             # so injecting it would bind a port for nobody to use.
-            shape = (
-                self._resolve_multinode_shape(deployment_metadata)
-                if deployment_metadata is not None
-                else None
-            )
+            shape = topology.shape if topology else None
+            if shape is None and deployment_metadata is not None:
+                shape = self._resolve_multinode_shape(deployment_metadata)
             if shape in ("dp_only", "nested") and ports:
                 env["VLLM_DP_MASTER_PORT"] = str(ports[-1])
             # Only dp_only needs a reserved start port for vLLM's TCPStore
@@ -1653,6 +1693,7 @@ class VLLMServer(InferenceServer):
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
         *,
         env: Optional[Dict[str, str]] = None,
+        ctx: Optional[_VLLMArgsContext] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build vLLM command arguments for container execution.
@@ -1663,25 +1704,20 @@ class VLLMServer(InferenceServer):
             added by GPUStack, excluding the entrypoint/model path and
             user-specified backend parameters.
         """
-        ctx = self._make_args_context(
+        ctx = ctx or self._make_args_context(
             port, is_distributed, entrypoint, deployment_metadata
         )
-
-        default_arguments: List[str] = [self._model_path]
-        arguments, uses_default_command = self.build_versioned_command_args(
-            default_arguments
-        )
-
-        parallelism_parameters = self._model.backend_parameters
-        if (
-            getattr(getattr(self._model, "disaggregation", None), "topology", None)
-            == "epd"
-        ):
-            # Consider versioned commands and alternate option spellings before
-            # supplying GPUStack's defaults. The actual argv is left alone.
-            parallelism_parameters = normalize_vllm_parameters(
-                [*(entrypoint or []), *arguments, *(parallelism_parameters or [])]
+        entrypoint = ctx.entrypoint
+        arguments = ctx.generated_arguments
+        parallelism_parameters = ctx.parallelism_arguments
+        # EPD engine commands affect automatic defaults only. Their ports and
+        # distributed coordination follow the role's backend parameters.
+        disaggregation = getattr(self._model, "disaggregation", None)
+        if getattr(disaggregation, "topology", None) == "epd":
+            command_argv = normalize_vllm_parameters(
+                [*(entrypoint or []), *arguments], tokenized=True
             )
+            parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
         if not (
             ctx.is_omni
@@ -1699,6 +1735,7 @@ class VLLMServer(InferenceServer):
                     legacy_launch=get_model_instance_workloads(self._model_instance)
                     is None,
                     executor_backend=ctx.executor_backend,
+                    tokenized=True,
                 )
             )
         arguments.extend(self._get_speculative_arguments())
@@ -1715,9 +1752,7 @@ class VLLMServer(InferenceServer):
         arguments.extend(self._build_ray_distributed_arguments(ctx))
         arguments.extend(self._build_mp_multinode_arguments(ctx))
         # Check and size the cache against the same tokens appended to the command.
-        user_backend_parameters = self._flatten_backend_param()
-        ctx.user_arguments = user_backend_parameters
-        ctx.generated_arguments = arguments
+        user_backend_parameters = ctx.user_arguments
         cache_args = self._build_extended_kv_cache_arguments(ctx)
         arguments.extend(cache_args)
         arguments.extend(self._build_ascend_310p_arguments(ctx))
@@ -1748,7 +1783,7 @@ class VLLMServer(InferenceServer):
         if (
             env is not None
             and entrypoint == ["vllm", "serve"]
-            and uses_default_command
+            and ctx.uses_default_command
             and not self._model.run_command
             and not ctx.is_omni
         ):
@@ -1857,7 +1892,41 @@ class VLLMServer(InferenceServer):
         entrypoint: Optional[List[str]],
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata],
     ) -> _VLLMArgsContext:
+        arguments, uses_default_command = self.build_versioned_command_args(
+            [self._model_path]
+        )
+        user_arguments = self._flatten_backend_param()
+        is_omni = is_omni_model(self._model, backend_family=self._backend_family)
+        # Engine flags in a rendered command precede user overrides. Inspect
+        # the original tokens so quoted values cannot introduce extra flags.
+        planned_parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        parameters = planned_parameters
+        disaggregation = getattr(self._model, "disaggregation", None)
+        use_command = (
+            not uses_default_command
+            and not is_omni
+            and disaggregation is None
+            and get_model_instance_workloads(self._model_instance) is None
+        )
+        if use_command:
+            parameters = normalize_vllm_parameters(
+                [*(entrypoint or []), *arguments, *user_arguments], tokenized=True
+            )
         executor_backend = self._executor_backend()
+        # Without a planned DP RPC port, ports[1] may already be VLLM_PORT.
+        if (
+            use_command
+            and is_distributed
+            and executor_backend == "ray"
+            and ray_dp_requires_rpc_port(parameters)
+            and not ray_dp_requires_rpc_port(planned_parameters)
+        ):
+            raise ValueError(
+                "Distributed vLLM on Ray needs a dedicated DP RPC port. Set "
+                "--data-parallel-size (--dp) to a literal integer in "
+                "backend_parameters to reserve it. Remove the flag from "
+                "run_command if present."
+            )
         topology: Optional[MultinodeTopology] = None
         if (
             is_distributed
@@ -1871,16 +1940,22 @@ class VLLMServer(InferenceServer):
             topology = cal_multinode_topology(
                 self._model_instance,
                 deployment_metadata,
-                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
+                parse_user_parallelism(parameters, last_wins=True, tokenized=True),
             )
+            if use_command:
+                self._check_mp_port_reservation(topology, deployment_metadata)
         return _VLLMArgsContext(
             port=port,
             is_distributed=is_distributed,
             executor_backend=executor_backend,
             topology=topology,
-            is_omni=is_omni_model(self._model, backend_family=self._backend_family),
+            is_omni=is_omni,
             entrypoint=entrypoint,
             deployment_metadata=deployment_metadata,
+            generated_arguments=arguments,
+            user_arguments=user_arguments,
+            parallelism_arguments=parameters,
+            uses_default_command=uses_default_command,
         )
 
     def _executor_backend(self) -> ExecutorBackend:
@@ -1943,6 +2018,12 @@ class VLLMServer(InferenceServer):
             platform=platform,
         )
 
+    def _distributed_parameters(self, ctx: _VLLMArgsContext) -> List[str]:
+        parameters = getattr(ctx, "parallelism_arguments", None)
+        if parameters is None:
+            return normalize_vllm_parameters(self._model.backend_parameters)
+        return parameters
+
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
         Ray sidecar path only: default --distributed-executor-backend to ray and
@@ -1962,13 +2043,8 @@ class VLLMServer(InferenceServer):
         arguments: List[str] = []
         if vllm_executor_parameter(self._model.backend_parameters) is None:
             arguments.extend(["--distributed-executor-backend", "ray"])
-        parameters = normalize_vllm_parameters(self._model.backend_parameters)
-        dps = find_last_int_parameter(
-            parameters,
-            ["data-parallel-size", "dp"],
-            tokenized=True,
-        )
-        if dps and dps > 1:
+        parameters = self._distributed_parameters(ctx)
+        if ray_dp_requires_rpc_port(parameters):
             dpb = find_last_parameter(
                 parameters, ["data-parallel-backend", "dpb"], tokenized=True
             )
@@ -2063,9 +2139,9 @@ class VLLMServer(InferenceServer):
         # run its own API server, so skip the headless injection when the user
         # opts into it.
         hybrid_lb = find_bool_parameter(
-            normalize_vllm_parameters(self._model.backend_parameters),
-            ["data-parallel-hybrid-lb", "dph"],
-            negative_param_names=["no-data-parallel-hybrid-lb"],
+            self._distributed_parameters(ctx),
+            VLLM_HYBRID_LB_ALIASES,
+            negative_param_names=VLLM_HYBRID_LB_NEGATIVE_ALIASES,
             last_wins=True,
             tokenized=True,
         )
@@ -2501,15 +2577,22 @@ def get_auto_parallelism_arguments(
     *,
     legacy_launch: bool = False,
     executor_backend: Optional[ExecutorBackend] = None,
+    tokenized: bool = False,
 ) -> List[str]:
-    if not legacy_launch and vllm_lb_mode(backend_parameters) == "multi_port_external":
+    if (
+        not legacy_launch
+        and vllm_lb_mode(backend_parameters, tokenized=tokenized)
+        == "multi_port_external"
+    ):
         return []
     if (
         is_distributed
         and deployment_metadata is not None
         and (
             executor_backend
-            or resolve_executor_backend(backend_parameters, backend_version, image_name)
+            or resolve_executor_backend(
+                backend_parameters, backend_version, image_name, tokenized=tokenized
+            )
         )
         == "mp"
     ):
@@ -2517,7 +2600,9 @@ def get_auto_parallelism_arguments(
         # so the cluster works out-of-the-box; subordinate workers receive
         # the same backend_parameters, so any non-None field acts as a hard
         # cluster-wide constraint.
-        user = parse_user_parallelism(backend_parameters, last_wins=True)
+        user = parse_user_parallelism(
+            backend_parameters, last_wins=True, tokenized=tokenized
+        )
         topology = cal_multinode_topology(model_instance, deployment_metadata, user)
         derived: List[str] = []
         if user.tp is None:
@@ -2534,7 +2619,7 @@ def get_auto_parallelism_arguments(
         return derived
 
     parallelism = find_parameter(
-        normalize_vllm_parameters(backend_parameters),
+        normalize_vllm_parameters(backend_parameters, tokenized=tokenized),
         [
             "tensor-parallel-size",
             "tp",

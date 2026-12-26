@@ -11,6 +11,7 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.gateway.utils import (
+    cleanup_orphaned_fallback_filters,
     ensure_fallback_filter,
     gpustack_fallback_path_header,
     gpustack_original_path_header,
@@ -83,6 +84,11 @@ def test_get_4xx_5xx_fallback_value_default():
     # routes of the video category carry such pins, and re-entering would
     # only miss the pin again.
     assert "pin_miss" in rejection_values
+    # ai-proxy's model deny is final as well: the name the request carried is
+    # not one the delivered entry declares, and re-entering would only
+    # re-select and be denied again. Listed before the plugin that emits it is
+    # pinned, so the predicate already excludes it when that plugin ships.
+    assert "model_denied" in rejection_values
     for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
         typed = p["single_predicate"]["input"]["typed_config"]
         assert typed == {
@@ -309,6 +315,37 @@ async def test_ensure_fallback_filter_updates_existing_filter_on_status_code_cha
     status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
     assert "or_matcher" not in status_pred
     assert status_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
+
+
+@pytest.mark.asyncio
+async def test_orphan_cleanup_prunes_lb_filters_of_removed_routes():
+    api = MagicMock()
+    names = [
+        "ai-route-route-1.internal",
+        "ai-route-route-9.internal",
+        "gpustack-lb-ai-route-route-1.internal",
+        "gpustack-lb-ai-route-route-9.internal",
+        "gpustack-lb-unrelated",
+    ]
+
+    async def list_envoyfilters(namespace, label_selector):
+        if namespace != "higress-system":
+            return {"items": []}
+        return {"items": [{"metadata": {"name": name}} for name in names]}
+
+    api.list_envoyfilters = list_envoyfilters
+    api.delete_envoyfilter = AsyncMock()
+
+    await cleanup_orphaned_fallback_filters(
+        resource_namespace="gpustack",
+        gateway_namespace="higress-system",
+        expected_names=["ai-route-route-1.internal"],
+        networking_istio_api=api,
+    )
+
+    assert sorted(
+        call.kwargs["name"] for call in api.delete_envoyfilter.await_args_list
+    ) == ["ai-route-route-9.internal", "gpustack-lb-ai-route-route-9.internal"]
 
 
 def test_transformer_plugin_fallback_path_req_rules():

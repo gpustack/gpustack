@@ -476,6 +476,12 @@ async def _get_remote_model_weight_size(
     return _store_weight_size(cache_key, weight_size)
 
 
+def _normalize_weight_size(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
@@ -545,6 +551,8 @@ async def estimate_model_vram(
         logger.warning(f"Timeout when getting weight size for model {model.name}")
     except Exception as e:
         logger.warning(f"Cannot get weight size for model {model.name}: {e}")
+
+    weight_size = _normalize_weight_size(weight_size)
 
     # Reference: https://blog.eleuther.ai/transformer-math/#total-inference-memory
     if not 0 <= offloaded_weights <= weight_size:
@@ -646,7 +654,7 @@ async def estimate_diffusion_model_vram(
     except Exception as e:
         logger.warning(f"Cannot get weight size for model {model.name}: {e}")
 
-    return weight_size
+    return _normalize_weight_size(weight_size)
 
 
 def get_worker_model_instances(
@@ -858,6 +866,7 @@ def group_worker_gpu_by_memory(
     resource_view: ResourceView,
     ram_claim: int = 0,
     gpu_type: Optional[str] = None,
+    min_allocatable_ratio: float = 0,
 ) -> List[List[WorkerGPUInfo]]:
     """
     Group GPU devices from multiple workers by allocatable memory size with the constraint
@@ -868,6 +877,9 @@ def group_worker_gpu_by_memory(
         resource_view: Resource view for this scheduling pass
         workers: List of workers containing GPU devices
         ram_claim: RAM claim in bytes to filter out workers that do not have enough RAM
+        min_allocatable_ratio: Leave out GPUs whose allocatable share of total VRAM is
+            below this. They are dropped before grouping, so an unusable GPU never
+            decides which of the others belong together.
 
     Returns:
         List of GPU device groups, where each group is a list of WorkerGPUInfo objects
@@ -907,7 +919,10 @@ def group_worker_gpu_by_memory(
             allocatable_vram = allocatable.vram.get(gpu_index, 0)
 
             # Only include GPUs with positive allocatable VRAM
-            if allocatable_vram > 0:
+            if (
+                allocatable_vram > 0
+                and allocatable_vram / gpu_device.memory.total >= min_allocatable_ratio
+            ):
                 worker_gpu_info = WorkerGPUInfo(
                     worker_id=worker.id,
                     worker_name=worker.name,

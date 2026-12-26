@@ -16,6 +16,7 @@ time_windows:
   hardware:
     target_points: 240
     min_step_seconds: 15
+    rate_window_extra_seconds: 60
     freshness_seconds: 120
   # Engine and hardware share the benchmark evaluation grid. This does not
   # shorten the LLM rolling rate window or create additional scrape samples.
@@ -106,6 +107,13 @@ profiles:
     expressions:
       sample: >-
         (${selector}) and (time() - timestamp(${selector}) <= ${freshness_seconds})
+  hardware_counter:
+    kind: counter
+    scope: hardware
+    expressions:
+      rate: rate(${selector}[${window_seconds}s])
+      increase: increase(${selector}[${window_seconds}s])
+      window_rate: (${expression}) / ${window_seconds}
   gateway_average:
     kind: histogram
     scope: gateway
@@ -547,6 +555,118 @@ hardware_metrics:
     minimum: 0
     maximum: 100
     model_resource: false
+  rdma_port_state:
+    family: worker_rdma_port_state
+    kind: gauge
+    unit: state
+    query_profile: hardware_gauge
+    minimum: 0
+    maximum: 6
+    model_resource: false
+  rdma_link_down:
+    family: worker_rdma_link_down_total
+    kind: counter
+    unit: events
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_pcs_symbol_errors:
+    family: worker_rdma_pcs_symbol_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_corrected_bits:
+    family: worker_rdma_fec_corrected_bits_total
+    kind: counter
+    unit: bits
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_corrected_blocks:
+    family: worker_rdma_fec_corrected_blocks_total
+    kind: counter
+    unit: blocks
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_uncorrectable_blocks:
+    family: worker_rdma_fec_uncorrectable_blocks_total
+    kind: counter
+    unit: blocks
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_port_rcv_errors:
+    family: worker_rdma_port_rcv_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_port_xmit_discards:
+    family: worker_rdma_port_xmit_discards_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_excessive_buffer_overrun_errors:
+    family: worker_rdma_excessive_buffer_overrun_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_np_cnp_sent:
+    family: worker_rdma_np_cnp_sent_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_rp_cnp_handled:
+    family: worker_rdma_rp_cnp_handled_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_out_of_buffer:
+    family: worker_rdma_out_of_buffer_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_rx_bytes:
+    family: worker_rdma_rx_bytes_total
+    kind: counter
+    unit: bytes_per_second
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_tx_bytes:
+    family: worker_rdma_tx_bytes_total
+    kind: counter
+    unit: bytes_per_second
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
 charts:
   model.pd_ingress:
     description: Service-ingress experience, unavailable until collected
@@ -719,5 +839,39 @@ charts:
     description: Filesystem capacity utilization
     metrics:
     - filesystem_usage
+    apis:
+    - worker_resource
+  worker.rdma_link_health:
+    description: RDMA port state, link-down events, PCS symbol errors and FEC counters
+    metrics:
+    - rdma_port_state
+    - rdma_link_down
+    - rdma_pcs_symbol_errors
+    - rdma_fec_corrected_bits
+    - rdma_fec_corrected_blocks
+    - rdma_fec_uncorrectable_blocks
+    apis:
+    - worker_resource
+  worker.rdma_errors:
+    description: RDMA port receive errors, transmit discards and buffer overruns
+    metrics:
+    - rdma_port_rcv_errors
+    - rdma_port_xmit_discards
+    - rdma_excessive_buffer_overrun_errors
+    apis:
+    - worker_resource
+  worker.rdma_congestion:
+    description: RoCE congestion notification packets and out-of-buffer events
+    metrics:
+    - rdma_np_cnp_sent
+    - rdma_rp_cnp_handled
+    - rdma_out_of_buffer
+    apis:
+    - worker_resource
+  worker.rdma_throughput:
+    description: RDMA port receive and transmit byte throughput
+    metrics:
+    - rdma_rx_bytes
+    - rdma_tx_bytes
     apis:
     - worker_resource

@@ -3,7 +3,7 @@ import os
 from typing import Optional, List, Dict, Tuple
 
 from gpustack.schemas.models import ModelInstanceDeploymentMetadata
-from gpustack.utils.command import extend_args_no_exist, format_backend_parameters
+from gpustack.utils.command import extend_args_no_exist
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import InferenceServer
@@ -44,15 +44,7 @@ class VoxBoxServer(InferenceServer):
             entrypoint=command,
         )
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(injected) or None,
-            )
-        except Exception as e:
-            logger.warning(
-                f"Failed to persist injected backend parameters for {self._model_instance.name}: {e}"
-            )
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -143,7 +135,9 @@ class VoxBoxServer(InferenceServer):
             run_as_user=container_config.user,
             run_as_group=container_config.group,
         )
-        create_workload(self._transform_workload_plan(workload_plan))
+        transformed = self._transform_workload_plan(workload_plan)
+        self._record_workload_env(workload_plan)
+        create_workload(transformed)
 
         logger.info(f"Created VoxBox container workload: {deployment_metadata.name}")
 

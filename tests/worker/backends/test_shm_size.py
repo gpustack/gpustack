@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from gpustack_runtime.detector import ManufacturerEnum
+
 from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB
 from gpustack.worker.backends.base import (
     DEFAULT_SHM_SIZE_GIB,
@@ -248,3 +250,207 @@ def test_custom_backend_wires_shm_size_and_log(
     assert workloads[0].shm_size == expected_shm_bytes
     assert workloads[0].host_ipc is host_ipc
     assert expected_log_fragment in caplog.text
+
+
+def _make_device_server(vendor, host_ipc=False, cls=_DummyServer):
+    server = object.__new__(cls)
+    server._worker = types.SimpleNamespace(
+        id=1,
+        status=types.SimpleNamespace(
+            gpu_devices=[types.SimpleNamespace(index=0, vendor=vendor)],
+        ),
+    )
+    server._model_instance = types.SimpleNamespace(
+        id=1,
+        name="test-instance",
+        worker_id=1,
+        gpu_indexes=[0],
+        gpu_type=None,
+        distributed_servers=None,
+        cache_config=None,
+    )
+    server._model = types.SimpleNamespace(env={"GPUSTACK_HOST_IPC": str(host_ipc)})
+    server._should_disable_cuda_compat = lambda: False
+    return server
+
+
+@pytest.mark.parametrize(
+    "vendor,host_ipc,env,expected",
+    [
+        (ManufacturerEnum.ASCEND.value, False, {}, True),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            {"GPUSTACK_MODEL_RUNTIME_UID": "0"},
+            True,
+        ),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            {"GPUSTACK_MODEL_RUNTIME_UID": "1000"},
+            False,
+        ),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            {"GPUSTACK_MODEL_RUNTIME_UID": "invalid"},
+            False,
+        ),
+        (ManufacturerEnum.ASCEND.value, True, {}, False),
+        (ManufacturerEnum.NVIDIA.value, False, {}, False),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            {"GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED": "1"},
+            False,
+        ),
+    ],
+)
+def test_serving_command_script_ascend_shm_huge_advise(vendor, host_ipc, env, expected):
+    server = _make_device_server(vendor=vendor, host_ipc=host_ipc)
+    script = server._get_serving_command_script(env)
+    if expected:
+        assert script is not None
+        assert "err=$(mount -o remount,huge=advise /dev/shm 2>&1)" in script
+        assert "failed to remount /dev/shm with huge=advise: ${err}" in script
+        assert script.rstrip().endswith('exec "$@"')
+    else:
+        assert script is None
+
+
+def test_serving_command_script_ascend_shm_huge_advise_fails_closed_without_model():
+    server = _make_device_server(vendor=ManufacturerEnum.ASCEND.value, host_ipc=False)
+    server._model = None
+    assert server._get_serving_command_script({}) is None
+
+
+def test_serving_command_script_ascend_shm_huge_advise_respects_global_host_ipc(
+    monkeypatch,
+):
+    monkeypatch.setattr("gpustack.envs.HOST_IPC", "true")
+    server = _make_device_server(vendor=ManufacturerEnum.ASCEND.value, host_ipc=False)
+    server._model.env = {}
+    assert server._get_serving_command_script({}) is None
+
+
+@pytest.mark.parametrize(
+    "host_ipc,env,expected_remount",
+    [
+        (False, {}, True),
+        (True, {}, False),
+        (False, {"GPUSTACK_MODEL_RUNTIME_UID": "1000"}, False),
+        (False, {"GPUSTACK_MODEL_RUNTIME_UID": "invalid"}, False),
+    ],
+)
+def test_ascend_mindie_command_script_shm_huge_advise(host_ipc, env, expected_remount):
+    from gpustack.worker.backends.ascend_mindie import AscendMindIEServer
+
+    server = _make_device_server(
+        vendor=ManufacturerEnum.ASCEND.value,
+        host_ipc=host_ipc,
+        cls=AscendMindIEServer,
+    )
+    script = server._get_serving_command_script(env)
+    assert script is not None
+    assert ("mount -o remount,huge=advise /dev/shm" in script) is expected_remount
+
+
+@pytest.mark.parametrize(
+    "vendor,host_ipc,command,env,expect_script",
+    [
+        (ManufacturerEnum.ASCEND.value, False, ["vllm", "serve"], {}, True),
+        (ManufacturerEnum.ASCEND.value, False, None, {}, False),
+        (ManufacturerEnum.ASCEND.value, True, ["vllm", "serve"], {}, False),
+        (ManufacturerEnum.NVIDIA.value, False, ["vllm", "serve"], {}, False),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            ["vllm", "serve"],
+            {"GPUSTACK_MODEL_RUNTIME_UID": "1000"},
+            False,
+        ),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            ["vllm", "serve"],
+            {"GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED": "1"},
+            False,
+        ),
+    ],
+)
+def test_custom_backend_ascend_shm_huge_advise_wiring(
+    monkeypatch, vendor, host_ipc, command, env, expect_script
+):
+    backend = CustomServer.__new__(CustomServer)
+    backend._worker = types.SimpleNamespace(
+        id=1,
+        status=types.SimpleNamespace(
+            memory=types.SimpleNamespace(total=2048 * BYTES_TO_GIB),
+            gpu_devices=[types.SimpleNamespace(index=0, vendor=vendor)],
+        ),
+        system_reserved=types.SimpleNamespace(ram=0),
+    )
+    backend._model_spec = types.SimpleNamespace(
+        image_name="quay.io/ascend/vllm-ascend:test",
+        env=env,
+        disaggregation=None,
+        roles=[],
+    )
+    backend._model = types.SimpleNamespace(
+        image_name="quay.io/ascend/vllm-ascend:test",
+        env=env,
+        disaggregation=None,
+        roles=[],
+        backend_version=None,
+    )
+    backend.inference_backend = None
+    backend._router_launch = None
+    backend._config = types.SimpleNamespace(
+        log_otlp_ca_file=None,
+        log_otlp_authorization=None,
+        log_pod_release=None,
+        log_otlp_endpoint=None,
+        effective_trace_otlp_endpoint=None,
+        _local_trace_proxy_endpoint=None,
+        get_trace_tls_dir=lambda: None,
+    )
+    backend._model_instance = types.SimpleNamespace(
+        id=1,
+        name="test-instance",
+        model_id=1,
+        worker_id=1,
+        gpu_indexes=[0],
+        gpu_type=None,
+        distributed_servers=None,
+        cache_config=None,
+        role=None,
+        restart_count=0,
+    )
+    backend._get_configured_image = lambda: "quay.io/ascend/vllm-ascend:test"
+    backend._get_configured_resources = lambda: {"huawei.com/Ascend910": "1"}
+    backend._get_configured_mounts = lambda: []
+    backend._get_configured_ports = lambda: []
+    backend._host_ipc_enabled = lambda: host_ipc
+    backend._transform_workload_plan = lambda plan, **_: plan
+
+    workloads = []
+    monkeypatch.setattr(
+        "gpustack.worker.backends.custom.create_workload", workloads.append
+    )
+    backend._create_workload(
+        deployment_metadata=types.SimpleNamespace(name="test-instance"),
+        command=command,
+        command_args=["/models/deepseek"],
+        env=env,
+    )
+
+    execution = workloads[0].containers[0].execution
+    if expect_script:
+        assert execution.command is None
+        assert execution.args == ["vllm", "serve", "/models/deepseek"]
+        assert execution.command_script is not None
+        assert "mount -o remount,huge=advise /dev/shm" in execution.command_script
+    else:
+        assert execution.command_script is None
+        assert execution.command == command
+        assert execution.args == ["/models/deepseek"]

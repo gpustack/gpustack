@@ -41,12 +41,14 @@ from gpustack.api.exceptions import BadRequestException
 from gpustack.config.config import get_global_config
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.scheduler.pd_artifact_platform import (
+    worker_for_bound_engine,
     worker_matches_artifact_platform,
     worker_matches_kv_conductor,
 )
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     SGLANG_ROUTER_PROGRAMS,
+    VersionConfigDict,
     is_sglang_router_family,
 )
 from gpustack.schemas.models import (
@@ -57,6 +59,7 @@ from gpustack.schemas.models import (
     RoleSpec,
     find_role,
     get_backend,
+    get_backend_family,
     role_backend_field,
     role_takes_no_accelerator,
 )
@@ -102,8 +105,17 @@ from gpustack.server.pd.role_resolution import (
     resolve_router_role,
     verified_native_router_bundle,
 )
-from gpustack.utils.inference_backend import merge_backend_definitions
-from gpustack.utils.gpu import group_gpu_ids_by_worker, make_gpu_id
+from gpustack.utils.inference_backend import (
+    backend_family_from_definition,
+    independent_engine_backends,
+    merge_backend_definitions,
+    version_config_matches_worker_gpu_types,
+)
+from gpustack.utils.gpu import (
+    copy_worker_with_gpu_devices,
+    group_gpu_ids_by_worker,
+    make_gpu_id,
+)
 from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
@@ -441,6 +453,15 @@ def _motor_engine_coordinates(
     return coordinates
 
 
+def _pd_backend_families(backends: Dict[str, InferenceBackend]) -> Dict[str, str]:
+    """Read engine declarations from the owner's merged backend definitions."""
+    return {
+        name: backend_family_from_definition(name, definition)
+        for name, definition in backends.items()
+        if definition.backend_family is not None
+    }
+
+
 def _resolve_engine_roles_for_recipe(
     deployment: ModelSpecBase,
     recipe: PDRecipe,
@@ -449,6 +470,7 @@ def _resolve_engine_roles_for_recipe(
     runners: Dict[str, List[Runner]],
     candidate: PDDeploymentCandidate,
     issues: List[PDResolutionReason],
+    role_backends: Dict[str, InferenceBackend],
 ) -> tuple[Dict[str, PDResolvedRole], Dict[str, bool]]:
     roles: Dict[str, PDResolvedRole] = {}
     known_versions: Dict[str, bool] = {}
@@ -458,7 +480,7 @@ def _resolve_engine_roles_for_recipe(
             deployment,
             role,
             recipe,
-            backends,
+            role_backends.get(name, backends.get(get_backend(deployment, role))),
             runners,
             features=features,
             issues=issues,
@@ -472,7 +494,8 @@ def _resolve_engine_roles_for_recipe(
         roles[name] = result
         known_versions[name] = version_known
         candidate.role_versions[name] = result.backend_version
-        if recipe.mode_spec.backends and result.backend not in (
+        family = result.backend_family or result.backend
+        if recipe.mode_spec.backends and family not in (
             *recipe.mode_spec.backends,
             'Custom',
         ):
@@ -499,8 +522,13 @@ def _apply_feature_when_conditions(
     roles: Dict[str, PDResolvedRole],
     upstream: Optional[str],
     backends: Dict[str, InferenceBackend],
+    known_versions: Dict[str, bool],
 ) -> PDRecipe:
-    role_versions = {name: resolved.backend_version for name, resolved in roles.items()}
+    role_versions = {
+        name: resolved.backend_version
+        for name, resolved in roles.items()
+        if known_versions.get(name, True)
+    }
     if upstream is not None:
         role_versions['router'] = upstream
     updated_mode, changed_roles = apply_pd_recipe_feature_conditions(
@@ -534,6 +562,8 @@ def _resolve_recipe(
     backends: Dict[str, InferenceBackend],
     runners: Dict[str, List[Runner]],
     *,
+    backend_families: Dict[str, str],
+    role_backends: Dict[str, InferenceBackend],
     vendor: Optional[str],
     catalog_digest: str,
     role_catalog: RoleImageCatalog,
@@ -563,7 +593,14 @@ def _resolve_recipe(
             update={'mode_spec': apply_pd_recipe_features(recipe, features)}
         )
         roles, known_versions = _resolve_engine_roles_for_recipe(
-            deployment, recipe, features, backends, runners, candidate, issues
+            deployment,
+            recipe,
+            features,
+            backends,
+            runners,
+            candidate,
+            issues,
+            role_backends,
         )
         motor_engines = (
             _motor_engine_coordinates(roles, runners)
@@ -597,7 +634,14 @@ def _resolve_recipe(
         )
         roles['router'] = router
         recipe = _apply_feature_when_conditions(
-            deployment, recipe, features, router_role, roles, upstream, backends
+            deployment,
+            recipe,
+            features,
+            router_role,
+            roles,
+            upstream,
+            backends,
+            known_versions,
         )
         router = roles['router']
         recipe = finalize_vllm_event_prefill(
@@ -636,7 +680,7 @@ def _resolve_recipe(
         _validate_feature_requirements(
             recipe, features, roles, known_versions, upstream, issues
         )
-        for warning in _validate_resolved_pairing(deployment, roles):
+        for warning in _validate_resolved_pairing(deployment, roles, backend_families):
             issues.append(
                 PDResolutionReason(code="engine_validation_warning", message=warning)
             )
@@ -894,7 +938,7 @@ def _validate_feature_requirements(
                 )
 
 
-def _validate_resolved_pairing(deployment, roles) -> List[str]:
+def _validate_resolved_pairing(deployment, roles, backend_families) -> List[str]:
     projected = [
         role.model_copy(
             update={
@@ -917,6 +961,7 @@ def _validate_resolved_pairing(deployment, roles) -> List[str]:
     warnings = []
     validate_role_pairing(
         deployment.model_copy(update={'roles': projected}),
+        backend_families=backend_families,
         skip_compatibility=skip_legacy_pairing(deployment),
         warnings=warnings,
     )
@@ -1017,6 +1062,7 @@ def resolve_pd_deployment(  # noqa: C901
     conductor_platforms: Optional[Set[str]] = None,
     catalog: Any = None,
     catalog_digest: Optional[str] = None,
+    role_backends: Optional[Dict[str, InferenceBackend]] = None,
     stored: Optional[Model] = None,
     _compute_available_features: bool = True,
     _populate_previews: bool = True,
@@ -1063,7 +1109,8 @@ def resolve_pd_deployment(  # noqa: C901
             'multiple_vendors', 'Select one accelerator vendor for the group.'
         )
     try:
-        validate_roles(deployment, stored=stored)
+        backend_families = _pd_backend_families(backends)
+        validate_roles(deployment, stored=stored, backend_families=backend_families)
     except (BadRequestException, ValueError) as exc:
         detail = getattr(exc, 'message', str(exc))
         return _failed_resolution('invalid_roles', detail, params={'detail': detail})
@@ -1075,6 +1122,8 @@ def resolve_pd_deployment(  # noqa: C901
             recipe,
             backends,
             runners,
+            backend_families=backend_families,
+            role_backends=role_backends or {},
             vendor=vendor,
             catalog_digest=digest,
             router_platform=router_platform,
@@ -1105,6 +1154,8 @@ def resolve_pd_deployment(  # noqa: C901
                     recipe,
                     backends,
                     runners,
+                    backend_families=backend_families,
+                    role_backends=role_backends or {},
                     vendor=vendor,
                     catalog_digest=digest,
                     router_platform=router_platform,
@@ -1174,6 +1225,7 @@ def resolve_pd_deployment(  # noqa: C901
                 conductor_platforms=conductor_platforms,
                 catalog=catalog,
                 catalog_digest=digest,
+                role_backends=role_backends,
                 stored=stored,
                 _compute_available_features=False,
                 _populate_previews=False,
@@ -1348,16 +1400,8 @@ def _workers_for_role(
             continue
         if len(eligible) == len(devices):
             matched.append(worker)
-        elif hasattr(worker, "model_copy") and hasattr(status, "model_copy"):
-            matched.append(
-                worker.model_copy(
-                    update={
-                        "status": status.model_copy(update={"gpu_devices": eligible})
-                    }
-                )
-            )
         else:
-            matched.append(worker)
+            matched.append(copy_worker_with_gpu_devices(worker, eligible))
     return matched
 
 
@@ -1420,6 +1464,12 @@ def _check_execution_workers(
             ]
         if role is not None:
             pool = _workers_for_role(deployment, role, pool)
+        if resolved.backend_family:
+            pool = [
+                worker
+                for worker in pool
+                if worker_for_bound_engine(worker, resolved) is not None
+            ]
         artifact = resolved.artifact
         platform = artifact.platform if artifact else None
         if any(worker_matches_artifact_platform(worker, platform) for worker in pool):
@@ -1435,7 +1485,7 @@ def _check_execution_workers(
                     'address and supports the KV Conductor runtime and image platform.'
                     if name == KV_CONDUCTOR_ROLE
                     else 'No ready Worker in this placement supports the PD plan '
-                    'schema and image platform.'
+                    'schema, required features and image platform.'
                 ),
             )
         )
@@ -1551,6 +1601,9 @@ def _required_pd_backend_names(deployment: ModelSpecBase, catalog=None) -> Set[s
         for role in deployment.roles or []
         if role.name in engine_roles
     }
+    if disaggregation.topology == 'epd':
+        # The image input probe reads the deployment even when all roles override it.
+        engine_names.add(get_backend(deployment))
     return engine_names - {'Custom'}
 
 
@@ -1599,19 +1652,16 @@ async def prepare_pd_plan_probe(
         if cluster_id is not None
         else []
     )
+    backends = await _visible_pd_backends(
+        session, owner_principal_id, set(independent_engine_backends(deployment))
+    )
+    backend_families = _pd_backend_families(backends)
     image_input_supported = existing_image_input
     if needs_epd_image_probe:
-        from gpustack.scheduler.calculator import get_pretrained_config_with_workers
-
-        try:
-            config = await get_pretrained_config_with_workers(
-                deployment, workers=workers
-            )
-        except (ValueError, OSError):
-            logger.debug("E/P/D model configuration is unavailable")
-            image_input_supported = None
-        else:
-            image_input_supported = epd_image_input_supported(config)
+        effective = await _resolve_epd_model_facts(
+            deployment, workers, backend_families
+        )
+        image_input_supported = epd_image_input_supported(effective.meta)
 
     layout_config = None
     if needs_layout_probe:
@@ -1648,7 +1698,9 @@ async def prepare_pd_plan_probe(
         model_spec = ModelSpec.model_validate(
             {**deployment.model_dump(), 'owner_principal_id': owner_principal_id}
         )
-        layout_config = await pd_layout_config(model_spec, None, layout_workers)
+        layout_config = await pd_layout_config(
+            model_spec, None, layout_workers, backend_families=backend_families
+        )
 
     return PDModelProbe(
         image_input_checked=True,
@@ -1779,14 +1831,47 @@ async def _load_resolution_workers_and_catalogs(
     return workers, catalog, backends, overrides, role_catalog
 
 
+def _backend_for_role_workers(
+    backend: InferenceBackend, workers: List[Worker], vendor: Optional[str]
+) -> InferenceBackend:
+    """Limit independent image choices to the role's accelerator partition."""
+    gpu_types = {
+        framework
+        for _, device, _ in _worker_accelerators(workers)
+        if (not vendor or (device.vendor or '').lower() == vendor)
+        and (framework := (getattr(device, 'type', None) or '').strip().lower())
+    }
+    if not gpu_types:
+        return backend
+    configs = backend.version_configs.root
+    compatible = {
+        key: config
+        for key, config in configs.items()
+        if version_config_matches_worker_gpu_types(config, gpu_types)
+    }
+    if len(compatible) == len(configs):
+        return backend
+    default = backend.default_version
+    if default in configs and default not in compatible:
+        default = next(iter(compatible), None)
+    return backend.model_copy(
+        update={
+            'version_configs': VersionConfigDict(root=compatible),
+            'default_version': default,
+        }
+    )
+
+
 def _collect_role_runners_and_workers(
     deployment: ModelSpecBase,
     workers: List[Worker],
     engine_roles: tuple[str, ...],
     vendor: Optional[str],
     overrides: List[RunnerOverrideEntry],
+    backends: Dict[str, InferenceBackend],
 ):
     runners: Dict[str, List[Runner]] = {}
+    role_backends: Dict[str, InferenceBackend] = {}
     router_platform = None
     router_workers = workers
     prefill_workers: List[Worker] = []
@@ -1801,10 +1886,19 @@ def _collect_role_runners_and_workers(
         if role.name == 'prefill':
             prefill_workers = selected
         name = role.backend or get_backend(deployment)
+        backend = backends.get(name)
+        if backend and backend.backend_family:
+            role_backends[role.name] = _backend_for_role_workers(
+                backend, selected, vendor
+            )
+            # Independent versions select their own images, even when a
+            # runner service happens to use the same name.
+            runners[role.name] = []
+            continue
         runners[role.name] = _worker_runners(
             selected, vendor, {name} - {'Custom'}, overrides
         ).get(name, [])
-    return runners, router_platform, router_workers, prefill_workers
+    return runners, role_backends, router_platform, router_workers, prefill_workers
 
 
 async def load_pd_deployment_resolution(
@@ -1840,9 +1934,9 @@ async def load_pd_deployment_resolution(
     engine_roles = _engine_role_names(disaggregation.topology)
     conductor_role = find_role(deployment, KV_CONDUCTOR_ROLE)
     try:
-        runners, router_platform, router_workers, prefill_workers = (
+        runners, role_backends, router_platform, router_workers, prefill_workers = (
             _collect_role_runners_and_workers(
-                deployment, workers, engine_roles, vendor, overrides
+                deployment, workers, engine_roles, vendor, overrides, backends
             )
         )
     except ValueError as exc:
@@ -1859,13 +1953,16 @@ async def load_pd_deployment_resolution(
         )
         else None
     )
+    backend_families = _pd_backend_families(backends)
     if disaggregation.topology == "epd":
         if matched_probe is not None and matched_probe.image_input_checked:
             deployment = _apply_epd_image_input_fact(
                 deployment, matched_probe.image_input_supported
             )
         elif not skip_remote_probes:
-            deployment = await _resolve_epd_model_facts(deployment, workers)
+            deployment = await _resolve_epd_model_facts(
+                deployment, workers, backend_families
+            )
     try:
         conductor_workers = (
             _workers_for_role(deployment, conductor_role, workers)
@@ -1897,6 +1994,7 @@ async def load_pd_deployment_resolution(
         backends,
         runners,
         router_platform=router_platform,
+        role_backends=role_backends,
         role_catalog=role_catalog,
         router_platforms=_cpu_role_platforms(router_workers) if workers else None,
         conductor_platforms=_cpu_role_platforms(conductor_workers) if workers else None,
@@ -1913,7 +2011,11 @@ async def load_pd_deployment_resolution(
             _apply_frozen_model_connector(result.plan, None)
         else:
             layout_config = await _freeze_model_connector(
-                deployment, result.plan, prefill_workers, owner_principal_id
+                deployment,
+                result.plan,
+                prefill_workers,
+                owner_principal_id,
+                backend_families,
             )
     if result.plan is not None:
         populate_pd_launch_previews(result.plan, deployment, model_config=layout_config)
@@ -1942,6 +2044,7 @@ async def _freeze_model_connector(
     plan: PDDeploymentPlan,
     prefill_workers: List[Worker],
     owner_principal_id: int,
+    backend_families: Dict[str, str],
 ) -> Any:
     """Resolve the recipe's layout placeholder before saving the plan."""
     from gpustack.scheduler.scheduler import pd_layout_config
@@ -1958,7 +2061,9 @@ async def _freeze_model_connector(
     model = ModelSpec.model_validate(
         {**deployment.model_dump(), 'owner_principal_id': owner_principal_id}
     )
-    config = await pd_layout_config(model, None, workers)
+    config = await pd_layout_config(
+        model, None, workers, backend_families=backend_families
+    )
     _apply_frozen_model_connector(plan, config)
     return config
 
@@ -1976,7 +2081,7 @@ def _apply_epd_image_input_fact(
 
 
 async def _resolve_epd_model_facts(
-    deployment: ModelSpecBase, workers: List[Worker]
+    deployment: ModelSpecBase, workers: List[Worker], backend_families: Dict[str, str]
 ) -> ModelSpecBase:
     if epd_image_input_supported(
         deployment.meta
@@ -1985,7 +2090,11 @@ async def _resolve_epd_model_facts(
     from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 
     try:
-        config = await get_pretrained_config_with_workers(deployment, workers=workers)
+        config = await get_pretrained_config_with_workers(
+            deployment,
+            workers=workers,
+            backend_family=get_backend_family(deployment, backend_families),
+        )
     except (ValueError, OSError):
         logger.debug("E/P/D model configuration is unavailable")
         return deployment

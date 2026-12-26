@@ -3,9 +3,10 @@ fallback rules (declared on the collector under the ``mapper`` owner, so
 the LB rules on the same CR survive), the fallback ingress, and the
 fallback EnvoyFilter."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from kubernetes_asyncio.client import ApiException
 
 from gpustack.routes.plugins.fallback.plugin import fallback_plugin
 
@@ -168,6 +169,26 @@ class TestMapperRuleDeclaration:
         assert rules[0].service == ["svc-a.static"]
 
     @pytest.mark.asyncio
+    async def test_lb_disabled_route_declares_main_path_mapping(self, monkeypatch):
+        # Opting a route out of LB while the LB module is available still
+        # needs the legacy main-path modelMapping rule: no LB rule/rewrite
+        # is active, so without it the upstream sees the route name.
+        route, target = _route()
+        ctx = _Ctx(
+            route,
+            fallback_destinations=[],
+            destinations=[(1, "real-model", _Registry("svc-a.static"))],
+        )
+        await _run(monkeypatch, [target], ctx, lb_enabled=False)
+
+        kwargs = _declarations(ctx)
+        rules = kwargs["rules"]
+        assert len(rules) == 1
+        assert rules[0].config == {"modelMapping": {"org1/route": "real-model"}}
+        assert rules[0].ingress == ["gpustack/ai-route-route-1.internal"]
+        assert rules[0].service == ["svc-a.static"]
+
+    @pytest.mark.asyncio
     async def test_degraded_mode_skips_self_mapping(self, monkeypatch):
         # A route whose model already answers to the route name needs no
         # rewrite rule even in degraded mode.
@@ -225,6 +246,57 @@ class TestFallbackIngressAndFilter:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("gateway_namespace", "expected_route"),
+        [
+            ("higress-system", "gpustack/ai-route-route-1.internal"),
+            ("gpustack", "ai-route-route-1.internal"),
+        ],
+    )
+    async def test_filter_addresses_the_route_the_gateway_serves(
+        self, monkeypatch, gateway_namespace, expected_route
+    ):
+        # An EnvoyFilter only applies to workloads in its own namespace, and
+        # Higress qualifies the Istio route name of an ingress that lives
+        # outside the gateway namespace. The CR name and the
+        # x-higress-fallback-from value stay bare: the fallback ingress
+        # matches the header against the bare name.
+        monkeypatch.setattr(_Cfg, "gateway_namespace", gateway_namespace)
+        api = MagicMock()
+        api.get_envoyfilter = AsyncMock(side_effect=ApiException(status=404))
+        api.create_envoyfilter = AsyncMock()
+        route, target = _route(fallback_codes=["4xx"])
+        ctx = _Ctx(route, fallback_destinations=[(1, "m1", _Registry("s.static"))])
+        ctx.istio_networking_api = api
+
+        monkeypatch.setattr(
+            "gpustack.routes.plugins.fallback.plugin._fallback_targets",
+            _has_targets([target]),
+        )
+        with patch("gpustack.gateway.utils.ensure_model_ingress", AsyncMock()) as ing:
+            await fallback_plugin._ensure_fallback_path(ctx, lb_enabled=False)
+
+        created = api.create_envoyfilter.await_args.kwargs
+        body = created["body"]
+        assert created["namespace"] == gateway_namespace
+        assert body.metadata["namespace"] == gateway_namespace
+        assert body.metadata["name"] == "ai-route-route-1.internal"
+        (config_patch,) = body.spec.configPatches
+        route_match = config_patch.match.routeConfiguration.vhost.route
+        assert route_match.name == expected_route
+        custom_response = config_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]
+        (matcher,) = custom_response["matcher_list"]["matchers"]
+        redirect = matcher["on_match"]["action"]["typed_config"]["value"]
+        marker = redirect["request_headers_to_add"][0]["header"]
+        assert marker == {
+            "key": "x-higress-fallback-from",
+            "value": "ai-route-route-1.internal",
+        }
+        assert ing.await_args.kwargs["namespace"] == "gpustack"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("fallback_codes", "expected_codes"),
         [
             (["4xx"], ["4xx"]),
@@ -263,6 +335,7 @@ class TestFallbackIngressAndFilter:
         (filter_call,) = filter_calls
         assert filter_call["event_type"] == EventType.DELETED
         assert filter_call["ingress_name"] == "ai-route-route-1.internal"
+        assert filter_call["namespace"] == "higress-system"
 
     @pytest.mark.asyncio
     async def test_lb_enabled_strips_mapper_rules(self, monkeypatch):

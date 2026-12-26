@@ -58,7 +58,7 @@ from gpustack.policies.worker_filters.local_path_filter import (
 )
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
-from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
+from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM, gpu_pool_width
 from gpustack.scheduler import port_budget, scheduler
 from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.group_schedule import (
@@ -102,6 +102,7 @@ from gpustack.schemas.models import (
     is_gguf_model,
     is_audio_model,
     is_llm_model,
+    is_omni_model,
     role_container_resources,
     role_effective_model,
     role_takes_no_accelerator,
@@ -135,6 +136,7 @@ from gpustack.server.worker_selector import WorkerPathCheckError, WorkerSelector
 
 from gpustack.utils.gpu import (
     all_gpu_match,
+    copy_worker_with_gpu_devices,
     any_gpu_match,
     find_one_gpu,
     compare_compute_capability,
@@ -516,8 +518,12 @@ def _model_allocations_key(
     worker_ids = [w.id for w in workers]
     allocated = compute_workers_allocated(model_instances, worker_ids)
     vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in worker_ids}
+    # Refusal messages name the instances that hold VRAM.
+    holders_by_worker: Dict[int, Dict[str, List[Any]]] = {wid: {} for wid in worker_ids}
 
-    def _record_vram(wid: Optional[int], gpu_type: Optional[str], claim: Any) -> None:
+    def _record_vram(
+        mi: ModelInstance, wid: Optional[int], gpu_type: Optional[str], claim: Any
+    ) -> None:
         if wid not in vram_by_worker or claim is None or not claim.vram:
             return
         bucket = vram_by_worker[wid]
@@ -526,15 +532,21 @@ def _model_allocations_key(
             if used:
                 slot = f"{prefix}:{idx}"
                 bucket[slot] = bucket.get(slot, 0) + int(used)
+                holders_by_worker[wid][f"{slot}:{getattr(mi, 'id', None)}"] = [
+                    getattr(mi, "name", None),
+                    getattr(mi, "owner_principal_id", None),
+                    int(used),
+                ]
 
     for mi in model_instances:
         mi_gpu_type = getattr(mi, "gpu_type", None)
         _record_vram(
-            mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
+            mi, mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
         )
         dist = getattr(mi, "distributed_servers", None)
         for sw in getattr(dist, "subordinate_workers", None) or []:
             _record_vram(
+                mi,
                 sw.worker_id,
                 getattr(sw, "gpu_type", None) or mi_gpu_type,
                 getattr(sw, "computed_resource_claim", None),
@@ -546,6 +558,7 @@ def _model_allocations_key(
         fields: Dict[str, Any] = {"ram": claim.ram}
         if vram_by_worker[worker.id]:
             fields["vram"] = vram_by_worker[worker.id]
+            fields["vram_holders"] = holders_by_worker[worker.id]
         memory = getattr(getattr(worker, "status", None), "memory", None)
         if getattr(memory, "is_unified_memory", False):
             fields["unified_vram"] = sum(claim.vram.values())
@@ -925,6 +938,7 @@ async def _run_pre_placement_evaluations(
     result: ModelEvaluationResult,
 ) -> bool:
     """Run input, metadata, environment, and hybrid KV checks before placement."""
+    initial_width = gpu_pool_width(model)
     evaluations = [
         (evaluate_model_input, (session, model, cluster_id), {}),
         (evaluate_model_metadata, (config, model, workers), {}),
@@ -958,6 +972,8 @@ async def _run_pre_placement_evaluations(
                 else messages
             )
             return False
+    if initial_width is None and gpu_pool_width(model) is not None:
+        result.default_spec = model.model_copy()
     return True
 
 
@@ -1128,12 +1144,8 @@ async def _resolve_placed_launch_extra_args(
 ) -> Optional[List[str]]:
     """Render entrypoint and run_command args ahead of user backend_parameters."""
     template = await _load_launch_template(session, effective, role_name=role_name)
-    launch_args, resolvable = _render_launch_args(template, effective, candidate)
-    if not resolvable:
-        return None
-    tail_len = len(template.backend_parameters)
-    extra_args = launch_args[:-tail_len] if tail_len else launch_args
-    return extra_args or None
+    extra_args, resolvable = _render_launch_command(template, effective, candidate)
+    return extra_args if resolvable and extra_args else None
 
 
 def _placed_vllm_local_cache_checks(
@@ -2094,7 +2106,7 @@ class VLLMLocalCacheFilter(WorkerFilter):
             if not devices:
                 continue
             if len(devices) != len(worker.status.gpu_devices):
-                worker = scheduler._copy_worker_with_gpu_devices(worker, devices)
+                worker = copy_worker_with_gpu_devices(worker, devices)
             kept.append(worker)
         return kept, [] if kept else sorted(reasons)
 
@@ -2628,6 +2640,16 @@ async def set_default_spec(
             family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
         )
     modified = modified or before != model.distributed_inference_across_workers
+    # Metadata can still select Omni, whose manual GPU pool may be smaller
+    # than the declared parallelism. Do not pin a text-model width before then.
+    if (
+        not model.backend
+        and not model.categories
+        and (model.backend_parameters or model.run_command)
+        and family == BackendEnum.VLLM
+        and not is_omni_model(model, backend_family=family)
+    ):
+        return modified
     gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
         model, backend_family=family
     )
@@ -3125,12 +3147,12 @@ async def _load_launch_template(
     )
 
 
-def _render_launch_args(
+def _render_launch_command(
     template: _ResolvedLaunchTemplate,
     spec: ModelSpecBase,
     candidate: Optional[ModelInstanceScheduleCandidate] = None,
 ) -> Tuple[List[str], bool]:
-    """Render ``template`` for ``candidate`` in worker launch order."""
+    """Render the entrypoint and command before user backend parameters."""
     if candidate is not None:
         raw_gpu_indexes = getattr(candidate, "gpu_indexes", None)
         if raw_gpu_indexes:
@@ -3169,7 +3191,8 @@ def _render_launch_args(
         rendered_token = render_template(token, variables, context="entrypoint") or ""
         if _has_unresolved_command_placeholders(rendered_token):
             resolvable = False
-        rendered_entrypoint.extend(split_command_arguments(rendered_token))
+        # The backend definition already split the entrypoint into argv.
+        rendered_entrypoint.append(rendered_token)
 
     command_args: List[str] = []
     if template.run_command:
@@ -3180,10 +3203,17 @@ def _render_launch_args(
             resolvable = False
         command_args = split_command_arguments(rendered_cmd)
 
-    return (
-        rendered_entrypoint + command_args + list(template.backend_parameters),
-        resolvable,
-    )
+    return rendered_entrypoint + command_args, resolvable
+
+
+def _render_launch_args(
+    template: _ResolvedLaunchTemplate,
+    spec: ModelSpecBase,
+    candidate: Optional[ModelInstanceScheduleCandidate] = None,
+) -> Tuple[List[str], bool]:
+    """Build argv in launch order. Only stored parameters can contain packed flags."""
+    argv, resolvable = _render_launch_command(template, spec, candidate)
+    return argv + flatten_to_argv(template.backend_parameters), resolvable
 
 
 _ContextLengthEntry = Tuple[
@@ -3247,7 +3277,7 @@ async def _collect_role_context_length_entries(
                 effective, role_family, launch_args=role_args
             ):
                 return None, [], False
-            if has_explicit_context_length(role_args, role_family):
+            if has_explicit_context_length(role_args, role_family, tokenized=True):
                 any_explicit = True
             entries.append(
                 (effective, role_family, role_candidate, template, role_args)
@@ -3283,7 +3313,7 @@ async def _collect_context_length_entries(
             return None, [], True
         if not is_context_length_applicable(model, family, launch_args=launch_args):
             return None, [], False
-        if has_explicit_context_length(launch_args, family):
+        if has_explicit_context_length(launch_args, family, tokenized=True):
             any_explicit = True
         entries.append((model, family, cand, template, launch_args))
     param_name = get_context_length_param_name(family)
@@ -3326,10 +3356,11 @@ def _recommend_from_entries(
                 workers=workers,
                 executor_parameters=getattr(spec, "backend_parameters", None),
                 is_llm=is_llm_model(spec),
+                tokenized=True,
             )
         else:
             avail_kv, tp, pp = None, 1, 1
-        kv_dtype = resolve_kv_cache_dtype_from_parameters(launch_args)
+        kv_dtype = resolve_kv_cache_dtype_from_parameters(launch_args, tokenized=True)
         value = recommend_context_length(
             cfg,
             available_kv_bytes_per_gpu=avail_kv,
@@ -3340,6 +3371,7 @@ def _recommend_from_entries(
             backend_family=family,
             env=effective_env,
             backend_parameters=launch_args,
+            tokenized=True,
         )
         if value is None:
             return None
@@ -3398,7 +3430,7 @@ async def _apply_context_length_evaluation(
                 or not is_context_length_applicable(
                     model, family, launch_args=cand_args
                 )
-                or has_explicit_context_length(cand_args, family)
+                or has_explicit_context_length(cand_args, family, tokenized=True)
             ):
                 return True
             rec = _recommend_from_entries(
@@ -3418,7 +3450,7 @@ async def _apply_context_length_evaluation(
                     or not is_context_length_applicable(
                         model, family, launch_args=cand_args
                     )
-                    or has_explicit_context_length(cand_args, family)
+                    or has_explicit_context_length(cand_args, family, tokenized=True)
                 ):
                     return
                 sim_entries.append((model, family, cand, template, cand_args))

@@ -121,10 +121,18 @@ async def list_recipe_variants(
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
     verified: bool = False,
+    origin: Optional[str] = None,
 ):
-    """Every recipe's configurations, flat, a page at a time."""
+    """List configurations by source group or exact display origin.
+
+    ``source`` selects gpustack, vllm, sglang, community or custom. The broader
+    platform and generic filters are also supported. ``origin`` narrows the
+    result to one origin, such as vllm-omni or custom-catalog.
+    """
     index = await recipe_service.load_recipe_index(session, viewing_org(ctx))
-    rows = recipe_service.variant_rows(index, search, source, backend, vendor, verified)
+    rows = recipe_service.variant_rows(
+        index, search, source, backend, vendor, verified, origin=origin
+    )
     rows = recipe_service.sort_variant_rows(rows, params.order_by)
     page, per_page = params.page, params.perPage
     if page < 1 or per_page < 1:

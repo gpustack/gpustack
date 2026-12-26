@@ -24,6 +24,7 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     EVENT_ACTION_MANUAL_MULTI,
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
+    gpu_utilization_requirement,
 )
 from gpustack.policies.event_recorder.recorder import (
     EventCollector,
@@ -57,12 +58,16 @@ from gpustack.schemas.workers import GPUDevicesStatus, Worker
 from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
+    find_last_parameter,
     find_parameter,
+)
+from gpustack.utils.context_length import (
+    vllm_placement_arguments,
+    vllm_placement_parallelism,
 )
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
-    parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
     managed_lb_parallelism,
@@ -120,6 +125,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_multi_gpu_vram = 0
         self._largest_multi_gpu_total = 0
         self._largest_multi_gpu_utilization_satisfied_count = 0
+        self._largest_multi_gpu_reservable_vram = 0
         # What one member would actually reserve on a card it lands on, as
         # opposed to what the model's weights need. For an engine that takes a
         # fraction of the whole card (vLLM's `--gpu-memory-utilization`, SGLang's
@@ -165,7 +171,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        parallelism = parse_user_parallelism(model.backend_parameters, last_wins=True)
+        parallelism = vllm_placement_parallelism(model)
         tp = parallelism.tp
         pp = parallelism.pp
         dp = parallelism.dp
@@ -211,11 +217,18 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self._gpu_memory_utilization = 0
 
         self._gpu_memory_utilization_parameter_name = "gpu-memory-utilization"
-        gmu = find_parameter(
-            model.backend_parameters, [self._gpu_memory_utilization_parameter_name]
+        gmu = find_last_parameter(
+            vllm_placement_arguments(model),
+            [self._gpu_memory_utilization_parameter_name],
+            tokenized=True,
         )
         if gmu:
-            self._gpu_memory_utilization = float(gmu)
+            try:
+                self._gpu_memory_utilization = float(gmu)
+            except ValueError:
+                raise ValueError(
+                    "Invalid vLLM --gpu-memory-utilization value."
+                ) from None
 
     def _disable_gpu_memory_utilization(self) -> bool:
         """
@@ -259,16 +272,6 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         self._num_attention_heads = self._model_params.num_attention_heads
 
-    def _cal_effective_vram(self) -> float:
-        if self._largest_multi_gpu_total == 0:
-            return 0.0
-        return (
-            byte_to_gib(self._largest_multi_gpu_vram)
-            * self._gpu_memory_utilization
-            * self._largest_multi_gpu_utilization_satisfied_count
-            / self._largest_multi_gpu_total
-        )
-
     def _set_messages(self):
         if self._messages:
             return
@@ -301,6 +304,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 messages += event_messages[action]
                 break
 
+        self._find_blocked_gpus({"*": self._gpu_memory_utilization})
+
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
         if ray_busy := event_messages.get(_EVENT_ACTION_RAY_BUSY):
@@ -312,6 +317,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._messages.append(message)
 
     def get_messages(self) -> List[str]:
+        return self._with_blocked_gpus(self._messages)
+
+    def get_notes(self) -> List[str]:
         return self._messages
 
     def _get_worker_vram(self, worker: Worker) -> Dict[int, int]:
@@ -335,6 +343,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         """
         Get schedule candidates that fit the GPU resources requirement.
         """
+
+        self._evaluated_workers = workers
 
         # Initialize model parameters.
         await self._init_model_parameters(workers)
@@ -376,7 +386,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             default_msg_list.append(
                 f"With --{self._gpu_memory_utilization_parameter_name}={self._gpu_memory_utilization}, "
                 f"all GPUs combined need to provide at least {byte_to_gib(int(self._vram_claim / self._gpu_memory_utilization))} GiB of total VRAM "
-                f"and each GPU needs {int(self._gpu_memory_utilization * 100)}% of allocatable VRAM."
+                f"and {gpu_utilization_requirement(self._gpu_memory_utilization)}."
             )
         self._event_collector.add(
             EventLevelEnum.INFO,
@@ -530,7 +540,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         PCP replicas retain independent TP-sharded tables; when PCP spans nodes,
         count only the replicas that can reside on each worker.
         """
-        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
+        user = vllm_placement_parallelism(self._model)
         pcp = user.pcp or 1
         if pcp == 1:
             return [1] * len(gpu_per_node)
@@ -575,7 +585,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         try:
             validate_multinode_topology(
                 gpu_per_node,
-                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
+                vllm_placement_parallelism(self._model),
             )
         except ValueError as e:
             logger.debug("Skipping automatic GPU allocation %s: %s", gpu_per_node, e)
@@ -903,6 +913,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         gpu_list = []
         total_allocatable_vram = 0
         satisfied_gpu_count = 0
+        reservable_vram = 0
 
         for gpu in worker.status.gpu_devices:
             if not gpu.memory or not gpu.memory.total:
@@ -922,11 +933,16 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 fits = allocatable_vram > 0
             if fits:
                 satisfied_gpu_count += 1
+                reservable_vram += int(gpu.memory.total * self._gpu_memory_utilization)
                 gpu_list.append(gpu)
 
-        if total_allocatable_vram > self._largest_multi_gpu_vram:
+        if (
+            self._largest_multi_gpu_total == 0
+            or total_allocatable_vram > self._largest_multi_gpu_vram
+        ):
             self._largest_multi_gpu_vram = total_allocatable_vram
             self._largest_multi_gpu_utilization_satisfied_count = satisfied_gpu_count
+            self._largest_multi_gpu_reservable_vram = reservable_vram
             self._largest_multi_gpu_total = len(worker.status.gpu_devices)
 
         # Sort by vram in descending order
@@ -980,7 +996,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             if self._gpu_memory_utilization != 0:
                 event_msg = (
                     event_msg.rstrip(".")
-                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {self._cal_effective_vram():.2f} GiB of allocatable VRAM."
+                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {byte_to_gib(self._largest_multi_gpu_reservable_vram):.2f} GiB of allocatable VRAM."
                 )
         event_msg_list.append(event_msg)
 
@@ -1199,7 +1215,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             )
 
     def _validate_arguments(self):
-        tp = parse_user_parallelism(self._model.backend_parameters, last_wins=True).tp
+        tp = vllm_placement_parallelism(self._model).tp
         msg = self._check_tp_size_divisibility(tp)
         if msg and not self._validation.warn(msg):
             raise EngineCompatibilityError(
@@ -1218,7 +1234,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         deployment metadata is known; here we only catch contradictions
         detectable from backend_parameters alone.
         """
-        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
+        user = vllm_placement_parallelism(self._model)
         dp, dpl = user.dp, user.dpl
 
         # Positivity of dp/dpl is already enforced at construction time by
@@ -1322,7 +1338,7 @@ def _create_candidate(
             else:
                 validate_multinode_topology(
                     gpu_per_node,
-                    parse_user_parallelism(model.backend_parameters, last_wins=True),
+                    vllm_placement_parallelism(model),
                 )
     except ValueError as e:
         log_selector_info(

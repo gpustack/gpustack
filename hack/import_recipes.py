@@ -46,7 +46,6 @@ import hashlib
 import io
 import json
 import logging
-import math
 import os
 import re
 import shlex
@@ -75,13 +74,27 @@ import httpx
 import yaml
 from packaging.specifiers import SpecifierSet
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from gpustack.schemas.recipes import RecipeDocument  # noqa: E402
+from gpustack.schemas.recipes import (  # noqa: E402
+    RecipeContributor,
+    RecipeDisaggregation,
+    RecipeOrigin,
+    RecipeVariant,
+    public_env,
+)
 from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
 from gpustack.utils.recipes import (  # noqa: E402
     MAINTAINED_RECIPE_SOURCE as SOURCE_GPUSTACK,
@@ -89,7 +102,20 @@ from gpustack.utils.recipes import (  # noqa: E402
     declares_quantization,
     external_repos,
     model_fingerprint,
+    model_stem,
+    quantization_bases,
     quantization_key,
+)
+from gpustack.validation.recipe_disaggregation import (  # noqa: E402
+    validate_recipe_disaggregation,
+    validate_recipe_document,
+)
+from hack.recipe_tuning import (  # noqa: E402
+    ENGINE_PARALLEL_FLAGS,
+    PARALLEL_SWITCH,
+    parallel_sizes,
+    parallel_switch_enabled,
+    required_gpus,
 )
 
 logger = logging.getLogger("import_recipes")
@@ -412,6 +438,7 @@ class HubInfo:
     quantization_key: Optional[str] = None
     licenses: List[str] = field(default_factory=list)
     parameters: Optional[int] = None
+    base_repo_id: Optional[str] = None
 
 
 def fetch_hub_info(
@@ -437,6 +464,18 @@ def _hub_metadata(meta: Optional[dict]) -> HubInfo:
     if isinstance(meta, dict) and meta.get("createdAt"):
         info.created_at = datetime.date.fromisoformat(meta["createdAt"][:10])
     if isinstance(meta, dict):
+        # A plain base_model also describes fine-tunes. Only a declared
+        # quantization identifies the weights a catalog card can offer.
+        prefix = "base_model:quantized:"
+        bases = {
+            tag[len(prefix) :]
+            for tag in meta.get("tags") or []
+            if isinstance(tag, str)
+            and tag.startswith(prefix)
+            and re.fullmatch(REPO_PATTERN, tag[len(prefix) :])
+        }
+        if len(bases) == 1:
+            info.base_repo_id = bases.pop()
         license_ = (meta.get("cardData") or {}).get("license")
         info.licenses = [
             str(x)
@@ -567,38 +606,6 @@ def references_external_repo(params: Iterable[str]) -> bool:
     return bool(external_repos(params))
 
 
-def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
-    values: Dict[str, int] = {}
-    for param in params:
-        name, _, value = param.partition("=")
-        if value.isdigit():
-            values[name] = int(value)
-    if backend == "SGLang":
-        return {
-            "tp": values.get("--tp-size") or values.get("--tensor-parallel-size") or 1,
-            "pp": values.get("--pp-size")
-            or values.get("--pipeline-parallel-size")
-            or 1,
-            "dpa" if "--enable-dp-attention" in params else "dp": (
-                values.get("--dp-size") or values.get("--data-parallel-size") or 1
-            ),
-            "ep": values.get("--ep-size") or values.get("--expert-parallel-size") or 1,
-        }
-    return {
-        "tp": values.get("--tensor-parallel-size") or 1,
-        "pp": values.get("--pipeline-parallel-size") or 1,
-        "pcp": values.get("--prefill-context-parallel-size") or 1,
-        "dp": values.get("--data-parallel-size") or 1,
-    }
-
-
-def required_gpus(backend: str, params: List[str]) -> int:
-    """GPUs one replica takes, from the parallelism flags a recipe sets."""
-    # Expert parallelism and DP attention share devices with other axes.
-    sizes = _parallel_sizes(backend, params)
-    return math.prod(n for axis, n in sizes.items() if axis not in ("dpa", "ep"))
-
-
 _PARALLEL_LABELS = {
     "tp": "Tensor Parallel",
     "pp": "Pipeline Parallel",
@@ -610,21 +617,23 @@ _PARALLEL_LABELS = {
 
 
 def maintained_strategy(
-    backend: str, params: List[str], gpu_count: int = 1
+    backend: str, params: List[str], gpu_count: int = 1, worker_count: int = 1
 ) -> Dict[str, str]:
     """Describe the launch layout without assuming a performance objective."""
-    sizes = _parallel_sizes(backend, params)
+    sizes = parallel_sizes(backend, params)
     axes = [axis for axis, size in sizes.items() if size > 1]
     if not axes:
         if "--omni" in params and gpu_count > 1:
             return {"strategy": "multi_stage", "strategy_label": "Multi-stage"}
         return {"strategy": "single_gpu", "strategy_label": "Single GPU"}
     # vLLM enables expert parallelism without specifying a separate degree.
-    if backend == "vLLM" and "--enable-expert-parallel" in params:
+    if backend == "vLLM" and parallel_switch_enabled(backend, params):
         axes.append("ep")
+    layout = MULTI_NODE if worker_count > 1 else SINGLE_NODE
+    label = " + ".join(_PARALLEL_LABELS[axis] for axis in axes)
     return {
-        "strategy": "single_node_" + "_".join(axes),
-        "strategy_label": " + ".join(_PARALLEL_LABELS[axis] for axis in axes),
+        "strategy": layout + "_" + "_".join(axes),
+        "strategy_label": f"Multi-node {label}" if worker_count > 1 else label,
         "strategy_short": ", ".join(
             f"{axis.upper()}={sizes[axis]}" if axis in sizes else axis.upper()
             for axis in axes
@@ -1547,20 +1556,6 @@ SGLANG_HARDWARE = {
     "rtxpro6000": "rtx_pro_6000",
     "rtx5090": "rtx_5090",
 }
-
-# A checkpoint's quantization, as its repository name ends: what tells a
-# quantized checkpoint from the model it quantizes.
-_QUANTIZED_SUFFIX = re.compile(
-    r"-(?:quark-)?(?:nv|mx)?(?:fp8|fp4|int4|int8|bf16|fp16|awq|gptq|w4a16|w8a8)"
-    r"(?:-.*)?$",
-    re.IGNORECASE,
-)
-
-
-def model_stem(repo_id: str) -> str:
-    """A repository's model name without its quantization suffix, lower-cased:
-    ``nvidia/DeepSeek-V4-Flash-NVFP4`` as ``deepseek-v4-flash``."""
-    return _QUANTIZED_SUFFIX.sub("", repo_id.split("/")[-1]).lower()
 
 
 def js_string_map(source: str, name: str) -> Dict[str, str]:
@@ -2535,6 +2530,8 @@ def import_recipes(  # noqa: C901
         ids = modelscope.resolve_all(repos)
         recipes = {key: with_modelscope_ids(r, ids) for key, r in recipes.items()}
 
+    attach_checkpoint_bases(recipes.values(), hub)
+
     sources = {SOURCE_VLLM: {"url": vllm_api, "refs": dict(sorted(vllm.refs.items()))}}
     if sglang:
         sources[SOURCE_SGLANG] = {
@@ -2573,11 +2570,89 @@ def hardware_key(hardware: Dict[str, Any]) -> tuple:
     )
 
 
+# Managed groups get role identities, peer addresses and local device bindings
+# from the target cluster. Policy and performance settings remain tunable.
+_MANAGED_PD_FLAGS = PD_FLAGS | {
+    "--kv-connector",
+    "--pd-disaggregation",
+    "--vllm-pd-disaggregation",
+    "--ec-transfer-config",
+    "--encoder-bootstrap-port",
+    "--encoder-transfer-backend",
+    "--encoder-only",
+    "--language-only",
+    "--prometheus-host",
+    "--prometheus-port",
+    "--prefill",
+    "--decode",
+    "--encoder",
+    "--epd-config",
+    "--worker-urls",
+}
+_MANAGED_PD_ENV = PD_ENV | {"HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES"}
+
+
+def _check_launch_settings(
+    backend: str, params: List[str], env: Dict[str, str], *, disaggregated: bool
+) -> List[str]:
+    """Validate portable settings and publish known flags in their runtime spelling."""
+    flags = set()
+    normalized = []
+    for param in params:
+        name, sep, value = param.partition("=")
+        if not re.fullmatch(r"--[\w.-]+", name):
+            raise ValueError("use --flag or --flag=value")
+        flag = name.replace("_", "-")
+        flags.add(flag)
+        if flag in ENGINE_PARALLEL_FLAGS[backend]:
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError(f"{flag} requires a positive integer")
+            name = flag
+        elif flag == PARALLEL_SWITCH[backend]:
+            if sep:
+                raise ValueError(f"{flag} is a flag without a value")
+            name = flag
+        elif backend == "vLLM" and flag == "--deploy-config":
+            name = flag
+        normalized.append(name + sep + value)
+    if flags.intersection(PLATFORM_FLAGS[backend]):
+        raise ValueError("GPUStack sets the deployment flags")
+    if public_env(env) != env:
+        raise ValueError("Set credentials on the deployment, outside the recipe.")
+    if strip_platform_env(env) != env or set(env).intersection(MODELSCOPE_ENV):
+        raise ValueError("GPUStack sets the deployment environment")
+    if references_external_repo(params):
+        raise ValueError("a maintained profile cannot add another checkpoint")
+    if disaggregated and (
+        any(
+            f.partition(".")[0] in _MANAGED_PD_FLAGS
+            or f.startswith("--disaggregation-")
+            for f in flags
+        )
+        or set(env).intersection(_MANAGED_PD_ENV)
+    ):
+        raise ValueError("GPUStack sets the disaggregation connection settings")
+    return normalized
+
+
 class MaintainedProfile(BaseModel):
-    """One single-worker launch shared by one or more GPU models."""
+    """A reviewed launch shared by one or more accelerator models."""
 
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
+    contributor: Optional[RecipeContributor] = None
+    issue: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Submission issue number in gpustack/gpustack. "
+            "Without contributor, show Community only."
+        ),
+    )
+    contribution_url: Optional[HttpUrl] = Field(
+        default=None,
+        description="Public link to the contribution, overriding the issue.",
+    )
     backend: Literal["vLLM", "SGLang"]
     backend_version: Optional[str] = Field(
         default=None,
@@ -2589,7 +2664,15 @@ class MaintainedProfile(BaseModel):
     hardware: List[str] = Field(
         min_length=1, description="IDs from hardware.yaml that use this same launch."
     )
-    gpu_count: int = Field(ge=1, description="Number of GPUs on a single worker.")
+    gpu_count: Optional[int] = Field(
+        default=None, ge=1, description="GPUs per worker. Inferred for P/D and E/P/D."
+    )
+    worker_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Workers per deployment. Defaults to one or the sum of engine workers.",
+    )
+    disaggregation: Optional[RecipeDisaggregation] = None
     backend_parameters: List[str] = Field(
         default_factory=list, description="One --flag or --flag=value per item."
     )
@@ -2598,27 +2681,79 @@ class MaintainedProfile(BaseModel):
         description="Public environment settings without credentials.",
     )
 
+    @field_validator("disaggregation", mode="before")
+    @classmethod
+    def validate_group(cls, value: Any) -> Optional[RecipeDisaggregation]:
+        if value is None:
+            return None
+        return RecipeDisaggregation.model_validate(value, strict=True, extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_credit(self) -> "MaintainedProfile":
+        url = self.contribution_url
+        if url and not self.contributor:
+            raise ValueError("a contribution link requires a contributor")
+        if url and (url.username or url.password):
+            raise ValueError("a contribution link cannot contain credentials")
+        return self
+
+    def origin(self) -> RecipeOrigin:
+        """Publish the reviewed link without adding attribution to launch settings."""
+        url = None
+        if self.contribution_url:
+            url = str(self.contribution_url)
+        elif self.issue and self.contributor:
+            url = f"https://github.com/gpustack/gpustack/issues/{self.issue}"
+        return RecipeOrigin(
+            source=SOURCE_GPUSTACK,
+            community=bool(self.issue or self.contributor),
+            contributor=self.contributor,
+            url=url,
+        )
+
     @model_validator(mode="after")
     def validate_launch(self) -> "MaintainedProfile":
         if self.backend_version is not None and not SpecifierSet(self.backend_version):
             raise ValueError("specify a backend version")
-        if any(
-            not p.startswith("--") or " " in p.partition("=")[0]
-            for p in self.backend_parameters
-        ):
-            raise ValueError("use --flag or --flag=value")
-        if (
-            strip_platform_params(self.backend, self.backend_parameters)
-            != self.backend_parameters
-        ):
-            raise ValueError("GPUStack sets the deployment flags")
-        if strip_platform_env(self.env) != self.env or set(self.env).intersection(
-            MODELSCOPE_ENV
-        ):
-            raise ValueError("GPUStack sets the deployment environment")
-        if references_external_repo(self.backend_parameters):
-            raise ValueError("a maintained profile cannot add another checkpoint")
+        pd = self.disaggregation
+        self.backend_parameters = _check_launch_settings(
+            self.backend,
+            self.backend_parameters,
+            self.env,
+            disaggregated=pd is not None,
+        )
+        if pd:
+            for role in pd.roles:
+                role.backend_parameters = _check_launch_settings(
+                    self.backend, role.backend_parameters, role.env, disaggregated=True
+                )
+        self.layout()
         return self
+
+    def layout(self) -> Tuple[int, int]:
+        """Cards per worker and total workers, matching the recipe editor."""
+        if self.disaggregation is None:
+            if self.gpu_count is None:
+                raise ValueError("gpu_count is required for an aggregated launch")
+            return self.gpu_count, self.worker_count or 1
+
+        members = self.disaggregation.members
+        if not members:
+            raise ValueError("disaggregation requires engine roles")
+        if self.worker_count == 1:
+            # Co-location is explicit. Each replica must fit on this worker.
+            if any(r.worker_count != 1 for r in members):
+                raise ValueError("a role spans more than the declared worker_count")
+            cards = sum(r.gpu_count * r.replicas for r in members)
+            workers = 1
+        else:
+            cards = max(r.gpu_count for r in members)
+            workers = sum(r.worker_count * r.replicas for r in members)
+        if self.gpu_count is not None and self.gpu_count != cards:
+            raise ValueError("gpu_count disagrees with engine roles")
+        if self.worker_count is not None and self.worker_count != workers:
+            raise ValueError("worker_count disagrees with engine roles")
+        return cards, workers
 
 
 REPO_PATTERN = r"^[a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*$"
@@ -2710,6 +2845,7 @@ class StandaloneModel(BaseModel):
     quantization_key: str = Field(min_length=1)
     licenses: List[str] = Field(default_factory=list)
     parameters: Optional[int] = Field(default=None, gt=0)
+    base_repo_id: Optional[str] = Field(default=None, pattern=REPO_PATTERN)
     modelscope_id: Optional[str] = Field(default=None, pattern=REPO_PATTERN)
     title: Optional[str] = Field(default=None, min_length=1)
     description: str = ""
@@ -2771,6 +2907,8 @@ class StandaloneModel(BaseModel):
             self.first_synced_at,
             self.icon or icons.get(_family_key(self.repo_id)) or icons.get(org.lower()),
         )
+        if self.base_repo_id:
+            recipe["models"][0]["base_repo_id"] = self.base_repo_id
         if self.source == "model_scope":
             recipe["home"] = f"{MODELSCOPE_ENDPOINT}/models/{self.repo_id}"
         elif self.modelscope_id:
@@ -2896,8 +3034,31 @@ PROFILE_FILE = TypeAdapter(Union[ProfileList, StandaloneProfiles])
 
 def profile_schema() -> dict:
     """Offer hardware completion from the same mapping the importer reads."""
+    from gpustack.schemas.models import RoleNameEnum
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
     schema = PROFILE_FILE.json_schema()
-    hardware = schema["$defs"]["MaintainedProfile"]["properties"]["hardware"]
+    definitions = schema["$defs"]
+    # Maintained files are reviewed against the current schema. Unknown fields
+    # must fail here even when a deployed server can ignore newer API fields.
+    for definition in definitions.values():
+        if definition.get("type") == "object":
+            definition["additionalProperties"] = False
+    pd = definitions["RecipeDisaggregation"]
+    pd["required"] = ["mode", "roles"]
+    pd["properties"]["mode"]["enum"] = sorted(
+        set(load_pd_mode_catalog().recipes) - {"custom"}
+    )
+    pd["properties"]["roles"]["minItems"] = 2
+    definitions["RecipeRole"]["properties"]["name"]["enum"] = [
+        role.value for role in RoleNameEnum
+    ]
+    profile = definitions["MaintainedProfile"]
+    profile["anyOf"] = [
+        {"required": [key], "properties": {key: {"type": kind}}}
+        for key, kind in [("gpu_count", "integer"), ("disaggregation", "object")]
+    ]
+    hardware = profile["properties"]["hardware"]
     hardware["items"]["enum"] = sorted(load_hardware())
     hardware["uniqueItems"] = True
     return {
@@ -2999,29 +3160,125 @@ def _profile_target(
     return recipe, model, card.source, content.profiles
 
 
+def _profile_topology(variant: dict) -> str:
+    """A maintained profile supplements upstream coverage per deployment layout."""
+    pd = variant.get("disaggregation")
+    if pd:
+        return f"{pd.get('topology', 'pd')}:{pd['mode']}"
+    return MULTI_NODE if variant["hardware"].get("worker_count", 1) > 1 else SINGLE_NODE
+
+
+def _profile_slot(variant: dict) -> tuple:
+    return (
+        variant["repo_id"].lower(),
+        variant["backend"],
+        hardware_key(variant["hardware"]),
+        _profile_topology(variant),
+    )
+
+
+def _maintained_variant(
+    profile: MaintainedProfile, entry: dict, model: dict, source: str
+) -> dict:
+    repo = model["repo_id"]
+    variant = {
+        "name": f"gpustack:{profile.backend.lower()}:{repo}:{entry['id']}",
+        "repo_id": repo,
+        **({"source": source} if source == "model_scope" else {}),
+        "quantization_key": model.get("quantization_key"),
+        **profile.model_dump(
+            exclude={
+                "hardware",
+                "gpu_count",
+                "worker_count",
+                "contributor",
+                "issue",
+                "contribution_url",
+            },
+            exclude_defaults=True,
+        ),
+        "hardware": entry,
+    }
+    topology = _profile_topology(variant)
+    if topology != SINGLE_NODE:
+        variant["name"] += f":{topology}"
+    if pd := profile.disaggregation:
+        from gpustack.server.pd.mode_catalog import get_pd_mode
+
+        mode = get_pd_mode(pd.mode)
+        if not mode or pd.mode == "custom":
+            raise ValueError(f"expected a managed PD mode, got {pd.mode}")
+        variant.update(
+            strategy=topology,
+            label=mode.transport or pd.mode,
+            strategy_label=mode.transport or pd.mode,
+            strategy_short="E/P/D" if pd.topology == "epd" else "P/D",
+        )
+    else:
+        variant.update(
+            maintained_strategy(
+                profile.backend,
+                profile.backend_parameters,
+                entry["gpu_count"],
+                entry.get("worker_count", 1),
+            )
+        )
+    variant["verification"] = PROVIDED
+    variant["origin"] = profile.origin().model_dump(exclude_defaults=True)
+    return variant
+
+
+def _launch_gpu_count(
+    backend: str, params: List[str], env: Dict[str, str], workers: int, entry: dict
+) -> int:
+    count = required_gpus(backend, params)
+    if "--omni" not in params or not any(
+        flag_name(p) == "--deploy-config" for p in params
+    ):
+        return count
+
+    # Bundled stage devices are logical GPU slots local to one worker.
+    if workers != 1:
+        raise ValueError("a bundled Omni deploy config requires a single worker")
+    from gpustack.policies.omni_profiles import (
+        resolve_omni_memory_plan,
+        resolve_omni_platform,
+    )
+
+    # Stage device assignments can span cards without tensor parallelism.
+    plan = resolve_omni_memory_plan(
+        SimpleNamespace(env=env, categories=[]),
+        profile=None,
+        platform=resolve_omni_platform(SimpleNamespace(vendor=entry["vendor"])),
+        declared_arguments=params,
+    )
+    if not plan.has_explicit_topology:
+        raise ValueError("use a bundled Omni deploy config with known devices")
+    if count > 1 and count != plan.required_gpus:
+        raise ValueError("parallelism flags conflict with the Omni deploy config")
+    return plan.required_gpus
+
+
 def _validate_gpu_count(profile: MaintainedProfile, entry: dict) -> None:
     """Check the launch topology for the target accelerator."""
     params = profile.backend_parameters
-    count = required_gpus(profile.backend, params)
-    if "--omni" in params and any(p.startswith("--deploy-config=") for p in params):
-        from gpustack.policies.omni_profiles import (
-            resolve_omni_memory_plan,
-            resolve_omni_platform,
-        )
-
-        # Stage device assignments can span cards without tensor parallelism.
-        plan = resolve_omni_memory_plan(
-            SimpleNamespace(env=profile.env, categories=[]),
-            profile=None,
-            platform=resolve_omni_platform(SimpleNamespace(vendor=entry["vendor"])),
-            declared_arguments=params,
-        )
-        if not plan.has_explicit_topology:
-            raise ValueError("use a bundled Omni deploy config with known devices")
-        if count > 1 and count != plan.required_gpus:
-            raise ValueError("parallelism flags conflict with the Omni deploy config")
-        count = plan.required_gpus
-    if count != profile.gpu_count:
+    if pd := profile.disaggregation:
+        for role in pd.members:
+            count = _launch_gpu_count(
+                profile.backend,
+                params + role.backend_parameters,
+                {**profile.env, **role.env},
+                role.worker_count,
+                entry,
+            )
+            if count != role.gpu_count * role.worker_count:
+                raise ValueError(
+                    f"{role.name}: gpu_count * worker_count must match parallelism per replica"
+                )
+        return
+    cards, workers = profile.layout()
+    count = _launch_gpu_count(profile.backend, params, profile.env, workers, entry)
+    if count != cards * workers:
         raise ValueError("gpu_count must match the launch topology")
 
 
@@ -3036,6 +3293,17 @@ def _require_runner(profile: MaintainedProfile, entry: dict) -> None:
         raise ValueError(
             f"no runner for {profile.backend} {constraint} on {entry['id']}"
         )
+
+    if profile.disaggregation:
+        for role in profile.disaggregation.members:
+            if (
+                role.backend_version is not None
+                and role.backend_version not in versions
+            ):
+                raise ValueError(
+                    f"no runner for {role.name} {profile.backend} "
+                    f"{role.backend_version} on {entry['id']}"
+                )
 
 
 def _profile_files(directory: Path) -> Iterable[Path]:
@@ -3067,7 +3335,7 @@ def add_maintained(
     hardware = load_hardware()
     owners = profile_owners(document)
     covered = {
-        (v["repo_id"].lower(), v["backend"], hardware_key(v["hardware"]))
+        _profile_slot(v)
         for recipe in document["recipes"]
         for v in recipe["variants"]
         if v.get("hardware")
@@ -3092,48 +3360,41 @@ def add_maintained(
                 raise ValueError(f"{path}: missing catalog icon {asset}")
         repo = model["repo_id"]
         for profile in profiles:
+            layout = profile.layout()
             for card in profile.hardware:
-                entry = hardware_entry(hardware, card, profile.gpu_count)
+                entry = hardware_entry(hardware, card, *layout)
                 if not entry:
                     raise ValueError(f"{path}: unknown hardware {card}")
-                slot = (repo.lower(), profile.backend, hardware_key(entry))
+                variant = _maintained_variant(profile, entry, model, source)
+                slot = _profile_slot(variant)
                 if slot in seen:
                     raise ValueError(
-                        f"{path}: duplicate {profile.backend} profile for {card}"
+                        f"{path}: duplicate {profile.backend} profile "
+                        f"for {card} ({_profile_topology(variant)})"
                     )
                 seen.add(slot)
+                _validate_gpu_count(profile, entry)
                 if slot in covered:
+                    # Shadowed profiles can return on the next upstream refresh.
+                    validate_recipe_disaggregation(
+                        RecipeVariant.model_validate(variant)
+                    )
                     logger.info(
-                        "%s: upstream covers %s on %s", repo, profile.backend, card
+                        "%s: upstream covers %s on %s (%s)",
+                        repo,
+                        profile.backend,
+                        card,
+                        _profile_topology(variant),
                     )
                     continue
-                _validate_gpu_count(profile, entry)
                 _require_runner(profile, entry)
                 if recipe["name"] not in existing:
                     document["recipes"].append(recipe)
                     existing[recipe["name"]] = recipe
                 elif existing[recipe["name"]] is not recipe:
                     raise ValueError(f"{path}: conflicting recipe name {repo}")
-                recipe["variants"].append(
-                    {
-                        "name": f"gpustack:{profile.backend.lower()}:{repo}:{card}",
-                        "repo_id": repo,
-                        **({"source": source} if source == "model_scope" else {}),
-                        "quantization_key": model.get("quantization_key"),
-                        **profile.model_dump(
-                            exclude={"hardware", "gpu_count"}, exclude_defaults=True
-                        ),
-                        "hardware": entry,
-                        **maintained_strategy(
-                            profile.backend,
-                            profile.backend_parameters,
-                            profile.gpu_count,
-                        ),
-                        "verification": PROVIDED,
-                        "origin": {"source": SOURCE_GPUSTACK},
-                    }
-                )
-    RecipeDocument.model_validate(document)
+                recipe["variants"].append(variant)
+    validate_recipe_document(document)
 
 
 HEADER = """\
@@ -3143,7 +3404,34 @@ HEADER = """\
 """
 
 
+def attach_checkpoint_bases(
+    recipes: Iterable[Dict[str, Any]], hub: Optional[Dict[str, HubInfo]] = None
+) -> None:
+    """Record quantization lineage for offline builds and catalog matching."""
+    overrides = (
+        yaml.safe_load((IMPORT_CONFIG / "quantization-bases.yaml").read_text()) or {}
+    )
+    overrides = {repo.lower(): base for repo, base in overrides.items()}
+    for recipe in recipes:
+        models = recipe.get("models", [])
+        inferred = quantization_bases(
+            (model["repo_id"] for model in models), recipe.get("modelscope_ids", {})
+        )
+        for model in models:
+            repo = model["repo_id"]
+            info = (hub or {}).get(repo.lower())
+            base = (
+                overrides.get(repo.lower())
+                or (info and info.base_repo_id)
+                or model.get("base_repo_id")
+                or inferred.get(repo)
+            )
+            if base:
+                model["base_repo_id"] = base
+
+
 def write_document(document: Dict[str, Any], output: Path) -> None:
+    attach_checkpoint_bases(document.get("recipes", []))
     text = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100)
     # OTA serves these exact bytes. Keep the existing document if the server
     # would reject its replacement during refresh.

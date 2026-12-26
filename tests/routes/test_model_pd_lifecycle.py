@@ -32,6 +32,7 @@ def _pd_model(replicas=1, state=None) -> Model:
         name="pd",
         source="huggingface",
         huggingface_repo_id="org/model",
+        backend="vLLM",
         owner_principal_id=5,
         cluster_id=7,
         replicas=replicas,

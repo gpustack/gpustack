@@ -1319,6 +1319,61 @@ async def test_legacy_worker_reports_respect_maintenance_serving_path(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("group_recovery", [False, True])
+@pytest.mark.parametrize(
+    "mode, proxy_address, unreachable, expected",
+    [
+        ("worker", None, True, "unreachable"),
+        ("worker", "http://proxy", False, "running"),
+        ("tunnel", None, False, "unreachable"),
+        ("tunnel", "http://proxy", True, "unreachable"),
+        ("tunnel", "http://proxy", False, "running"),
+        ("direct", None, True, "running"),
+    ],
+)
+async def test_legacy_worker_readiness_requires_reachable_serving_path(
+    report_api, group_recovery, mode, proxy_address, unreachable, expected
+):
+    api = report_api
+    if group_recovery:
+        _legacy_report_instance(api)
+        api.instance.distributed_servers.group_recovery = True
+    else:
+        api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.UNREACHABLE
+    api.instance.state_message = "Worker is unreachable from the server"
+    worker = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=api.ctx.user.id,
+        deleted_at=None,
+        state="ready",
+        proxy_mode=mode,
+        proxy_address=proxy_address,
+        unreachable=unreachable,
+        maintenance=None,
+    )
+    api.session.get.side_effect = None
+    api.session.get.return_value = worker
+    payload = dict(state="running", state_message="", port=23456)
+    path = "/model-instances/7"
+    if group_recovery:
+        path += "/workload-report"
+        payload.update(restart_count=0, preparation={"port": payload.pop("port")})
+    else:
+        payload = api.instance.model_dump(mode="json") | payload
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(path, json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.state == expected
+    assert api.instance.port == 23456
+    if expected == "unreachable":
+        assert api.instance.state_message == "Worker is unreachable from the server"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stale_round", [False, True])
 async def test_legacy_follower_snapshot_cannot_resume_primary(report_api, stale_round):
     api = report_api
@@ -2524,7 +2579,7 @@ def test_sglang_component_has_no_fake_gpu_placements(fields):
         ('sglang_engine', {'attempt': 1}),
         ('sglang_engine', {'stop_requested': True}),
         ('sglang_engine', {'metrics_port': 40001}),
-        ('sglang_smg', {'api_port': 40000}),
+        ('sglang_smg', {'metrics_port': 40001}),
         ('sglang_smg', {'api_port': 40000, 'metrics_port': 40000}),
         ('sglang_smg', {'api_port': 40000, 'metrics_port': 40001, 'dp_size': 2}),
     ],
@@ -2532,6 +2587,19 @@ def test_sglang_component_has_no_fake_gpu_placements(fields):
 def test_sglang_component_rejects_invalid_shape(kind, fields):
     with pytest.raises(ValidationError):
         _sg_component(kind, **fields)
+
+
+@pytest.mark.parametrize(
+    'router_version,metrics_port',
+    [(None, None), ('0.3.2', None), ('0.1.0', 40002)],
+)
+def test_sglang_smg_metrics_must_match_local_router(router_version, metrics_port):
+    engine = _sg_component(
+        api_port=40000, dp_size=2, image='runner', router_version=router_version
+    )
+    smg = _sg_component('sglang_smg', api_port=40001, metrics_port=metrics_port)
+    with pytest.raises(ValidationError, match='SMG metrics'):
+        DistributedServers(workloads=[smg, engine])
 
 
 def test_sglang_component_cannot_mix_rank_placements_or_ports():
@@ -2879,37 +2947,42 @@ def test_engine_component_image_evidence_is_optional_and_never_on_cpu():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+@pytest.mark.parametrize(
+    'router_version,metrics_port', [(None, 40002), ('0.3.2', 40002), ('0.1.0', None)]
+)
 async def test_engine_registration_persists_image_with_optional_router_version(
-    report_api, monkeypatch, router_version
+    report_api, monkeypatch, router_version, metrics_port
 ):
     api = report_api
-    image = 'vendor/sglang:ppu'
+    native = router_version == '0.1.0'
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0' if native else 'vendor/sglang:ppu'
     model = new_model(
         1,
         'sg',
         huggingface_repo_id='org/sg',
         backend='SGLang',
-        image_name=image,
+        image_name=None if native else image,
+        backend_version='1.0.0' if native else None,
         owner_principal_id=api.instance.owner_principal_id,
         backend_parameters=['--dp=4'],
     )
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
     api.instance.port = 40000
-    api.instance.ports = [40000, 40001, 40002]
+    api.instance.ports = [40000, 40001] + ([metrics_port] if metrics_port else [])
     items = [
         _sg_component(
             api_port=40000, dp_size=4, image=image, router_version=router_version
         ).model_dump(mode='json'),
-        _sg_component('sglang_smg', api_port=40001, metrics_port=40002).model_dump(
-            mode='json'
-        ),
+        _sg_component(
+            'sglang_smg', api_port=40001, metrics_port=metrics_port
+        ).model_dump(mode='json'),
     ]
     response = await put(api, items)
     assert response.status_code == 200, response.text
-    component = api.instance.distributed_servers.workloads[0].component
-    assert component.image == image
-    assert component.router_version == router_version
+    engine, smg = api.instance.distributed_servers.workloads
+    assert engine.component.image == image
+    assert engine.component.router_version == router_version
+    assert smg.component.metrics_port == metrics_port
 
 
 @pytest.mark.parametrize('change', ['image', 'version', 'erase'])

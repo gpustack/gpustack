@@ -38,6 +38,7 @@ from gpustack import envs
 from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.config.config import Config
 from gpustack.config import registration
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.logging import (
     log_export_configured,
     RedirectStdoutStderr,
@@ -112,6 +113,7 @@ from gpustack.worker.port_reservations import (
 
 from gpustack.schemas.models import (
     BackendEnum,
+    SGLANG_NATIVE_ROUTER_VERSION,
     Model,
     ModelPublic,
     ModelUpdate,
@@ -122,6 +124,7 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     validate_workload_manifest,
     ModelInstanceStateEnum,
+    frozen_backend_family,
     get_backend,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
@@ -146,6 +149,7 @@ from gpustack.utils.model_instance_workers import (
     worker_workload_report,
     ModelInstanceTarget,
     ModelInstanceEndpoint,
+    ready_sglang_engine_workloads,
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
@@ -155,7 +159,7 @@ from gpustack.utils.model_ports import model_port_requests, port_accelerator_cou
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
-from gpustack.utils.inference_backend import backend_family_from_definition
+from gpustack.utils.inference_backend import backend_family_for_launch
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +182,8 @@ _MANAGED_DIAGNOSTIC_SIGNATURES = (
     "no memory left for kv cache",
     "bus error",
     "no space left on device",
+    "ascend host memory shm exhausted",
+    "ascend host memory registration failed",
 )
 
 # Member states in which this worker has not launched its follower yet.
@@ -1006,6 +1012,10 @@ class ServeManager(ContainerLogPersister):
         by_name = {item.name: item for item in local}
         for plan in plans:
             item = by_name[plan.name]
+            # Native discovery reads DP topology on registration. Defer creation
+            # to the same Engine-ready fence used for a replacement Router.
+            if self._pending_native_smg_start(item, local):
+                continue
             latest = mi
             try:
                 latest = self._clientset.model_instances.get(id=mi.id, use_cache=False)
@@ -1119,6 +1129,8 @@ class ServeManager(ContainerLogPersister):
             ):
                 continue
             matches = observed.get(item.name) if observed is not None else None
+            if not matches and self._pending_native_smg_start(item, report):
+                continue
             if matches is None or len(matches) > 1:
                 item.state = ModelInstanceWorkloadStateEnum.UNKNOWN
             elif not matches:
@@ -1164,6 +1176,21 @@ class ServeManager(ContainerLogPersister):
 
     def _smg_key(self, mi, item):
         return (mi.id, mi.restart_count or 0, item.name, item.component.attempt)
+
+    @staticmethod
+    def _pending_native_smg_start(item, local) -> bool:
+        """A registered native Router can await Engine readiness on first launch."""
+        return (
+            item.component is not None
+            and item.component.kind == 'sglang_smg'
+            and item.state == ModelInstanceWorkloadStateEnum.PENDING
+            and item.component.attempt == 0
+            and any(
+                w.component.kind == 'sglang_engine'
+                and w.component.router_version == SGLANG_NATIVE_ROUTER_VERSION
+                for w in local
+            )
+        )
 
     def _stop_smg(self, mi, item) -> bool:
         """Confirm one exact CPU task stopped while retaining Engine ownership."""
@@ -1259,8 +1286,12 @@ class ServeManager(ContainerLogPersister):
         if (
             getattr(model, 'deleted_at', None) is not None
             or model.replicas == 0
-            or not model.restart_on_error
-            or model.restarting_since is not None
+            # The first Router is part of launch. A deployment restart keeps
+            # its marker until the replacement instance is serving.
+            or (
+                item.component.attempt > 0
+                and (not model.restart_on_error or model.restarting_since is not None)
+            )
             # The checked read validates this instance; aggregate staleness can
             # describe another replica. Unstamped and PD deployments stay fenced.
             or (model.stale and (current.group_id or not current.spec_digest))
@@ -1300,6 +1331,7 @@ class ServeManager(ContainerLogPersister):
                 getattr(worker, 'me', None),
                 worker.ip,
             ),
+            current.model_name,
             current.worker_ip,
             [
                 w.model_dump()
@@ -1322,21 +1354,16 @@ class ServeManager(ContainerLogPersister):
             return
         current, model, worker = authority
         identity = self._smg_preparation_identity(authority)
-        engines = [
-            w
-            for w in get_model_instance_workloads(current)
-            if w.component.kind == 'sglang_engine'
-        ]
-        main = next((w for w in engines if w.worker_id == current.worker_id), None)
-        if (
-            len(engines) != len(member_worker_ids(current))
-            or any(w.state != ModelInstanceWorkloadStateEnum.RUNNING for w in engines)
-            or main is None
-            or not main.component.ready
-        ):
+        engines = ready_sglang_engine_workloads(current)
+        if not engines:
             return
+        main = next(w for w in engines if w.worker_id == current.worker_id)
         router_version = main.component.router_version
-        if not main.component.image or router_version not in (None, '0.3.2'):
+        if not main.component.image or router_version not in (
+            None,
+            '0.3.2',
+            SGLANG_NATIVE_ROUTER_VERSION,
+        ):
             message = (
                 'SMG recovery is blocked: Engine image is missing or its declared '
                 'SMG version is unsupported.'
@@ -1367,6 +1394,8 @@ class ServeManager(ContainerLogPersister):
             item.component,
             worker.ip,
             f'http://{current.worker_ip}:{main.component.api_port}',
+            router_version=router_version,
+            model_name=current.model_name,
         )
         fallback = registration.determine_default_registry(
             self._config.system_default_container_registry
@@ -1458,7 +1487,10 @@ class ServeManager(ContainerLogPersister):
         if (
             smg
             and smg.state == ModelInstanceWorkloadStateEnum.PENDING
-            and smg.component.attempt > 0
+            and (
+                smg.component.attempt > 0 or self._pending_native_smg_start(smg, local)
+            )
+            and ready_sglang_engine_workloads(current)
         ):
             if self._schedule_managed_task(
                 current, partial(self._prepare_pending_smg, item=smg)
@@ -2313,7 +2345,7 @@ class ServeManager(ContainerLogPersister):
                 break
             except Exception as e:
                 logger.error(f"Error watching models: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances_event(self):
         """
@@ -2326,13 +2358,14 @@ class ServeManager(ContainerLogPersister):
         while True:
             try:
                 await self._clientset.model_instances.awatch(
-                    callback=self._handle_model_instance_event_async
+                    callback=self._handle_model_instance_event_async,
+                    params={"assigned_worker_id": self._worker_id},
                 )
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances(self):
         """
@@ -2392,7 +2425,9 @@ class ServeManager(ContainerLogPersister):
         # trip and scales independently of worker count — a direct per-worker
         # poll here is one SELECT over model_instances per worker every few
         # seconds, which does not scale to hundreds of workers.
-        response = self._clientset.model_instances.list()
+        response = self._clientset.model_instances.list(
+            params={"assigned_worker_id": self._worker_id}
+        )
         all_items = response.items or []
         reap_ids = local_assigned_ids - {
             mi.id for mi in all_items if self._is_local_model_instance(mi)
@@ -2429,7 +2464,7 @@ class ServeManager(ContainerLogPersister):
                 self._refresh_after_readiness_conflict.clear()
             try:
                 response = self._clientset.model_instances.list(
-                    params={"page": -1},
+                    params={"assigned_worker_id": self._worker_id, "page": -1},
                     use_cache=False,
                 )
             except Exception:
@@ -2474,11 +2509,6 @@ class ServeManager(ContainerLogPersister):
                     self._stop_model_instance(stale, delete_logs=True)
             except Exception as e:
                 logger.warning(f"Failed to reap stale model instance {stale.name}: {e}")
-
-        if not all_items:
-            # Nothing left to sync; reap pass above already handled stale
-            # local state.
-            return
 
         model_instances: List[ModelInstance] = []
         for model_instance in all_items:
@@ -3716,6 +3746,7 @@ class ServeManager(ContainerLogPersister):
                         main.dp_size,
                         f'http://{mi.worker_ip}:{main.api_port}',
                         timeout,
+                        main.router_version,
                     )
                 else:
                     check.future = self._rank_health_executor.submit(
@@ -4962,9 +4993,7 @@ class ServeManager(ContainerLogPersister):
                 return
             model, inference_backend = self._get_launch_model(mi)
             backend = get_backend(model)
-            launcher = backend_family_from_definition(
-                backend, inference_backend, role=mi.role
-            )
+            launcher = backend_family_for_launch(model, inference_backend, role=mi.role)
 
             if managed:
                 if not self._managed_launcher_available(
@@ -6246,13 +6275,20 @@ class ServeManager(ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
-        return self._inference_backend_manager.get_backend_by_name(
+        definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )
+        if (
+            definition is None
+            and (family := frozen_backend_family(model))
+            and model.image_name
+        ):
+            return InferenceBackend(backend_name=backend, backend_family=family)
+        return definition
 
     def _get_engine_family(self, mi: ModelInstance, model: Model) -> str:
-        return backend_family_from_definition(
-            get_backend(model), self._get_engine_backend(mi, model), role=mi.role
+        return backend_family_for_launch(
+            model, self._get_engine_backend(mi, model), role=mi.role
         )
 
     def _is_provisioning(self, mi: ModelInstance) -> bool:
@@ -6734,6 +6770,14 @@ def _component_get(url: str, deadline: float) -> requests.Response:
     return response
 
 
+def _component_status(url: str, deadline: float) -> int:
+    response = _component_get(url, deadline)
+    try:
+        return response.status_code
+    finally:
+        response.close()
+
+
 def _component_json(url: str, deadline: float) -> dict:
     response = _component_get(url, deadline)
     try:
@@ -6748,22 +6792,27 @@ def _component_json(url: str, deadline: float) -> dict:
 
 
 def _probe_sglang_component_health(
-    mi: ModelInstance, kind: str, expected_dp: int, engine_url: str, timeout: float
+    mi: ModelInstance,
+    kind: str,
+    expected_dp: int,
+    engine_url: str,
+    timeout: float,
+    router_version: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Probe pinned native response contracts within one absolute time budget."""
     deadline = time.monotonic() + timeout
     url = f'http://{mi.worker_ip}:{mi.port}'
     try:
         if kind == 'sglang_engine':
-            health = _component_get(f'{url}/health', deadline)
-            try:
-                if health.status_code != 200:
-                    return False, f'Engine health HTTP {health.status_code}'
-            finally:
-                health.close()
+            status = _component_status(f'{url}/health', deadline)
+            if status != 200:
+                return False, f'Engine health HTTP {status}'
             response = _component_get(f'{url}/server_info', deadline)
             try:
-                fallback = response.status_code == 404
+                fallback = (
+                    response.status_code == 404
+                    and router_version != SGLANG_NATIVE_ROUTER_VERSION
+                )
                 if not fallback and response.status_code != 200:
                     return False, f'Engine server_info HTTP {response.status_code}'
                 info = None if fallback else response.json()
@@ -6783,8 +6832,10 @@ def _probe_sglang_component_health(
                 and attention_dp >= 1
                 and actual * attention_dp == expected_dp
             ), 'Engine dp_size mismatch or invalid server_info'
-        # Publication follows complete-group recovery, even when the native
-        # router could still reach a healthy subset of logical ranks.
+        if router_version == SGLANG_NATIVE_ROUTER_VERSION:
+            status = _component_status(f'{url}/readyz', deadline)
+            return status == 200, f'SMG readyz HTTP {status}'
+        # Legacy SMG exposes one logical worker per rank.
         ready = _component_json(f'{url}/readiness', deadline)
         if ready.get('status') != 'ready' or any(
             type(ready.get(k)) is not int or ready[k] != expected_dp

@@ -52,6 +52,14 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Başlangıçta Python bellek ayırma izlemeyi etkinleştirir. `--debug` seçeneğinden bağımsızdır; izleme CPU ve bellek yükünü artırır. Değişiklikten sonra GPUStack yeniden başlatılmalıdır. | `false` | Server ve Worker |
 
+### Sunucuda Çöp Toplama { #server-garbage-collection }
+
+| Değişken | Açıklama | Varsayılan | Geçerli olduğu yer |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | Sunucu `gc.set_threshold()` ile Python'un 2. nesil çöp toplama eşiğini ayarlar. Pozitif bir tam sayı kullanın. Değer geçersizse sunucu bir uyarı kaydeder ve mevcut eşikleri korur. | Ayarlanmamış (Python'un mevcut eşiği) | Sunucu |
+
+Eşiği yükseltmek (örneğin `500` değerine ayarlamak) tam çöp toplama sıklığını azaltabilir ve bellek kullanımını artırabilir. Değişkeni ayarladıktan veya kaldırdıktan sonra sunucuyu yeniden başlatın. Tam çöp toplama duraklamalarını ve bellek kullanımını [sunucu metriklerinden](user-guide/observability.md#server-metrics) izleyin.
+
 ### Yerleşik Prometheus { #built-in-prometheus }
 
 | Değişken | Açıklama | Varsayılan | Uygulandığı yer |
@@ -151,7 +159,7 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | `GPUSTACK_USAGE_DETAILS_RETENTION_MONTHS`          | `model_usage_details` için saklama penceresi (istek başına denetim tablosu). Bundan daha eski satırlar (`COALESCE(completed_at, created_at)`'e sabitlenmiştir) yalnızca lider arşivleyici tarafından `model_usage_details_archive`'e taşınır. | `13`         | Sunucu |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_CRON`              | Kullanım ayrıntıları arşivleyicisinin yinelenen taraması için Cron ifadesi (UTC). Arşivleyici ayrıca bu programdan bağımsız olarak sunucu başlatıldığında bir kez çalışır. | `0 3 * * *`  | Sunucu |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_BATCH_SIZE`        | Arşiv hareketleri için parti başına satır sayısı. Daha küçük gruplar, çoğaltma gecikmesine duyarlı ortamlarda işlemlerin kısa kalmasını sağlar; daha büyük gruplar gidiş-dönüş masraflarını azaltır. | `1000`       | Sunucu |
-| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | Yıkamalar arasında tutulan, istek başına bellek içi ayrıntılar arabelleğindeki sabit sınır. Temizlemeler sürekli olarak başarısız olduğunda (veritabanı çökmesi, şema kayması) bellek büyümesini sınırlar. Taşma durumunda en eski girişler `WARNING` günlüğüyle bırakılır. | `100000`     | Sunucu |
+| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | Yıkamalar arasında tutulan, istek başına bellek içi ayrıntılar arabelleğindeki sabit sınır. Temizlemeler sürekli olarak başarısız olduğunda (veritabanı çökmesi, şema kayması) bellek büyümesini sınırlar. Taşma durumunda en eski raporlar, denetim satırı ve kullanıma katkılarıyla birlikte atılır ve kısıtlanmış bir `WARNING` günlüğü kaydedilir. | `100000`     | Sunucu |
 | `GPUSTACK_RESOURCE_USAGE_TICK_SECONDS`             | Örnek kullanımı toplayıcının, son işaretten bu yana herhangi bir yaşam döngüsü olayı olmayan uzun süredir çalışan GPU/CPU örnekleri için birikmiş çalışma süresini temizleyen periyodik işaret aralığı (saniye). | `300`        | Sunucu |
 | `GPUSTACK_STORAGE_USAGE_TICK_SECONDS`              | Kalıcı birim (depolama) kullanımı toplayıcının periyodik tıklama aralığı (saniye). | `300`        | Sunucu |
 | `GPUSTACK_METERED_USAGE_SEAL_GRACE_SECONDS`        | Bir saatlik zaman dilimi bittikten sonra kesinleştirilmeden önce beklenecek ek süre (saniye). Dilim, `now >= bucket_end + grace` olduğunda kesinleştirilir; böylece geciken olaylar ve saat farkları hesaba katılır. Bu değeri periyodik veri toplama aralığından büyük tutun. Kesinleştirilen dilimler değiştirilemez. | `900`        | Sunucu |
@@ -329,10 +337,11 @@ Sadece çalışanlar arasında kullanılabilir. Düzgün bir şekilde etkili olm
 
 | Değişken | Açıklama | Varsayılan |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, DENGLIN, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | Algılama sırasında PCI kontrolünün yapılmamasını etkinleştirin. WSL ortamları için kullanışlıdır. | (boş) |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | Algılama sırasında kontrol edilecek PCI sınıfı önekleri. `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` yanlış olduğunda dedektör, cihazın PCI sınıfının verilen öneklerden herhangi biriyle başlayıp başlamadığını kontrol edecektir. | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | Kaynak anahtarlarıyla algılanan arka uç eşlemesi, örneğin `{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`. Gpustack-runner'ın arka uç adını karşılık gelen kaynak anahtarıyla eşlemek için kullanılır. | Her satıcı tarafından adlandırılan varsayılan değerler |
+| `GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS`          | DLML aracılığıyla Denglin GPU'lar için isteğe bağlı sıcaklık ve güç ölçümlerini sorgulayın. | `0`                                     |
 | `GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY`  | Cihaz tespitinde fiziksel indeks önceliğini kullanın. | `1`                                     |
 
 #### ROCm Dedektörüne Özel Değişkenler { #rocm-detector-specific-variables }

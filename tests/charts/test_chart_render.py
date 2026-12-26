@@ -237,9 +237,22 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
     for kind in ("Deployment", "ConfigMap"):
         assert ("gpustack-alloy" in names(docs, kind)) is logs
     assert "gpustack-higress-log-collector" not in names(docs, "DaemonSet")
-    assert ("gpustack-otel-tracing" in names(docs, "EnvoyFilter")) is (
-        logs or trace_mode != "disabled"
-    )
+    assert "gpustack-otel-tracing" in names(docs, "EnvoyFilter")
+    if trace_mode == "disabled" and not logs:
+        tracing_ef = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "EnvoyFilter"
+            and doc["metadata"]["name"] == "gpustack-otel-tracing"
+        )
+        patches = tracing_ef["spec"]["configPatches"]
+        assert [p["applyTo"] for p in patches] == [
+            "NETWORK_FILTER",
+            "ROUTE_CONFIGURATION",
+        ]
+        hcm = patches[0]["patch"]["value"]["typed_config"]
+        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert "tracing" not in hcm
 
 
 @pytest.mark.parametrize("replicas", [1, 2])
@@ -1126,6 +1139,68 @@ class TestServerAndWorker:
         }
 
 
+class TestWorkerProbes:
+    """Worker probes are values, so a worker that is slow to register or busy
+    under load can be tuned without patching the DaemonSet."""
+
+    @staticmethod
+    def _worker_container(docs: list[dict]) -> dict:
+        return next(
+            doc["spec"]["template"]["spec"]["containers"][0]
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        )
+
+    def test_worker_defers_liveness_with_a_startup_probe(self):
+        container = self._worker_container(render("--set", "worker.enabled=true"))
+        assert container["startupProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "periodSeconds": 10,
+            "timeoutSeconds": 2,
+            "failureThreshold": 30,
+        }
+        assert container["readinessProbe"] == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert container["livenessProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "initialDelaySeconds": 10,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 5,
+            "successThreshold": 1,
+        }
+
+    def test_worker_probes_merge_partial_overrides_and_can_be_disabled(self):
+        container = self._worker_container(
+            render(
+                "--set",
+                "worker.enabled=true",
+                "--set",
+                "worker.readinessProbe.timeoutSeconds=9",
+                "--set",
+                "worker.livenessProbe=null",
+            )
+        )
+        readiness = dict(container["readinessProbe"])
+        assert readiness.pop("timeoutSeconds") == 9
+        assert readiness == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert "livenessProbe" not in container
+        assert container["startupProbe"]["failureThreshold"] == 30
+
+
 @pytest.mark.parametrize(
     "certmanager, override, expected",
     [
@@ -1279,6 +1354,40 @@ class TestCPUWorkerDisabled:
         render("--set", "worker.cpuEnabled=false")
 
 
+class TestWorkerGPUVendorsValidation:
+    """`worker.gpuVendors` names must be canonical vendors; a typo fails the render."""
+
+    def test_every_listed_vendor_valid_renders_one_daemonset_each(self):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia,amd}",
+        )
+        assert {"gpustack-worker-nvidia", "gpustack-worker-amd"} <= names(
+            docs, "DaemonSet"
+        )
+
+    @pytest.mark.parametrize(
+        "vendors", ["{nvidiaa}", "{nvidia,amdd}", "{nvidia,bogus,amd}"]
+    )
+    def test_refuses_a_misspelled_vendor_even_with_the_cpu_daemonset_on(self, vendors):
+        # The CPU DaemonSet keeps the release installable, so without this guard
+        # the dropped vendor's DaemonSet is just silently absent.
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            f"worker.gpuVendors={vendors}",
+        )
+        bad = next(v for v in ("nvidiaa", "amdd", "bogus") if v in vendors)
+        assert f"unsupported GPU vendor(s) in worker.gpuVendors: {bad}" in error
+        assert "amd, ascend, cambricon" in error
+
+    def test_ignores_gpu_vendors_when_the_worker_is_off(self):
+        render("--set", "worker.gpuVendors={bogus}")
+
+
 class TestWorkerOnly:
     def test_deploys_no_server_side_components(self):
         docs = render(*WORKER_ONLY, *SERVER_AND_TOKEN)
@@ -1395,6 +1504,64 @@ class TestImagePullSecret:
         assert "would be discarded" in error
 
 
+@pytest.mark.parametrize(
+    "override,nvidia,mthreads,denglin",
+    [
+        (None, "nvidia", "mthreads", "dlrt"),
+        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
+        (
+            "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
+            "nvidia",
+            "mt",
+            "dlrt",
+        ),
+        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
+        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.nvidia.runtimeInjectsDriver=false",
+            None,
+            "mthreads",
+            "dlrt",
+        ),
+    ],
+)
+def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+    overrides = ["--set", override] if override else []
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,denglin,amd,ascend}",
+        *overrides,
+    )
+    pods = {
+        doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+        for doc in docs
+        if doc["kind"] == "DaemonSet"
+    }
+    classes = {
+        doc["metadata"]["name"]: doc["handler"]
+        for doc in docs
+        if doc["kind"] == "RuntimeClass"
+    }
+    for vendor, expected in (
+        ("nvidia", nvidia),
+        ("mthreads", mthreads),
+        ("denglin", denglin),
+    ):
+        pod = pods[f"gpustack-worker-{vendor}"]
+        if expected is None:
+            assert vendor not in classes
+            assert "runtimeClassName" not in pod
+            continue
+        runtime = pod["runtimeClassName"]
+        assert runtime == expected
+        assert classes[runtime] == expected
+    assert "runtimeClassName" not in pods["gpustack-worker"]
+    assert "runtimeClassName" not in pods["gpustack-worker-amd"]
+    assert "ascend" in classes
+    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
+
+
 class TestWorkerEnvironment:
     """The worker's environment is a contract with the runtime, not a detail.
 
@@ -1428,6 +1595,24 @@ class TestWorkerEnvironment:
         }
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
+
+    def test_the_denglin_worker_runs_under_the_dlrt_class(self):
+        # Denglin's container runtime handler is registered as the dlrt class,
+        # the operator's vendor identity names it, and it injects the node's
+        # DLML (libdlml.so) into every pod naming the class — the same
+        # injection the operator's denglin device manager relies on. The
+        # worker pod needs that injection to load the detector, so the vendor
+        # carries a runtime class instead of a hostPath library mount.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={denglin}"
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-denglin"
+        )
+        assert vendor["spec"]["template"]["spec"]["runtimeClassName"] == "dlrt"
 
     def test_the_intel_worker_uses_class_scoped_nfd_rule_by_default(self):
         # NFD's generic pci-8086.present matches Intel NICs (class 02xx) on

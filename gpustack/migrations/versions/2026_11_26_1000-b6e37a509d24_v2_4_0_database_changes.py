@@ -115,6 +115,9 @@ Bundles the pre-release schema changes for v2.4.0:
 12. Nullable scheduler validation preference on models and the placement
     decision on instances. Role preferences live in the roles JSON.
 
+13. ``revoked_sessions``: server-side denylist of session identifiers recorded
+    on logout until their expiration time.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -130,7 +133,13 @@ from sqlalchemy.dialects import mysql, postgresql
 import sqlmodel
 
 import gpustack
-from gpustack.migrations.utils import column_exists, index_exists, table_exists
+from gpustack.migrations.utils import (
+    column_exists,
+    index_exists,
+    is_opengauss,
+    table_exists,
+)
+from gpustack.schemas.stmt import worker_after_drop_view_stmt_postgres
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -374,6 +383,8 @@ def upgrade() -> None:
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
     if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
+        if is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
         op.add_column(
             'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
         )
@@ -440,6 +451,8 @@ def upgrade() -> None:
             CATALOG_MODEL_ENTRIES,
             sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
         )
+
+    _upgrade_revoked_sessions()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -683,6 +696,8 @@ def _downgrade_request_priority_mode() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_revoked_sessions()
+
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
 
@@ -709,6 +724,8 @@ def downgrade() -> None:
     _downgrade_image_usage_columns()
 
     if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
+        if is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
         op.drop_column('workers', 'gpu_device_configs')
     # The plain number columns stay, where they are: they are what a build
     # of this release reads, and the grants were just written back as one.
@@ -1254,3 +1271,48 @@ def _upgrade_router_override_nullable_strings() -> None:
                 existing_type=sqlmodel.sql.sqltypes.AutoString(),
                 nullable=True,
             )
+
+
+def _revoked_sessions_index_exists(table: str, index: str) -> bool:
+    bind = op.get_bind()
+    if (
+        bind is not None
+        and getattr(getattr(bind, 'dialect', None), 'name', None) == 'mysql'
+    ):
+        # OceanBase appends index options that MySQL reflection can skip.
+        # Read the catalog directly so retries and downgrades see existing indexes.
+        rows = bind.execute(
+            sa.text(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+            ),
+            {'table_name': table},
+        )
+        return index in set(rows.scalars())
+    return index_exists(table, index)
+
+
+def _upgrade_revoked_sessions() -> None:
+    table = 'revoked_sessions'
+    index = 'ix_revoked_sessions_expires_at'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('sid', sa.String(length=64), nullable=False),
+            sa.Column('expires_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.PrimaryKeyConstraint('sid'),
+        )
+    if not preexisting or not _revoked_sessions_index_exists(table, index):
+        with op.batch_alter_table(table, schema=None) as batch_op:
+            batch_op.create_index(index, ['expires_at'], unique=False)
+
+
+def _downgrade_revoked_sessions() -> None:
+    table = 'revoked_sessions'
+    index = 'ix_revoked_sessions_expires_at'
+    if table_exists(table):
+        if _revoked_sessions_index_exists(table, index):
+            with op.batch_alter_table(table, schema=None) as batch_op:
+                batch_op.drop_index(index)
+        op.drop_table(table)

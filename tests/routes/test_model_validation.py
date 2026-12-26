@@ -12,6 +12,7 @@ from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.routes import models
 from gpustack.routes import models as models_routes
 from gpustack.routes.models import _validate_categories_update
+from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
@@ -43,6 +44,20 @@ def no_seeded_run_commands(monkeypatch):
 async def test_invalid_auto_route_name_returns_422_before_persistence(
     monkeypatch, name
 ):
+    message = await _invalid_create_message(monkeypatch, name=name, backend="vLLM")
+    assert "name must start with a letter," in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields", [{}, {"backend": None}, {"backend": ""}, {"backend": " \t\n"}]
+)
+async def test_create_requires_a_backend_before_persistence(monkeypatch, fields):
+    message = await _invalid_create_message(monkeypatch, name="qwen", **fields)
+    assert "backend" in message
+
+
+async def _invalid_create_message(monkeypatch, **fields):
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(current_principal_id=1)
     persist = AsyncMock(side_effect=AssertionError("must not persist invalid input"))
@@ -63,7 +78,7 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         response = await client.post(
             "/v2/models",
             json={
-                "name": name,
+                **fields,
                 "source": "local_path",
                 "local_path": "/models/qwen",
                 "enable_model_route": True,
@@ -71,9 +86,9 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         )
 
     assert response.status_code == 422
-    assert "name must start with a letter," in response.json()["message"]
     persist.assert_not_awaited()
     session.commit.assert_not_awaited()
+    return response.json()["message"]
 
 
 def _update(categories) -> ModelUpdate:
@@ -384,7 +399,7 @@ def test_create_schema_still_rejects_unknown_category():
     from gpustack.schemas.models import ModelCreate
 
     with pytest.raises(ValidationError, match="Invalid category"):
-        ModelCreate.model_validate(_payload(["Decision"]))
+        ModelCreate(backend="vLLM", **_payload(["Decision"]))
 
 
 @pytest.mark.asyncio
@@ -652,6 +667,137 @@ def test_sglang_valid_policy_preserves_saved_argv(parameters):
     assert model.backend_parameters == parameters
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'version,policy',
+    [
+        (None, '--dp-rank-policy=round_robin'),
+        ('', '--dp-rank-policy least_in_flight'),
+        (None, '--policy=least_in_flight'),
+        (None, '--policy=cache_aware'),
+    ],
+)
+async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, policy):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version=version,
+        backend_parameters=['--dp=2', policy],
+    )
+    await models.validate_model_in(MagicMock(), model)
+    assert model.backend_parameters == ['--dp=2', policy]
+
+
+@pytest.mark.parametrize(
+    'version,image,policy',
+    [
+        (None, None, '--dp-rank-policy=random'),
+        (None, None, '--policy=invalid'),
+        ('0.5.23', None, '--dp-rank-policy=round_robin'),
+        ('0.5.23', None, '--policy=least_in_flight'),
+        ('1.0.0-custom', None, '--dp-rank-policy=round_robin'),
+        (None, 'custom/sglang', '--policy=least_in_flight'),
+        ('1.0.0', 'custom/sglang', '--dp-rank-policy=round_robin'),
+    ],
+)
+def test_sglang_policy_respects_explicit_image_and_version(version, image, policy):
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version=version,
+        image_name=image,
+        backend_parameters=['--dp=2', policy],
+    )
+    with pytest.raises(BadRequestException):
+        models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'options,message',
+    [
+        (['--policy=manual', '--dp-rank-policy=round_robin'], 'manual'),
+        (['--served-model-name=other'], '--served-model-name'),
+    ],
+)
+async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, message):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_parameters=['--dp=2', *options],
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await models.validate_model_in(MagicMock(), model)
+    assert message in exc.value.message
+
+
+@pytest.mark.parametrize(
+    "parallelism,options,expected",
+    [
+        (["--dp-size=2"], [], "least_in_flight"),
+        (["--tp=2", "--attn-dp-size=2"], ["--policy round_robin"], "round_robin"),
+        (["--dp=2"], ["--dp-rank-policy=round_robin"], "round_robin"),
+        (["--dp=2"], ["--dp-rank-policy", "least_in_flight"], "least_in_flight"),
+    ],
+)
+def test_sglang_native_rank_policy(parallelism, options, expected):
+    from gpustack.utils.model_instance_workers import sglang_policy_parameters
+
+    parameters = parallelism + options
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        backend_parameters=list(parameters),
+    )
+    models._validate_sglang_smg_policy(model)
+    engine, policy, _ = sglang_policy_parameters(parameters, native=True)
+    assert engine == parallelism
+    assert policy == expected
+    assert model.backend_parameters == parameters
+
+
+@pytest.mark.parametrize(
+    "parameters,message",
+    [
+        (["--dp=2", "--policy=cache_aware"], "cache_aware"),
+        (["--dp=2", "--policy=manual"], "manual"),
+        (["--dp=2", "--policy=random"], "random"),
+        (["--dp=2", "--policy=power_of_two"], "power_of_two"),
+        (["--dp=2", "--dp-rank-policy=least_tokens"], "least_tokens"),
+        (["--dp-rank-policy=round_robin"], "multi-rank"),
+        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size"),
+        (["--dp=2", "--attn-dp-size=2"], "--attn-dp-size"),
+        (["--dp=2", "--nnodes=2"], "--attn-dp-size"),
+    ],
+)
+def test_sglang_native_rejects_incompatible_configuration(parameters, message):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        backend_parameters=parameters,
+    )
+    with pytest.raises(BadRequestException) as exc:
+        models._validate_sglang_smg_policy(model)
+    assert message in exc.value.message
+    if message == 'multi-rank':
+        assert '--dp-rank-policy' in exc.value.message
+    models._validate_sglang_smg_policy(model, stopping_only=True)
+
+
 def test_sglang_pd_policy_is_outside_ordinary_component_validation():
     from types import SimpleNamespace
     from gpustack.utils.model_instance_workers import validate_sglang_smg_policy
@@ -738,23 +884,32 @@ async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
     monkeypatch, parameters
 ):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
         huggingface_filename='*Q4_K_M*.gguf',
         backend_parameters=parameters,
     )
-    await models.validate_model_in(MagicMock(), model)
+    await models.validate_model_in(MagicMock(), model, for_evaluation=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'parameters', [['--gpu-layers=-3'], ['-ngl 1000'], ['-ngl all'], ['-ngl 1.5']]
+    'parameters',
+    [
+        ['--gpu-layers=-3'],
+        ['-ngl 1000'],
+        ['-ngl all'],
+        ['-ngl 1.5'],
+        ['--n_gpu_layers 1000'],
+        ['--gpu_layers \u00b2'],
+        ['-ngl 8', '--n_gpu-layers=-3'],
+    ],
 )
 async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
@@ -762,7 +917,7 @@ async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
         backend_parameters=parameters,
     )
     with pytest.raises(BadRequestException) as error:
-        await models.validate_model_in(MagicMock(), model)
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
     assert 'Invalid backend parameter --gpu-layers' in error.value.message
 
 
@@ -797,8 +952,8 @@ def test_create_schema_rejects_a_six_field_cron():
     # Quartz-style "0 0 8 * * *" (08:00 daily) would open the window at 00:00
     # on the 8th of each month.
     with pytest.raises(ValidationError, match="five fields"):
-        ModelCreate.model_validate(_schedule_payload("0 0 8 * * *"))
-    ModelCreate.model_validate(_schedule_payload("0 8 * * *"))
+        ModelCreate(backend="vLLM", **_schedule_payload("0 0 8 * * *"))
+    ModelCreate(backend="vLLM", **_schedule_payload("0 8 * * *"))
 
 
 def test_update_rejects_a_new_six_field_cron():
@@ -838,6 +993,34 @@ async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids
     with pytest.raises(BadRequestException) as exc_info:
         await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    "parameters,cpu_only",
+    [
+        (["--gpu_layers=0"], True),
+        (["-ngl 8", "--gpu-layers 0"], True),
+        (["-ngl 0", "--gpu-layers 8"], False),
+        (["--n-gpu_layers=0", "--gpu_layers=8"], False),
+    ],
+)
+def test_gpu_selection_uses_final_layer_count(parameters, cpu_only):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="gguf",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=parameters,
+        gpu_selector=GPUSelector(gpu_ids=["worker:cuda:0"]),
+    )
+    if cpu_only:
+        with pytest.raises(BadRequestException) as error:
+            models_routes._validate_platform_backend_parameters(model)
+        assert "Cannot set --gpu-layers to 0" in error.value.message
+    else:
+        models_routes._validate_platform_backend_parameters(model)
 
 
 def test_validate_platform_backend_parameters_handles_null_gpu_ids():

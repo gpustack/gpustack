@@ -31,6 +31,7 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
         log_enabled=log_export_configured(cfg),
         tls_dir=cfg.get_trace_tls_dir(),
     )
+    local_usage_ingest = cfg.usage_ingest_enabled() and not cfg.usage_ingest_address
     with open(config_path, "w") as f:
         f.write(f"DATA_DIR={cfg.data_dir}\n")
         f.write(f"LOG_DIR={cfg.log_dir}\n")
@@ -38,6 +39,10 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
         f.write(f"GATEWAY_HTTPS_PORT={cfg.tls_port}\n")
         f.write(f"GATEWAY_CONCURRENCY={cfg.gateway_concurrency}\n")
         f.write(f"GPUSTACK_API_PORT={cfg.get_api_port()}\n")
+        f.write(
+            f"GPUSTACK_USAGE_INGEST_ENABLED={'true' if local_usage_ingest else 'false'}\n"
+        )
+        f.write(f"GPUSTACK_USAGE_INGEST_PORT={cfg.usage_ingest_port}\n")
         f.write(f"EMBEDDED_KUBECONFIG_PATH={higress_embedded_kubeconfig}\n")
     with open(higress_embedded_kubeconfig, "w") as f:
         f.write(
@@ -61,6 +66,30 @@ current-context: higress
         )
 
 
+def _backfill_mesh_drain_defaults(mesh: dict, defaults: dict) -> bool:
+    """Backfill missing Envoy drain settings on upgraded ConfigMaps.
+
+    Existing values are preserved so operator overrides survive upgrades.
+    """
+    if not isinstance(mesh, dict) or not isinstance(defaults, dict):
+        return False
+    default_proxy = defaults.get("defaultConfig")
+    if not isinstance(default_proxy, dict):
+        return False
+    proxy_cfg = mesh.get("defaultConfig")
+    if proxy_cfg is None:
+        proxy_cfg = {}
+        mesh["defaultConfig"] = proxy_cfg
+    elif not isinstance(proxy_cfg, dict):
+        return False
+    changed = False
+    for key in ("terminationDrainDuration",):
+        if key not in proxy_cfg and key in default_proxy:
+            proxy_cfg[key] = default_proxy[key]
+            changed = True
+    return changed
+
+
 def _set_higress_access_log_context(
     configmap_path: Path, template: dict, *, trace_enabled: bool, log_enabled: bool
 ) -> None:
@@ -71,9 +100,11 @@ def _set_higress_access_log_context(
         else template
     )
     mesh = yaml.safe_load(configmap["data"]["mesh"])
-    if configure_higress_access_log_context(
+    access_log_changed = configure_higress_access_log_context(
         mesh, defaults, trace_enabled=trace_enabled, log_enabled=log_enabled
-    ):
+    )
+    drain_changed = _backfill_mesh_drain_defaults(mesh, defaults)
+    if access_log_changed or drain_changed:
         configmap["data"]["mesh"] = yaml.safe_dump(mesh, sort_keys=False)
         write_text_atomically(
             configmap_path, yaml.safe_dump(configmap, sort_keys=False)
@@ -107,26 +138,24 @@ def _prepare_higress_observability(
     """Configure the embedded gateway before the file-backed API server starts."""
     configmap_path = apiserver_dir / HIGRESS_CONFIGMAP
     filter_path = apiserver_dir / "envoyfilters" / f"{_HIGRESS_TRACING_FILTER}.yaml"
-    enabled = bool(endpoint) or log_enabled
-    if not enabled:
-        filter_path.unlink(missing_ok=True)
-        if not configmap_path.exists():
-            return
-
     template = yaml.safe_load((HIGRESS_DEFAULT_CONFIG / HIGRESS_CONFIGMAP).read_text())
-    if enabled:
-        resource = get_ingress_tracing_envoyfilter(
-            _HIGRESS_TRACING_FILTER,
-            template["metadata"]["namespace"],
-            endpoint,
-            tls_dir=tls_dir,
-        )
-        write_text_atomically(
-            filter_path,
-            yaml.safe_dump(
-                resource.model_dump(mode="json", exclude_none=True), sort_keys=False
-            ),
-        )
-    _set_higress_access_log_context(
-        configmap_path, template, trace_enabled=bool(endpoint), log_enabled=log_enabled
+    resource = get_ingress_tracing_envoyfilter(
+        _HIGRESS_TRACING_FILTER,
+        template["metadata"]["namespace"],
+        endpoint,
+        tls_dir=tls_dir,
     )
+    write_text_atomically(
+        filter_path,
+        yaml.safe_dump(
+            resource.model_dump(mode="json", exclude_none=True), sort_keys=False
+        ),
+    )
+    enabled = bool(endpoint) or log_enabled
+    if enabled or configmap_path.exists():
+        _set_higress_access_log_context(
+            configmap_path,
+            template,
+            trace_enabled=bool(endpoint),
+            log_enabled=log_enabled,
+        )

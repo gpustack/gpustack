@@ -30,6 +30,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from gpustack.security import DEFAULT_JWT_TOKEN_EXPIRE_MINUTES
 from gpustack.utils import validators
+from gpustack.utils.url_security import URLSecurityError, validate_http_url
 from gpustack.validation.scheduler import SchedulerValidation
 from gpustack.schemas.workers import (
     CPUInfo,
@@ -623,34 +624,39 @@ class Config(WorkerConfig, BaseSettings):
         value = (value or "").strip().rstrip("/")
         if not value:
             return None
-        parsed = urlparse(value)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("trace_query_url must be an HTTP(S) base URL")
+        try:
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_query=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("trace_query_url must be an HTTP(S) base URL") from None
         return value
 
     @field_validator("log_query_url")
     @classmethod
     def _validate_log_query_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().rstrip("/")
+        if not value:
+            return None
         try:
-            value = cls._validate_trace_query_url(value)
-            if value is None:
-                return None
-            if (
-                urlparse(value).port != 0
-                and "?" not in value
-                and "#" not in value
-                and not any(char.isspace() or ord(char) < 32 for char in value)
-            ):
-                return value
-        except ValueError:
-            pass
-        raise ValueError("log_query_url must be an HTTP(S) base URL")
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_query=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("log_query_url must be an HTTP(S) base URL") from None
+        return value
 
     @model_validator(mode="after")
     def _validate_log_query_security(self):

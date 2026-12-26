@@ -70,6 +70,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.routes import SourceConfigSpec
+from gpustack.utils.inference_backend import version_config_matches_worker_gpu_types
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -416,39 +417,6 @@ def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
     return gpu_types
 
 
-def _version_config_matches_worker_gpu_types(
-    version_config: VersionConfig,
-    worker_gpu_types: Optional[Set[str]],
-) -> bool:
-    """Return True if a version config is compatible with the workers' GPU types.
-
-    Mirrors ``BackendFrameworkFilter._has_supported_runners``:
-    - If ``worker_gpu_types`` is ``None`` (no worker inventory available), keep all versions.
-    - Versions declaring neither ``custom_framework`` nor ``built_in_frameworks``
-      are unrestricted and kept visible.
-    - ``"cpu"`` is compatible with any worker.
-    - Otherwise, at least one declared framework must match a GPU type present
-      in ``worker_gpu_types``.
-    """
-    if worker_gpu_types is None:
-        return True
-    custom_fw = (version_config.custom_framework or "").strip().lower()
-    built_in_fws = {
-        fw.strip().lower()
-        for fw in (version_config.built_in_frameworks or [])
-        if fw and fw.strip()
-    }
-    if not custom_fw and not built_in_fws:
-        return True
-    if custom_fw and (custom_fw == "cpu" or custom_fw in worker_gpu_types):
-        return True
-    if built_in_fws and (
-        "cpu" in built_in_fws or not built_in_fws.isdisjoint(worker_gpu_types)
-    ):
-        return True
-    return False
-
-
 def _resolve_default_version(
     backend: InferenceBackend,
     root_configs: Optional[Dict[str, VersionConfig]],
@@ -670,7 +638,7 @@ async def list_backend_configs(  # noqa: C901
             rejected_versions: Set[str] = set()
             if root_configs:
                 for version, version_config in root_configs.items():
-                    if _version_config_matches_worker_gpu_types(
+                    if version_config_matches_worker_gpu_types(
                         version_config, worker_gpu_types
                     ):
                         versions.append(
@@ -1275,6 +1243,22 @@ async def get_inference_backend_by_name(
     return backend
 
 
+def _reject_reserved_backend_name(
+    backend_name: str, owner_principal_id: Optional[int]
+) -> None:
+    # Orgs may extend built-in engines. Router names are reserved in every scope.
+    lookup_name = backend_name.strip()
+    if is_built_in_pd_router(lookup_name) or (
+        owner_principal_id is None and is_built_in_backend(lookup_name)
+    ):
+        raise BadRequestException(
+            message=(
+                f"Backend name {backend_name} duplicates with built-in backends "
+                "(case-insensitive). Please use another name."
+            ),
+        )
+
+
 @router.post("", response_model=InferenceBackend)
 async def create_inference_backend(
     session: SessionDep,
@@ -1298,17 +1282,7 @@ async def create_inference_backend(
         resource_label="inference backend",
     )
 
-    # Platform-scoped rows can't shadow a built-in name (case-insensitive)
-    # — the seeding controller owns those. Org-scoped rows MAY use the same
-    # name to extend / override a built-in for that Org.
-    if is_built_in_pd_router(backend_in.backend_name) or (
-        target_org_id is None and is_built_in_backend(backend_in.backend_name)
-    ):
-        raise BadRequestException(
-            message=(
-                f"Backend name {backend_in.backend_name} duplicates with built-in backends (case-insensitive). Please use another name."
-            ),
-        )
+    _reject_reserved_backend_name(backend_in.backend_name, target_org_id)
 
     backend_in.backend_source = BackendSourceEnum.CUSTOM
     backend_in.enabled = True
@@ -1675,6 +1649,8 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         # Validate required fields
         if not req_yaml_data.get("backend_name"):
             raise BadRequestException(message="backend_name is required in YAML")
+        if not isinstance(req_yaml_data["backend_name"], str):
+            raise BadRequestException(message="backend_name must be a string")
 
         target_org_id = req_yaml_data.get("owner_principal_id")
         validate_owner_principal(
@@ -1683,15 +1659,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
             resource_label="inference backend",
         )
 
-        # Platform rows can't shadow built-in names; Org rows may extend them.
-        if is_built_in_pd_router(req_yaml_data["backend_name"]) or (
-            target_org_id is None and is_built_in_backend(req_yaml_data["backend_name"])
-        ):
-            raise BadRequestException(
-                message=(
-                    f"Backend name {req_yaml_data['backend_name']} duplicates with built-in backends (case-insensitive). Please use another name."
-                ),
-            )
+        _reject_reserved_backend_name(req_yaml_data["backend_name"], target_org_id)
         req_yaml_data["backend_source"] = BackendSourceEnum.CUSTOM
         req_yaml_data["enabled"] = True
 

@@ -61,6 +61,55 @@ async def test_builtin_pd_router_names_are_reserved(
         normalize_backend_yaml(f'- {source_yaml}', strict=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('from_yaml', [False, True])
+@pytest.mark.parametrize(
+    'name,owner',
+    [(' vLlM ', None), (' sgl-router ', None), (' vLLM Router ', 42)],
+)
+async def test_padded_reserved_names_are_rejected_before_lookup(
+    monkeypatch, from_yaml, name, owner
+):
+    import yaml
+
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    ctx = _all_mode_admin_ctx() if owner is None else _org_ctx(owner)
+    spec = {'backend_name': name, 'owner_principal_id': owner}
+    with pytest.raises(BadRequestException) as error:
+        if from_yaml:
+            await ib_route.create_inference_backend_from_yaml(
+                None, ctx, {'content': yaml.safe_dump(spec)}
+            )
+        else:
+            await ib_route.create_inference_backend(
+                None, ctx, InferenceBackendCreate.model_validate(spec)
+            )
+    assert 'duplicates with built-in backends' in error.value.message
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_org_engine_name_still_uses_custom_suffix_validation(monkeypatch):
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    with pytest.raises(BadRequestException) as error:
+        await ib_route.create_inference_backend(
+            None,
+            _org_ctx(42),
+            InferenceBackendCreate(backend_name=' vLlM ', owner_principal_id=42),
+        )
+    assert "must end with '-custom'" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_yaml_backend_name_must_be_a_string():
+    with pytest.raises(BadRequestException) as error:
+        await ib_route.create_inference_backend_from_yaml(
+            None, _all_mode_admin_ctx(), {'content': 'backend_name: 42'}
+        )
+    assert 'backend_name must be a string' in error.value.message
+
+
 def _org_ctx(current_principal_id: int) -> TenantContext:
     """An Org-scoped context (member or admin acting-as an Org)."""
     user = Principal(id=1, name="u1", kind=PrincipalType.USER, is_admin=False)

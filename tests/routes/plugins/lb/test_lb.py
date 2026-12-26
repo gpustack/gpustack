@@ -718,6 +718,8 @@ class TestSyncModelRouteLb:
         filter_valve=0,
         filter_provider=None,
         api=None,
+        namespace="ns",
+        gateway_namespace="ns",
     ) -> None:
         import asyncio
 
@@ -736,7 +738,6 @@ class TestSyncModelRouteLb:
         )
 
         class _Cfg:
-            gateway_namespace = "ns"
             gateway_plugin = {}
             gateway_plugin_server_url = None
             # non-embedded keeps use_local_plugin_modules() off the
@@ -745,10 +746,13 @@ class TestSyncModelRouteLb:
             gateway_mode = "external"
 
             def get_namespace(self):
-                return "ns"
+                return namespace
+
+        _Cfg.gateway_namespace = gateway_namespace
 
         route = ModelRoute(id=1, name="r", targets=0, ready_targets=0, meta=meta)
         envoy_filter_present = []
+        filter_names = []
 
         async def fake_one_by_id(cls, session, id, **kw):
             # What a fresh read finds once the row is gone: nothing at all,
@@ -790,12 +794,14 @@ class TestSyncModelRouteLb:
             ingress_name,
             istio_networking_api,
             present,
+            route_name=None,
             max_internal_redirects=None,
             reselect=True,
             reentry_status_codes=None,
             pool_has_provider=False,
         ):
             write_order.append("filter")
+            filter_names.append((ingress_name, route_name))
             envoy_filter_present.append(
                 (
                     present,
@@ -816,13 +822,18 @@ class TestSyncModelRouteLb:
         # Shared with the fakes so an aborting pass (a raised probe)
         # leaves the partial order visible to the test, not the prior one.
         self.write_order = []
+        self.filter_names = []
+        self.flush_crs = []
         write_order = self.write_order
+        filter_names = self.filter_names
+        flush_crs = self.flush_crs
 
-        # The restricted flush inside sync_model_route_lb now runs for a
-        # local collector too (the create-direction ordering); these
-        # tests assert the declarations, so the k8s write is stubbed.
+        # The restricted flush inside sync_model_route_lb runs for a
+        # local collector too (the ordering guarantee); these tests
+        # assert the declarations, so the k8s write is stubbed.
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
             write_order.append("flush")
+            flush_crs.append(only_cr)
             return None
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
@@ -839,6 +850,7 @@ class TestSyncModelRouteLb:
             )
         )
         self.write_order = list(write_order)
+        self.filter_names = list(filter_names)
         return collector, envoy_filter_present
 
     def _updates(self, collector):
@@ -860,6 +872,30 @@ class TestSyncModelRouteLb:
         config = updates[0].rules[0].config
         assert config["maxReselections"] == 0
         assert config["fallbackMaxReselections"] == 0
+
+    @pytest.mark.parametrize(
+        "namespace,gateway_namespace,route_name",
+        [
+            ("ns", "ns", "ai-route-route-1.internal"),
+            ("qa42", "higress-system", "qa42/ai-route-route-1.internal"),
+        ],
+    )
+    def test_envoy_filter_matches_the_istio_route_name(
+        self, monkeypatch, namespace, gateway_namespace, route_name
+    ):
+        # Higress qualifies a route name with <namespace>/ when the
+        # ingress lives outside the gateway namespace, so the matchRule
+        # and the EnvoyFilter must address the same namespaced route
+        # while the filter CR and its re-entry marker keep the bare name.
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            namespace=namespace,
+            gateway_namespace=gateway_namespace,
+        )
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_names == [("ai-route-route-1.internal", route_name)]
+        assert self._updates(collector)[0].ingresses == [route_name]
 
     def test_safety_valve_is_sized_from_the_budgets(self, monkeypatch):
         # With a policy on the route the valve is 2 + both budgets (the
@@ -1331,6 +1367,28 @@ class TestSyncModelRouteLb:
         )
         assert self._updates(collector)[0].rules == []
 
+    def test_strip_flushes_the_rule_before_the_filter_delete(self, monkeypatch):
+        # The rewrite coverage comes down while the cluster_header patch
+        # is still in force: a route still serving while the teardown
+        # propagates answers the candidate-less window with the plugin's
+        # no-header 503 (retryable), never with the finisher's rewrite
+        # paired against Envoy's independent weighted roll (a wrong-model
+        # 404). Every strip shape takes the same order, restricted to the
+        # LB CR so other plugins' pending declarations stay untouched.
+        cases = [
+            dict(rendered=False),
+            dict(rendered=True, delete=True),
+            dict(rendered=True, fresh="missing"),
+            dict(rendered=True, fresh="deleted"),
+            dict(rendered=True, meta={"lb": {"enabled": False}}),
+        ]
+        for kwargs in cases:
+            collector, filters = self._run(monkeypatch, **kwargs)
+            assert self._updates(collector)[0].rules == [], kwargs
+            assert filters == [(False, None, False, None)], kwargs
+            assert self.write_order == ["flush", "filter"], kwargs
+            assert self.flush_crs == [CONTEXT_CR_NAME], kwargs
+
     def test_declaration_preserves_mapper_rules(self, monkeypatch):
         # The mapper sync writes dual-attached fallback modelMapping
         # rules onto the same CR — they list the main ingress as well.
@@ -1391,6 +1449,34 @@ class TestEnvoyFilter:
             }
         ]
         assert action["only_redirect_upstream_code"] is False
+        # A cross-namespace deployment addresses the namespaced Istio
+        # route while the re-entry marker keeps the bare ingress name:
+        # the legacy fallback matcher compares the bare value.
+        namespaced = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "qa42/ai-route-route-2.internal",
+            ingress_name="ai-route-route-2.internal",
+        )
+        for patch in namespaced.spec.configPatches:
+            route_match = patch.match.routeConfiguration.vhost.route
+            assert route_match.name == "qa42/ai-route-route-2.internal"
+        _, namespaced_redirect = namespaced.spec.configPatches
+        namespaced_policy = namespaced_redirect.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+        namespaced_action = namespaced_policy["on_match"]["action"]["typed_config"][
+            "value"
+        ]
+        assert namespaced_action["request_headers_to_add"] == [
+            {
+                "append": False,
+                "header": {
+                    "key": "x-higress-fallback-from",
+                    "value": "ai-route-route-2.internal",
+                },
+            }
+        ]
 
     def test_reentry_codes_shape_the_status_predicate(self):
         # The LB re-entry trigger for a route without a fallback tier is
@@ -1701,6 +1787,14 @@ class TestMapperPathSuffixes:
         from gpustack.routes.plugins.lb.gateway import mapper_enable_on_path_suffixes
 
         assert "/v1/videos/sync" in mapper_enable_on_path_suffixes
+
+    @pytest.mark.parametrize("path", ["/tokenize", "/detokenize"])
+    def test_tokenize_routes_are_mapped(self, path):
+        # The bare worker-root spelling reaches the mapper too, so an alias
+        # in body.model is rewritten before the request is forwarded.
+        from gpustack.routes.plugins.lb.gateway import mapper_enable_on_path_suffixes
+
+        assert path in mapper_enable_on_path_suffixes
 
     def test_context_role_carries_the_suffix_list(self, monkeypatch):
         from gpustack.routes.plugins.lb.gateway import (

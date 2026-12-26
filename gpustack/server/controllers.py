@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
 from typing import (
+    AsyncIterator,
     Mapping,
     Any,
     Dict,
@@ -27,11 +28,19 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import func, inspect as sa_inspect, literal_column
+from sqlalchemy import func, inspect as sa_inspect
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.cluster_load import (
+    load_cluster_summary_counts as _load_cluster_summary_counts,
+    load_worker_pool_counts as _load_worker_pool_counts,
+    populate_cluster_summary_counts,
+)
+from gpustack.server.cluster_load import (  # noqa: F401
+    raw_gpu_device_count as _raw_gpu_device_count,
+)
 from gpustack.schemas.models import DistributedServers
 from gpustack.utils.vllm_topology import vllm_lb_mode, manual_dp_enabled
 from gpustack.config.config import (
@@ -58,6 +67,7 @@ from gpustack.schemas.model_files import (
     ModelFileStateEnum,
     tokenizer_only_source_index,
 )
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -249,6 +259,7 @@ from gpustack.server.pd.runtime import (
     bound_members_stale,
     execution_revision_id,
     load_pd_execution_model,
+    pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
 from gpustack.server.services import (
@@ -964,7 +975,7 @@ def _model_instance_runtime_changed(event: Event) -> bool:
 async def _notify_model_instance_endpoints(
     session: AsyncSession, model: Model, event: Event
 ) -> None:
-    """Wake the route on instance identity/readiness changes.
+    """Wake the ai-proxy rule and the route on instance identity changes.
 
     Covers the swaps ``ready_replicas`` cannot see: a rolling replacement
     keeps the count constant while the member address changes. Applies to
@@ -972,12 +983,18 @@ async def _notify_model_instance_endpoints(
     here left ordinary scale-outs dependent on the replica-count edge
     alone.
 
+    The ai-proxy rebuild is published first: the Model controller owns that
+    CR, and a replica can enter STARTING with its ports allocated while the
+    model's aggregate status is unchanged, so nothing else would wake the
+    rule before the route exposes the new service.
+
     UPDATED only: the subscription replays a CREATED event per existing
     instance at startup, and that burst needs no per-target fan-out --
     the route resync covers convergence.
     """
     if event.type != EventType.UPDATED or not _model_instance_runtime_changed(event):
         return
+    await notify_model_ai_proxy_change(session, {model.id})
     await notify_model_route_target(
         session=session,
         model=model,
@@ -1147,6 +1164,29 @@ async def _sync_cache_instances_worker_states(
             f"Marked cache service instance {instance.name} unreachable "
             f"since worker {worker.name} is unreachable from the server"
         )
+
+
+def _serving_revision_id(model: Model, instances: List[ModelInstance]) -> Optional[int]:
+    members = [
+        instance for instance in instances if getattr(instance, "group_id", None)
+    ]
+    return execution_revision_id(model, members)
+
+
+async def serving_model(
+    session: AsyncSession, model: Model, instances: Optional[List[ModelInstance]] = None
+) -> Optional[ModelBase]:
+    """Read the generation serving traffic while a saved edit may be pending."""
+    if getattr(model, "pd_revision_state", None) is None:
+        return model
+    if instances is None:
+        instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    try:
+        return await load_pd_execution_model(
+            session, model, _serving_revision_id(model, instances)
+        )
+    except ConflictException:
+        return None
 
 
 class CacheServiceController:
@@ -1341,6 +1381,49 @@ class CacheServiceController:
             instance.cache_config = snapshot
         return changed
 
+    @staticmethod
+    async def _cache_refresh_targets(
+        session: AsyncSession, models: List[Model]
+    ) -> AsyncIterator[Tuple[ModelBase, List[ModelInstance]]]:
+        """Read instances and their serving revisions once per cache refresh."""
+        by_model = defaultdict(list)
+        model_ids = [model.id for model in models]
+        for instance in await ModelInstance.all_by_fields(
+            session, extra_conditions=[ModelInstance.model_id.in_(model_ids)]
+        ):
+            by_model[instance.model_id].append(instance)
+
+        targets = []
+        revision_ids = set()
+        for model in models:
+            instances = by_model.get(model.id)
+            if not instances:
+                continue
+            try:
+                revision_id = _serving_revision_id(model, instances)
+            except ConflictException:
+                continue
+            if revision_id is not None:
+                revision_ids.add(revision_id)
+            targets.append((model, instances, revision_id))
+
+        revisions = {}
+        if revision_ids:
+            statement = select(ModelRevision).where(
+                ModelRevision.id.in_(revision_ids),
+                ModelRevision.model_id.in_(model_ids),
+            )
+            revisions = {row.id: row for row in (await session.exec(statement)).all()}
+        for model, instances, revision_id in targets:
+            if revision_id is not None:
+                try:
+                    model = pd_execution_model_from_revision(
+                        model, revisions.get(revision_id)
+                    )
+                except ConflictException:
+                    continue
+            yield model, instances
+
     async def _refresh_attached_snapshots(
         self, session: AsyncSession, service: CacheService
     ):
@@ -1367,15 +1450,14 @@ class CacheServiceController:
             fields={"cluster_id": service.cluster_id},
             extra_conditions=[Model.deleted_at.is_(None)],
         )
-        cache_services_by_model = {
-            model.id: shared_cache_service_ids_by_role(model) for model in models
-        }
-        attached = [
+        # A pending edit can remove a cache still used by the serving revision.
+        candidates = [
             model
             for model in models
-            if service.id in cache_services_by_model[model.id].values()
+            if getattr(model, "pd_revision_state", None) is not None
+            or service.id in shared_cache_service_ids_by_role(model).values()
         ]
-        if not attached:
+        if not candidates:
             return
         workers_by_id = {
             worker.id: worker
@@ -1385,15 +1467,10 @@ class CacheServiceController:
                 extra_conditions=[Worker.deleted_at.is_(None)],
             )
         }
-        for model in attached:
-            instances = await ModelInstance.all_by_fields(
-                session, {"model_id": model.id}
-            )
+        async for model, instances in self._cache_refresh_targets(session, candidates):
+            cache_ids = shared_cache_service_ids_by_role(model)
             for mi in instances:
-                if (
-                    mi.worker_id is None
-                    or cache_services_by_model[model.id].get(mi.role) != service.id
-                ):
+                if mi.worker_id is None or cache_ids.get(mi.role) != service.id:
                     # Refresh only scheduled members referencing this service.
                     # Pre-scheduling instances resolve at placement.
                     continue
@@ -5850,6 +5927,22 @@ async def ensure_route_generic_proxy_router_config(
     )
 
 
+def model_served_names(model: Model) -> Set[str]:
+    """Every name a deployment serves: its own, and each LoRA adapter's.
+
+    The LoRA names are the ``<base>:<lora>`` form the LoRA child route's
+    target carries as its ``overridden_model_name``, which is what the
+    gateway's own rewrite writes into the request body — so they are the
+    names the deployment's ai-proxy entry has to map to themselves.
+    """
+    names = {model.name}
+    names.update(
+        lora_route_name_for(model.name, entry.lora_name)
+        for entry in normalized_lora_list(model)
+    )
+    return names
+
+
 async def sync_model_ai_proxy(
     cfg: Config,
     session: AsyncSession,
@@ -5859,13 +5952,16 @@ async def sync_model_ai_proxy(
     """Reconcile ONE deployment's ai-proxy entry.
 
     The content is a pure function of the deployment — its instances'
-    registries, its cluster's registration token, its anthropic selector.
-    Model names a deployment serves (LoRA aliases, overrides) never enter:
-    they are expressed on the mapper/lb CR, while ai-proxy only attaches
-    the per-deployment credential to the deployment's own services.
+    registries, its cluster's registration token, its anthropic selector,
+    and the names it serves. Those names enter as the entry's
+    ``modelMapping``: ai-proxy picks the entry by the cluster the request is
+    delivered to, so the mapping is what makes the model name follow
+    delivery instead of the version of the rewrite the gateway happened to
+    apply. The rewrite itself stays on the mapper/lb CR — the entry only
+    decides what a name that reached this deployment becomes.
 
-    The route reference read is an EXISTENCE gate only: no live target
-    means no rule (and the provider goes unreferenced); one target or
+    The route reference read is an EXISTENCE gate only: no non-deleted
+    target means no rule (and the provider goes unreferenced); one target or
     many, aliased or not, produce the identical rule. Legacy per-route
     entries never ride this write — the startup cleanup pass retires
     them wholesale, which trades a bounded upgrade window for the
@@ -5874,65 +5970,42 @@ async def sync_model_ai_proxy(
     The caller is the Model controller: model and instance events own
     the ai-proxy CR, and route CRUD enqueues the affected models when a
     reference appears or disappears (see notify_model_ai_proxy_change).
+    A deployment edit that changes the names it serves — an adapter added,
+    removed or renamed — arrives as a model event, so the entry is rebuilt
+    with it.
     """
     owned_provider_ids = {mcp_handler.model_ai_proxy_provider_id(model_id)}
 
     group: Optional[mcp_handler.ModelAIProxyGroup] = None
     model = await Model.one_by_id(session, model_id)
     targets = await ModelRouteTarget.all_by_field(session, "model_id", model_id)
-    live_targets = [
-        target
-        for target in targets
-        if target.deleted_at is None and target.state == TargetStateEnum.ACTIVE
-    ]
+    # Any non-deleted target counts as a reference: the route controller can
+    # add an UNAVAILABLE target's service to the ingress before the target
+    # flips ACTIVE, so the rule has to exist by then or requests reaching the
+    # new service pass through without upstream credential injection.
+    referenced_targets = [target for target in targets if target.deleted_at is None]
     # The legacy per-route ids are retired wholesale by the startup
     # cleanup pass (see cleanup_ai_proxy_config); retiring them here
     # instead would race sibling deployments' reconciles on shared
     # routes.
     if model is not None and model.deleted_at is None:
-        if live_targets:
+        if referenced_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
-                backend_families = await load_model_backend_families(session, model)
-                # Read only where the gateway translates: a deployment on
-                # OFF is left alone, and nothing is loaded for it.
-                translates = model.request_priority_mode != RequestPriorityModeEnum.OFF
-                # A versioned PD deployment's engines run on its frozen plan,
-                # not on the backend definitions as they stand. Reading the
-                # live defaults here would move the gateway's translation --
-                # SGLang's direction among them -- without moving the running
-                # engines, so the target is read off the execution the worker
-                # actually started, whose roles already carry the plan's
-                # resolved commands and parameters and need no seed composed
-                # from the definitions. A plain or unversioned deployment has
-                # no such plan and is read from the live words as before.
-                priority_model = model
-                if translates and model.pd_revision_state is not None:
-                    instances = await ModelInstance.all_by_field(
-                        session, "model_id", model_id
-                    )
-                    members = [
-                        instance
-                        for instance in instances
-                        if getattr(instance, "group_id", None)
-                    ]
-                    try:
-                        priority_model = await load_pd_execution_model(
-                            session, model, execution_revision_id(model, members)
-                        )
-                    except ConflictException:
-                        priority_model = model
-                backend_seeds = (
-                    None
-                    if priority_model is not model
-                    else (
-                        await load_model_backend_seeds(session, model)
-                        if translates
-                        else None
-                    )
+                # The engine dialect and priority direction must describe the same
+                # running generation, even when priority translation is disabled.
+                execution_model = await serving_model(session, model) or model
+                backend_families = await load_model_backend_families(
+                    session, execution_model
                 )
+                backend_seeds = None
+                if (
+                    execution_model is model
+                    and model.request_priority_mode != RequestPriorityModeEnum.OFF
+                ):
+                    backend_seeds = await load_model_backend_seeds(session, model)
                 mcp_handler.log_request_priority_warnings(
-                    priority_model, backend_families, backend_seeds
+                    execution_model, backend_families, backend_seeds
                 )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
@@ -5940,10 +6013,14 @@ async def sync_model_ai_proxy(
                         session, model.cluster_id
                     ),
                     native_anthropic_api=model.native_anthropic_api,
-                    engine=mcp_handler.model_ai_proxy_engine(model, backend_families),
-                    request_priority_target=mcp_handler.request_priority_target(
-                        priority_model, backend_families, backend_seeds
+                    engine=mcp_handler.model_ai_proxy_engine(
+                        execution_model, backend_families
                     ),
+                    request_priority_target=mcp_handler.request_priority_target(
+                        execution_model, backend_families, backend_seeds
+                    ),
+                    base_model_name=model.name,
+                    served_names=model_served_names(model),
                 )
                 group.service_names.update(service_names)
 
@@ -6011,6 +6088,35 @@ async def sync_gateway(
     # fallback plugin's; this function keeps the shared inputs (the
     # destinations pass, the effective name) and the core-path artifacts.
     collector = RouteArtifactCollector()
+    # FIXME: Copy the fallback destination to the main ingress for now to make sure the fallback
+    # route is always hit when fallback is configured, even if the main route has no valid
+    # destination. This is to avoid potential misconfiguration that causes the main route to
+    # have no destination and the fallback route is not hit at all.
+    ingress_destinations = (
+        destinations if len(destinations) > 0 else fallback_destinations
+    )
+    ingress_kwargs = dict(
+        ingress_class_name=cfg.gateway_ingress_class,
+        event_type=event_type,
+        ingress_name=ingress_name,
+        route_name=effective_name,
+        namespace=cfg.get_namespace(),
+        destinations=ingress_destinations,
+        networking_api=networking_api,
+        included_generic_route=False,
+        included_proxy_route=model_route.generic_proxy,
+    )
+    # Order by direction: when the ingress is going away (route deleted, or
+    # no usable destination left), remove it BEFORE the plugins strip the LB
+    # rule and delete the cluster_header EnvoyFilter — traffic then falls
+    # through to the server, which answers a route with no ACTIVE target with
+    # a retryable 503. Deleting the filter while the ingress still serves
+    # would let Envoy roll weighted_clusters independently of the finisher's
+    # rewrite (a wrong-model 404). On create/update the ingress stays LAST:
+    # the rule and the filter are written before the route can serve.
+    ingress_teardown = event_type == EventType.DELETED or not ingress_destinations
+    if ingress_teardown:
+        await mcp_handler.ensure_model_ingress(**ingress_kwargs)
     await dispatch_route_reconcile(
         RouteReconcileContext(
             cfg=cfg,
@@ -6027,21 +6133,8 @@ async def sync_gateway(
             destinations=destinations,
         )
     )
-    # FIXME: Copy the fallback destination to the main ingress for now to make sure the fallback
-    # route is always hit when fallback is configured, even if the main route has no valid
-    # destination. This is to avoid potential misconfiguration that causes the main route to
-    # have no destination and the fallback route is not hit at all.
-    await mcp_handler.ensure_model_ingress(
-        ingress_class_name=cfg.gateway_ingress_class,
-        event_type=event_type,
-        ingress_name=ingress_name,
-        route_name=effective_name,
-        namespace=cfg.get_namespace(),
-        destinations=destinations if len(destinations) > 0 else fallback_destinations,
-        networking_api=networking_api,
-        included_generic_route=False,
-        included_proxy_route=model_route.generic_proxy,
-    )
+    if not ingress_teardown:
+        await mcp_handler.ensure_model_ingress(**ingress_kwargs)
     # Generic-proxy router: inject x-higress-llm-model when /model/proxy/<id>/
     # is hit, so the existing main ingress header matcher + fallback chain apply.
     # A video route needs the same entry for its job follow-ups, whose
@@ -6122,10 +6215,16 @@ async def calculate_destinations(
             and len(target.fallback_status_codes) > 0
         )
         count = sum([count for count, _, _ in to_extend])
-        weight_to_count.append((target.weight, count, to_extend))
+        # A fallback target is the fallback tier, not a share of normal
+        # traffic. Its registries belong to the fallback ingress only: the
+        # main ingress's destinations are what Envoy load-balances over, so
+        # listing a fallback target there hands it a share of every healthy
+        # request and, while it is down, a share of the route's 503s.
         if is_fallback_target:
             fallback_weight_to_count.append((target.weight, count, to_extend))
-    if len(weight_to_count) == 0:
+        else:
+            weight_to_count.append((target.weight, count, to_extend))
+    if len(weight_to_count) == 0 and len(fallback_weight_to_count) == 0:
         return [], []
 
     # All-zero weights are the LB scoring / round-robin mode: candidate
@@ -6136,10 +6235,14 @@ async def calculate_destinations(
     # the same trick the fallback list already uses for its zero-weight
     # members. Dropping them (a plain flatten) deletes the route's
     # ingress entirely.
-    all_zero = all(weight == 0 or weight is None for weight, _, _ in weight_to_count)
-    flatten_registry_list = flatten_destinations(
-        weight_to_count, max_weight=1 if all_zero else 0
-    )
+    flatten_registry_list: mcp_handler.DestinationTupleList = []
+    if len(weight_to_count) > 0:
+        all_zero = all(
+            weight == 0 or weight is None for weight, _, _ in weight_to_count
+        )
+        flatten_registry_list = flatten_destinations(
+            weight_to_count, max_weight=1 if all_zero else 0
+        )
     fallback_registry_list = []
     if len(fallback_weight_to_count) > 0:
         # fallback might have 0 weight, so set max_weight to 1
@@ -6188,6 +6291,7 @@ async def provider_destinations(
 async def _load_model_destination_inputs(
     session: AsyncSession,
     model: Model,
+    running_only: bool = True,
 ) -> Tuple[
     Optional[mcp_handler.McpBridgeRegistry],
     List[ModelInstance],
@@ -6198,10 +6302,16 @@ async def _load_model_destination_inputs(
         return cluster_registry, [], {}
 
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    # Ingress destinations stay RUNNING-only, but an ai-proxy rule may cover a
+    # starting or recovering instance as soon as its registry is resolvable:
+    # the route ingress is written before the plugin match rule, and a request
+    # reaching the new service in that window must still have the upstream
+    # credential injected. Soft-deleted rows never name a service.
     instances = [
         instance
         for instance in instances
-        if instance.state == ModelInstanceStateEnum.RUNNING
+        if instance.deleted_at is None
+        and (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
         and (
             get_model_instance_workloads(instance) is not None
             or (instance.worker_ip and instance.port is not None)
@@ -6237,11 +6347,12 @@ async def calculate_model_ai_proxy_services(
     model: Model,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
-    deployment's upstream credentials, including RUNNING instances on TUNNEL
-    workers whose tunnel address is not yet populated.
+    deployment's upstream credentials, including starting or recovering
+    instances that already have a resolvable registry and RUNNING instances on
+    TUNNEL workers whose tunnel address is not yet populated.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
-        session, model
+        session, model, running_only=False
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}
@@ -6252,6 +6363,9 @@ async def calculate_model_ai_proxy_services(
     )
     service_names = {registry.get_service_name() for _, _, registry in destinations}
     service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
+    service_names.update(
+        mcp_handler.prospective_model_instance_service_names(instances, workers)
+    )
     return service_names
 
 
@@ -6284,71 +6398,6 @@ async def calculate_model_destinations(
     )
 
 
-def _raw_gpu_device_count(raw_status: Any) -> int:
-    """Count gpu_devices entries from a raw JSON status column without
-    hydrating ``WorkerStatus``."""
-    if raw_status is None:
-        return 0
-    if isinstance(raw_status, (str, bytes, bytearray)):
-        try:
-            raw_status = json.loads(raw_status)
-        except (TypeError, ValueError) as e:
-            logger.warning("Failed to parse raw worker status JSON: %s", e)
-            return 0
-    if isinstance(raw_status, dict):
-        devices = raw_status.get("gpu_devices")
-        return len(devices) if isinstance(devices, list) else 0
-    devices = getattr(raw_status, "gpu_devices", None)
-    return len(devices) if devices else 0
-
-
-async def _load_worker_pool_counts(
-    session: AsyncSession, worker_pool_id: int
-) -> Tuple[int, int]:
-    """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
-    res = await session.exec(
-        select(Worker.state).where(Worker.worker_pool_id == worker_pool_id)
-    )
-    states = res.all() if res is not None else []
-    if not isinstance(states, list):
-        return 0, 0
-    total = len(states)
-    ready = sum(
-        1 for st in states if getattr(st, "value", st) == WorkerStateEnum.READY.value
-    )
-    return total, ready
-
-
-async def _load_cluster_summary_counts(
-    session: AsyncSession, cluster_id: int
-) -> Tuple[int, int, int, int]:
-    """Compute (workers, ready_workers, gpus, models) for a cluster using
-    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
-    """
-    worker_res = await session.exec(
-        select(Worker.state, literal_column("workers.status")).where(
-            Worker.cluster_id == cluster_id
-        )
-    )
-    rows = worker_res.all() if worker_res is not None else []
-    if not isinstance(rows, list):
-        rows = []
-    total_workers = len(rows)
-    ready_workers = 0
-    total_gpus = 0
-    for st, raw_status in rows:
-        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
-            ready_workers += 1
-        total_gpus += _raw_gpu_device_count(raw_status)
-
-    model_res = await session.exec(
-        select(func.count(Model.id)).where(Model.cluster_id == cluster_id)
-    )
-    raw_models = model_res.one() if model_res is not None else 0
-    total_models = raw_models if isinstance(raw_models, int) else 0
-    return total_workers, ready_workers, total_gpus, total_models
-
-
 class WorkerController:
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
@@ -6379,6 +6428,29 @@ class WorkerController:
             except Exception as e:
                 logger.error(f"Failed to reconcile worker: {e}")
 
+    def _reconcile_needs(
+        self, event: Event, worker: Worker
+    ) -> Tuple[bool, bool, bool, bool, bool]:
+        needs_cache_reconcile = event.type == EventType.UPDATED and (
+            _is_cache_worker_unreachable(worker)
+        )
+        changed = (event.changed_fields or {}).keys()
+        availability_changed = event.type == EventType.DELETED or (
+            event.type == EventType.UPDATED and bool({"state", "unreachable"} & changed)
+        )
+        unavailable = event.type == EventType.DELETED or (
+            self._managed_worker_unavailable(worker)
+        )
+        maintenance = worker.state == WorkerStateEnum.MAINTENANCE
+        needs_instance_reconcile = availability_changed or unavailable or maintenance
+        return (
+            needs_cache_reconcile,
+            needs_instance_reconcile,
+            availability_changed,
+            unavailable,
+            maintenance,
+        )
+
     async def _reconcile(self, event: Event):
         """
         Propagate worker availability and deletion to its instances.
@@ -6392,23 +6464,22 @@ class WorkerController:
         legacy_allowed = not (
             worker.state.is_provisioning and worker.state != WorkerStateEnum.DELETING
         )
+        (
+            needs_cache_reconcile,
+            needs_instance_reconcile,
+            availability_changed,
+            unavailable,
+            maintenance,
+        ) = self._reconcile_needs(event, worker)
+        if not needs_cache_reconcile and not needs_instance_reconcile:
+            return
 
         async with async_session() as session:
             # Coalesced updates can hide availability fields behind a label edit.
             # Managed availability is rechecked against current persisted state.
             await self._reconcile_cache_instances(session, worker, event.type)
-            changed = (event.changed_fields or {}).keys()
-            availability_changed = event.type == EventType.DELETED or (
-                event.type == EventType.UPDATED
-                and bool({"state", "unreachable"} & changed)
-            )
-            unavailable = (
-                event.type == EventType.DELETED
-                or self._managed_worker_unavailable(worker)
-            )
-            maintenance = worker.state == WorkerStateEnum.MAINTENANCE
             # A later update may replace the field delta for a reconnect.
-            if not (availability_changed or unavailable or maintenance):
+            if not needs_instance_reconcile:
                 return
             legacy_unreachable = worker.unreachable or worker.state in (
                 WorkerStateEnum.UNREACHABLE,
@@ -7996,6 +8067,7 @@ class WorkerPoolController:
             if cluster.state == ClusterStateEnum.PENDING:
                 cluster.state = ClusterStateEnum.PROVISIONING
                 cluster.state_message = None
+                await populate_cluster_summary_counts(session, cluster)
                 await cluster.update(session=session, auto_commit=False)
             await session.commit()
             logger.info(
@@ -8166,6 +8238,7 @@ class WorkerProvisioningController:
             worker.state = WorkerStateEnum.INITIALIZING
             if worker.cluster.state != ClusterStateEnum.PROVISIONED:
                 worker.cluster.state = ClusterStateEnum.PROVISIONED
+                await populate_cluster_summary_counts(session, worker.cluster)
                 await worker.cluster.update(session=session, auto_commit=False)
             worker.state_message = "Initializing: installing required drivers and software. The worker will start automatically after setup."
         else:
@@ -8425,6 +8498,7 @@ class ClusterController:
                 cluster.state_message = (
                     "No workers have been provisioned for this cluster yet."
                 )
+                await populate_cluster_summary_counts(session, cluster)
                 await cluster.update(session=session, auto_commit=True)
 
     async def _ensure_worker_mcp_bridge(self, event: Event):
@@ -9419,11 +9493,10 @@ class ModelRouteController:
                     reason="orphaned",
                     networking_api=self._networking_api,
                 )
-                await mcp_handler.cleanup_fallback_filters(
-                    namespace=self._config.get_namespace(),
+                await mcp_handler.cleanup_orphaned_fallback_filters(
+                    resource_namespace=self._config.get_namespace(),
+                    gateway_namespace=self._config.gateway_namespace,
                     expected_names=expected,
-                    cleanup_prefix=mcp_handler.model_route_ingress_prefix,
-                    reason="orphaned",
                     networking_istio_api=self._networking_istio_api,
                 )
                 await mcp_handler.cleanup_model_mapper(

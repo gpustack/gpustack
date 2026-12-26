@@ -16,7 +16,6 @@ from gpustack.policies.worker_filters.label_matching_filter import label_matchin
 from gpustack.routes import models as model_routes
 from gpustack.scheduler.scheduler import model_gpus_per_replica
 from gpustack.schemas.assistant import AssistantAction, AssistantDeploymentPayload
-from gpustack.schemas.inference_backend import canonical_builtin_backend_name
 from gpustack.schemas.models import (
     BackendEnum,
     GPUSelector,
@@ -25,6 +24,8 @@ from gpustack.schemas.models import (
     ModelWriteBase,
     PDModeEnum,
     SourceEnum,
+    canonical_builtin_backend_name,
+    get_backend_family,
     role_effective_model,
 )
 from gpustack.server.assistant_config import (
@@ -275,12 +276,21 @@ def _requests_fp8(model, catalog) -> bool:
     )
 
 
+def _memory_fraction_flag(model, roles, families):
+    engines = {get_backend_family(model, families, role) for role in roles or [None]}
+    if len(engines) != 1:
+        return None
+    return _MEMORY_FRACTION_FLAGS.get(engines.pop().casefold())
+
+
 def _vram_limit(
-    payload, roles, gpus, placement=None
+    payload, roles, gpus, placement=None, *, families=None
 ) -> tuple[Optional[_GPUHeadroom], int]:
     if roles:
-        return _pd_vram_limit(payload, roles, gpus)
-    width = model_gpus_per_replica(payload, backend_family=payload.backend)
+        return _pd_vram_limit(payload, roles, gpus, families or {})
+    width = model_gpus_per_replica(
+        payload, backend_family=get_backend_family(payload, families or {})
+    )
     if not width and placement:
         width = max(
             (
@@ -299,11 +309,18 @@ def _vram_limit(
     return gpus[groups * width - 1], math.ceil(replicas / groups)
 
 
-def _pd_vram_limit(payload, roles, gpus) -> tuple[Optional[_GPUHeadroom], int]:
+def _pd_vram_limit(
+    payload, roles, gpus, families
+) -> tuple[Optional[_GPUHeadroom], int]:
     engines = [role_effective_model(payload, role.name) for role in roles]
     required = [
         engine.replicas
-        * (model_gpus_per_replica(engine, backend_family=engine.backend) or 1)
+        * (
+            model_gpus_per_replica(
+                engine, backend_family=get_backend_family(engine, families)
+            )
+            or 1
+        )
         for engine in engines
     ]
     # A shared physical GPU hint cannot replace distinct role-specific pools.
@@ -462,8 +479,19 @@ class DeploymentPlanner:
         elif len(args.gpu_ids or []) == 1 and not pd:
             config["distributed_inference_across_workers"] = False
         fixes = []
+        # Plan edits preserve backend overrides from the selected catalog spec.
+        role_backends = [
+            role.get("backend")
+            for role in catalog.get("roles") or []
+            if role["name"] in {"prefill", "decode"}
+        ]
+        families = await self.tools._backend_families(
+            self.api, cluster["id"], [backend, *role_backends]
+        )
         if pd:
-            pd_config, fixes = await self._plan_pd_config(args, cluster["id"], backend)
+            pd_config, fixes = await self._plan_pd_config(
+                args, cluster["id"], families.get(backend, backend)
+            )
             config.update(pd_config)
         flat = Deployment(
             cluster_id=cluster["id"],
@@ -488,17 +516,9 @@ class DeploymentPlanner:
             payload, cluster, catalog, True
         )
         evaluation.update(preflight_errors=errors, preflight_warnings=warnings)
-        flag = _MEMORY_FRACTION_FLAGS.get(payload.backend.casefold())
-        if flag and flag not in args.parameters and _failed_gpu_placement(evaluation):
+        if _failed_gpu_placement(evaluation):
             return await self._retry_plan_with_vram(
-                args.vendor,
-                flat,
-                cluster,
-                catalog,
-                payload,
-                evaluation,
-                flag,
-                fixes,
+                args, flat, cluster, catalog, payload, evaluation, fixes, families
             )
         return payload, evaluation, fixes
 
@@ -542,8 +562,10 @@ class DeploymentPlanner:
         return sorted(gpus, key=lambda gpu: (-gpu.free_ratio, gpu.gpu_id))
 
     @staticmethod
-    def _vram_retry_payload(payload, roles, gpus, flag, placement=None):
-        limit, slots = _vram_limit(payload, roles, gpus, placement)
+    def _vram_retry_payload(
+        payload, roles, gpus, flag, placement=None, *, families=None
+    ):
+        limit, slots = _vram_limit(payload, roles, gpus, placement, families=families)
         shared = slots > 1
         if (
             limit is None
@@ -585,12 +607,17 @@ class DeploymentPlanner:
         return retry, setting, limit, shared
 
     async def _retry_plan_with_vram(
-        self, vendor, flat, cluster, catalog, payload, evaluation, flag, fixes
+        self, args, flat, cluster, catalog, payload, evaluation, fixes, families
     ):
         roles = [
             role for role in payload.roles or [] if role.name in {"prefill", "decode"}
         ]
-        vendor = vendor or (payload.disaggregation and payload.disaggregation.vendor)
+        flag = _memory_fraction_flag(payload, roles, families)
+        if not flag or flag in args.parameters:
+            return payload, evaluation, fixes
+        vendor = args.vendor or (
+            payload.disaggregation and payload.disaggregation.vendor
+        )
         try:
             gpus = await self._deployment_gpu_headroom(payload, vendor)
         except httpx.HTTPError:
@@ -609,7 +636,12 @@ class DeploymentPlanner:
                 )
 
         if adaptation := self._vram_retry_payload(
-            payload, roles, gpus, flag, evaluation.get("placement_preview")
+            payload,
+            roles,
+            gpus,
+            flag,
+            evaluation.get("placement_preview"),
+            families=families,
         ):
             retry, setting, limit, shared = adaptation
             target = " per PD role" if roles else ""
@@ -1264,17 +1296,22 @@ class DeploymentPlanner:
         vendor = model.disaggregation and model.disaggregation.vendor
         try:
             gpus = await self._deployment_gpu_headroom(model, vendor)
+            families = await self.tools._backend_families(
+                self.api,
+                model.cluster_id,
+                [model.backend, *(role.backend for role in roles)],
+            )
         except httpx.HTTPError:
             return "Could not read eligible GPU headroom. " + hint
         limit, slots = _vram_limit(
-            model, roles, gpus, evaluation.get("placement_preview")
+            model, roles, gpus, evaluation.get("placement_preview"), families=families
         )
         if limit is None:
             return "No eligible GPU placement reported sufficient headroom. " + hint
         headroom = (
             f"The limiting eligible GPU reports {limit.free_ratio:.0%} free VRAM."
         )
-        flag = _MEMORY_FRACTION_FLAGS.get((model.backend or "").casefold())
+        flag = _memory_fraction_flag(model, roles, families)
         if flag and limit.free_ratio >= (2 * slots + 1) / 20:
             fraction = limit.utilization(slots, max_steps=9 if slots > 1 else 17)
             headroom += (

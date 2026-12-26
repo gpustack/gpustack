@@ -16,6 +16,7 @@ import logging
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import urlparse
 
 import aiohttp
 import pytest
@@ -334,16 +335,16 @@ def test_public_worker_proxy_context_and_model_usage(
     (metric,) = collect.await_args.args[0]
     assert (metric.input_token, metric.output_token) == (10, 5)
     request_id = response.headers.get("X-GPUStack-Request-Id")
+    assert request_id is not None
+    assert request_id != "client-id"
     assert metric.request_id == request_id
     if not trace_enabled:
-        assert request_id is None
         assert outbound["x-request-id"] == "client-id"
         assert "traceparent" not in outbound
         assert not exporter.get_finished_spans()
         return
-
-    assert request_id is not None
     assert outbound["x-request-id"] == request_id
+
     spans = {span.kind: span for span in exporter.get_finished_spans()}
     entry, upstream = spans[SpanKind.SERVER], spans[SpanKind.CLIENT]
     assert entry.parent is None
@@ -488,10 +489,13 @@ def test_gateway_unavailable_route_trusts_only_the_hop_marker(
     provider.shutdown()
 
     assert response.status_code == 503
-    assert "X-GPUStack-Request-Id" not in response.headers
     (span,) = exporter.get_finished_spans()
     assert span.attributes["gpustack.model_id"] == 42
     assert not span.context.trace_state
+    assert (
+        response.headers["X-GPUStack-Request-Id"]
+        == span.attributes["gpustack.request_id"]
+    )
     if marker == "valid":
         assert span.attributes["gpustack.request_id"] == "gateway-request-id"
         assert f"{span.context.trace_id:032x}" == trace_id
@@ -510,8 +514,10 @@ async def _proxy(
     error=None,
     headers=None,
     worker_overrides=None,
+    request_path="/v1/chat/completions",
 ):
     request = _request()
+    request.url.path = request_path
     worker = _stub_pipeline(monkeypatch)
     for key, value in (worker_overrides or {}).items():
         setattr(worker, key, value)
@@ -529,6 +535,25 @@ async def _proxy(
     return await openai_route.proxy_request_by_model(
         request=request, user=SimpleNamespace(id=1)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_path",
+    ["/v1/tokenize", "/tokenize", "/v1/detokenize", "/detokenize"],
+)
+async def test_tokenize_requests_are_proxied_to_the_worker_root(
+    monkeypatch, request_path
+):
+    await _proxy(
+        monkeypatch,
+        status_code=200,
+        body=b"{}",
+        request_path=request_path,
+    )
+
+    url = _proxy.session.request.await_args.kwargs["url"]
+    assert urlparse(url).path == request_path.replace("/v1", "", 1)
 
 
 @pytest.mark.asyncio

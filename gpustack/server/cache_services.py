@@ -17,6 +17,7 @@ from gpustack.schemas.cache_services import (
 )
 from gpustack.schemas.models import (
     Model,
+    frozen_backend_family,
     get_backend,
     get_engine_version,
     role_effective_model,
@@ -182,12 +183,12 @@ async def _cache_backend(
     session: AsyncSession, model: Model, *, backend_family: Optional[str] = None
 ) -> Tuple[str, Optional[str]]:
     """Resolve the integration family and comparable engine version."""
-    identity = get_backend(model)
-    version = get_engine_version(model)
-    family = backend_family or await resolve_backend_family_name(
-        session, identity, model.owner_principal_id
-    )
-    return family, version
+    family = frozen_backend_family(model) or backend_family
+    if family is None:
+        family = await resolve_backend_family_name(
+            session, get_backend(model), model.owner_principal_id
+        )
+    return family, get_engine_version(model)
 
 
 def cache_engine_version_issue(backend, version, integration) -> Optional[str]:

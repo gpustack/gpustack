@@ -23,6 +23,7 @@ def _model_in(cluster_id):
         replicas=1,
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="repo/qwen",
+        backend="vLLM",
         cluster_id=cluster_id,
     )
 

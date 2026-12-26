@@ -452,7 +452,9 @@ async def test_id_only_delete_preserves_model_reconciliation(monkeypatch):
 # --- the one pass this controller books for itself ------------------------- #
 
 
-async def _reconcile_once(controller, drain_due, recovery_due=None):
+async def _reconcile_once(
+    controller, drain_due, recovery_due=None, *, status_elapsed=0
+):
     """Drive one `_reconcile` with everything after `sync_replicas` stubbed.
 
     `_reconcile` swallows its own exceptions, so a half-built harness would
@@ -473,7 +475,19 @@ async def _reconcile_once(controller, drain_due, recovery_due=None):
     async def _session():
         yield MagicMock(commit=AsyncMock())
 
+    # Advance only the controller's clock, leaving the real event loop running.
+    now = 100.0
+    loop = SimpleNamespace(time=lambda: now)
+
+    async def _sync_status(_session, _model):
+        nonlocal now
+        now += status_elapsed
+
     with (
+        patch(
+            "gpustack.server.controllers.asyncio",
+            SimpleNamespace(get_running_loop=lambda: loop),
+        ),
         patch("gpustack.server.controllers.async_session", _session),
         patch(
             "gpustack.server.controllers.sync_replicas",
@@ -483,7 +497,7 @@ async def _reconcile_once(controller, drain_due, recovery_due=None):
             "gpustack.server.controllers.Model.one_by_id",
             AsyncMock(return_value=model),
         ),
-        patch("gpustack.server.controllers.sync_model_status", AsyncMock()),
+        patch("gpustack.server.controllers.sync_model_status", _sync_status),
         patch("gpustack.server.controllers.notify_model_route_target", AsyncMock()),
         patch("gpustack.server.controllers.sync_categories_and_meta", AsyncMock()),
         patch.object(controller, "_ensure_model_mcp_bridge", AsyncMock()),
@@ -618,7 +632,7 @@ async def test_an_open_drain_window_books_its_own_reap():
 
     add_after.assert_called_once()
     booked_event, delay = add_after.call_args[0]
-    assert delay == pytest.approx(42.0, abs=0.1)
+    assert delay == 42.0
     assert booked_event.keys == (1,)
 
 
@@ -681,6 +695,20 @@ async def test_replica_lock_is_released_before_the_status_pass():
             Event(type=EventType.UPDATED, data=model, changed_fields={})
         )
     assert order[:3] == ["sync_replicas", "commit", "sync_model_status"]
+
+
+def _freeze_service_clock(
+    monkeypatch, now: datetime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+) -> datetime:
+    from gpustack.server import services
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(services, "datetime", _FrozenDateTime)
+    return now
 
 
 @pytest.fixture
@@ -1421,15 +1449,16 @@ async def test_entering_group_recovery_waits_for_every_old_member(legacy_recover
     'blocked', ['restart_off', 'draining', 'model_restart', 'stopped', 'backoff']
 )
 async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
-    legacy_recovery, blocked
+    legacy_recovery, monkeypatch, blocked
 ):
     from uuid import uuid4
     from gpustack.schemas.models import ModelInstanceLegacyStop
 
+    now = _freeze_service_clock(monkeypatch)
     ctx = legacy_recovery
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     ctx.instance.restart_count = 2
-    ctx.instance.last_restart_time = datetime.now(timezone.utc)
+    ctx.instance.last_restart_time = now
     ctx.instance.distributed_servers.legacy_stop = ModelInstanceLegacyStop(
         token=uuid4(),
         restart_count=2,
@@ -1440,9 +1469,9 @@ async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
     if blocked == 'restart_off':
         ctx.model.restart_on_error = False
     elif blocked == 'draining':
-        ctx.instance.draining_since = datetime.now(timezone.utc)
+        ctx.instance.draining_since = now
     elif blocked == 'model_restart':
-        ctx.model.restarting_since = datetime.now(timezone.utc)
+        ctx.model.restarting_since = now
     elif blocked == 'stopped':
         ctx.model.replicas = 0
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
@@ -1451,7 +1480,7 @@ async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
     assert ctx.instance.restart_count == 2
     ctx.write.assert_not_awaited()
     if blocked == 'backoff':
-        assert due == pytest.approx(20, abs=0.2)
+        assert due == 20
         ctx.instance.last_restart_time -= timedelta(seconds=21)
         await ModelInstanceService(ctx.session).reconcile_managed_instance(
             ctx.instance.id, 2
@@ -1644,27 +1673,28 @@ async def test_managed_failure_requests_cleanup_even_with_automatic_restart_off(
     [(0, 0), (1, 10), (2, 20), (3, 40), (4, 80), (5, 160), (6, 300), (1000, 300)],
 )
 async def test_managed_restart_backoff_survives_a_new_service(
-    managed_recovery, restart_count, delay
+    managed_recovery, monkeypatch, restart_count, delay
 ):
+    now = _freeze_service_clock(monkeypatch)
     ctx = managed_recovery
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     ctx.instance.restart_count = restart_count
     ctx.instance.distributed_servers.workloads = []
     ctx.instance.distributed_servers.orchestration_mode = "managed"
-    ctx.instance.last_restart_time = datetime.now(timezone.utc) - timedelta(seconds=1)
+    ctx.instance.last_restart_time = now - timedelta(seconds=1)
 
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
         ctx.instance.id, restart_count
     )
 
     if delay:
-        assert due == pytest.approx(delay - 1, abs=0.2)
+        assert due == delay - 1
         ctx.write.assert_not_awaited()
-        ctx.instance.updated_at = datetime.now(timezone.utc)
+        ctx.instance.updated_at = now
         repeated_due = await ctx.service.reconcile_managed_instance(
             ctx.instance.id, restart_count
         )
-        assert repeated_due == pytest.approx(due, abs=0.2)
+        assert repeated_due == due
         ctx.instance.last_restart_time -= timedelta(seconds=delay)
         await ModelInstanceService(ctx.session).reconcile_managed_instance(
             ctx.instance.id, restart_count
@@ -1696,14 +1726,14 @@ async def test_managed_recovery_keeps_legacy_and_empty_manifest_distinct(
 async def test_model_pass_books_managed_backoff_even_without_a_drain():
     controller = _controller()
     add_after = await _reconcile_once(controller, drain_due=None, recovery_due=17)
-    assert add_after.call_args.args[1] == pytest.approx(17, abs=0.1)
+    assert add_after.call_args.args[1] == 17
 
 
 @pytest.mark.asyncio
 async def test_managed_retry_and_drain_share_the_earliest_model_timer():
     controller = _controller()
     add_after = await _reconcile_once(controller, drain_due=8, recovery_due=17)
-    assert add_after.call_args.args[1] == pytest.approx(8, abs=0.1)
+    assert add_after.call_args.args[1] == 8
 
 
 @pytest.mark.asyncio
@@ -1820,6 +1850,10 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
         patch(
             "gpustack.server.controllers.notify_model_route_target", AsyncMock()
         ) as notify,
+        patch(
+            "gpustack.server.controllers.notify_model_ai_proxy_change",
+            AsyncMock(),
+        ) as notify_ai_proxy,
     ):
         await controller._reconcile(
             Event(
@@ -1853,6 +1887,11 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
     assert notify.await_count == int(
         runtime_changed and not (initializing and not guarded_legacy)
     )
+    assert notify_ai_proxy.await_count == int(
+        runtime_changed and not (initializing and not guarded_legacy)
+    )
+    if runtime_changed and not (initializing and not guarded_legacy):
+        assert notify_ai_proxy.await_args.args[1] == {ctx.model.id}
 
 
 @pytest.mark.asyncio
@@ -2598,17 +2637,18 @@ async def test_engine_failure_takes_priority_over_smg_recovery(smg_recovery):
 
 
 @pytest.mark.asyncio
-async def test_smg_backoff_survives_service_restart(smg_recovery):
+async def test_smg_backoff_survives_service_restart(smg_recovery, monkeypatch):
+    now = _freeze_service_clock(monkeypatch)
     ctx = smg_recovery
     smg = ctx.instance.distributed_servers.workloads[-1]
     smg.state = ModelInstanceWorkloadStateEnum.STOPPED
     smg.component.stop_requested = True
     smg.component.attempt = 2
-    smg.component.last_restart_time = datetime.now(timezone.utc)
+    smg.component.last_restart_time = now
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
         ctx.instance.id, 0
     )
-    assert 18 < due <= 20
+    assert due == 20
     assert ctx.instance.distributed_servers.workloads[-1].component.attempt == 2
     ctx.instance.distributed_servers.workloads[
         -1
@@ -2659,7 +2699,10 @@ async def test_smg_readiness_requires_complete_engine_and_current_smg(
 
 
 @pytest.mark.asyncio
-async def test_controller_resumes_smg_backoff_and_unknown_observation(smg_recovery):
+async def test_controller_resumes_smg_backoff_and_unknown_observation(
+    smg_recovery, monkeypatch
+):
+    now = _freeze_service_clock(monkeypatch)
     ctx = smg_recovery
     smg = ctx.instance.distributed_servers.workloads[-1]
     smg.state = ModelInstanceWorkloadStateEnum.UNKNOWN
@@ -2675,9 +2718,9 @@ async def test_controller_resumes_smg_backoff_and_unknown_observation(smg_recove
         smg = ctx.instance.distributed_servers.workloads[-1]
         smg.state = ModelInstanceWorkloadStateEnum.STOPPED
         smg.component.attempt = 1
-        smg.component.last_restart_time = datetime.now(timezone.utc)
+        smg.component.last_restart_time = now
         due = await _controller()._sync_managed_model_instances(ctx.session, ctx.model)
-        assert 8 < due <= 10
+        assert due == 10
     assert ctx.instance.restart_count == 0
 
 
@@ -3182,8 +3225,16 @@ async def test_smg_worker_disconnect_preserves_processes_and_recovers(
 @pytest.mark.asyncio
 async def test_unreleased_drain_retry_has_a_nonzero_delay():
     add_after = await _reconcile_once(_controller(), drain_due=0)
-    delay = add_after.call_args.args[1]
-    assert 0.8 < delay <= 1
+    assert add_after.call_args.args[1] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed,expected", [(0.25, 0.75), (1.25, 0.0)])
+async def test_drain_retry_accounts_for_time_spent_syncing_status(elapsed, expected):
+    add_after = await _reconcile_once(
+        _controller(), drain_due=0, status_elapsed=elapsed
+    )
+    assert add_after.call_args.args[1] == expected
 
 
 @pytest.mark.asyncio

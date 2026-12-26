@@ -27,7 +27,7 @@ Alternatively, you can use an external database by setting the `--database-url` 
 !!! note
 
     - openGauss is PostgreSQL-compatible and OceanBase is MySQL-compatible, so they use the `postgresql://` and `mysql://` URL schemes respectively.
-    - For openGauss, set `password_encryption_type = 1` (recommended) or `0` before creating or updating the database role, as openGauss's default `sha256`-only password format (`password_encryption_type = 2`) is not supported.
+    - For openGauss, the default `sha256`-only password format (`password_encryption_type = 2`) is not supported. Before creating or updating the database role, configure `password_encryption_type = 1` (recommended) or `0` via `gs_guc reload` (for example, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"`, or `-N all -I all` for a cluster; in-session `SET` is not supported), then create the role or reset an existing role's password with `ALTER USER`.
 
 See [Using an External Database](installation.md#using-an-external-database) for configuration examples.
 
@@ -39,12 +39,13 @@ GPUStack supports a variety of General-Purpose Accelerators as inference backend
 - [x] AMD GPU
 - [x] Ascend NPU
 - [x] Hygon DCU
+- [x] T-Head PPU
 - [x] MetaX GPU
 - [x] MThreads GPU (Experimental)
 - [x] Iluvatar GPU (Experimental)
 - [x] Cambricon MLU (Experimental)
-- [x] T-Head PPU (Experimental)
 - [x] Intel GPU (Experimental)
+- [x] Denglin GPU (Experimental)
 
 Ensure all required drivers and toolkits are installed before running GPUStack.
 
@@ -162,9 +163,28 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Custom
 
+### T-Head PPU
+
+#### Requirements { #requirements_8 }
+
+- T-Head PPU Driver
+- T-Head PPU SDK
+
+Run the following commands to verify:
+
+```bash
+sudo ppu-smi
+```
+
+#### Supported Inference Backends { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Custom
+
 ### MetaX GPU
 
-#### Requirements
+#### Requirements { #requirements_4 }
 
 - [MetaX GPU Driver](https://developer.metax-tech.com/softnova/download?package_kind=Driver)
 - [MetaX MACA SDK](https://developer.metax-tech.com/softnova/download?package_kind=SDK)
@@ -179,7 +199,7 @@ Run the following commands to verify:
 sudo mx-smi
 ```
 
-#### Supported Inference Backends
+#### Supported Inference Backends { #supported-inference-backends_4 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
@@ -187,7 +207,7 @@ sudo mx-smi
 
 ### MThreads GPU
 
-#### Requirements
+#### Requirements { #requirements_5 }
 
 - [MThreads GPU Driver](https://docs.mthreads.com/)
 - [MThreads Container Toolkit](https://developer.mthreads.com/sdk/download/CloudNative)
@@ -207,7 +227,7 @@ sudo docker info 2>/dev/null | grep -q "mthreads" \
     || (echo "MThreads Container Toolkit not configured"; exit 1)
 ```
 
-#### Supported Inference Backends
+#### Supported Inference Backends { #supported-inference-backends_5 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
@@ -215,7 +235,7 @@ sudo docker info 2>/dev/null | grep -q "mthreads" \
 
 ### Iluvatar GPU
 
-#### Requirements
+#### Requirements { #requirements_6 }
 
 - [Iluvatar GPU Driver](https://support.iluvatar.com/#/login)
 - [Iluvatar Container Toolkit](https://github.com/Deep-Spark/ix-container-toolkit)
@@ -235,14 +255,14 @@ sudo docker info 2>/dev/null | grep -q "iluvatar" \
     || (echo "Iluvatar Container Toolkit not configured"; exit 1)
 ```
 
-#### Supported Inference Backends
+#### Supported Inference Backends { #supported-inference-backends_6 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Custom
 
 ### Cambricon MLU
 
-#### Requirements
+#### Requirements { #requirements_7 }
 
 - Cambricon MLU Driver
 - Cambricon NeuWare Toolkit
@@ -253,27 +273,8 @@ Run the following commands to verify:
 sudo cnmon
 ```
 
-#### Supported Inference Backends
+#### Supported Inference Backends { #supported-inference-backends_7 }
 
-- [x] Custom
-
-### T-Head PPU
-
-#### Requirements
-
-- T-Head PPU Driver
-- T-Head PPU SDK
-
-Run the following commands to verify:
-
-```bash
-sudo ppu-smi
-```
-
-#### Supported Inference Backends
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
 - [x] Custom
 
 ### Intel GPU
@@ -318,6 +319,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### Supported Inference Backends
 
 - [x] [vLLM](https://github.com/vllm-project/vllm) (requires a custom image; no built-in runner image yet)
+- [x] Custom
+
+### Denglin GPU
+
+#### Requirements
+
+- Denglin host driver suite, including DL-SMI (`dlsmi`) and DLML (`libdlml.so`).
+- Denglin container runtime (DLRT), registered as the OCI runtime `dlrt` in Docker or containerd.
+- **Docker**: Start the worker with `--runtime dlrt`. The GPUStack worker image declares `DENGLIN_DEVICES=all`, allowing DLRT to inject DLML and all devices for detection. Model containers receive only their authorized devices.
+- **Kubernetes**: Register the `dlrt` handler in containerd on every Denglin node. The GPUStack Operator publishes the `dlrt` RuntimeClass, and the worker DaemonSet uses it when `worker.gpuVendors` includes `denglin`. See [Denglin vendor prerequisites](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin) for setup and conflict checks.
+
+The host driver and DLRT are vendor prerequisites; GPUStack does not bundle them.
+
+Run the following commands to verify the host driver and Docker runtime:
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+For Kubernetes, verify that the RuntimeClass exists:
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### Supported Inference Backends
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (requires a custom Denglin image; no built-in runner image yet)
 - [x] Custom
 
 ## Networking Requirements

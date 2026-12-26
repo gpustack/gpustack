@@ -275,7 +275,7 @@ async def test_gpu_devices_view_keeps_unique_ids_when_type_or_index_missing():
         (
             worker_after_create_view_stmt_opengauss,
             "'idx' || s.idx::TEXT",
-            "WHEN length(w.status::jsonb->'gpu_devices'->s.idx->>'index') > 0",
+            "WHEN length(s.gpu_devices->s.idx->>'index') > 0",
         ),
     ],
 )
@@ -295,3 +295,6 @@ def test_gpu_devices_view_ddl_falls_back_to_ordinal_across_dialects(
     if ddl is worker_after_create_view_stmt_opengauss:
         assert "NULLIF(" not in ddl
         assert "length(" in ddl
+        assert "workers w,\n" not in ddl
+        assert "AS s(idx)" not in ddl
+        assert "AS idx" in ddl

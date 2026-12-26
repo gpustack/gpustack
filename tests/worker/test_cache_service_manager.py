@@ -1060,6 +1060,43 @@ def test_start_instance_custom_version_without_declared_versions():
     assert update.call_args[1]["state"] != CacheServiceStateEnum.ERROR
 
 
+def test_start_instance_omitted_version_picks_runtime_compatible_default(monkeypatch):
+    """When an existing service row has no pinned provider_version and the
+    global default_version only serves another accelerator family, the worker
+    picks the newest version supporting its own runtime."""
+    manager, clientset = _build_manager(worker_id=1)
+    monkeypatch.setattr(manager, "_detect_runtime", lambda: ("cuda", "13.2", None))
+    cache_service = _new_cache_service(
+        provider_version=None,
+        config=CacheServiceConfig(fields={"ram_size": 8}),
+    )
+    provider = _new_provider(
+        runner_dependency="lmcache",
+        default_version="0.5.9",
+        versions={
+            "0.5.7": CacheProviderVersionConfig(
+                runtime_images={
+                    "cuda": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                    "cpu": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                },
+                run_command="lmcache server --host {{host}} --port {{port}}",
+            ),
+            "0.5.9": CacheProviderVersionConfig(
+                runtime_images={
+                    "cann-910b": {"9.3": "gpustack/runner:cann9.3-910b-vllm0.34.0"},
+                },
+                run_command="lmcache server --host {{host}} --port {{port}}",
+            ),
+        },
+    )
+
+    create, update = _run_start(manager, clientset, cache_service, provider)
+
+    container = create.call_args[0][0].containers[0]
+    assert container.image == "gpustack/runner:cuda13.2-vllm0.35.0"
+    assert update.call_args[1]["state"] != CacheServiceStateEnum.ERROR
+
+
 def test_start_instance_renders_fs_l2_adapter():
     """A single L2 storage entry renders as one flag carrying the adapter
     JSON, with the backend key as "type" and booleans as JSON booleans."""
@@ -3190,3 +3227,21 @@ def test_start_instance_resolves_provider_default_rdma_transport():
 
     container = create.call_args[0][0].containers[0]
     assert getattr(container, "rdma", False) is True
+
+
+@pytest.mark.asyncio
+async def test_watch_cache_service_instances_scopes_to_worker_id():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    manager, clientset = _build_manager(worker_id=42)
+    clientset.cache_service_instances.awatch = AsyncMock(
+        side_effect=asyncio.CancelledError
+    )
+
+    await manager.watch_cache_service_instances_event()
+
+    clientset.cache_service_instances.awatch.assert_awaited_once_with(
+        callback=manager._handle_cache_service_instance_event,
+        params={"worker_id": 42},
+    )

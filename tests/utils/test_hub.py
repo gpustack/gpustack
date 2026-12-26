@@ -760,3 +760,38 @@ def test_read_safetensors_require_index_transient_error_not_cached(config, monke
     assert index_calls == 2
     assert read_safetensors_tensors(m, ".engram.embed.", require_index=True) == ENGRAM
     assert index_calls == 2
+
+
+def test_read_repo_file_content_bounds_gzip_decompression(monkeypatch):
+    """Gzip-encoded HF JSON files are decompressed up to the size cap and rejected above it."""
+    import gzip
+
+    small_gzip = gzip.compress(json.dumps({"architectures": ["Llama"]}).encode())
+    oversized_gzip = gzip.compress(b"{" + b" " * 1024 + b"}")
+
+    class _FakeFS:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def open(self, _path, _mode="rb"):
+            return io.BytesIO(self._payload)
+
+    model = Model(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/gzip-test",
+    )
+
+    monkeypatch.setattr(hub, "_MAX_REPO_JSON_BYTES", 256)
+    monkeypatch.setattr(hub, "HfFileSystem", lambda token=None: _FakeFS(small_gzip))
+    assert read_repo_file_content(model, "config.json") == {"architectures": ["Llama"]}
+
+    monkeypatch.setattr(hub, "HfFileSystem", lambda token=None: _FakeFS(oversized_gzip))
+    assert read_repo_file_content(model, "config.json") is None
+
+    monkeypatch.setattr(
+        hub,
+        "HfApi",
+        lambda token=None: SimpleNamespace(file_exists=lambda *_: True),
+    )
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        read_repo_file_content(model, "config.json", raise_on_error=True)

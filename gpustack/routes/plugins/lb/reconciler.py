@@ -15,10 +15,12 @@ targets and their instances, never from instance state — health and
 concurrency live in the gateway plugin. That is what keeps a state
 flap from rewriting the shared CR for every route.
 
-The Istio route name an EnvoyFilter matches is exactly the ingress
-name (``ai-route-route-<id>.internal``) — the fallback filter matches
-it the same way, and Istio route-name matching has no prefix
-semantics, so an exact string is the whole story.
+The Istio route name an EnvoyFilter matches is the namespace-qualified
+ingress name when the ingress lives outside the gateway's namespace
+(``qa42/ai-route-route-<id>.internal``), and the bare ingress name
+(``ai-route-route-<id>.internal``) when it does not -- Higress qualifies
+matchRule ingress names the same way. Istio route-name matching has no
+prefix semantics, so the exact string is the whole story.
 """
 
 import json
@@ -38,7 +40,11 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
-from gpustack.gateway.utils import DestinationTupleList, scale_weight
+from gpustack.gateway.utils import (
+    DestinationTupleList,
+    lb_envoy_filter_prefix,
+    scale_weight,
+)
 from gpustack.routes.plugins.artifacts import RouteArtifactCollector
 from gpustack.routes.plugins.lb.config import (
     LB_CONTEXT_CR_NAME as CONTEXT_CR_NAME,
@@ -62,7 +68,7 @@ TARGET_CLUSTERS_HEADER = "x-higress-target-cluster"
 
 
 def envoy_filter_name(ingress_name: str) -> str:
-    return f"gpustack-lb-{ingress_name}"
+    return f"{lb_envoy_filter_prefix}{ingress_name}"
 
 
 def candidate_cluster_name(registry: Any) -> str:
@@ -344,6 +350,7 @@ def lb_route_envoy_filter(
     name: str,
     namespace: str,
     route_name: str,
+    ingress_name: Optional[str] = None,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
@@ -378,6 +385,12 @@ def lb_route_envoy_filter(
     probe reads it back on the next event to know what pool this
     filter's redirect went live over.
 
+    ``route_name`` is the Istio route name the patches match -- the
+    namespace-qualified ingress name when the route lives outside the
+    gateway namespace. ``ingress_name`` is the bare name and stays the
+    re-entry marker value: the legacy fallback ingress matcher compares
+    the bare value.
+
     One CR instead of two: both patches address the same route by exact
     name, and the gateway cannot match a set of routes any other way, so a
     per-route filter is the floor -- merging is what is left to save."""
@@ -410,7 +423,7 @@ def lb_route_envoy_filter(
                     # to tell an internal-redirect re-entry from a first
                     # hop.
                     "value": get_4xx_5xx_fallback_value(
-                        route_name,
+                        ingress_name or route_name,
                         extra_req_headers=None,
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
@@ -439,6 +452,7 @@ async def _ensure_envoy_filter(
     ingress_name: str,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
     present: bool,
+    route_name: Optional[str] = None,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
@@ -459,7 +473,8 @@ async def _ensure_envoy_filter(
     body = lb_route_envoy_filter(
         name=name,
         namespace=namespace,
-        route_name=ingress_name,
+        route_name=route_name or ingress_name,
+        ingress_name=ingress_name,
         max_internal_redirects=max_internal_redirects,
         reselect=reselect,
         reentry_status_codes=reentry_status_codes,
@@ -717,15 +732,18 @@ async def sync_model_route_lb(
 ) -> None:
     """Reconcile one route's LB gateway artifacts. ``ingress_name`` is
     the bare mcp-handler style name (``ai-route-route-<id>.internal``);
-    its prefixed form addresses the matchRule, the bare form is the
-    Istio route name the EnvoyFilter matches.
+    its namespace-qualified form addresses both the matchRule and the
+    EnvoyFilter's route match, while the bare form names the filter CR
+    and rides the re-entry marker (the legacy fallback matcher compares
+    the bare value).
 
     The matchRule is declared on the collector (one flush per CR across
     the mapper sync and every plugin) and the EnvoyFilter — a
-    single-owner, per-route resource — is written directly. On the
-    create direction, the rule is flushed BEFORE the EnvoyFilter lands
-    (see the ordering note at the bottom) — whatever collector was
-    passed in, shared or local to one plugin.
+    single-owner, per-route resource — is written directly. The rule
+    flush and the EnvoyFilter write are ordered so the route never
+    serves weighted_clusters while the finisher rewrites (see the
+    ordering note at the bottom) — whatever collector was passed in,
+    shared or local to one plugin.
     """
     ingress_prefix = f"{cfg.get_namespace()}/"
     if cfg.get_namespace() == cfg.gateway_namespace:
@@ -862,18 +880,25 @@ async def sync_model_route_lb(
             else []
         ),
     )
-    # Order by direction: on create the matchRule must land BEFORE the
-    # EnvoyFilter switches the route to cluster_header — writing the
-    # filter first opens a window (and, if the rule flush fails after
-    # its retries, a permanent state) where the route has no candidates.
-    # The early flush is restricted to this CR (only_cr), so it never
-    # touches another plugin's pending declarations and stays correct
-    # whatever the registration order. On delete the filter goes first,
-    # restoring the static weighted_clusters destination before the
-    # rule is stripped. The flush runs for a local collector too: the
-    # alternative flush site in ``reconcile_route`` (the bare-context
-    # fallback) is after the EnvoyFilter write, which reopens the very
-    # window this ordering closes.
+    # Order by direction, so the route never serves weighted_clusters
+    # while the finisher rewrites the body: on create the matchRule must
+    # land BEFORE the EnvoyFilter switches the route to cluster_header —
+    # writing the filter first opens a window (and, if the rule flush
+    # fails after its retries, a permanent state) where the route has no
+    # candidates. On strip the rule goes BEFORE the filter delete: a
+    # route still serving while the delete propagates answers the
+    # candidate-less window with the plugin's no-header 503 (retryable),
+    # never with the finisher's rewrite paired against Envoy's
+    # independent weighted roll (a wrong-model 404). The caller removes
+    # the ingress ahead of this pass whenever the route is going away
+    # entirely (see sync_gateway), so the strip normally runs over a
+    # route that no longer serves at all. The early flush is restricted
+    # to this CR (only_cr), so it never touches another plugin's pending
+    # declarations and stays correct whatever the registration order.
+    # The flush runs for a local collector too: the alternative flush
+    # site in ``reconcile_route`` (the bare-context fallback) is after
+    # the EnvoyFilter write, which reopens the very window this ordering
+    # closes.
     #
     # Once the route is live, the ordering follows what the LIVE filter
     # and PUBLISHED pool can wrongly answer while the two resources
@@ -917,11 +942,9 @@ async def sync_model_route_lb(
         if rule_config is not None
         else _LiveFilter(LIVE_ABSENT, 0, False)
     )
-    # The delete path (no rule at all) keeps its own fixed order: the
-    # filter goes first, restoring the static weighted_clusters
-    # destination before the collector strips the rule (the strip flush
-    # happens outside this function, so "staged first" and "written
-    # before the skipped flush" coincide here).
+    # The strip path (no rule at all) never stages: the flush below
+    # strips the rule before the filter delete, so the rewrite coverage
+    # comes down while the cluster_header patch is still in force.
     staging = (
         _staging_decision(live, new_trigger, new_valve, has_provider)
         if rule_config is not None
@@ -930,6 +953,7 @@ async def sync_model_route_lb(
     filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
         ingress_name=ingress_name,
+        route_name=full_ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,
@@ -962,7 +986,9 @@ async def sync_model_route_lb(
         if staging == STAGE_CEILING:
             prewrite["reentry_status_codes"] = ["503"]
         await _ensure_envoy_filter(**prewrite)
-    if rule_config is not None:
-        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    # Both directions flush here: create publishes the candidates before
+    # the filter installs cluster_header; strip withdraws them before the
+    # filter delete restores weighted_clusters.
+    await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
     if staging != STAGE_TARGET:
         await _ensure_envoy_filter(**filter_kwargs)

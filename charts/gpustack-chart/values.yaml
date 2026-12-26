@@ -431,8 +431,8 @@ worker:
   # cluster to schedule workers for multiple runtimes side-by-side.
   # Controls per-DaemonSet driver volume mounts and runtimeClassName.
   # Supported values (per entry):
-  #   nvidia    - NVIDIA GPU; sets runtimeClassName to "nvidia"
-  #   mthreads  - Moore Threads GPU; sets runtimeClassName to "mthreads"
+  #   nvidia    - NVIDIA GPU; uses global.manufacturers.nvidia.runtimeName (default "nvidia")
+  #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
   #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and /usr/local/Ascend/ascend-toolkit
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
@@ -441,6 +441,7 @@ worker:
   #   intel     - Intel XPU (Arc / Battlemage); uses operator device plugin by
   #               default (Auto), falling back to ZE_AFFINITY_MASK (see `intel`)
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
+  #   denglin   - Denglin GPU; uses global.manufacturers.denglin.runtimeName (default "dlrt")
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK
   #
   # A CPU worker DaemonSet (`<release>-worker`) is rendered alongside these
@@ -499,6 +500,38 @@ worker:
   nodeSelector: {}
   port: 10150
   metricsPort: 10151
+  # Worker pod probes. Each is rendered verbatim when non-empty; set to null/{}
+  # to disable a probe. A worker checks the server version and registers before
+  # it starts serving HTTP, so the startupProbe (up to ~300s here) guards the
+  # slow-start window before readiness and liveness take over — increase its
+  # `failureThreshold` for workers that are slow to register. The readiness and
+  # liveness timeouts leave headroom for a worker whose API is busy under load.
+  # Ports refer to the container's named `api` port.
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: api
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
   environmentConfig: {}
   # Host path for worker data directory.
   dataDir: /var/lib/gpustack

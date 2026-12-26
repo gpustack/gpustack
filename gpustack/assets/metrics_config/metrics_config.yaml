@@ -1378,6 +1378,9 @@ runtime_mapping:
       smg_router_requests: gpustack:smg_router_requests
       smg_worker_selection: gpustack:smg_worker_selections
       smg_worker_requests_active: gpustack:smg_worker_requests_active
+      # sgl_router_worker_requests counts dispatch outcomes, not selections.
+      sgl_router_requests: gpustack:smg_router_requests
+      sgl_router_worker_inflight_requests: gpustack:smg_worker_requests_active
 
   vLLM:
     "*": # Reference exporter: v0.33.0rc3

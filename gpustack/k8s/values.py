@@ -324,10 +324,9 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
 # which `tests/k8s/test_chart_values.py` checks this against rather than
 # trusting the two copies to stay in step.
 #
-# UNKNOWN is the no-GPU sentinel. The chart has no Denglin DaemonSet.
+# UNKNOWN is the no-GPU sentinel and maps to no vendor DaemonSet.
 _NON_CHART_RUNTIMES = {
     ManufacturerEnum.UNKNOWN,
-    ManufacturerEnum.DENGLIN,
 }
 CANONICAL_GPU_VENDORS = frozenset(
     runtime.value for runtime in ManufacturerEnum if runtime not in _NON_CHART_RUNTIMES

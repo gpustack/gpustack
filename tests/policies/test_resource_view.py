@@ -18,6 +18,7 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.schemas.models import (
+    BackendEnum,
     ComputedResourceClaim,
     Model,
     SourceEnum,
@@ -316,14 +317,24 @@ def test_every_backend_uses_reservations_from_its_constructor(selector_type):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-def test_distributed_deployment_limit_uses_model_bindings(worker_id):
-    from gpustack.schemas.models import BackendEnum
-
+@pytest.mark.parametrize(
+    "backend,existing_backend",
+    [
+        (BackendEnum.VLLM, BackendEnum.VLLM),
+        (None, BackendEnum.VLLM),
+        (BackendEnum.VLLM, ""),
+        ("", None),
+    ],
+)
+def test_distributed_deployment_limit_uses_model_bindings(
+    worker_id, backend, existing_backend
+):
     model = _model()
-    model.backend = BackendEnum.VLLM
+    model.backend = backend
     existing = _instance(1)
     existing.name = "distributed-model"
-    existing.model = SimpleNamespace(backend=BackendEnum.VLLM)
+    existing.model = _model()
+    existing.model.backend = existing_backend
     existing.distributed_servers = SimpleNamespace(
         subordinate_workers=[SimpleNamespace(worker_id=2)]
     )
@@ -339,14 +350,15 @@ def test_distributed_deployment_limit_uses_model_bindings(worker_id):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-@pytest.mark.parametrize("backend, allowed", [("vllm", True), ("sglang", False)])
+@pytest.mark.parametrize(
+    "backend, allowed",
+    [(BackendEnum.VLLM, True), (None, True), (BackendEnum.SGLANG, False)],
+)
 def test_managed_vllm_bindings_use_resource_and_port_admission(
     worker_id, backend, allowed
 ):
-    from gpustack.schemas.models import BackendEnum
-
     model = _model()
-    model.backend = BackendEnum.VLLM if backend == "vllm" else BackendEnum.SGLANG
+    model.backend = backend
     existing = _instance(1)
     existing.name = "managed-model"
     existing.model = model
@@ -414,3 +426,23 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+def test_vram_holders_lists_every_instance_on_a_gpu():
+    main = _instance(1, vram=20)
+    subordinate = _instance(2, vram=90)
+    subordinate.worker_id = 2
+    subordinate.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=1,
+                gpu_type="cuda",
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10}),
+            )
+        ]
+    )
+    view = ResourceView([main, subordinate])
+
+    assert view.vram_holders(1, "cuda") == {0: [(main, 20), (subordinate, 10)]}
+    assert view.vram_holders(1, "rocm") == {}
+    assert view.vram_holders(3) == {}

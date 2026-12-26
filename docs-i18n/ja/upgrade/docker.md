@@ -35,14 +35,17 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+`--stop-timeout 60` を付けずに作成した既存のコンテナーは、60 秒の停止タイムアウトを自動的に引き継ぎません。既存コンテナーの停止時には `docker stop -t 60` を指定し、コンテナーを再作成する際に `--stop-timeout 60` を追加してください。
 
 ## ワーカーのアップグレード { #upgrade-the-workers }
 
@@ -69,3 +72,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    同梱の `docker-compose.server.yaml` では、組み込みサービスが正常に終了できるよう GPUStack サーバーサービスに `stop_grace_period: 60s` を設定しています。カスタムの Docker Compose ファイルでも同様に `stop_grace_period: 60s` を設定し、単独の `docker run` デプロイメントでは `--stop-timeout 60` を指定してください。コンテナー内では組み込み PostgreSQL サービスに s6 の `timeout-kill` 上限（`40s`）が設定されているため、`--stop-timeout`、`docker stop -t`、または `stop_grace_period` を引き上げるだけではこの 40 秒の上限は延長されません。

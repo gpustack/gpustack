@@ -442,6 +442,8 @@ def test_lmcache_provider_declaration():
     # build as images come and go. A service may still pin its own image
     # via the reserved "custom" version.
     assert provider.runner_dependency == "lmcache"
+    assert provider.runner_frameworks == ["cuda", "cann"]
+    assert provider.runner_dependency_versions == ">=0.5.2"
     assert provider.versions == {}
     assert provider.default_version is None
     assert provider.custom_version is True
@@ -450,19 +452,29 @@ def test_lmcache_provider_declaration():
     # of the wiring and not of a version number that moves with the images.
     derived = with_runner_versions([provider], list_runners())[0]
     assert derived.versions, "the packaged runners should carry lmcache"
-    version_config, version = derived.get_version_config()
-    assert version == derived.default_version
-    # The vLLM runners rather than upstream's image: P2P needs nixl, which
-    # upstream ships as an optional extra and does not bundle. The worker
-    # resolves per node, so a heterogeneous per_node fleet mixes images.
-    for backend, images in version_config.runtime_images.items():
-        for runtime, image in images.items():
-            assert "gpustack/runner:" in image
-            assert version_config.resolve_image(backend, runtime) == image
-    # A node with no accelerator reads one entry of that matrix like any
-    # other node, rather than a slot of its own beside it.
-    assert CPU_BACKEND in version_config.runtime_images
-    assert version_config.image is None
+    assert "0.4.4" not in derived.versions
+    for version_config in derived.versions.values():
+        for backend, images in version_config.runtime_images.items():
+            for runtime, image in images.items():
+                assert "gpustack/runner:" in image
+                assert version_config.resolve_image(backend, runtime) == image
+        assert version_config.image is None
+
+    cuda_default = derived.default_version_for_runtimes([("cuda", None)])
+    assert cuda_default is not None
+    cuda_config = derived.versions[cuda_default]
+    assert "cuda" in cuda_config.runtime_images
+    # A node with no accelerator borrows from a device-free-capable family.
+    assert CPU_BACKEND in cuda_config.runtime_images
+
+    cann_default = derived.default_version_for_runtimes([("cann", "910b")])
+    assert cann_default is not None
+    cann_config = derived.versions[cann_default]
+    assert "cann-910b" in cann_config.runtime_images
+    assert "cann-a3" in cann_config.runtime_images
+    assert "cann-950" not in cann_config.runtime_images
+    assert "cann-310p" not in cann_config.runtime_images
+    assert CPU_BACKEND not in cann_config.runtime_images
     # Two components: the cache servers engines attach to, and the peer
     # registry P2P needs. A component owns its launch, so the version
     # slots carry none.
@@ -500,6 +512,7 @@ def test_lmcache_provider_declaration():
     # render empty and drop while the feature is off.
     assert coordinator.enabled_by == "enable_p2p"
     assert coordinator.gpu_access is False
+    assert coordinator.env == {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}
     assert server.depends_on == "coordinator"
     assert server.enabled_ports({}) == ["port", "metrics"]
     assert server.enabled_ports({"enable_p2p": True}) == ["port", "metrics", "p2p"]
@@ -845,8 +858,9 @@ def test_meshfusion_provider_is_a_branded_lmcache_clone():
         "default_runtime_images",
         "runner_dependency",
         # and with no release line read off those images, no accelerators
-        # to hold one to
+        # or version range to hold one to
         "runner_frameworks",
+        "runner_dependency_versions",
         # The two launch through different slots: MeshFusion's image is
         # expected to start the cache server itself.
         "default_run_command",
@@ -880,11 +894,10 @@ def test_meshfusion_provider_is_a_branded_lmcache_clone():
     assert meshfusion.runner_dependency is None
 
     # Every integration is framework-scoped — the catalog is the single
-    # accelerator gate. MeshFusion diverges from LMCache only by the
-    # extra cann-scoped vLLM entry (an assumed placeholder for XSKY;
-    # vllm-ascend trails vLLM, so its attachable range is declared
-    # separately). The connector settings mirror LMCache's, while MeshFusion
-    # omits the non-hybrid manager flag because its image owns that setup.
+    # accelerator gate. Both providers declare cuda and cann vLLM entries,
+    # with different cann version floors and connector settings. MeshFusion's
+    # connector settings mirror LMCache's cuda entry, while MeshFusion omits
+    # the non-hybrid manager flag because its image owns that setup.
     vllm_entries = [
         c for c in meshfusion.inference_backend_integrations if c.backend == "vLLM"
     ]
@@ -941,7 +954,13 @@ def test_meshfusion_provider_is_a_branded_lmcache_clone():
     assert meshfusion.integration_for("vLLM") is vllm_entries[0]
     assert meshfusion.integration_for("vLLM", "rocm") is None
     assert meshfusion.integration_for("SGLang", "cann") is None
-    assert all(c.frameworks == ["cuda"] for c in lmcache.inference_backend_integrations)
+    assert [
+        (c.backend, c.frameworks) for c in lmcache.inference_backend_integrations
+    ] == [
+        ("vLLM", ["cuda"]),
+        ("vLLM", ["cann"]),
+        ("SGLang", ["cuda"]),
+    ]
 
     # XSKY's store (catalog key "xdfs", rendered as the NIXL dynamic
     # adapter and branded with the XSKY icon) is the only L2 tier
@@ -1288,6 +1307,54 @@ def test_render_injection_returns_none_for_incompatible_backend():
         {"host": "10.0.0.5", "port": 9000},
     )
     assert rendered is None
+
+
+def test_lmcache_cann_vllm_integration_uses_grpc_and_disables_vmm_api():
+    """On Ascend (CANN), LMCache selects gRPC transport and disables the VMM
+    extensible KV cache path while keeping CUDA and SGLang integrations intact."""
+    provider = _asset_provider("LMCache")
+    cann_vllm = provider.integration_for("vLLM", "cann")
+    assert cann_vllm is not None
+    assert cann_vllm.frameworks == ["cann"]
+    assert cann_vllm.versions == ">=0.34.0"
+
+    rendered = render_injection(
+        provider,
+        "vLLM",
+        {"host": "10.0.0.5", "port": 9000, "locality": "node_local"},
+        framework="cann",
+    )
+    assert rendered is not None
+    env, args, files = rendered
+    assert env == {"PYTHONHASHSEED": "0"}
+    assert files == {}
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1]) == {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": "grpc://10.0.0.5",
+            "lmcache.mp.port": 9000,
+            "lmcache.mp.mp_transfer_mode": "auto",
+            "lmcache.mp.use_vmm_api": False,
+        },
+    }
+    assert args[2:] == ["--shutdown-timeout", "20"]
+
+    # CUDA vLLM and SGLang integrations stay unchanged, and SGLang has no CANN entry.
+    cuda_rendered = render_injection(
+        provider,
+        "vLLM",
+        {"host": "10.0.0.5", "port": 9000, "locality": "node_local"},
+        framework="cuda",
+    )
+    assert cuda_rendered is not None
+    cuda_payload = json.loads(cuda_rendered[1][1])
+    assert (
+        cuda_payload["kv_connector_extra_config"]["lmcache.mp.host"] == "tcp://10.0.0.5"
+    )
+    assert "lmcache.mp.use_vmm_api" not in cuda_payload["kv_connector_extra_config"]
+    assert provider.integration_for("SGLang", "cann") is None
 
 
 def test_resolve_image_matches_minor_version_keys():
