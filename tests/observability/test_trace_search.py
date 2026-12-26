@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import re
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -127,6 +129,9 @@ def test_platform_row_uses_cluster_for_fallback_and_projects_entry(
         {"upstream_cluster": "outbound|80||model-10-12.static"},
         {"upstream_cluster": "outbound|80||model-1-12.static.other"},
         {"upstream_cluster": "outbound|80||model-1-12-dp0-w0.static"},
+        {"upstream_cluster": "outbound|80||model-0-12.static"},
+        {"upstream_cluster": "outbound|80||model-1-0-dp0.static"},
+        {"upstream_cluster": "outbound|80||model-1-01.static"},
         {"http.method": None},
         {"http.method": "GET"},
         {"http.status_code": None, "response_flags": "DC"},
@@ -172,6 +177,34 @@ def test_platform_row_keeps_http_status_and_disconnect_independent(
         for criteria in ("2xx", "3xx", "4xx", "5xx", "disconnected")
         if matches_http_status(row, criteria)
     } == filters
+
+
+@pytest.mark.parametrize("cluster", ["model-1-0.static", "model-1-0.dns"])
+@pytest.mark.parametrize("status", ["200", "503"])
+def test_a_request_that_waited_is_listed_once_without_an_instance(
+    gateway_span, cluster, status
+):
+    """The Server that held it adds a span of its own, which is no other request."""
+    attrs = {"upstream_cluster": f"outbound|80||{cluster}", "http.status_code": status}
+    entry = replace(gateway_span, attrs={**gateway_span.attrs, **attrs})
+    held = replace(
+        gateway_span,
+        id="0000000000000009",
+        parent_id=entry.id,
+        name="POST cold start entry",
+        service="gpustack.server",
+        kind="server",
+        attrs={
+            "http.request.method": "POST",
+            "gpustack.model_id": 1,
+            "http.response.status_code": int(status),
+        },
+    )
+    rows = [_entry_row("platform", TRACE_ID, span, 1) for span in (entry, held)]
+    assert rows[1] is None
+    assert rows[0].entry_span_id == entry.id
+    assert rows[0].status_code == int(status)
+    assert (rows[0].instance_id, rows[0].instance_name) == (None, None)
 
 
 def test_platform_row_accepts_public_server_entry_only(gateway_span):
@@ -544,6 +577,12 @@ async def test_same_second_and_partial_trace_use_only_search_across_pages():
     }
 
 
+@pytest.fixture
+def small_batches(monkeypatch):
+    """Ask Tempo for no more than a page, so that a few traces fill a query."""
+    monkeypatch.setattr(trace_search, "_SLICE_TRACES", (1, 1024))
+
+
 def _block_client(*blocks):
     client = _client()
     fragments = []
@@ -628,6 +667,7 @@ def _sliced_client(*traces):
     return client
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("page_size", [3, 10])
 @pytest.mark.parametrize("cross_block", [False, True])
@@ -681,6 +721,7 @@ async def test_pd_entries_survive_pagination(page_size, cross_block):
     ]
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_batch_search_keeps_new_entries_from_old_traces():
     early_root = _grouped_trace(
@@ -703,6 +744,7 @@ async def test_batch_search_keeps_new_entries_from_old_traces():
     assert any(call.args[1]["start"] > 90 for call in client.get_json.await_args_list)
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_older_traces_can_fill_a_page_with_later_entries():
     # The first query only sees newer roots, while earlier roots contain
@@ -735,6 +777,7 @@ async def test_entry_cursor_skips_consumed_rows_when_a_newer_trace_arrives():
     )
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_dense_same_second_keeps_all_entries():
     client = _sliced_client(*(_trace(str(i), _entry(i)) for i in range(1, 6)))
@@ -765,6 +808,7 @@ def _timed_trace(number, start, *, duration=None, **kwargs):
     return {**_trace(f"{number:x}", span), "startTimeUnixNano": str(start)}
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_long_entries_overlapping_newer_batches_do_not_exhaust_search_budget():
     client = _sliced_client(
@@ -778,6 +822,7 @@ async def test_long_entries_overlapping_newer_batches_do_not_exhaust_search_budg
     assert client.get_json.await_count < trace_search._MAX_SEARCH_REQUESTS
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_entry_pages_use_ten_candidates_and_one_lookahead():
     client = _sliced_client(
@@ -785,7 +830,12 @@ async def test_entry_pages_use_ten_candidates_and_one_lookahead():
     )
 
     cursor = TracePagePosition(start=90, end=135, before=135).encode()
-    for newest, limits in ((40, [11, 22]), (30, [12, 23]), (20, [12, 23]), (10, [12])):
+    for newest, limits in (
+        (40, [11, 2001]),
+        (30, [12, 2001]),
+        (20, [12, 2001]),
+        (10, [12]),
+    ):
         client.get_json.reset_mock()
         page = await _page(client, cursor)
         assert [int(row.entry_span_id, 16) for row in page.items] == list(
@@ -798,6 +848,7 @@ async def test_entry_pages_use_ten_candidates_and_one_lookahead():
         assert [call.args[1]["limit"] for call in calls] == limits
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_rejected_candidates_continue_from_the_next_batch():
     traces = [
@@ -818,6 +869,7 @@ async def test_rejected_candidates_continue_from_the_next_batch():
     assert second.next_cursor is None
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout", [False, True])
 @pytest.mark.parametrize("keep", [0, 2])
@@ -896,6 +948,7 @@ async def test_saturated_opening_second_keeps_newer_entries_within_search_budget
     ]
 
 
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 async def test_distinct_nanoseconds_use_the_skipped_count_within_a_second():
     client = _sliced_client(*(_timed_trace(i, 100 * 10**9 + i) for i in range(1, 1101)))
@@ -909,14 +962,160 @@ async def test_distinct_nanoseconds_use_the_skipped_count_within_a_second():
         assert cursor
         calls = [call.args[1] for call in client.get_json.await_args_list]
         assert calls[0]["limit"] == (i + 1) * 10 + 1
-        overlap = calls[1:]
-        assert all(call["start"] == 100 for call in overlap)
-        limits = [call["limit"] for call in overlap]
-        assert limits[0] == calls[0]["limit"] + 11
-        assert limits[1:] == [limit * 2 for limit in limits[:-1]]
-        assert limits[-2] <= 1100 < limits[-1]
+        assert calls[1]["start"] == 100
+        assert len(calls) <= 3
 
 
+def _traffic_client(requests, *, delay=None):
+    """Answer for (number, trace start, entry start, entry end, trace end)."""
+    client = _client()
+
+    async def search(url, params):
+        if delay:
+            await delay(params)
+        start, end = params["start"] * 10**9, params["end"] * 10**9
+        late = re.search(r"trace:duration-span:duration>(\d+)ns", params["q"])
+        found = [
+            request
+            for request in requests
+            if request[1] <= end
+            and request[4] >= start
+            and (
+                late is None
+                or (request[4] - request[1]) - (request[3] - request[2])
+                > int(late.group(1))
+            )
+        ]
+        found.sort(key=lambda request: request[1], reverse=True)
+        traces = []
+        for number, began, entry, entry_end, ended in found[: params["limit"]]:
+            span = _entry(number, start=entry, request_id=f"req-{number}")
+            span["durationNanos"] = str(entry_end - entry)
+            trace = _trace(f"{number:x}", span)
+            trace["startTimeUnixNano"] = str(began)
+            trace["durationMs"] = (ended - began) // 10**6
+            traces.append(trace)
+        return {"traces": traces}
+
+    client.get_json.side_effect = search
+    return client
+
+
+def _newest(requests):
+    return [
+        request[0]
+        for request in sorted(
+            requests, key=lambda item: (item[2], f"{item[0]:x}"), reverse=True
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_hour_is_paged_without_gaps_or_doubles():
+    # 20,000 requests in one hour that take a minute each, so that hundreds run at
+    # any moment. Some start in the same nanosecond, some traces outlast their
+    # entry, and some entries begin long after their trace.
+    hour = 1_000_000
+    end = hour + 3 * 3600
+    requests = []
+    for i in range(1, 20_001):
+        began = hour * 10**9 + (i - i % 4 // 3) * 180_000_000
+        entry = began + (50 * 10**9 if i % 500 == 0 else 0)
+        done = entry + 60 * 10**9
+        requests.append((i, began, entry, done, done + (i % 7 == 0) * 10**9))
+    client = _traffic_client(requests)
+    cursor = TracePagePosition(start=end - 86400, end=end, before=end).encode()
+    seen = []
+    for number in range(12):
+        client.get_json.reset_mock()
+        page = await _page(client, cursor, page_size=100)
+        seen.extend(int(row.trace_id, 16) for row in page.items)
+        cursor = page.next_cursor
+        assert client.get_json.await_count <= (6 if number == 0 else 4)
+        assert max(c.args[1]["limit"] for c in client.get_json.await_args_list) < 2100
+    assert seen == _newest(requests)[:1200]
+
+
+@pytest.mark.asyncio
+async def test_slices_grow_over_quiet_time_and_stop_when_the_page_is_full():
+    end = 10_000_000
+    old = [
+        (i, *[(end - 20_000 - i) * 10**9] * 2, *[(end - 19_990 - i) * 10**9] * 2)
+        for i in range(1, 21)
+    ]
+    client = _traffic_client(old)
+    position = TracePagePosition(start=end - 30 * 86400, end=end, before=end)
+
+    page = await _page(client, position.encode())
+
+    assert [int(row.trace_id, 16) for row in page.items] == _newest(old)[:10]
+    calls = [call.args[1] for call in client.get_json.await_args_list]
+    assert [call["end"] - call["start"] for call in calls] == [900, 3600, 14400, 57600]
+    # Each slice begins where the one before ended.
+    assert [call["end"] for call in calls[1:]] == [c["start"] for c in calls[:-1]]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_slice_halves_the_next_one(monkeypatch):
+    monkeypatch.setattr(trace_search, "_SLOW_SLICE_SECONDS", 0)
+    end = 10_000_000
+    client = _traffic_client([])
+    position = TracePagePosition(start=end - 2000, end=end, before=end)
+
+    page = await _page(client, position.encode())
+
+    assert page.items == [] and page.next_cursor is None
+    calls = [call.args[1] for call in client.get_json.await_args_list]
+    assert [c["end"] - c["start"] for c in calls[:4]] == [900, 450, 225, 112]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found", [0, 3])
+async def test_a_search_out_of_time_returns_its_rows_and_where_to_go_on(
+    monkeypatch, found
+):
+    monkeypatch.setattr(trace_search, "_TEMPO_QUERY_TIMEOUT", 0.2)
+    end = 10_000_000
+    requests = [
+        (i, *[(end - 100 - i) * 10**9] * 2, *[(end - 99 - i) * 10**9] * 2)
+        for i in range(1, found + 1)
+    ] + [(9, *[(end - 5000) * 10**9] * 2, *[(end - 4999) * 10**9] * 2)]
+
+    async def never_answers_for_older_slices(params):
+        if params["end"] < end:
+            await asyncio.sleep(60)
+
+    position = TracePagePosition(start=end - 86400, end=end, before=end)
+    page = await _page(
+        _traffic_client(requests, delay=never_answers_for_older_slices),
+        position.encode(),
+    )
+    assert [int(row.trace_id, 16) for row in page.items] == list(range(1, found + 1))
+    assert page.next_cursor
+
+    rest = await _page(_traffic_client(requests), page.next_cursor)
+    assert [int(row.trace_id, 16) for row in rest.items] == [9]
+    assert rest.next_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_a_batch_with_nothing_before_the_cursor_ends_in_the_search_limit(
+    monkeypatch,
+):
+    async def consumed(client, base_url, query, position, limit, **kwargs):
+        """Traces that all began after the cursor, and more of them to read."""
+        return {"a": _trace("a", _entry(9))}, 5 * 10**9
+
+    monkeypatch.setattr(trace_search, "_search_metadata", consumed)
+    monkeypatch.setattr(trace_search, "_open_starts", lambda *args: [])
+    monkeypatch.setattr(trace_search, "_open_entry_starts", lambda *args: [])
+
+    with pytest.raises(ServiceUnavailableException) as exc:
+        await _page(_client(), page_size=2)
+    assert exc.value.details == {"code": "trace_search_limit"}
+
+
+@pytest.mark.usefixtures("small_batches")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budget", ["traces", "requests"])
 async def test_exhausted_search_budget_returns_search_limit_error(monkeypatch, budget):
@@ -1079,3 +1278,103 @@ async def test_span_time_and_identity_are_independent_of_the_trace_root():
     page = await _page(_client(trace))
     assert [row.entry_span_id for row in page.items] == ["0000000000000001"]
     assert not page.items[0].usage_ambiguous
+
+
+def _served_by(instance, request_id="shared", name=None):
+    """What Tempo projects of the span of the Worker that answered a request."""
+    values = {
+        "service.name": {"stringValue": "gpustack.worker"},
+        "gpustack.request_id": {"stringValue": request_id},
+        "gpustack.model_instance_id": {"intValue": str(instance)},
+        "gpustack.model_instance_name": {"stringValue": name or f"m-{instance}"},
+    }
+    return {
+        "spanID": f"{instance + 100:016x}",
+        "startTimeUnixNano": "100112000000",
+        "durationNanos": "1000000",
+        "attributes": [{"key": k, "value": v} for k, v in values.items()],
+    }
+
+
+def _waiting_client(entries, answer):
+    """Tempo with ``entries``, whose Worker spans are what ``answer`` returns."""
+    client = _client()
+
+    async def search(url, params):
+        if 'resource.service.name="gpustack.worker"' in params["q"]:
+            return answer(params)
+        return {"traces": entries}
+
+    client.get_json.side_effect = search
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served_by", "instance"),
+    [
+        ([_served_by(8)], (8, "m-8")),
+        ([], (None, None)),
+        # Two calls of one request to the same replica.
+        ([_served_by(8), _served_by(8)], (8, "m-8")),
+        # Sent again to another replica.
+        ([_served_by(8), _served_by(9)], (None, None)),
+        # Another request of the same trace.
+        ([_served_by(8, "other")], (None, None)),
+    ],
+)
+async def test_the_list_names_the_replica_that_answered_after_a_wait(
+    served_by, instance
+):
+    entry = _trace("ab", _entry(1, instance=0))
+    client = _waiting_client(
+        [entry], lambda _: {"traces": [_grouped_trace("ab", *served_by)]}
+    )
+    (row,) = (await _page(client)).items
+    assert (row.instance_id, row.instance_name) == instance
+    assert client.get_json.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_the_replica_is_only_looked_up_where_the_gateway_named_none():
+    client = _client(_trace("ab", _entry(1, instance=7)))
+    (row,) = (await _page(client)).items
+    assert row.instance_id == 7
+    client.get_json.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_waiting_requests_is_looked_up_in_bounded_queries():
+    ids = [f"{0xA0 + number:x}" * 16 for number in range(50)]
+    entries = [
+        _trace(id, _entry(1, instance=0, request_id=f"r-{id}", start=100111000000 + n))
+        for n, id in enumerate(ids)
+    ]
+    queries = []
+
+    def answer(params):
+        queries.append(params["q"])
+        traces = [id for id in ids if f'"{id}"' in params["q"]]
+        assert len(traces) <= params["limit"]
+        return {"traces": [_trace(id, _served_by(8, f"r-{id}")) for id in traces]}
+
+    page = await _page(_waiting_client(entries, answer), page_size=50)
+    assert [row.instance_id for row in page.items] == [8] * 50
+    assert len(queries) == 5
+    assert all(len(query.encode()) <= 1024 for query in queries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [ServiceUnavailableException("Trace query failed"), TimeoutError(), None],
+)
+async def test_the_list_does_without_the_replica_if_tempo_fails(failure):
+    def answer(_):
+        if failure is None:
+            return {"traces": [{"spans": []}]}
+        raise failure
+
+    client = _waiting_client([_trace("ab", _entry(1, instance=0))], answer)
+    (row,) = (await _page(client)).items
+    assert (row.entry_span_id, row.instance_id) == (f"{1:016x}", None)

@@ -221,7 +221,7 @@ def test_owner_only_gets_own_branch_of_exact_trace(trace_client, monkeypatch, vi
 
     monkeypatch.setattr(tempo_request_traces, "_tempo_get", get_tempo)
     session = SimpleNamespace(
-        exec=AsyncMock(return_value=[("own-request", 8, True, 9, 10)])
+        exec=AsyncMock(return_value=[("own-request", 8, True, 9, 10, None)])
     )
     client.app.dependency_overrides[get_session] = lambda: session
 
@@ -375,6 +375,7 @@ def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(trace_client):
     cursor = page.json()["cursor"]
     params = {**filters, "cursor": cursor}
     assert client.get(_TRACE_URL, params=params).status_code == 200
+    searches = tempo.get_json.await_count
     for changed in (
         dict(start=1),
         dict(scope="router"),
@@ -385,7 +386,7 @@ def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(trace_client):
         assert client.get(_TRACE_URL, params={**params, **changed}).status_code == 400
     assert client.get(_TRACE_URL.replace("42", "43"), params=params).status_code == 400
     assert client.get(_TRACE_URL, params={"cursor": cursor}).status_code == 400
-    assert tempo.get_json.await_count == 2
+    assert tempo.get_json.await_count == searches
 
 
 @pytest.mark.parametrize(
@@ -442,7 +443,9 @@ def test_native_server_search_preserves_usage_for_short_trace_ids(
     tempo = tempo_request_traces.TempoQueryClient(Mock())
     tempo.get_json = AsyncMock(return_value={"traces": [_trace(trace_id, span)]})
     client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("native", 7, True, 3, 4)]))
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=[("native", 7, True, 3, 4, None)])
+    )
     client.app.dependency_overrides[get_session] = lambda: session
     response = client.get(
         _TRACE_URL,
@@ -470,7 +473,9 @@ def test_scoped_platform_page_queries_usage_once_for_unambiguous_ids(trace_clien
     trace = _trace(_TRACE_ID, _entry(1), _entry(2), _entry(3, request_id="unique"))
     tempo.get_json = AsyncMock(return_value={"traces": [trace]})
     client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("unique", 10, True, 3, 4)]))
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=[("unique", 10, True, 3, 4, None)])
+    )
     client.app.dependency_overrides[get_session] = lambda: session
 
     response = client.get(
@@ -514,9 +519,9 @@ def test_filtered_platform_metrics_use_local_entries_and_one_sql_query(
     session = SimpleNamespace(
         exec=AsyncMock(
             return_value=[
-                ("duplicate", 10, True, 3, 7),
-                ("duplicate", 11, True, 4, 8),
-                ("unique", 12, True, 5, 9),
+                ("duplicate", 10, True, 3, 7, None),
+                ("duplicate", 11, True, 4, 8, None),
+                ("unique", 12, True, 5, 9, None),
             ]
         )
     )
@@ -552,7 +557,9 @@ def test_platform_metrics_use_only_candidates_already_read_for_paging(trace_clie
     ]
     tempo = _sliced_client(*traces)
     client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("r14", 11, True, 3, 7)]))
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=[("r14", 11, True, 3, 7, None)])
+    )
     client.app.dependency_overrides[get_session] = lambda: session
 
     params = {"scope": "platform", "start": 90, "end": 110, "page_size": 10}
@@ -567,20 +574,17 @@ def test_platform_metrics_use_only_candidates_already_read_for_paging(trace_clie
     assert (
         "shared" not in session.exec.await_args.args[0].compile().params["request_id_1"]
     )
-    assert tempo.get_json.await_count == 2
+    assert tempo.get_json.await_count == 1
     assert data["next_cursor"]
     response = client.get(_TRACE_URL, params={**params, "cursor": data["next_cursor"]})
     assert response.status_code == 200
     assert len(response.json()["items"]) == 5
     assert response.json()["next_cursor"] is None
-    assert tempo.get_json.await_count == 3
+    assert tempo.get_json.await_count == 2
     assert session.exec.await_count == 2
-    primary, overlap, next_page = [
-        call.args[1] for call in tempo.get_json.await_args_list
-    ]
-    assert primary["q"] == overlap["q"] == next_page["q"]
-    assert 'span.gpustack.request_id=~"^(' not in primary["q"]
-    assert primary["start"] < overlap["start"] < overlap["end"] == primary["end"]
+    first_page, next_page = [call.args[1] for call in tempo.get_json.await_args_list]
+    assert first_page["q"] == next_page["q"]
+    assert 'span.gpustack.request_id=~"^(' not in first_page["q"]
 
 
 @pytest.mark.parametrize("entry_id", [1, 2])
@@ -925,6 +929,7 @@ def test_trace_views_use_gateway_request_metrics(
                 row.completed,
                 row.prompt_token_count,
                 row.completion_token_count,
+                row.request_path,
             )
             for row in selected
         ]
@@ -1041,3 +1046,41 @@ async def test_missing_managed_ingest_credentials_fail_startup(tmp_path):
             pytest.fail("Server must not advertise an unusable authenticated receiver")
     assert app.state.http_client.closed
     assert app.state.http_client_no_proxy.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("known", "used", "shown"),
+    [
+        (None, ["/v1/chat/completions"], "/v1/chat/completions"),
+        # Sent again to a fallback under the same ID.
+        (None, ["/v1/embeddings", "/v1/embeddings"], "/v1/embeddings"),
+        (None, ["/v1/embeddings", "/v1/rerank"], None),
+        (None, ["/v1/embeddings", None], None),
+        (None, [None], None),
+        (None, [], None),
+        # Only the public paths are shown, and never a query.
+        (None, ["/v1/embeddings?api_key=secret"], None),
+        (None, ["/internal"], None),
+        ("/v1/embeddings", ["/v1/chat/completions"], "/v1/embeddings"),
+    ],
+)
+async def test_a_path_the_gateway_did_not_name_comes_from_the_usage(known, used, shown):
+    row = request_traces.RequestTraceRecord(
+        trace_id="a" * 32,
+        request_id="one",
+        started_at_ms=0,
+        duration_ms=1,
+        observed_by="gpustack.higress",
+        path=known,
+        status_code=200,
+        outcome=None,
+        stream=None,
+        instance_id=7,
+        has_engine=None,
+        engine=None,
+    )
+    usage = [("one", 5, True, 1, 1, path) for path in used]
+    session = SimpleNamespace(exec=AsyncMock(return_value=usage))
+    await request_traces._populate_request_metrics(session, 42, [row])
+    assert row.path == shown

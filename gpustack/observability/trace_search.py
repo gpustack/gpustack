@@ -1,6 +1,8 @@
 """Read request-level spans directly from Tempo Search, without trace lookups."""
 
 import asyncio
+import logging
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Literal, Optional, Set, Tuple
@@ -12,12 +14,13 @@ from gpustack.observability.request_traces import (
     RequestTraceRecord,
     TempoQueryClient,
     TracePagePosition,
-    _CLUSTER_ID,
     _CLUSTER_PATTERN,
     _GATEWAY,
     _GATEWAY_HTTP_CODE,
+    _MAX_SPANS_PER_SET,
     _NANOSECONDS_PER_SECOND,
     _SERVER,
+    _WORKER,
     _SGLANG_REQUEST_MODULE,
     _TEMPO_QUERY_TIMEOUT,
     _VLLM_MODULE_ATTRIBUTE,
@@ -28,8 +31,10 @@ from gpustack.observability.request_traces import (
     _engine_phase,
     _identifier_literal,
     _instance_name,
+    _positive_int,
     _resource_service,
     _scoped_http,
+    _search_batch,
     _search_limit_error,
     _search_metadata,
     _span_id,
@@ -38,12 +43,32 @@ from gpustack.observability.request_traces import (
     has_disconnect_flag,
 )
 
+logger = logging.getLogger(__name__)
+
 HttpStatusFilter = Literal["2xx", "3xx", "4xx", "5xx", "disconnected"]
 _EntryKey = Tuple[int, str, str]
 _MAX_SEARCH_REQUESTS = 32
 # Tempo 2.10 copies the scanner during scope lookahead. An attribute crossing
 # its 1 KiB read boundary can consume the next buffer and truncate the query.
 _SEARCH_QUERY_BYTES = 1024
+
+# A page is searched from its newest end in slices of time. The first one is small,
+# because an older slice may be a large scan for rows the page has no room for. An
+# empty or thin slice grows the next one, a full or slow one halves it.
+_FIRST_SLICE_SECONDS = 15 * 60
+_MIN_SLICE_SECONDS = 60
+_SLICE_GROWTH = 4
+_SLOW_SLICE_SECONDS = 2
+# Tempo needs about as long for one trace as for some hundred, so a query asks for
+# more than a page. The larger number is for traffic that the smaller cannot judge.
+_SLICE_TRACES = (500, 2000)
+# The most traces to read again for entries that are newer than their trace.
+_OVERLAP_TRACES = 2000
+
+# The rows of a page whose replica is looked up in one query, which has to stay
+# below that size, and how long the page waits for the answers.
+_REPLICA_LOOKUP_BATCH = 12
+_REPLICA_LOOKUP_TIMEOUT = 3
 
 _HTTP_CLASSES = {"2xx": 2, "3xx": 3, "4xx": 4, "5xx": 5}
 _DISCONNECT_PATTERN = "(^|.*,)[[:space:]]*DC[[:space:]]*(,.*|$)"
@@ -115,10 +140,14 @@ NATIVE_ID_FIELDS = {
 def platform_predicate(
     model_id: int, instance_id: Optional[int], http_status: Optional[str]
 ) -> str:
-    """Return the same-span conditions that identify a platform entry."""
+    """Return the same-span conditions that identify a platform entry.
+
+    Without an instance they include the one numbered 0, where the Server holds a
+    request until a replica serves. The row check rejects malformed names.
+    """
     cluster = _CLUSTER_PATTERN.format(
         model=model_id,
-        instance=instance_id if instance_id is not None else _CLUSTER_ID,
+        instance=instance_id if instance_id is not None else "[0-9]{1,19}",
     )
     gateway = [
         f'resource.service.name="{_GATEWAY}"',
@@ -378,6 +407,53 @@ class _EntrySearch:
         )
 
 
+def _late_query(query: str, lag: int) -> str:
+    """Keep the entries that began more than a time after their trace.
+
+    A trace lasts at least from its start to the end of the entry, so it is longer
+    than the entry by at least the time between the two starts.
+    """
+    late = f" | {{trace:duration-span:duration>{lag}ns}} | by(span:id)"
+    return query.replace(" | by(span:id)", late, 1)
+
+
+def _overlap_estimate(traces: List[dict], covered: int) -> float:
+    """Guess how many traces run at some moment of the time their starts cover."""
+    lasted = sum(int(trace.get("durationMs", 0)) for trace in traces) * 1_000_000
+    return len(traces) + lasted / covered
+
+
+def _open_starts(
+    traces: List[dict], position: TracePagePosition, cutoff: int
+) -> List[int]:
+    """Return the starts of the traces between the cutoff and the cursor."""
+    keys = map(_candidate_key, traces)
+    return [
+        key[0]
+        for key in keys
+        if key[0] > cutoff and (position.boundary is None or key < position.boundary)
+    ]
+
+
+def _open_entry_starts(
+    traces: List[dict], position: TracePagePosition, cutoff: int
+) -> List[int]:
+    """Return the starts of the entries between the cutoff and the cursor."""
+    end = (position.before * _NANOSECONDS_PER_SECOND, "", "")
+    last = min(end, position.after_entry or end)
+    keys = {
+        (
+            int(span["startTimeUnixNano"]),
+            _tempo_trace_id(trace["traceID"]) or "",
+            _span_id(span["spanID"]) or "",
+        )
+        for trace in traces
+        for group in _span_sets(trace)
+        for span in group["spans"]
+    }
+    return [key[0] for key in keys if key[0] > cutoff and key < last]
+
+
 async def _projected_batch(
     client: TempoQueryClient,
     base_url: str,
@@ -386,40 +462,93 @@ async def _projected_batch(
     page_size: int,
     budget: Iterator[int],
 ) -> Tuple[List[dict], Optional[int]]:
+    """Read the newest traces of a slice.
+
+    Returns:
+        The traces, and the time after which they hold every entry of the slice.
+        Without that time they hold all of them.
+    """
     query = search.query()
-    candidates, cutoff = await _search_metadata(
-        client,
-        base_url,
-        query,
-        position,
-        page_size,
-        projection="entries",
-        budget=budget,
-    )
-    traces = list(candidates.values())
-    if cutoff is not None and cutoff // _NANOSECONDS_PER_SECOND < position.before:
-        # This window includes entries above the cutoff whose trace may sort
-        # below it. Tempo can rank the same trace by a different fragment here.
+    slice_start = position.start * _NANOSECONDS_PER_SECOND
+    for limit in _SLICE_TRACES:
+        candidates, cutoff = await _search_metadata(
+            client,
+            base_url,
+            query,
+            position,
+            max(limit, page_size),
+            projection="entries",
+            budget=budget,
+        )
+        traces = list(candidates.values())
+        if cutoff is None:
+            return traces, None
+        if cutoff // _NANOSECONDS_PER_SECOND >= position.before:
+            return traces, cutoff
+
+        # Tempo ranks traces by their start, so one below the cutoff may still
+        # hold an entry above it. Tempo can also rank a trace by another fragment
+        # than the one with the entry, so all traces of that time are read again.
         window = TracePagePosition(
             start=max(position.start, cutoff // _NANOSECONDS_PER_SECOND),
             end=position.before,
             before=position.before,
         )
-        extra, _ = await _search_metadata(
+        starts = _open_starts(traces, position, cutoff)
+        # The guess may be wrong, so it has to fit twice.
+        if (
+            starts
+            and 2 * _overlap_estimate(traces, max(starts) - cutoff) <= _OVERLAP_TRACES
+        ):
+            extra, more = await _search_metadata(
+                client,
+                base_url,
+                query,
+                window,
+                _OVERLAP_TRACES,
+                projection="overlap",
+                budget=budget,
+            )
+            if more is None:
+                floor = cutoff
+                break
+
+        # Too many requests run at once to read them all. Accept only the newest
+        # entries, enough for a page. Another one of their time belongs to a trace
+        # above the cutoff, unless it began later than its trace by more than the
+        # time between the two. Few do, and those are read here.
+        entries = _open_entry_starts(traces, position, cutoff) or starts
+        if not entries:
+            continue
+        lag = sorted(entries, reverse=True)[:page_size][-1] - cutoff - 1
+        late_query = _late_query(query, lag)
+        if len(late_query.encode()) > _SEARCH_QUERY_BYTES:
+            continue
+        extra, more = await _search_metadata(
             client,
             base_url,
-            query,
+            late_query,
             window,
-            # Allow for repeated primary results plus another page of traces.
-            len(traces) + page_size,
+            _OVERLAP_TRACES,
             projection="overlap",
             budget=budget,
         )
-        traces.extend(extra.values())
-    if cutoff is not None and cutoff < position.start * _NANOSECONDS_PER_SECOND:
-        # Only overlapping traces remain and the late-entry search covered them.
-        cutoff = None
-    return traces, cutoff
+        if more is None:
+            floor = cutoff + lag
+            break
+    else:
+        raise _SearchBudgetExceeded
+    traces.extend(extra.values())
+    # Below the start of the slice only overlapping traces remain, and the second
+    # search covered them.
+    return traces, floor if floor >= slice_start else None
+
+
+def _next_width(width: int, seconds: float, full: bool) -> int:
+    """Return how much time the slice after this one covers."""
+    if full or seconds > _SLOW_SLICE_SECONDS:
+        return max(_MIN_SLICE_SECONDS, width // 2)
+    return width * _SLICE_GROWTH
 
 
 async def _entry_page(
@@ -440,14 +569,22 @@ async def _entry_page(
     entries = []
     usage_entries = defaultdict(set)
     next_key = None
+    width = _FIRST_SLICE_SECONDS
     try:
         async with asyncio.timeout(_TEMPO_QUERY_TIMEOUT):
             while True:
-                traces, cutoff = await _projected_batch(
-                    client, base_url, search, scan, page_size, budget
+                piece = scan.model_copy(
+                    update={"start": max(position.start, scan.before - width)}
                 )
+                began = time.monotonic()
+                traces, cutoff = await _projected_batch(
+                    client, base_url, search, piece, page_size, budget
+                )
+                width = _next_width(width, time.monotonic() - began, cutoff is not None)
+                if cutoff is None and piece.start > position.start:
+                    cutoff = piece.start * _NANOSECONDS_PER_SECOND - 1
                 rows = await client.run(
-                    search.rows, traces, scan.start, scan.before, scan, usage_entries
+                    search.rows, traces, piece.start, scan.before, scan, usage_entries
                 )
                 if cutoff is not None:
                     rows = [r for r in rows if r[0][0] > cutoff]
@@ -486,6 +623,90 @@ async def _entry_page(
     )
 
 
+async def _name_serving_instances(
+    client: TempoQueryClient,
+    base_url: str,
+    model_id: int,
+    items: List[RequestTraceRecord],
+) -> None:
+    """Name the replica of requests that the gateway sent on without one.
+
+    Such a request waited at the Server until a replica served. The Worker that
+    answered it names the replica in a span of the same trace. No replica is
+    shown where there is more than one to choose from, or Tempo does not answer.
+    """
+    unnamed = {
+        (row.trace_id, row.request_id): row
+        for row in items
+        if row.instance_id is None
+        and row.observed_by == _GATEWAY
+        and not row.usage_ambiguous
+    }
+    if not unnamed:
+        return
+    traces = sorted({trace_id for trace_id, _ in unnamed})
+    start = min(row.started_at_ms for row in unnamed.values()) // 1000
+    end = max(row.started_at_ms + row.duration_ms for row in unnamed.values())
+    lookups = [
+        _search_batch(
+            client,
+            base_url,
+            _replica_query(model_id, traces[i : i + _REPLICA_LOOKUP_BATCH]),
+            start,
+            int(end // 1000) + 1,
+            _REPLICA_LOOKUP_BATCH,
+            _MAX_SPANS_PER_SET,
+        )
+        for i in range(0, len(traces), _REPLICA_LOOKUP_BATCH)
+    ]
+    served = defaultdict(dict)
+    try:
+        async with asyncio.timeout(_REPLICA_LOOKUP_TIMEOUT):
+            answers = await asyncio.gather(*lookups)
+        for payload, _ in answers:
+            for trace in payload.get("traces") or []:
+                trace_id = _tempo_trace_id(trace["traceID"])
+                for group in _span_sets(trace):
+                    for item in group["spans"]:
+                        attrs = _attributes(item.get("attributes", []))
+                        instance = _positive_int(
+                            attrs.get("gpustack.model_instance_id")
+                        )
+                        key = (trace_id, attrs.get("gpustack.request_id"))
+                        if instance and key in unnamed:
+                            name = attrs.get("gpustack.model_instance_name")
+                            served[key][instance] = name or served[key].get(instance)
+    except (
+        AttributeError,
+        KeyError,
+        ServiceUnavailableException,
+        TimeoutError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        logger.debug("Failed to look up serving replicas (%s)", type(exc).__name__)
+        return
+    for key, instances in served.items():
+        if len(instances) == 1:
+            ((instance_id, name),) = instances.items()
+            row = unnamed[key]
+            row.instance_id = instance_id
+            row.instance_name = name[:255] if isinstance(name, str) else None
+
+
+def _replica_query(model_id: int, trace_ids: List[str]) -> str:
+    traces = "||".join(f'trace:id="{trace_id}"' for trace_id in trace_ids)
+    return _project_query(
+        f'resource.service.name="{_WORKER}"&&span.gpustack.model_id={model_id}'
+        f"&&({traces})",
+        (
+            "span.gpustack.request_id",
+            "span.gpustack.model_instance_id",
+            "span.gpustack.model_instance_name",
+        ),
+    )
+
+
 def _skipped(traces: List[dict], boundary: Tuple[int, str]) -> int:
     second = boundary[0] // _NANOSECONDS_PER_SECOND
     consumed = set()
@@ -513,8 +734,11 @@ async def search_trace_entries(
     """Return one bounded page of matching entries, including partial traces."""
     search = _EntrySearch(scope, model_id, instance_id, http_status, identifier)
     try:
-        return await _entry_page(client, base_url, search, position, page_size)
+        page = await _entry_page(client, base_url, search, position, page_size)
     except TimeoutError:
         raise ServiceUnavailableException("Trace query timed out") from None
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ServiceUnavailableException("Trace query returned invalid data") from None
+    if scope == "platform":
+        await _name_serving_instances(client, base_url, model_id, page.items)
+    return page

@@ -46,16 +46,21 @@ ObservationSource = Literal["platform", "router", "engine"]
 
 _GATEWAY = "gpustack.higress"
 _SERVER = "gpustack.server"
+_WORKER = "gpustack.worker"
 _CLUSTER_ID = r"[1-9][0-9]{0,18}"
 _CLUSTER_PATTERN = (
     r"^outbound[|][0-9]+[|][|]model-{model}-{instance}"
     r"(-dp[0-9]+|-w[0-9]+)?[.](static|dns)$"
 )
+# No instance has the ID 0. It names the way through the Server that a request takes
+# while its deployment has no replica to serve it, see gpustack.server.cold_start.
 _GATEWAY_CLUSTER = re.compile(
-    _CLUSTER_PATTERN.format(model=f"({_CLUSTER_ID})", instance=f"({_CLUSTER_ID})")
+    _CLUSTER_PATTERN.format(
+        model=f"({_CLUSTER_ID})", instance=rf"(0(?=[.])|{_CLUSTER_ID})"
+    )
 )
 _GATEWAY_HTTP_CODE = r"^(0+|0*[1-5][0-9][0-9])$"
-_PLATFORM = {_GATEWAY, _SERVER, "gpustack.worker"}
+_PLATFORM = {_GATEWAY, _SERVER, _WORKER}
 _VLLM_ROUTER = "vllm-router"
 _VLLM_MODULE_ATTRIBUTE = "vllm.instrumenting_module_name"
 _VLLM_PHASE_ATTRIBUTE = "vllm.request_phase"
@@ -211,7 +216,7 @@ class _Span:
                     None,
                 )
             if match := _GATEWAY_ROUTE.fullmatch(self.name):
-                return int(match[1]), int(match[2])
+                return int(match[1]), int(match[2]) or None
         if self.service in _PLATFORM:
             return (
                 _positive_int(self.attrs.get("gpustack.model_id")),
@@ -313,10 +318,13 @@ class _Span:
         )
 
 
-def gateway_cluster_target(value: object) -> Optional[Tuple[int, int]]:
-    """Read the deployed model and instance IDs from a managed cluster name."""
+def gateway_cluster_target(value: object) -> Optional[Tuple[int, Optional[int]]]:
+    """Read the deployed model and instance IDs from a managed cluster name.
+
+    The instance is None where the gateway left it to the Server to find one.
+    """
     if isinstance(value, str) and (match := _GATEWAY_CLUSTER.fullmatch(value)):
-        return int(match[1]), int(match[2])
+        return int(match[1]), int(match[2]) or None
     return None
 
 
@@ -1104,7 +1112,7 @@ async def _search_metadata(
                 not consumed and (cutoff is None or started > cutoff)
             ):
                 candidates[trace_id] = {**trace, "traceID": trace_id}
-        if cutoff is None or (candidates and projection != "overlap"):
+        if cutoff is None or candidates or projection == "overlap":
             position.skipped = skipped
             if projection:
                 break
@@ -1113,8 +1121,6 @@ async def _search_metadata(
         # is fetched again, and the query remains bounded even for forged cursors.
         if search_limit == _MAX_SEARCH_LIMIT:
             raise _search_limit_error()
-        # Overlap needs an unsaturated result: even the oldest trace in the
-        # window can contribute a newer entry.
         search_limit = min(search_limit * 2, _MAX_SEARCH_LIMIT)
     # Preserve the lookahead for duplicate IDs and later entries of older traces.
     return {_tempo_trace_id(t["traceID"]): t for t in traces}, cutoff
