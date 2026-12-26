@@ -35,6 +35,7 @@ from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime.deployer.docker import DockerWorkloadPlan
 from gpustack_runtime.deployer import WorkloadPlan
 
+from gpustack.api.exceptions import NotFoundException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack import envs
 from gpustack.config.config import Config, set_global_config
@@ -113,6 +114,7 @@ from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
+from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_execution import read_model_for_instance
 from gpustack.worker.pd_injection import (
@@ -556,11 +558,20 @@ class InferenceServer(ABC):
         self._model = model
 
     def _until_model_instance_starting(self):
-        self._clientset.model_instances.watch(
-            callback=None,
-            stop_condition=self._stop_when_starting,
-            params={"id": self._model_instance.id},
-        )
+        """Wait until the Server says the replica may start."""
+        try:
+            follow_model_instance(
+                self._clientset,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._stop_when_starting,
+            )
+        except NotFoundException:
+            logger.info(
+                "Model instance %s was deleted. Skipping provisioning.",
+                self._model_instance.name,
+            )
+            raise ModelInstanceStateError() from None
 
     def _update_model_instance(self, id: int, **kwargs):
         if requires_group_recovery(

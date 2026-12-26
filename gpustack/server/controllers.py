@@ -6423,6 +6423,7 @@ class WorkerController:
                 continue
             try:
                 await self._reconcile(event)
+                await self._announce_unreachable_instances(event)
                 await self._provisioning._reconcile(event)
                 await self._notify_relatives(event)
             except Exception as e:
@@ -6542,6 +6543,61 @@ class WorkerController:
             await self.update_impacted_instance_states_to_unreachable(
                 session, matched_instances, worker
             )
+
+    @staticmethod
+    async def _announce_unreachable_instances(event: Event) -> None:
+        """Send out the replicas still unreachable on a Worker that is back.
+
+        Only the Worker can tell whether they serve, and it looks at those that
+        its copy of them does not call running. That copy follows the events,
+        so one lost on the way would leave a replica unreachable for good. The
+        rows are not changed: the Worker's report is what brings a replica
+        back, under the checks every report passes.
+
+        A new leader is told of every Worker as it starts, which covers one
+        that returned while nobody led.
+        """
+        worker = event.data
+        if (
+            event.type not in (EventType.CREATED, EventType.UPDATED)
+            or worker.unreachable
+            or worker.state not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            or (
+                event.type == EventType.UPDATED
+                and not event_changed(event, "state", "unreachable")
+            )
+        ):
+            return
+
+        def is_waiting(instance: Optional[ModelInstance]) -> bool:
+            return (
+                instance is not None
+                and instance.state == ModelInstanceStateEnum.UNREACHABLE
+                and model_instance_legacy_stop(instance) is None
+                # The Worker reads these from the Server on every pass.
+                and get_model_instance_workloads(instance) is None
+                and get_model_instance_worker_match(
+                    instance, worker_name=worker.name, worker_id=worker.id
+                ).matched
+            )
+
+        async with async_session() as session:
+            unreachable = await ModelInstance.all_by_fields(
+                session,
+                {
+                    "cluster_id": worker.cluster_id,
+                    "state": ModelInstanceStateEnum.UNREACHABLE,
+                },
+            )
+            for instance_id in [i.id for i in unreachable if is_waiting(i)]:
+                # The lock orders this event among those of other writers, so
+                # it cannot arrive after the news that the replica is back.
+                current = await ModelInstance.one_by_id(
+                    session, instance_id, for_update=True, refresh=True
+                )
+                if is_waiting(current):
+                    ModelInstance.publish_unchanged(session, current)
+                await session.commit()
 
     @staticmethod
     def _managed_worker_unavailable(worker: Optional[Worker]) -> bool:

@@ -1419,6 +1419,15 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
 
     @classmethod
+    def publish_unchanged(cls, session: AsyncSession, obj: Any) -> None:
+        """Tell the subscribers of a row as it is, once ``session`` commits.
+
+        ``obj`` has to be locked by the transaction. Otherwise a writer could
+        commit first and its event be followed by the older row.
+        """
+        cls._publish_event_after_commit(session, EventType.UPDATED, obj)
+
+    @classmethod
     async def subscribe(
         cls,
         source: str,

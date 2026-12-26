@@ -1,10 +1,21 @@
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
-from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum, SourceEnum
+from gpustack.api.exceptions import HTTPException
+from gpustack.client.generated_http_client import HTTPClient
+from gpustack.client.model_instance_client import ModelInstanceClient
+from gpustack.schemas.models import (
+    ModelInstance,
+    ModelInstancePublic,
+    ModelInstanceStateEnum,
+    SourceEnum,
+)
 from gpustack.server.bus import Event, EventType
+from gpustack.server.coordinator.base import encode_watch_event
 from gpustack.worker.backends.base import ModelInstanceStateError
 from gpustack.worker.backends.vllm import VLLMServer
 from tests.utils.model import new_model_instance
@@ -162,3 +173,107 @@ def test_tokenizer_router_still_rejects_starting_without_resolved_path(monkeypat
 
     with pytest.raises(ValueError, match="without a resolved model path"):
         server._stop_when_starting(event)
+
+
+class _Http:
+    """What stands between the Worker and the Servers, as a script of answers."""
+
+    def __init__(self, *watches, instance=200):
+        self.watches = list(watches)
+        self.instance = instance
+
+    def __call__(self, request):
+        if "watch" not in request.url.params:
+            if self.instance == 404:
+                body = {"code": 404, "reason": "NotFound", "message": "gone"}
+                return httpx.Response(404, json=body)
+            return httpx.Response(200, json=_public("initializing"))
+        answer = self.watches.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            # A stream, as the body of a real answer is not there yet either.
+            return httpx.Response(answer, stream=httpx.ByteStream(b"<html>"))
+        event = Event(type=EventType.CREATED, data=_public(answer))
+        return httpx.Response(200, text=encode_watch_event(event) + "\n\n")
+
+
+def _public(state):
+    instance = new_model_instance(1, "instance", 1, worker_id=1, state=state)
+    instance.resolved_path = "/models/a"
+    now = datetime(2026, 1, 1)
+    public = ModelInstancePublic.model_validate(
+        {
+            **instance.model_dump(),
+            "source": SourceEnum.LOCAL_PATH,
+            "local_path": "/models/a",
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    return public.model_dump(mode="json")
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("time.sleep", lambda s: setattr(clock, "now", clock.now + s))
+    monkeypatch.setattr(
+        "gpustack.worker.instance_watch.time.monotonic", lambda: clock.now
+    )
+    return clock
+
+
+def _waiting_server(http):
+    server = _server(worker_id=1)
+    server._model_instance.id = 1
+    client = HTTPClient(base_url="http://server")
+    client.set_httpx_client(
+        httpx.Client(base_url="http://server", transport=httpx.MockTransport(http))
+    )
+    server._clientset = SimpleNamespace(model_instances=ModelInstanceClient(client))
+    return server
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_a_server_that_cannot_answer_is_waited_out(status, clock):
+    server = _waiting_server(_Http(status, status, "starting"))
+
+    server._until_model_instance_starting()
+
+    assert server._model_path == "/models/a"
+
+
+def test_a_server_that_stays_away_ends_the_wait(clock):
+    server = _waiting_server(_Http(*[503] * 200))
+
+    with pytest.raises(HTTPException) as error:
+        server._until_model_instance_starting()
+
+    assert error.value.status_code == 503
+    assert 120 <= clock.now < 130
+
+
+def test_a_refused_watch_is_not_repeated(clock):
+    server = _waiting_server(_Http(403))
+
+    with pytest.raises(HTTPException):
+        server._until_model_instance_starting()
+
+    assert clock.now == 0
+
+
+def test_silence_ends_a_watch_later_than_two_heartbeats():
+    from gpustack.client import generated_model_instance_client as module
+    from gpustack.mixins.active_record import _HEARTBEAT_INTERVAL_SECONDS
+
+    timeouts = []
+
+    def http(request):
+        timeouts.append(request.extensions["timeout"])
+        return httpx.Response(200, text="")
+
+    _waiting_server(http)._clientset.model_instances.watch()
+
+    assert timeouts[0]["read"] == module.WATCH_IDLE_TIMEOUT_SECONDS
+    assert timeouts[0]["read"] > 2 * _HEARTBEAT_INTERVAL_SECONDS

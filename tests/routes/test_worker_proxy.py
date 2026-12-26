@@ -2664,3 +2664,34 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         }
     else:
         assert response.json()["code"] == 404
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_a_watch_that_reconnects_stops_only_managed_replicas(rank_instance, managed):
+    """While the watch reconnects, a single-container replica this Worker runs
+    keeps serving from the Worker's own record; a managed group waits."""
+    from unittest.mock import MagicMock
+    from gpustack.api.exceptions import ServiceUnavailableException
+    from gpustack.worker.serve_manager import ServeManager
+
+    selector = {'model_id': 1, 'dp_rank': 1}
+    if not managed:
+        rank_instance.distributed_servers = None
+        selector = {'model_id': 1}
+    manager = ServeManager.__new__(ServeManager)
+    manager._worker_id_getter = lambda: 1
+    manager._model_instance_by_instance_id = {7: rank_instance}
+    client = MagicMock()
+    manager._clientset_getter = lambda: client
+    client.model_instances.get_cached.side_effect = ServiceUnavailableException(
+        message="ModelInstance cache is not synchronized"
+    )
+
+    if managed:
+        with pytest.raises(ServiceUnavailableException):
+            manager.get_instance_endpoint_by_model_instance_id(7, **selector)
+    else:
+        endpoint = manager.get_instance_endpoint_by_model_instance_id(7, **selector)
+        assert endpoint is not None and endpoint.port == 49999
+        manager._worker_id_getter = lambda: 2
+        assert manager.get_instance_endpoint_by_model_instance_id(7, **selector) is None

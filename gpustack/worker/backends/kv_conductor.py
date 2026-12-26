@@ -43,6 +43,7 @@ from gpustack.utils.motor_kv_conductor import (
 )
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.utils.template import placeholders, render, render_values
+from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
 
 logger = logging.getLogger(__name__)
@@ -267,11 +268,15 @@ class KVConductorServer:
             ModelInstanceStateEnum.SCHEDULED,
             ModelInstanceStateEnum.INITIALIZING,
         ):
-            self._clientset.model_instances.watch(
-                callback=None,
-                stop_condition=self._stop_waiting,
-                params={'id': self._instance.id},
-            )
+            try:
+                follow_model_instance(
+                    self._clientset,
+                    self._instance.id,
+                    self._instance.name,
+                    self._stop_waiting,
+                )
+            except NotFoundException:
+                return
             current = self._current_start()
         elif current.state != ModelInstanceStateEnum.STARTING:
             return

@@ -35,7 +35,11 @@ from gpustack_runtime.deployer import (
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack import envs
-from gpustack.api.exceptions import HTTPException, NotFoundException
+from gpustack.api.exceptions import (
+    HTTPException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.config.config import Config
 from gpustack.config import registration
 from gpustack.utils.task import watch_reconnect_delay
@@ -6347,7 +6351,18 @@ class ServeManager(ContainerLogPersister):
             or worker_id is not None
             or (local is not None and get_model_instance_workloads(local) is not None)
         ):
-            instance = self._clientset.model_instances.get_cached(model_instance_id)
+            try:
+                instance = self._clientset.model_instances.get_cached(model_instance_id)
+            except ServiceUnavailableException:
+                # The watch is reconnecting -- a Server restarted, or this
+                # Worker is stopping. A single-container replica this Worker
+                # launched still answers on the port it holds, so it keeps
+                # serving from the Worker's own record. A managed group's
+                # generation and members can move without this Worker, so
+                # its requests wait for the watch.
+                if local is None or get_model_instance_workloads(local) is not None:
+                    raise
+                instance = local
         if instance is None:
             return None
         if get_model_instance_workloads(instance) is None and not instance.ports:

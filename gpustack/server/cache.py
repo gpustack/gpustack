@@ -218,10 +218,27 @@ def _fast_delete_memory_cache_key(key: str) -> bool:
     return True
 
 
-def _expire_memory_cache_key(key: str) -> None:
+def _expire_memory_cache_key(target_cache: BaseCache, key: str) -> None:
     """Timer callback matching ``SimpleMemoryCache`` TTL expiration."""
-    cache._cache.pop(key, None)
-    cache._handlers.pop(key, None)
+    target_cache._cache.pop(key, None)
+    target_cache._handlers.pop(key, None)
+
+
+def _store_in_memory_cache(
+    target_cache: BaseCache, key: str, value: Any, ttl: Optional[int]
+) -> None:
+    """Store ``value`` in a fast memory cache without suspending.
+
+    Must run in the event loop, which carries the expiry timer.
+    """
+    handler = target_cache._handlers.pop(key, None)
+    if handler is not None:
+        handler.cancel()
+    target_cache._cache[key] = value
+    if ttl:
+        target_cache._handlers[key] = asyncio.get_running_loop().call_later(
+            ttl, _expire_memory_cache_key, target_cache, key
+        )
 
 
 def set_cache_by_key_sync(
@@ -243,16 +260,11 @@ def set_cache_by_key_sync(
     if ttl is None:
         ttl = envs.SERVER_CACHE_TTL_SECONDS
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return False
     _bump_cache_version(key)
-    handler = cache._handlers.pop(key, None)
-    if handler is not None:
-        handler.cancel()
-    cache._cache[key] = value
-    if ttl:
-        cache._handlers[key] = loop.call_later(ttl, _expire_memory_cache_key, key)
+    _store_in_memory_cache(cache, key, value, ttl)
     return True
 
 
@@ -276,6 +288,20 @@ def invalidate_cache_by_key_sync(
         return
     _bump_cache_version(key)
     _spawn_cache_task(delete_cache_by_key(_key=key, sync_coordinator=sync_coordinator))
+
+
+def evict_cached_all(model_class: type) -> None:
+    """Drop this server's ``cached_all`` snapshot of ``model_class`` at once.
+
+    ``ActiveRecordMixin.subscribe`` opens a watch with that snapshot and follows
+    it with live events. Whoever delivers an event therefore evicts first: a
+    subscriber that comes too late for the event must not be handed the rows
+    from before it, since nothing would ever correct them. Other servers evict
+    theirs when the event reaches them, so nothing is broadcast here.
+    """
+    invalidate_cache_by_key_sync(
+        _key=class_key("cached_all")(None, model_class), sync_coordinator=False
+    )
 
 
 async def set_cache_by_key(key: str, value: Any, ttl: Optional[int] = None):
@@ -346,6 +372,13 @@ class locked_cached:
 
     async def set_in_cache(self, key: str, value: Any):
         ttl = self.ttl() if callable(self.ttl) else self.ttl
+        if self._is_fast_memory_cache:
+            # Without a suspension, which ``cache.set`` may have (its timeout
+            # runs it as a task on Python 3.11). The caller has just checked
+            # that the value is still current, and an eviction in between
+            # would be undone by the store.
+            _store_in_memory_cache(self.cache, key, value, ttl)
+            return
         await self.cache.set(key, value, ttl=ttl)
 
     async def decorator(self, f, *args, **kwargs):

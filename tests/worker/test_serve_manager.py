@@ -546,6 +546,53 @@ def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unre
     assert manager._log_persistence == {}
 
 
+@pytest.mark.parametrize("answers", [True, False])
+def test_news_of_an_unreachable_replica_has_the_worker_look_at_it(answers):
+    """The Server sends the replicas that still are unreachable once the Worker
+    is back. The Worker leaves the engine alone and reports what it finds."""
+    manager, clientset = _build_serve_manager()
+    instance = new_model_instance(
+        1, "replica", 1, worker_id=1, state=ModelInstanceStateEnum.UNREACHABLE
+    )
+    instance.worker_ip = "127.0.0.1"
+    instance.port = 8000
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    model = new_model(1, "test", 1, huggingface_repo_id="Qwen/Qwen2.5-0.5B-Instruct")
+    model.backend = BackendEnum.VLLM
+    model.backend_version = "0.8.0"
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="running"),
+        ),
+        patch("gpustack.worker.serve_manager.is_ready", return_value=answers),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_get_model", return_value=model),
+        patch.object(manager, "_get_health_check_path", return_value="/health"),
+        patch.object(manager, "_ensure_container_log_persistence"),
+        patch.object(manager, "_sync_observed_model_meta"),
+        patch.object(manager, "_start_model_instance") as start,
+        patch.object(manager, "_restart_model_instance") as restart,
+        patch.object(manager, "_stop_model_instance") as stop,
+        patch.object(manager, "_report_model_instance") as report,
+    ):
+        manager._handle_model_instance_event(
+            Event(type=EventType.UPDATED, data=instance)
+        )
+        report.assert_not_called()
+        manager.sync_model_instances_state()
+
+    start.assert_not_called()
+    restart.assert_not_called()
+    stop.assert_not_called()
+    if answers:
+        report.assert_called_once()
+        assert report.call_args.kwargs["state"] == ModelInstanceStateEnum.RUNNING
+    else:
+        report.assert_not_called()
+
+
 def test_restart_error_model_instance_uses_transient_backoff_count():
     manager, clientset = _build_serve_manager()
     model_instance = new_model_instance(

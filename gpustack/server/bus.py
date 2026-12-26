@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from sqlalchemy import inspect
 
 from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
+from gpustack.server.cache import evict_cached_all
 
 # Re-export from coordinator.base for backward compatibility
 from gpustack.server.coordinator.base import (
@@ -472,6 +473,10 @@ class EventBus:
             self.subscribers[topic] = []
             # Subscribe to coordinator if available
             if self._coordinator:
+                if topic not in self._subscribed_channels:
+                    # Events of other servers were not received for this topic
+                    # so far, so a snapshot cached before now may miss them.
+                    self._evict_snapshot(topic)
                 self._spawn(self._subscribe_to_coordinator(topic))
 
         self.subscribers[topic].append(subscriber)
@@ -501,6 +506,12 @@ class EventBus:
         except Exception as e:
             logger.error(f"Failed to subscribe to coordinator topic {topic}: {e}")
 
+    @staticmethod
+    def _evict_snapshot(topic: str) -> None:
+        model_class = get_model_for_topic(topic)
+        if model_class is not None:
+            evict_cached_all(model_class)
+
     def _on_coordinator_event(self, event: Event, topic: str):
         """Handle event received from coordinator.
 
@@ -509,6 +520,10 @@ class EventBus:
         fires events from a background thread is responsible for bridging
         to the main loop itself (e.g. via loop.call_soon_threadsafe).
         """
+        if is_id_only(event.data):
+            # A change another server committed. The cache invalidation it
+            # sends as well is a message of its own and may come much later.
+            self._evict_snapshot(topic)
         try:
             self._spawn(self._process_coordinator_event(event, topic))
         except RuntimeError:
