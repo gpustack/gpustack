@@ -949,6 +949,26 @@ def test_nested_dp_2_pp_2():
     assert follower2.start_rank == 1
 
 
+@pytest.mark.parametrize("worker_id", [1, 2, 3, 4])
+def test_nested_mp_uses_leader_dp_address(worker_id):
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    server = _vllm_server("mp", worker_id)
+    mi = server._model_instance
+    mi.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(worker_id=i, gpu_indexes=[0]) for i in (2, 3, 4)
+    ]
+    # Each DP rank spans two single-GPU workers.
+    server._model.backend_parameters.extend(["--tp=1", "--pp=2", "--dp=2"])
+
+    argv, _ = server._build_command_args(
+        mi.port, True, deployment_metadata=mi.get_deployment_metadata(worker_id)
+    )
+
+    assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--data-parallel-address") == mi.worker_ip
+
+
 def test_nested_rejects_non_divisible_nnodes():
     """3 nodes, workers_per_dp=8, capacity=4 → nnodes_within_dp=2 but 3 % 2 != 0."""
     inst = _instance(4, 4, 4)
