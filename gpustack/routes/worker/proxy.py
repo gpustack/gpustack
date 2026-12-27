@@ -392,7 +392,9 @@ async def proxy(path: str, request: Request):  # noqa: C901
             )
 
             streaming = _is_event_stream(resp.headers.get("content-type"))
-            body_iter = resp.content.iter_chunked(1024)
+            # iter_chunked caps each read without waiting for a full chunk.
+            # Reduce ASGI sends for large non-SSE bodies such as base64 images.
+            body_iter = resp.content.iter_chunked(1024 if streaming else 16 * 1024)
 
             # Hold the downstream headers until the first body chunk arrives. vLLM
             # answers an SSE request with 200 + text/event-stream *before* prefill,
