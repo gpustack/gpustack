@@ -2255,6 +2255,23 @@ async def _sglang_placement_model(
     )
 
 
+async def _sglang_selector_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str],
+) -> Tuple[Optional[Union[Model, ModelSpec]], List[str]]:
+    """Report launch configuration failures as placement refusals before selection."""
+    try:
+        return await _sglang_placement_model(session, model, family, role), []
+    except EngineCompatibilityError as exc:
+        return None, [str(exc)]
+    except Exception as exc:
+        return None, [
+            f"Failed to resolve the SGLang backend launch configuration: {exc}"
+        ]
+
+
 async def set_sglang_manual_width(
     session: AsyncSession, model: Union[Model, ModelSpec], family: str
 ) -> bool:
@@ -2863,13 +2880,10 @@ async def find_candidate(
         backend_family=backend_family,
         cpu_only=cpu_only,
     )
-    if floor is not None:
-        # Last, so its message names the workers the cheaper filters left --
-        # "kept 0 of 1" after a label selector has already cut the fleet to one
-        # host says something different from "kept 0 of 40".
-        filters.append(floor)
-
-    worker_filter_chain = WorkerFilterChain(filters)
+    # Apply the floor last so its message counts only workers left by cheaper filters.
+    worker_filter_chain = WorkerFilterChain(
+        [*filters, floor] if floor is not None else filters
+    )
     workers, filter_messages = await worker_filter_chain.filter(workers)
     filter_messages = platform_messages + filter_messages
     messages = (
@@ -2879,10 +2893,15 @@ async def find_candidate(
         return None, messages
 
     # Initialize candidate selector.
+    launch_model = model
+    model, errors = await _sglang_selector_model(session, model, backend_family, role)
+    if model is None:
+        return None, errors
+
     try:
         candidates_selector = build_candidate_selector(
             config,
-            await _sglang_placement_model(session, model, backend_family, role),
+            model,
             model_instances,
             cpu_only=cpu_only,
             ram_claim=role_resources.memory if role_resources is not None else None,
@@ -2899,6 +2918,9 @@ async def find_candidate(
     except Exception as e:
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
+    # Inherited parallelism only sizes the selector. Admission and scoring use
+    # the deployment's original parameters.
+    model = launch_model
     validation = EngineValidation.for_model(model, config=config)
     candidates = await _select_candidates(
         candidates_selector,

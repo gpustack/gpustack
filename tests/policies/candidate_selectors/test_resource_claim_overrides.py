@@ -393,6 +393,70 @@ async def test_sglang_version_command_sizes_the_actual_placement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "catalog_error,entrypoint,parameters,expected",
+    [
+        (
+            RuntimeError("catalog unavailable"),
+            None,
+            [],
+            "Could not resolve the SGLang backend launch configuration.",
+        ),
+        (
+            None,
+            'python "unclosed',
+            [],
+            "Failed to resolve the SGLang backend launch configuration: No closing quotation",
+        ),
+        (
+            None,
+            None,
+            ["--tp-size=0"],
+            f"Failed to initialize {BackendEnum.SGLANG} candidates selector: "
+            "SGLang tp-size and pp-size must be positive.",
+        ),
+    ],
+)
+async def test_sglang_placement_reports_the_failing_step(
+    config, monkeypatch, catalog_error, entrypoint, parameters, expected
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    worker = linux_nvidia_1_4090_24gx1()
+    model = deployment(
+        BackendEnum.SGLANG, backend_version="custom", backend_parameters=parameters
+    )
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={"custom": {"image_name": "example/sglang", "entrypoint": entrypoint}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator,
+        "load_backend_definition",
+        AsyncMock(return_value=definition, side_effect=catalog_error),
+    )
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+    )
+    candidate, messages = await scheduler.find_candidate(
+        AsyncMock(),
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate is None
+    assert messages == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "mandate,preference,allowed",
     [
         (None, "warn", False),
