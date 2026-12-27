@@ -95,6 +95,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             families_by_owner=families_by_owner,
             resource_view=resource_view,
         )
+        # Reject invalid explicit sizes at construction. Backend defaults
+        # are available only during asynchronous candidate selection.
         self._set_omni_arguments(model)
         self._omni_profile: Optional[OmniProfileEntry] = None
         self._model_index: Optional[Dict[str, Any]] = None
@@ -672,6 +674,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
     async def select_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
+        # Backend environment values render the command, but must not
+        # become model-level resource overrides such as GPUSTACK_MODEL_VRAM_CLAIM.
         self._set_omni_arguments(await omni_placement_model(self._model))
         await self._load_omni_metadata(workers)
 

@@ -3574,7 +3574,6 @@ def model_gpus_per_replica(
 async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
     """Use the same backend defaults as candidate selection for manual pools."""
     selector = model.gpu_selector
-    placement = model
     if (
         selector
         and selector.gpu_ids
@@ -3583,9 +3582,11 @@ async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -
         and is_omni_model(model, backend_family=backend_family)
     ):
         placement = await omni_placement_model(model)
-    return set_model_gpus_per_replica(
-        model, backend_family=backend_family, placement_model=placement
-    )
+        if placement is not model:
+            return set_model_gpus_per_replica(
+                model, backend_family=backend_family, placement_model=placement
+            )
+    return set_model_gpus_per_replica(model, backend_family=backend_family)
 
 
 def set_model_gpus_per_replica(
