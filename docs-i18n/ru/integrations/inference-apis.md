@@ -52,6 +52,45 @@ curl http://your_gpustack_server_url/v1/chat/completions \
   }'
 ```
 
+### Мультимодальные эмбеддинги { #multimodal-embeddings }
+
+Для текстовых запросов `POST /v1/embeddings` использует стандартное поле `input`. Если хотя бы одна запись содержит изображение, клиенты и Песочница эмбеддингов отправляют двумерный пакет `messages`, где каждая запись представляет собой одноходовой диалог с частями контента `text` и/или `image_url`:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "qwen3-vl-embedding-2b",
+    "encoding_format": "float",
+    "messages": [
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            { "type": "text", "text": "A cat on a sofa" }
+          ]
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "Plain text document" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
+| Бэкенд | Требования и поведение шлюза |
+| --- | --- |
+| **vLLM** | Для пакетного двумерного формата `messages` требуется vLLM `>= 0.24.0`; более ранние версии принимают только один диалог. |
+| **SGLang** | Шлюз GPUStack автоматически преобразует пакетный `messages` (не более одного изображения на запись) в массив объектов `input` для SGLang (`[{ "text": "...", "image": "..." }]`). |
+
 ### Генерация видео { #video-generation }
 
 Асинхронные задачи генерации видео доступны на движках инференса с поддержкой видеопротокола OpenAI, например SGLang Diffusion и vLLM-Omni.
@@ -163,6 +202,44 @@ curl http://your_gpustack_server_url/v1/rerank \
   }
 }
 ```
+
+### Мультимодальное переранжирование { #multimodal-rerank }
+
+Для текстовых запросов `POST /v1/rerank` принимает строковый `query` и массив строк `documents`. При наличии изображений `query` может быть строкой или `{ "content": [...] }`, а `documents` использует массив объектов `{ "content": [...] }`, если хотя бы один документ содержит изображение:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/rerank \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "jina-reranker-m0",
+    "top_n": 2,
+    "query": {
+      "content": [
+        { "type": "image_url", "image_url": { "url": "https://example.com/query.png" } },
+        { "type": "text", "text": "Find the matching chart" }
+      ]
+    },
+    "documents": [
+      {
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/doc-1.png" } }
+        ]
+      },
+      {
+        "content": [
+          { "type": "text", "text": "Quarterly revenue summary" }
+        ]
+      }
+    ]
+  }'
+```
+
+| Бэкенд | Требования и поведение шлюза |
+| --- | --- |
+| **vLLM** | Для мультимодального массива `documents` требуется vLLM `>= 0.16.0`; более ранние версии, такие как `0.13.0`, принимают только один объект `documents` или массив обычных строк. |
+| **SGLang** | Шлюз GPUStack автоматически разворачивает каждый массив `content` и задаёт `return_documents: false`, если параметр не указан. |
 
 ## System One API принятия решений { #system-one-decision-api }
 
