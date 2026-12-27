@@ -127,6 +127,15 @@ logger = logging.getLogger(__name__)
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
 _MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
 
+_VLLM_ENTRYPOINTS = {"vllm", VLLM_KV_EVENT_WRAPPER}
+_VLLM_PARALLEL_ALIASES = {
+    "--tp": "--tensor-parallel-size",
+    "--pp": "--pipeline-parallel-size",
+    "--dp": "--data-parallel-size",
+    "--dpl": "--data-parallel-size-local",
+    "--pcp": "--prefill-context-parallel-size",
+}
+
 # Topology readers accept either prefix for short aliases. Consume both before
 # rebuilding the managed options with vLLM's canonical long names.
 _MANAGED_PARALLEL_SHORT_OPTIONS = {
@@ -195,6 +204,18 @@ def _top_level_only_keys(
         logger.debug("Could not read the composed-cache declaration: %s", e)
         return TOP_LEVEL_ONLY_KEYS
     return tuple(declared.top_level_only) if declared else TOP_LEVEL_ONLY_KEYS
+
+
+def _expand_vllm_parallel_aliases(arguments: List[str]) -> List[str]:
+    """Expand only double-dash short options, which the vLLM CLI rejects."""
+    result = list(arguments)
+    for index, token in enumerate(arguments):
+        if token == "--":
+            break
+        key, sep, value = token.partition("=")
+        if key in _VLLM_PARALLEL_ALIASES:
+            result[index] = f"{_VLLM_PARALLEL_ALIASES[key]}{sep}{value}"
+    return result
 
 
 def _round_up_vllm_lora_rank(rank: int) -> int:
@@ -1041,14 +1062,15 @@ class VLLMServer(InferenceServer):
     ) -> List[str]:
         """Keep non-managed options from a direct vllm serve command."""
         argv = normalize_vllm_parameters(arguments, tokenized=True)
-        entrypoints = {"vllm", VLLM_KV_EVENT_WRAPPER}
         if not (
-            len(argv) > 1 and Path(argv[0]).name in entrypoints and argv[1] == "serve"
+            len(argv) > 1
+            and Path(argv[0]).name in _VLLM_ENTRYPOINTS
+            and argv[1] == "serve"
         ):
             argv = normalize_vllm_parameters(list(command or []) + argv, tokenized=True)
         if (
             len(argv) < 3
-            or Path(argv[0]).name not in entrypoints
+            or Path(argv[0]).name not in _VLLM_ENTRYPOINTS
             or argv[1] != "serve"
             or any(token in {"&&", "||", "|", ";", ">", "<", "&"} for token in argv)
         ):
@@ -1709,6 +1731,7 @@ class VLLMServer(InferenceServer):
         )
         entrypoint = ctx.entrypoint
         arguments = ctx.generated_arguments
+        legacy_launch = get_model_instance_workloads(self._model_instance) is None
         parallelism_parameters = ctx.parallelism_arguments
         # EPD engine commands affect automatic defaults only. Their ports and
         # distributed coordination follow the role's backend parameters.
@@ -1732,8 +1755,7 @@ class VLLMServer(InferenceServer):
                     self._model_instance,
                     ctx.is_distributed,
                     ctx.deployment_metadata,
-                    legacy_launch=get_model_instance_workloads(self._model_instance)
-                    is None,
+                    legacy_launch=legacy_launch,
                     executor_backend=ctx.executor_backend,
                     tokenized=True,
                 )
@@ -1825,6 +1847,15 @@ class VLLMServer(InferenceServer):
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint
         )
+        # Identify user parameters in their original spelling before expanding
+        # aliases in both the launch command and its recorded injected options.
+        if (
+            legacy_launch
+            and not ctx.is_omni
+            and (not entrypoint or Path(entrypoint[0]).name in _VLLM_ENTRYPOINTS)
+        ):
+            arguments = _expand_vllm_parallel_aliases(arguments)
+            injected = _expand_vllm_parallel_aliases(injected)
         return arguments, injected
 
     def _get_observability_arguments(

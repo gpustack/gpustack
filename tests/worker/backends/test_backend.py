@@ -2540,7 +2540,10 @@ def test_ascend_cache_uses_rendered_command_arguments(
     ]
 
     args, _ = backend._build_command_args(port=4000, is_distributed=False)
-    assert parameters[0].replace("{{gpu_count}}", "3") in " ".join(args)
+    if parameters[0] == "--pp={{gpu_count}}":
+        assert "--pipeline-parallel-size=3" in args
+    else:
+        assert parameters[0].replace("{{gpu_count}}", "3") in " ".join(args)
     if expected_connector is None:
         assert "--kv-transfer-config" not in args
         return
@@ -7626,19 +7629,24 @@ async def test_new_pd_multi_port_members_start_with_managed_workloads(
 def test_legacy_vllm_arguments_preserve_user_dp_group(manual_dp, parameters):
     backend = _vllm_backend_for_composition(None, [], [])
     backend._model.env = {'GPUSTACK_MANUAL_DP': manual_dp}
-    backend._model.backend_parameters = [
-        *parameters,
-        '--tp=8',
-        '--dp=2',
-        '--dpl=1',
+    endpoints = [
         '--data-parallel-address=10.0.0.9',
         '--data-parallel-rpc-port=13345',
         '--master-addr=10.0.0.9',
         '--master-port=29500',
     ]
+    aliases = ['--tp=8', '--dp=2', '--dpl=1']
+    backend._model.backend_parameters = [*parameters, *aliases, *endpoints]
     backend._flatten_backend_param = lambda: list(backend._model.backend_parameters)
     arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
-    for parameter in backend._model.backend_parameters:
+    assert not set(aliases).intersection(arguments)
+    for parameter in [
+        *parameters,
+        '--tensor-parallel-size=8',
+        '--data-parallel-size=2',
+        '--data-parallel-size-local=1',
+        *endpoints,
+    ]:
         assert arguments.count(parameter) == 1
         assert parameter not in injected
     assert '--data-parallel-rank' not in injected
