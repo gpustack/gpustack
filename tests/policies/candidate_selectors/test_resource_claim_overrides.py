@@ -275,6 +275,123 @@ async def test_automatic_selection_honors_replica_width(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.22-custom", ""])
+@pytest.mark.parametrize(
+    "command,override,parameters,manual,width",
+    [
+        ("--tp-size=2", None, [], False, 2),
+        ("--tp-size=8", None, [], False, None),
+        ("--tp=2", None, [], True, 2),
+        ("--tensor-parallel-size 2", None, ["--tp=1"], False, 1),
+        ("--tp=4", "--tp-size {{WIDTH}}", [], False, 2),
+        ("--tp=4", "--tp-size {{WIDTH}}", [], True, 2),
+        ("--tp={{WIDTH}}", None, [], False, 2),
+        ("--tp=2 --pp-size 2", None, [], False, 4),
+        ("--tp=4 --pp-size 2", None, ["--tp-size 1"], False, 2),
+        ("--tp={{gpu_count}} --pp-size=2", None, ["--tp-size=2"], False, 4),
+        ("--tp={{gpu_count}}", None, [], False, 1),
+        ("--tp={{gpu_count}}", None, [], True, 4),
+        ("--dp=2", None, [], False, 2),
+        ("--data-parallel-size 2", None, [], True, 2),
+        ("--dp-size 2 --tp 2", None, [], False, 4),
+        ("--dp-size 2", None, ["--dp=1"], False, 1),
+        ("--dp=1", None, [], True, 4),
+        ("--dp=2 --enable-dp-attention", None, [], True, 4),
+        ("--dp=2", None, ["--enable-dp-attention"], True, 4),
+        ("--tp=2 --dp=2 --enable-dp-attention", None, [], False, 2),
+        (
+            "--tp=2 --enable-dp-attention",
+            None,
+            ["--dp=2", "--enable-prefill-context-parallel"],
+            False,
+            2,
+        ),
+        ("--tp=2 --attn-dp-size=2", None, ["--dp=2"], False, 4),
+        ("--dp=2 --attn-dp-size=2", None, [], False, 2),
+        ("--chat-template 'text --tp=4'", None, [], False, 1),
+    ],
+)
+async def test_sglang_version_command_sizes_the_actual_placement(
+    config,
+    monkeypatch,
+    engine_metadata,
+    version,
+    command,
+    override,
+    parameters,
+    manual,
+    width,
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        default_version="0.5.22-custom",
+        version_configs=VersionConfigDict(
+            root={
+                "0.5.22-custom": {
+                    "image_name": "example/sglang",
+                    "run_command": '--model-path "{{model_path}}" ' + command,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.CacheServiceInstance.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    monkeypatch.setattr(
+        scheduler.BackendFrameworkFilter,
+        "filter",
+        AsyncMock(return_value=([worker], [])),
+    )
+    model = deployment(
+        BackendEnum.SGLANG,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * GIB), "WIDTH": "2", "gpu_count": "3"},
+        backend_version=version,
+        run_command=override,
+        backend_parameters=parameters,
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)])
+            if manual
+            else None
+        ),
+    )
+    session = AsyncMock()
+    if manual:
+        await evaluator.set_default_spec(session, model, [worker], backend_families={})
+        assert model.gpu_selector.gpus_per_replica == width
+    candidate, messages = await scheduler.find_candidate(
+        session,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    if width is None:
+        assert candidate is None
+    else:
+        assert candidate and len(candidate.gpu_indexes) == width, messages
+    assert model.backend_parameters == parameters
+    assert model.run_command == override
+    assert model.backend_version == version
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mandate,preference,allowed",
     [

@@ -176,9 +176,13 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import (
+    find_last_int_parameter,
     find_last_parameter,
     find_parameter,
+    sglang_command_parallelism,
 )
+from gpustack.utils.context_length import split_command_arguments
+from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
@@ -410,13 +414,17 @@ class Scheduler:
                         ):
                             return
                     else:
-                        should_update_model = await evaluate_pretrained_config(
+                        should_update_model = await set_sglang_manual_width(
+                            session, model, get_backend_family(model, backend_families)
+                        )
+                        metadata_changed = await evaluate_pretrained_config(
                             model,
                             workers=sorted_workers,
                             raise_raw=True,
                             backend_families=backend_families,
                             for_enqueue=True,
                         )
+                        should_update_model = metadata_changed or should_update_model
                 except (PDPairingError, EngineCompatibilityError):
                     raise
                 except Exception as e:
@@ -2196,6 +2204,74 @@ def _gather_floor(
     )
 
 
+async def _sglang_placement_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str] = None,
+) -> Union[Model, ModelSpec]:
+    """Include inherited SGLang parallelism without changing the launch spec."""
+    if family != BackendEnum.SGLANG or role is not None:
+        return model
+    if model.roles or is_image_or_video_model(model) or is_gguf_model(model):
+        return model
+
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    # The Worker's image lookup treats the UI's empty version as automatic.
+    spec = (
+        model.model_copy(update={"backend_version": None})
+        if model.backend_version == ""
+        else model
+    )
+    template = await _load_launch_template(session, spec)
+    if not template.resolvable:
+        raise EngineCompatibilityError(
+            "Could not resolve the SGLang backend launch configuration."
+        )
+    # The Worker supplies these variables after placement. In particular, an env
+    # entry named gpu_count cannot choose the size of its own allocation.
+    variables = dict(template.render_env)
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    command = render(template.run_command, variables, context="run command")
+    argv = [*template.entrypoint_args, *split_command_arguments(command)]
+    inherited = sglang_command_parallelism(argv, template.backend_parameters)
+    if not inherited:
+        return model
+    parameters = [f"--{key}={value}" for key, value in inherited.items()]
+    # An explicit DP override can still be attention-only inside inherited TP.
+    # Keep the command's DPA qualifiers alongside the inherited dimensions.
+    if "--enable-dp-attention" in argv:
+        parameters.append("--enable-dp-attention")
+    attention_aliases = ("attn-dp-size", "attention-data-parallel-size")
+    attention = find_last_int_parameter(argv, attention_aliases, tokenized=True)
+    if attention and not find_last_parameter(
+        template.backend_parameters, attention_aliases
+    ):
+        parameters.append(f"--attn-dp-size={attention}")
+    return model.model_copy(
+        update={"backend_parameters": [*parameters, *template.backend_parameters]}
+    )
+
+
+async def set_sglang_manual_width(
+    session: AsyncSession, model: Union[Model, ModelSpec], family: str
+) -> bool:
+    """Infer a manual pool's replica width before the pool size becomes its default."""
+    if family != BackendEnum.SGLANG:
+        return False
+    selector = model.gpu_selector
+    if not selector or not selector.gpu_ids or selector.gpus_per_replica:
+        return False
+    projected = await _sglang_placement_model(session, model, family)
+    if projected is model:
+        return False
+    width = model_gpus_per_replica(projected, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+    return True
+
+
 def _instance_scheduling_model(
     model: Model,
     instance: Optional[ModelInstance],
@@ -2806,7 +2882,7 @@ async def find_candidate(
     try:
         candidates_selector = build_candidate_selector(
             config,
-            model,
+            await _sglang_placement_model(session, model, backend_family, role),
             model_instances,
             cpu_only=cpu_only,
             ram_claim=role_resources.memory if role_resources is not None else None,

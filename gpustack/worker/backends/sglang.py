@@ -47,6 +47,7 @@ from gpustack.utils.command import (
     engine_version_schedules_by_priority,
     extend_sglang_priority_scheduling_arguments,
     request_priority_injection_enabled,
+    sglang_command_parallelism,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
@@ -660,7 +661,10 @@ class SGLangServer(InferenceServer):
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
-            self._model.backend_parameters, self._model_instance, is_distributed
+            self._model.backend_parameters,
+            self._model_instance,
+            is_distributed,
+            launch_args=[*(entrypoint or []), *arguments],
         )
         arguments.extend(auto_parallelism_arguments)
 
@@ -1169,6 +1173,8 @@ def get_auto_parallelism_arguments(
     backend_parameters: List[str],
     model_instance: ModelInstance,
     is_distributed: bool,
+    *,
+    launch_args: Optional[List[str]] = None,
 ) -> List[str]:
     """
     Get auto parallelism arguments for SGLang based on GPU configuration.
@@ -1192,9 +1198,18 @@ def get_auto_parallelism_arguments(
     if parallelism is not None:
         return []
 
+    # A command declaring only DPA still needs TP inferred from the allocation.
+    declared = {}
+    if launch_args and not getattr(model_instance, "role", None):
+        declared = sglang_command_parallelism(launch_args, backend_parameters)
     if is_distributed:
-        # distributed across multiple workers
         tp, pp = cal_distributed_parallelism_arguments(model_instance)
+        # A template using {{gpu_count}} names only the local TP group.
+        # Preserve the inferred stages across nodes for that layout.
+        if declared == {"tp-size": tp}:
+            return ["--pp-size", str(pp)]
+        if declared:
+            return []
         return [
             "--tp-size",
             str(tp),
@@ -1202,11 +1217,9 @@ def get_auto_parallelism_arguments(
             str(pp),
         ]
 
-    # Check if tensor parallelism is already specified
-    if model_instance.gpu_indexes and len(model_instance.gpu_indexes) > 1:
-        gpu_count = len(model_instance.gpu_indexes)
-        if gpu_count > 1:
-            arguments.extend(["--tp-size", str(gpu_count)])
+    gpu_count = len(model_instance.gpu_indexes or [])
+    if not declared and gpu_count > 1:
+        arguments.extend(["--tp-size", str(gpu_count)])
 
     return arguments
 

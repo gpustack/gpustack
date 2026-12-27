@@ -837,9 +837,12 @@ async def test_manual_schedule_to_3_workers_4_gpus(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("nodes", [2, 3])
+@pytest.mark.parametrize(
+    "nodes,command",
+    [(2, None), (3, None), (2, "--tp={{gpu_count}} --pp-size=2")],
+)
 async def test_manual_schedule_with_equal_gpus_per_worker(
-    config, manual_sglang_metadata, nodes
+    config, manual_sglang_metadata, nodes, command
 ):
     workers = [
         linux_nvidia_5_a100_80gx2(),
@@ -853,6 +856,7 @@ async def test_manual_schedule_with_equal_gpus_per_worker(
         gpus_per_replica=len(gpu_ids),
         gpu_ids=gpu_ids,
         backend=BackendEnum.SGLANG,
+        run_command=command,
         backend_parameters=[],
         cpu_offloading=False,
     )

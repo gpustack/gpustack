@@ -2629,6 +2629,8 @@ async def set_default_spec(
     if get_backend(model) != original_backend:
         backend_families.update(await load_model_backend_families(session, model))
         family = get_backend_family(model, backend_families)
+    if await scheduler.set_sglang_manual_width(session, model, family):
+        modified = True
     before = model.distributed_inference_across_workers
     if (
         "distributed_inference_across_workers" not in model.model_fields_set

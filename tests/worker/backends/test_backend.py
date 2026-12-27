@@ -6657,6 +6657,58 @@ def test_sglang_run_command_accepts_rendered_tp_template():
     assert '{{TP_SIZE}}' not in argv
 
 
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("--tp={{WIDTH}}", ["--tp=2"]),
+        ("--pp-size=2", ["--pp-size=2"]),
+        ("--dp=2", []),
+        ("--dp-size=1", ["--tp-size"]),
+        ("--data-parallel-size 2 --enable-dp-attention", ["--tp-size"]),
+        ("--attn-dp-size=2", ["--tp-size"]),
+        ("--dp=2 --attn-dp-size=2", []),
+        ("--chat-template 'text --tp=1'", ["--tp-size"]),
+    ],
+)
+def test_sglang_parallelism_in_command_prevents_auto_tp(
+    version_template, command, expected
+):
+    backend = _sglang_command_contract_backend(
+        command, version_template=version_template
+    )
+    backend._model.backend_parameters = []
+    backend._model.env = {"WIDTH": "2"}
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(40000, False, True)
+    assert [arg for arg in argv if arg.startswith(("--tp", "--pp"))] == expected
+
+
+@pytest.mark.parametrize("tp,expected_pp", [("{{gpu_count}}", 2), ("4", 1)])
+def test_sglang_version_command_multinode_tp(tp, expected_pp):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend("--tp=" + tp, version_template=True)
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = [0, 1]
+    instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert "--tp-size" not in argv
+    assert find_last_int_parameter(argv, ["tp"], tokenized=True) == 4 // expected_pp
+    pp = find_last_int_parameter(argv, ["pp-size"], tokenized=True)
+    assert (pp or 1) == expected_pp
+
+
 def test_sglang_run_command_dpa_keeps_automatic_tp_for_two_gpus():
     from gpustack.utils.command import find_last_parameter
 
