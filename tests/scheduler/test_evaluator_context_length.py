@@ -1,10 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.scheduler import evaluator
+from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
 from gpustack.schemas.model_evaluations import ModelEvaluationResult, RoleResourceClaim
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
@@ -558,6 +559,61 @@ async def test_apply_context_length_evaluation_honors_explicit_run_command(
     )
 
     assert result.default_spec is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "nightly"])
+@pytest.mark.parametrize(
+    "raw", ["{}", "null", None], ids=["empty", "json-null", "sql-null"]
+)
+async def test_missing_version_map_preserves_explicit_context_limit(
+    monkeypatch, read_backend_version_configs, version, raw
+):
+    backend = InferenceBackend(
+        backend_name="vendor",
+        backend_family=BackendEnum.VLLM,
+        default_entrypoint="vllm",
+        default_run_command="serve {{model_path}} --max-model-len={{LIMIT}}",
+        default_env={"LIMIT": "8192"},
+    )
+    backend.version_configs = read_backend_version_configs(raw)
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+    model = ModelSpec(
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vendor",
+        backend_version=version,
+        categories=[CategoryEnum.LLM],
+    )
+    param, entries, explicit = await evaluator._collect_context_length_entries(
+        model, None, None, {"vendor": BackendEnum.VLLM}, session=object()
+    )
+    assert param == "max-model-len"
+    assert explicit
+    assert entries[0][-1] == ["vllm", "serve", "/model", "--max-model-len=8192"]
+    assert backend.version_configs.root == {}
+
+
+@pytest.mark.parametrize(
+    "version,expected",
+    [("pinned", "serve --max-model-len=4096"), ("missing", "serve")],
+)
+def test_launch_config_fallback_uses_only_the_requested_version(version, expected):
+    definition = SimpleNamespace(
+        get_version_config=Mock(side_effect=KeyError(version)),
+        version_configs=VersionConfigDict(
+            root={"pinned": {"run_command": "serve --max-model-len=4096"}}
+        ),
+        default_run_command="serve",
+        get_container_entrypoint=lambda version: ["vllm"],
+    )
+    entrypoint, command, _, _ = evaluator._extract_definition_launch_config(
+        definition, "vendor", version, family_backend=True
+    )
+    assert entrypoint == ["vllm"]
+    assert command == expected
 
 
 @pytest.mark.asyncio

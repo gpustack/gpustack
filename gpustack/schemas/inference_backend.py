@@ -163,8 +163,11 @@ class InferenceBackendBase(SQLModel):
             Integer, ForeignKey("principals.id", ondelete="CASCADE"), nullable=True
         ),
     )
+    # Legacy YAML imports can leave a JSON null in this nullable column.
     version_configs: VersionConfigDict = SQLField(
-        sa_column=Column(pydantic_column_type(VersionConfigDict)()),
+        sa_column=Column(
+            pydantic_column_type(VersionConfigDict, null_factory=VersionConfigDict)()
+        ),
         default_factory=lambda: VersionConfigDict(root={}),
     )
     default_version: Optional[str] = SQLField(default=None)

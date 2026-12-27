@@ -25,6 +25,17 @@ if not hasattr(logging.Logger, "trace"):
     logging.Logger.trace = trace
 
 
+@pytest.fixture
+def read_backend_version_configs():
+    """Decode stored values through the mapped column without a live database."""
+    from sqlalchemy.dialects import sqlite
+
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    column = InferenceBackend.__table__.c.version_configs
+    return column.type.result_processor(sqlite.dialect(), None)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_runtime_deployer_probes():
     """Keep unit tests independent of host Docker, Podman, and kubeconfig state."""

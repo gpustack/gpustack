@@ -283,6 +283,26 @@ def test_backend_lists_preserve_global_and_org_visibility(backends, scope, path)
     assert {item["backend_name"] for item in items} == expected_names
 
 
+@pytest.mark.parametrize("scope", ["admin", "org-a"])
+@pytest.mark.parametrize("path", ["", "/all"])
+def test_backend_lists_keep_legacy_and_configured_rows(
+    backends, read_backend_version_configs, scope, path
+):
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context(scope)
+    backends.rows[0].version_configs = read_backend_version_configs("null")
+    backends.rows[1].version_configs = read_backend_version_configs(
+        '{"v1-custom": {"image_name": "engine:1"}}'
+    )
+    with TestClient(backends.app) as client:
+        response = client.get(f"{BACKEND_PATH}{path}")
+    assert response.status_code == 200
+    items = response.json() if path == "/all" else response.json()["items"]
+    configs = {item["id"]: item["version_configs"] for item in items}
+    assert set(configs) == set(_visible_ids(scope))
+    assert configs[1] == {}
+    assert configs[2]["v1-custom"]["image_name"] == "engine:1"
+
+
 @pytest.mark.parametrize("scope", SCOPES)
 @pytest.mark.parametrize("row_id", [1, 2, 3])
 def test_backend_detail_matches_list_visibility(backends, scope, row_id):
