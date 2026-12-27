@@ -820,7 +820,9 @@ def test_bundled_gateway_graceful_shutdown_defaults():
     )
     pod = gateway["spec"]["template"]["spec"]
     assert pod["terminationGracePeriodSeconds"] == 600
-    assert pod["lifecycle"] == {
+    container = pod["containers"][0]
+    assert "lifecycle" not in pod
+    assert container["lifecycle"] == {
         "preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 15"]}}
     }
     env = container_env(docs, "Deployment", "higress-gateway")

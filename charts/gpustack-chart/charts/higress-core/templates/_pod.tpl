@@ -29,10 +29,6 @@ template:
     priorityClassName: "{{ .Values.global.priorityClassName }}"
     {{- end }}
     terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 30 }}
-    {{- with .Values.gateway.lifecycle }}
-    lifecycle:
-      {{- toYaml . | nindent 6 }}
-    {{- end }}
     securityContext:
     {{- if .Values.gateway.securityContext }}
       {{- toYaml .Values.gateway.securityContext | nindent 6 }}
@@ -86,6 +82,10 @@ template:
           runAsGroup: 1337
           runAsNonRoot: false
           allowPrivilegeEscalation: true
+        {{- end }}
+        {{- with .Values.gateway.lifecycle }}
+        lifecycle:
+          {{- toYaml . | nindent 10 }}
         {{- end }}
         env:
         - name: NODE_NAME
