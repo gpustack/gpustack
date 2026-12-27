@@ -2802,6 +2802,13 @@ async def find_candidate(
     if len(workers) == 0:
         return None, messages
 
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    try:
+        model = await vllm_version_placement_model(session, model, backend_family, role)
+    except EngineCompatibilityError as exc:
+        return None, [str(exc)]
+
     # Initialize candidate selector.
     try:
         candidates_selector = build_candidate_selector(
@@ -2905,17 +2912,21 @@ async def find_candidate(
     # Pick the highest score candidate.
     candidate = pick_highest_score_candidate(candidates)
 
-    # Collect messages.
-    if candidate is None and len(workers) > 0:
-        resource_fit_messages = candidates_selector.get_messages() or [
-            "No workers meet the resource requirements."
-        ]
-        messages.extend(resource_fit_messages)
-    elif candidate and (candidate.overcommit or cpu_only):
-        messages.extend(candidates_selector.get_messages())
-
-    # Return the candidate and messages.
+    messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
+
+
+def _placement_messages(
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    selector: ScheduleCandidatesSelector,
+    cpu_only: bool,
+) -> List[str]:
+    """Report placement failures and warnings after the worker filters pass."""
+    if candidate is None:
+        return selector.get_messages() or ["No workers meet the resource requirements."]
+    if candidate.overcommit or cpu_only:
+        return selector.get_messages()
+    return []
 
 
 def pick_highest_score_candidate(candidates: List[ModelInstanceScheduleCandidate]):
@@ -3134,6 +3145,7 @@ async def evaluate_pretrained_config(
         for_enqueue=for_enqueue,
     )
     family = get_backend_family(model, backend_families)
+    modified = await set_vllm_version_width(None, model, family) or modified
     try:
         width_changed = set_model_gpus_per_replica(model, backend_family=family)
     except EngineCompatibilityError:
@@ -3499,6 +3511,39 @@ def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:
     else:
         model.categories = [model_type]
 
+    return True
+
+
+async def set_vllm_version_width(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    *,
+    before_metadata: bool = False,
+) -> Optional[bool]:
+    """Return whether the pool changed, or None to defer an unclassified layout."""
+    selector = model.gpu_selector
+    if (
+        family != BackendEnum.VLLM
+        or not selector
+        or not selector.gpu_ids
+        or selector.gpus_per_replica
+    ):
+        return False
+
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    # Enqueue and metadata evaluation size the pool without a database session.
+    placement = await vllm_version_placement_model(
+        session, model, family, cached_catalog=session is None
+    )
+    if placement is model:
+        return False
+    if before_metadata and not model.categories:
+        # Metadata may still identify an Omni model with a different stage layout.
+        return None
+    width = model_gpus_per_replica(placement, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
     return True
 
 

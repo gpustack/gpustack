@@ -2640,6 +2640,13 @@ async def set_default_spec(
             family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
         )
     modified = modified or before != model.distributed_inference_across_workers
+    version_width = await scheduler.set_vllm_version_width(
+        session, model, family, before_metadata=True
+    )
+    if version_width is None:
+        return modified
+    if version_width:
+        return True
     # Metadata can still select Omni, whose manual GPU pool may be smaller
     # than the declared parallelism. Do not pin a text-model width before then.
     if (
@@ -3068,12 +3075,55 @@ def _extract_definition_launch_config(
     return entrypoint_args, run_command, backend_env, resolved_custom_version
 
 
+async def vllm_version_placement_model(
+    session: Optional[AsyncSession],
+    model: ModelSpecBase,
+    family: str,
+    role: Optional[str] = None,
+    *,
+    cached_catalog: bool = False,
+) -> ModelSpecBase:
+    """Expose the selected version's command only to ordinary vLLM placement."""
+    from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
+
+    if (
+        family != BackendEnum.VLLM
+        or role is not None
+        or (model.run_command and is_built_in_backend(get_backend(model)))
+        or model.roles
+        or model.disaggregation
+        or getattr(model, "_frozen_pd_mode", None)
+        or is_omni_model(model, backend_family=BackendEnum.VLLM)
+        or (
+            not manual_dp_enabled(model.env)
+            and vllm_lb_mode(model.backend_parameters) != "internal"
+        )
+    ):
+        return model
+
+    spec = model
+    if model.backend_version == "":
+        spec = model.model_copy(update={"backend_version": None})
+    template = await _load_launch_template(session, spec, cached_catalog=cached_catalog)
+    if not template.resolvable:
+        raise EngineCompatibilityError(
+            "Could not resolve the vLLM backend version command."
+        )
+    if not template.run_command:
+        return model
+
+    placement = model.model_copy(update={"run_command": template.run_command})
+    placement._vllm_command_env = template.render_env
+    return placement
+
+
 async def _load_launch_template(
     session: Optional[AsyncSession],
     spec: ModelSpecBase,
     *,
     role_name: Optional[str] = None,
     owner_principal_id: Any = _UNSET,
+    cached_catalog: bool = False,
 ) -> _ResolvedLaunchTemplate:
     """Load backend entrypoint, command template, and merged env for ``spec``."""
     backend_name = get_backend(spec)
@@ -3092,8 +3142,9 @@ async def _load_launch_template(
 
     # Real AsyncSession objects expose `exec`; stub sessions in unit tests still
     # load definitions when a version or independent family backend is targeted.
-    should_load_def = session is not None and (
-        hasattr(session, "exec") or family_backend or bool(version)
+    should_load_def = cached_catalog or (
+        session is not None
+        and (hasattr(session, "exec") or family_backend or bool(version))
     )
     if should_load_def:
         try:

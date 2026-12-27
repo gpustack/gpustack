@@ -129,7 +129,7 @@ def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
 
     # The worker owns these values. Neither a placeholder nor an env entry
     # named gpu_count tells us how many cards will be assigned.
-    variables = dict(model.env or {})
+    variables = dict(getattr(model, "_vllm_command_env", None) or model.env or {})
     for name in deployment_variables():
         variables[name] = "{{" + name + "}}"
     rendered = render(command, variables, context="run command")

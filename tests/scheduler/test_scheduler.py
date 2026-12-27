@@ -156,6 +156,9 @@ async def test_diffusion_detection_precedes_text_architecture_check(config, back
 async def test_unselected_backend_sizes_manual_pool_after_classification(
     config, monkeypatch, repo_id, pool_size, tp, category
 ):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     worker = linux_nvidia_4_4080_16gx4()
     worker.cluster_id = 1
     model = ModelSpec(
@@ -781,6 +784,10 @@ async def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(
 async def test_unselected_backend_sizes_pool_when_architecture_check_is_skipped(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        "gpustack.scheduler.evaluator.load_backend_definition",
+        AsyncMock(return_value=None),
+    )
     model = make_model(
         gpu_ids=_MANUAL_8_GPU_IDS[:4],
         gpus_per_replica=None,
