@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from sqlmodel import select
 
+from gpustack.gpu_instances.principal_cleanup import delete_principal_namespaces
 from gpustack.server.db import async_session
 
 from gpustack.api.exceptions import (
@@ -170,6 +171,8 @@ async def delete_organization(session: SessionDep, id: int):
         )
 
     try:
+        # Remove Kubernetes resources that may outlive the DB rows.
+        await delete_principal_namespaces(session, org)
         await org.delete(session)
     except Exception as e:
         raise InternalServerErrorException(
@@ -190,6 +193,17 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
     from gpustack.schemas.api_keys import ApiKey
     from gpustack.schemas.benchmark import Benchmark
     from gpustack.schemas.clusters import Cluster, CloudCredential, WorkerPool
+    from gpustack.schemas.gpu_instance_persistent_volume_types import (
+        GPUInstancePersistentVolumeType,
+    )
+    from gpustack.schemas.gpu_instance_persistent_volumes import (
+        GPUInstancePersistentVolume,
+    )
+    from gpustack.schemas.gpu_instance_ssh_public_keys import (
+        GPUInstanceSSHPublicKey,
+    )
+    from gpustack.schemas.gpu_instance_templates import GPUInstanceTemplate
+    from gpustack.schemas.gpu_instances import GPUInstance
     from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.model_routes import ModelRoute
     from gpustack.schemas.models import Model, ModelInstance
@@ -205,6 +219,11 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
         (CloudCredential, "cloud_credentials"),
         (Benchmark, "benchmarks"),
         (InferenceBackend, "inference_backends"),
+        (GPUInstance, "gpu_instances"),
+        (GPUInstancePersistentVolume, "gpu_instance_persistent_volumes"),
+        (GPUInstancePersistentVolumeType, "gpu_instance_persistent_volume_types"),
+        (GPUInstanceSSHPublicKey, "gpu_instance_ssh_public_keys"),
+        (GPUInstanceTemplate, "gpu_instance_templates"),
     ):
         stmt = (
             select(resource_cls.id)

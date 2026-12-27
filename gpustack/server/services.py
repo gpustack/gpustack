@@ -17,6 +17,7 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
 )
 
+from gpustack.gpu_instances.principal_cleanup import delete_principal_namespaces
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.benchmark import (
     Benchmark,
@@ -255,6 +256,8 @@ class UserService:
         # losing this loop leaves every key of a deleted user authenticating
         # from its cached entry for the rest of the TTL.
         apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
+        # FK cascade does not clear Kubernetes resources owned by the user.
+        await delete_principal_namespaces(self.session, user)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
         await delete_cache_by_key(self.get_user_accessible_model_names, user.id)
