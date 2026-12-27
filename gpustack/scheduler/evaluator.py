@@ -3007,6 +3007,7 @@ def _extract_definition_launch_config(
     """Extract ``(entrypoint_args, run_command, backend_env, resolved_custom_version)``."""
     version_config = None
     resolved_version = version
+    get_entrypoint = getattr(definition, "get_container_entrypoint", None)
     try:
         version_config, resolved_version = definition.get_version_config(version)
     except Exception as exc:
@@ -3016,11 +3017,15 @@ def _extract_definition_launch_config(
             version,
             exc,
         )
-        if getattr(definition, "version_configs", None) and version:
-            version_config = definition.version_configs.root.get(version)
+        configs = getattr(definition, "version_configs", _UNSET)
+        if configs is not _UNSET:
+            if configs is None or configs.root is None:
+                # The entrypoint lookup would retry the same missing version map.
+                get_entrypoint = None
+            elif version:
+                version_config = configs.root.get(version)
 
     entrypoint_args: List[str] = []
-    get_entrypoint = getattr(definition, "get_container_entrypoint", None)
     if callable(get_entrypoint):
         entrypoint_args = list(get_entrypoint(resolved_version) or [])
     if not entrypoint_args:
