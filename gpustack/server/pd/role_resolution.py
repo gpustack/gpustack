@@ -293,6 +293,15 @@ def _runner_for_image(
     return _unambiguous_runner(matches, role)
 
 
+def role_version_configs(
+    backend: Optional[InferenceBackend],
+) -> Dict[str, VersionConfig]:
+    """Treat a missing version map as empty while retaining backend defaults."""
+    if backend is None or backend.version_configs is None:
+        return {}
+    return backend.version_configs.root or {}
+
+
 def _select_version(
     role: RoleSpec,
     backend: Optional[InferenceBackend],
@@ -300,7 +309,7 @@ def _select_version(
     runners: List[Runner],
     version_range: Optional[str],
 ) -> Tuple[Optional[str], VersionConfig]:
-    configs = backend.version_configs.root if backend else {}
+    configs = role_version_configs(backend)
     runner_versions = list(dict.fromkeys(row.service_version for row in runners))
     if requested is not None:
         if requested not in configs and requested not in runner_versions:
@@ -313,7 +322,7 @@ def _select_version(
             )
         return requested, configs.get(requested, VersionConfig())
 
-    default = backend.resolve_target_version() if backend else None
+    default = backend.resolve_target_version() if backend and configs else None
     names = list(
         dict.fromkeys(([default] if default else []) + runner_versions + list(configs))
     )
@@ -581,7 +590,7 @@ def refresh_resolved_engine_role(
 ) -> PDResolvedRole:
     """Re-derive engine role args/env/ports after conditional feature clauses update mode_spec."""
     backend = backends.get(resolved.backend)
-    configs = backend.version_configs.root if backend else {}
+    configs = role_version_configs(backend)
     config = configs.get(resolved.backend_version, VersionConfig())
     settings = recipe.mode_spec.role(role.name)
     args = settings.args if settings else []

@@ -767,6 +767,100 @@ def test_connector_absence_requires_complete_matching_probe():
     assert connector_dependencies_confirmed(role, 'NIXL') is True
 
 
+@pytest.fixture(
+    params=[VersionConfigDict(), None, VersionConfigDict.model_construct(root=None)],
+    ids=['empty', 'null', 'null-root'],
+)
+def missing_version_map(request):
+    return request.param
+
+
+@pytest.mark.parametrize('pin', [None, '0.34.0', 'missing'])
+def test_missing_version_map_preserves_pd_runner_selection(missing_version_map, pin):
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from gpustack.server.pd.role_resolution import refresh_resolved_engine_role
+
+    draft = deployment(backend='vLLM Router')
+    draft.image_name = None
+    draft.backend_version = pin
+    backend = InferenceBackend(
+        backend_name='vLLM',
+        is_built_in=True,
+        default_run_command='serve {{model_path}}',
+        default_env={'TP': '2'},
+    )
+    backend.version_configs = missing_version_map
+    runner = SimpleNamespace(
+        service_version='0.34.0',
+        docker_image='example/vllm:0.34.0',
+        platform='linux/amd64',
+        image_manifest_digest=None,
+        dependencies={},
+        bundles=None,
+    )
+    backends = {'vLLM': backend}
+    result = resolve_pd_deployment(draft, {'nvidia'}, backends, {'vLLM': [runner]})
+    if pin == 'missing':
+        assert result.plan is None
+        assert result.reasons[0].code == 'version_not_found'
+        return
+
+    assert result.plan is not None, result.reasons
+    recipe = load_pd_mode_catalog().recipes['vllm-nixl'][0]
+    for role in draft.roles[:2]:
+        resolved = result.plan.roles[role.name]
+        assert resolved.backend_version == runner.service_version
+        assert resolved.image_source == 'runner'
+        assert resolved.run_command == backend.default_run_command
+        assert resolved.env['TP'] == '2'
+        refreshed = refresh_resolved_engine_role(
+            draft, role, recipe, backends, resolved
+        )
+        assert refreshed.env['TP'] == '2'
+    assert backend.version_configs is missing_version_map
+
+
+@pytest.mark.asyncio
+async def test_missing_version_map_keeps_pd_image_requirements(missing_version_map):
+    from gpustack.server.pd import mode_resolver as resolver
+    from tests.pd_role_catalog import role_catalog
+
+    draft = deployment()
+    draft.backend = 'vendor'
+    draft.image_name = None
+    backend = InferenceBackend(backend_name='vendor', backend_family='vLLM')
+    backend.version_configs = missing_version_map
+    worker = SimpleNamespace(
+        name='gpu',
+        worker_version=resolver.__version__,
+        labels={},
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(vendor='NVIDIA', type='cuda', runtime_version=None)
+            ],
+            kernel=SimpleNamespace(name='Linux', architecture='x86_64'),
+            pd_execution_versions=[1],
+            pd_execution_features=['frozen_backend_family'],
+        ),
+    )
+    context = resolver.PDResolutionContext(
+        workers_by_cluster={1: [worker]},
+        backends_by_scope={('vendor', 7): backend},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await resolver.load_pd_deployment_resolution(
+        object(), draft, owner_principal_id=7, cluster_id=1, resolution_context=context
+    )
+    assert result.plan is None
+    assert not resolver.resolution_can_commit(result)
+    assert {r.role for r in result.reasons if r.code == 'image_unresolved'} == {
+        'prefill',
+        'decode',
+    }
+
+
 @pytest.mark.parametrize('registry', ['', 'docker.io/', 'registry.example/'])
 def test_explicit_engine_image_uses_only_exact_scoped_runner_evidence(registry):
     from gpustack.schemas.inference_backend import get_built_in_backend

@@ -103,6 +103,7 @@ from gpustack.server.pd.role_resolution import (
     refresh_resolved_router_role,
     resolve_engine_role,
     resolve_router_role,
+    role_version_configs,
     verified_native_router_bundle,
 )
 from gpustack.utils.inference_backend import (
@@ -1843,7 +1844,7 @@ def _backend_for_role_workers(
     }
     if not gpu_types:
         return backend
-    configs = backend.version_configs.root
+    configs = role_version_configs(backend)
     compatible = {
         key: config
         for key, config in configs.items()
