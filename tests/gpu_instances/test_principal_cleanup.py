@@ -4,9 +4,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import principal_cleanup
 from gpustack.routes import organizations as organizations_route
+from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.server import services
 from gpustack.server.services import UserService
@@ -60,6 +63,85 @@ async def test_deletes_principal_namespace_in_each_cluster(monkeypatch):
         (1, "user-42", "gpustack-user-42"),
         (2, "user-42", "gpustack-user-42"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_skips_clusters_not_ready(monkeypatch):
+    calls = []
+
+    class _FakeOps:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def delete_namespace(self, name):
+            calls.append(self.kwargs["cluster_id"])
+            return True
+
+    monkeypatch.setattr(principal_cleanup, "ClusterOps", _FakeOps)
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(Cluster.__table__.create)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        clusters = [
+            Cluster(
+                id=1,
+                name="ready",
+                provider=ClusterProvider.Kubernetes,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=1,
+                registration_token="t",
+            ),
+            Cluster(
+                id=2,
+                name="provisioned",
+                provider=ClusterProvider.Kubernetes,
+                state=ClusterStateEnum.PROVISIONED,
+                owner_principal_id=1,
+                registration_token="t",
+            ),
+            Cluster(
+                id=3,
+                name="provisioning",
+                provider=ClusterProvider.Kubernetes,
+                state=ClusterStateEnum.PROVISIONING,
+                owner_principal_id=1,
+                registration_token="t",
+            ),
+            Cluster(
+                id=4,
+                name="pending",
+                provider=ClusterProvider.Kubernetes,
+                state=ClusterStateEnum.PENDING,
+                owner_principal_id=1,
+                registration_token="t",
+            ),
+            Cluster(
+                id=5,
+                name="docker",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=1,
+                registration_token="t",
+            ),
+        ]
+        for cluster in clusters:
+            session.add(cluster)
+        await session.commit()
+
+        await principal_cleanup.delete_principal_namespaces(
+            session,
+            Principal(id=42, kind=PrincipalType.USER, name="alice"),
+            server_api_port=8080,
+        )
+    await engine.dispose()
+
+    assert sorted(calls) == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -121,7 +203,7 @@ async def test_failure_attempts_all_clusters_then_raises(monkeypatch):
             server_api_port=8080,
         )
 
-    assert calls == [1, 2]
+    assert sorted(calls) == [1, 2]
 
 
 @pytest.mark.asyncio

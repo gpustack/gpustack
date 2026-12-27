@@ -11,7 +11,7 @@ from gpustack.gpu_instances.cluster_apis_util import (
     get_namespace_name,
     principal_namespace_identifier,
 )
-from gpustack.schemas.clusters import Cluster, ClusterProvider
+from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
 from gpustack.schemas.principals import Principal
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ async def delete_principal_namespaces(
     result = await session.exec(
         select(Cluster).where(
             Cluster.provider == ClusterProvider.Kubernetes,
+            Cluster.state.in_([ClusterStateEnum.READY, ClusterStateEnum.PROVISIONED]),
             Cluster.deleted_at.is_(None),
         )
     )
