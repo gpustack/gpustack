@@ -1746,7 +1746,7 @@ class VLLMServer(InferenceServer):
             parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
         if not self._should_skip_auto_tp(
-            ctx, parallelism_parameters, direct_launch=direct_launch
+            ctx, parallelism_parameters, legacy_launch=legacy_launch
         ):
             arguments.extend(
                 get_auto_parallelism_arguments(
@@ -1999,14 +1999,14 @@ class VLLMServer(InferenceServer):
         ctx: _VLLMArgsContext,
         parallelism_parameters: Optional[List[str]],
         *,
-        direct_launch: bool,
+        legacy_launch: bool,
     ) -> bool:
         if not ctx.is_omni or ctx.is_distributed:
             return False
 
-        # Match the flat layout used by the Omni planner. A TP default after
-        # the rendered command would override its explicit parallelism.
-        if direct_launch:
+        # The Omni planner reads the rendered layout even for custom
+        # executables whose option spelling must be preserved.
+        if legacy_launch:
             flat = parse_user_parallelism(
                 [*ctx.generated_arguments, *ctx.user_arguments],
                 last_wins=True,
