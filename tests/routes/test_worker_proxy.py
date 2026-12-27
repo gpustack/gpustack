@@ -1034,6 +1034,32 @@ def _proxy_request(body: ScriptedBody):
     return request, close_threads
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type,expected_chunks",
+    [("application/json", 2), ("text/event-stream; charset=utf-8", 17)],
+)
+async def test_proxy_batches_buffered_response_bytes_except_sse(
+    content_type, expected_chunks
+):
+    payload = b"x" * (16 * 1024) + b"\n"
+
+    async def iter_chunked(size):
+        for offset in range(0, len(payload), size):
+            yield payload[offset : offset + size]
+
+    request, _ = _proxy_request(ScriptedBody([]))
+    upstream = request.app.state.http_client.request.return_value
+    upstream.headers["content-type"] = content_type
+    upstream.content.iter_chunked = iter_chunked
+
+    response = await worker_proxy.proxy("v1/chat/completions", request)
+    chunks = await _collect(response.body_iterator)
+
+    assert b"".join(chunks) == payload
+    assert len(chunks) == expected_chunks
+
+
 async def _proxy_stream(body: ScriptedBody):
     request, close_threads = _proxy_request(body)
     response = await worker_proxy.proxy("v1/chat/completions", request)
