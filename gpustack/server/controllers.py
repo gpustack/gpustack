@@ -134,6 +134,7 @@ from gpustack.utils.inference_backend import (
     load_model_backend_seeds,
     resolve_backend_family_name,
 )
+from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
@@ -5042,15 +5043,38 @@ def derive_model_state(
     return ModelStateEnum.RUNNING, None
 
 
+def _validated_dial_target(
+    host: Optional[str],
+    proxy: Optional[str],
+    token: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if not host:
+        return None, None, None
+    try:
+        validate_host_address(
+            host,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+    except URLSecurityError:
+        logger.warning("Refusing to dial disallowed router host: %r", host)
+        return None, None, None
+    return host, proxy, token
+
+
 def _dial_for_worker(
     worker: Optional[Worker], fallback: Optional[str]
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if worker is None:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     proxy = worker.get_proxy_address()
     if proxy:
-        return fallback, proxy, worker.token
-    return worker.get_dial_address() or fallback, None, None
+        return _validated_dial_target(fallback, proxy, worker.token)
+    return _validated_dial_target(worker.get_dial_address() or fallback, None, None)
 
 
 async def _load_workers_by_id(
@@ -5106,7 +5130,7 @@ async def _router_dial(
     """
     fallback = router_instance.worker_ip
     if not router_instance.worker_id:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     if workers_by_id is not None:
         return _dial_for_worker(workers_by_id.get(router_instance.worker_id), fallback)
     try:
@@ -5117,7 +5141,7 @@ async def _router_dial(
             router_instance.worker_id,
             e,
         )
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     return _dial_for_worker(worker, fallback)
 
 

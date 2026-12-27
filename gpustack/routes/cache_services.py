@@ -77,6 +77,7 @@ from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.worker_request import (
     build_log_stream_timeout,
     format_log_stream_exception,
+    get_worker_http_clients,
     stream_to_worker,
 )
 from gpustack.utils.grafana import resolve_grafana_base_url
@@ -509,13 +510,14 @@ async def _proxy_instance_logs(
         ),
     )
 
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return StreamingResponseWithStatusCode(
         stream_to_worker(
             worker=worker,
             method="GET",
             path=f"cacheServiceInstanceLogs/{instance.id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params=params,
             timeout=timeout,
             on_exception=format_log_stream_exception,

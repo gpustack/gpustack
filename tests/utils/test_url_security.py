@@ -9,7 +9,9 @@ import pytest
 
 from gpustack.utils.url_security import (
     CredentialsInURLError,
+    SafeWorkerResolver,
     URLSecurityError,
+    allow_proxy_target,
     async_check_host_addresses,
     disallowed_ip_reason,
     extract_effective_ips,
@@ -335,3 +337,51 @@ def test_validate_port_bounds_and_disabled_sentinel():
     for bad in (0, -2, 65536, True):
         with pytest.raises(URLSecurityError):
             validate_port(bad, allow_disabled_sentinel=True)
+
+
+@pytest.mark.asyncio
+async def test_safe_worker_resolver_enforces_policy_and_scoped_proxy_allowance():
+    answers = {
+        "worker.internal": [
+            {"hostname": "worker.internal", "host": "10.0.0.5", "port": 10150}
+        ],
+        "rebind.example": [
+            {"hostname": "rebind.example", "host": "127.0.0.1", "port": 15000}
+        ],
+        "imds.example": [
+            {"hostname": "imds.example", "host": "169.254.169.254", "port": 80}
+        ],
+        "127.0.0.1": [{"hostname": "127.0.0.1", "host": "127.0.0.1", "port": 30079}],
+    }
+
+    class _FakeInner:
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [
+                {**entry, "port": port, "family": family, "proto": 0, "flags": 0}
+                for entry in answers[host]
+            ]
+
+        async def close(self):
+            return None
+
+    resolver = SafeWorkerResolver(resolver=_FakeInner())
+    ok = await resolver.resolve("worker.internal", 10150)
+    assert ok[0]["host"] == "10.0.0.5"
+
+    for host, port in (
+        ("rebind.example", 15000),
+        ("imds.example", 80),
+        ("127.0.0.1", 30079),
+    ):
+        with pytest.raises(OSError):
+            await resolver.resolve(host, port)
+
+    # Scoped proxy allowance permits only the exact local tunnel proxy endpoint.
+    with allow_proxy_target("http://127.0.0.1:30079"):
+        proxied = await resolver.resolve("127.0.0.1", 30079)
+        assert proxied[0]["host"] == "127.0.0.1"
+        with pytest.raises(OSError):
+            await resolver.resolve("127.0.0.1", 15000)
+
+    with pytest.raises(OSError):
+        await resolver.resolve("127.0.0.1", 30079)

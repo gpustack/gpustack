@@ -29,7 +29,10 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.url_security import (
+    URLSecurityError,
+    allow_proxy_target,
     async_check_host_addresses,
+    uses_safe_worker_resolver,
     validate_host_address,
     validate_port,
 )
@@ -247,6 +250,80 @@ def _convert_params(params: Optional[Dict]) -> Optional[Dict]:
     return params
 
 
+def _state_attr(app_state: object, name: str):
+    """Read an explicitly configured attribute without triggering MagicMock auto-creation."""
+    state_dict = (
+        app_state.__dict__.get("_state") if hasattr(app_state, "__dict__") else None
+    )
+    if isinstance(state_dict, dict) and name in state_dict:
+        return state_dict[name]
+    if hasattr(app_state, "__dict__"):
+        if name in app_state.__dict__:
+            return app_state.__dict__[name]
+        mock_children = app_state.__dict__.get("_mock_children")
+        if isinstance(mock_children, dict) and name in mock_children:
+            return mock_children[name]
+    return None
+
+
+def get_worker_http_clients(
+    app_state: object,
+) -> Tuple[Optional[aiohttp.ClientSession], Optional[aiohttp.ClientSession]]:
+    """Return the dedicated worker HTTP sessions, falling back to shared sessions."""
+    proxy_client = _state_attr(app_state, "worker_http_client") or _state_attr(
+        app_state, "http_client"
+    )
+    no_proxy_client = _state_attr(
+        app_state, "worker_http_client_no_proxy"
+    ) or _state_attr(app_state, "http_client_no_proxy")
+    return proxy_client, no_proxy_client
+
+
+def _dns_check_timeout(timeout: Optional[aiohttp.ClientTimeout]) -> Optional[float]:
+    if timeout is None:
+        return None
+    candidates = [
+        value
+        for value in (timeout.sock_connect, timeout.connect, timeout.total)
+        if value is not None and value > 0
+    ]
+    return min(candidates) if candidates else None
+
+
+async def _check_direct_worker_host(
+    hostname: str,
+    timeout: Optional[aiohttp.ClientTimeout],
+) -> None:
+    """Validate direct worker DNS resolution within the request timeout budget.
+
+    Translates resolution and policy errors to ``aiohttp.ClientConnectionError``
+    so callers preserve standard 502/503 transport error classification.
+    """
+    coro = async_check_host_addresses(
+        hostname,
+        block_metadata=True,
+        block_private=False,
+        block_loopback=True,
+        block_unspecified=True,
+        block_multicast=True,
+        fail_closed_on_dns_error=True,
+    )
+    budget = _dns_check_timeout(timeout)
+    try:
+        if budget is not None:
+            await asyncio.wait_for(coro, timeout=budget)
+        else:
+            await coro
+    except URLSecurityError as exc:
+        raise aiohttp.ClientConnectionError(str(exc)) from exc
+
+
+def _resolve_env_proxy_url(url: str) -> Optional[str]:
+    proxies = aiohttp.helpers.proxies_from_env()
+    info = proxies.get("http")
+    return str(info.proxy) if info is not None and info.proxy else None
+
+
 @asynccontextmanager
 async def _request_to_worker(
     worker: Worker,
@@ -272,16 +349,6 @@ async def _request_to_worker(
     params = _convert_params(params)
 
     proxy_address = worker.get_proxy_address()
-    if proxy_address is None:
-        await async_check_host_addresses(
-            hostname,
-            block_metadata=True,
-            block_private=False,
-            block_loopback=True,
-            block_unspecified=True,
-            block_multicast=True,
-            fail_closed_on_dns_error=True,
-        )
     use_env_proxy = use_proxy_env_for_url(url)
     client = (
         proxy_client if use_env_proxy and proxy_address is None else no_proxy_client
@@ -298,21 +365,39 @@ async def _request_to_worker(
 
     if timeout is None:
         timeout = aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5)
+
+    # Sessions wired with SafeWorkerResolver validate DNS at connect time
+    # (preventing DNS rebinding and respecting aiohttp's timeout natively).
+    # For custom/mock sessions or explicit environment proxies where the proxy
+    # resolves the host, perform a timeout-bounded check here.
+    env_proxy = (
+        _resolve_env_proxy_url(url)
+        if use_env_proxy and getattr(client, "trust_env", False)
+        else None
+    )
+    if proxy_address is None and (
+        env_proxy is not None or not uses_safe_worker_resolver(client)
+    ):
+        await _check_direct_worker_host(hostname, timeout)
+
+    allowed_proxy = proxy_address or env_proxy
+
     with worker_request_span(
         req_headers, method, worker.id, proxy_address is not None
     ) as span:
         resp = None
         try:
-            resp = await client.request(
-                method=method,
-                url=url,
-                params=params,
-                data=data,
-                headers=req_headers,
-                timeout=timeout,
-                proxy=proxy_address,
-                allow_redirects=False,
-            )
+            with allow_proxy_target(allowed_proxy):
+                resp = await client.request(
+                    method=method,
+                    url=url,
+                    params=params,
+                    data=data,
+                    headers=req_headers,
+                    timeout=timeout,
+                    proxy=proxy_address,
+                    allow_redirects=False,
+                )
             set_http_status(span, resp.status, client=True)
             if resp.status >= 400 and raise_on_error:
                 error_text = await resp.text()

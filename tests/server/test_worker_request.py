@@ -99,7 +99,11 @@ async def test_is_worker_reachable_respects_total_timeout_budget(
     monkeypatch.setattr(
         worker_request, "time", SimpleNamespace(monotonic=fake_monotonic)
     )
-    monkeypatch.setattr(worker_request, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(
+        worker_request,
+        "asyncio",
+        SimpleNamespace(sleep=fake_sleep, wait_for=asyncio.wait_for),
+    )
 
     client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
     reachable = await worker_request.is_worker_reachable(
@@ -161,7 +165,11 @@ async def test_is_worker_reachable_avoids_aiohttp_timeout_ceil_overshoot(
         now += seconds
 
     monkeypatch.setattr(worker_request, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(worker_request, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(
+        worker_request,
+        "asyncio",
+        SimpleNamespace(sleep=fake_sleep, wait_for=asyncio.wait_for),
+    )
 
     client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
     reachable = await worker_request.is_worker_reachable(
@@ -284,7 +292,7 @@ def test_build_url_rejects_disallowed_worker_targets(
 async def test_request_to_worker_blocks_hostname_resolving_to_disallowed_ip(
     monkeypatch, resolved_ip
 ):
-    from gpustack.utils.url_security import URLSecurityError
+    import aiohttp
 
     async def fake_getaddrinfo(host, port):
         return [(0, 0, 0, "", (resolved_ip, 0))]
@@ -300,7 +308,7 @@ async def test_request_to_worker_blocks_hostname_resolving_to_disallowed_ip(
         get_proxy_address=lambda: None,
     )
 
-    with pytest.raises(URLSecurityError):
+    with pytest.raises(aiohttp.ClientConnectionError):
         await worker_request.request_to_worker(
             worker=worker,
             method="GET",
@@ -310,6 +318,219 @@ async def test_request_to_worker_blocks_hostname_resolving_to_disallowed_ip(
         )
 
     client.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_dns_failure_maps_to_worker_unreachable(monkeypatch):
+    import socket
+    import aiohttp
+
+    async def fail_dns(host, port):
+        raise socket.gaierror("temporary failure in name resolution")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fail_dns)
+    client = SimpleNamespace(request=AsyncMock())
+    worker = SimpleNamespace(
+        id=1,
+        ip="10.0.0.5",
+        advertise_address="flaky.example.com",
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+
+    with pytest.raises(aiohttp.ClientConnectionError) as exc_info:
+        await worker_request.request_to_worker(
+            worker=worker,
+            method="GET",
+            path="healthz",
+            proxy_client=client,
+            no_proxy_client=client,
+        )
+
+    classified = worker_request.classify_log_connection_error(exc_info.value)
+    assert classified is not None
+    assert classified.code == 502
+    assert classified.details == {"code": "worker_unreachable"}
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_dns_lookup_respects_timeout(monkeypatch):
+    import aiohttp
+
+    async def slow_dns(host, port):
+        await asyncio.sleep(5)
+        return [(0, 0, 0, "", ("10.0.0.5", 0))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", slow_dns)
+    client = SimpleNamespace(request=AsyncMock())
+    worker = SimpleNamespace(
+        id=1,
+        ip="10.0.0.5",
+        advertise_address="slow-dns.example.com",
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+
+    start = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await worker_request.request_to_worker(
+            worker=worker,
+            method="GET",
+            path="healthz",
+            proxy_client=client,
+            no_proxy_client=client,
+            timeout=aiohttp.ClientTimeout(total=0.1),
+        )
+    assert asyncio.get_running_loop().time() - start < 1.0
+    client.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_safe_connector_prevents_dns_rebinding_to_loopback():
+    import socket
+    import aiohttp
+    from aiohttp import web
+    from gpustack.utils.url_security import SafeWorkerResolver
+
+    hit = False
+
+    async def handler(_request):
+        nonlocal hit
+        hit = True
+        return web.Response(text="secret")
+
+    app = web.Application()
+    app.router.add_get("/healthz", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    loopback_port = site._server.sockets[0].getsockname()[1]
+
+    resolve_calls = 0
+
+    class _RebindingResolver:
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return [
+                {
+                    "hostname": host,
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "family": socket.AF_INET,
+                    "proto": 0,
+                    "flags": 0,
+                }
+            ]
+
+        async def close(self):
+            return None
+
+    try:
+        connector = aiohttp.TCPConnector(
+            resolver=SafeWorkerResolver(resolver=_RebindingResolver()),
+            use_dns_cache=False,
+        )
+        async with aiohttp.ClientSession(connector=connector) as session:
+            worker = SimpleNamespace(
+                id=1,
+                ip="10.0.0.5",
+                advertise_address="rebind.example.com",
+                port=loopback_port,
+                token="secret-token",
+                get_proxy_address=lambda: None,
+            )
+            with pytest.raises(aiohttp.ClientConnectorError):
+                await worker_request.request_to_worker(
+                    worker=worker,
+                    method="GET",
+                    path="healthz",
+                    proxy_client=session,
+                    no_proxy_client=session,
+                )
+        assert resolve_calls == 1
+        assert hit is False
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_worker_filesystem_client_uses_safe_worker_resolver():
+    from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+    from gpustack.utils.url_security import uses_safe_worker_resolver
+
+    async with WorkerFilesystemClient() as client:
+        assert uses_safe_worker_resolver(client._http_client)
+        assert uses_safe_worker_resolver(client._http_client_no_proxy)
+
+
+@pytest.mark.asyncio
+async def test_port_budget_sessions_use_safe_worker_resolver(monkeypatch):
+    from gpustack.scheduler import port_budget
+    from gpustack.utils.url_security import uses_safe_worker_resolver
+
+    seen = []
+
+    async def fake_request(**kwargs):
+        seen.append(
+            (
+                uses_safe_worker_resolver(kwargs["proxy_client"]),
+                uses_safe_worker_resolver(kwargs["no_proxy_client"]),
+            )
+        )
+        return SimpleNamespace(status=200), b'{"reserved": [], "used": []}'
+
+    monkeypatch.setattr(port_budget, "request_to_worker", fake_request)
+    await port_budget.worker_port_snapshots([_worker()])
+
+    assert seen == [(True, True)]
+
+
+@pytest.mark.asyncio
+async def test_app_keeps_shared_http_client_open_for_localhost_prometheus(
+    monkeypatch, tmp_path
+):
+    from aiohttp import web
+    from gpustack.config.config import Config
+    from gpustack.server import app as server_app
+    from gpustack.utils.url_security import uses_safe_worker_resolver
+
+    async def prom_handler(_request):
+        return web.json_response({"status": "success"})
+
+    prom_app = web.Application()
+    prom_app.router.add_get("/api/v1/query", prom_handler)
+    runner = web.AppRunner(prom_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    prom_port = site._server.sockets[0].getsockname()[1]
+
+    monkeypatch.setattr(server_app.ui, "register", lambda _: None)
+    monkeypatch.setattr(server_app, "patch_docs", lambda *_: None)
+    cfg = Config(
+        data_dir=str(tmp_path),
+        advertise_address="127.0.0.1",
+        gateway_mode="disabled",
+    )
+    app = server_app.create_app(cfg)
+
+    try:
+        async with app.router.lifespan_context(app):
+            assert not uses_safe_worker_resolver(app.state.http_client)
+            assert not uses_safe_worker_resolver(app.state.http_client_no_proxy)
+            assert uses_safe_worker_resolver(app.state.worker_http_client)
+            assert uses_safe_worker_resolver(app.state.worker_http_client_no_proxy)
+            # External Prometheus on localhost remains reachable via the shared client.
+            async with app.state.http_client_no_proxy.get(
+                f"http://localhost:{prom_port}/api/v1/query"
+            ) as resp:
+                assert resp.status == 200
+    finally:
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio

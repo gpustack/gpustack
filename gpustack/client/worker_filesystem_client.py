@@ -7,6 +7,7 @@ from gpustack.schemas.filesystem import FileExistsResponse
 from gpustack.schemas.models import Model
 from gpustack.schemas.workers import Worker
 from gpustack.server.worker_request import request_to_worker
+from gpustack.utils.url_security import create_worker_tcp_connector
 from gpustack import envs
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ class WorkerFilesystemClient:
 
     def __init__(self):
         """Initialize the client and create HTTP clients."""
-        self._connector = aiohttp.TCPConnector(
+        self._connector = create_worker_tcp_connector(
             limit=envs.TCP_CONNECTOR_LIMIT,
             force_close=True,
         )

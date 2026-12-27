@@ -27,6 +27,7 @@ from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
 from gpustack.server.db import async_session
 from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
+from gpustack.utils.url_security import create_worker_tcp_connector
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
 from gpustack.websocket_proxy.message import RegisteredClientInfo
@@ -69,6 +70,16 @@ def create_app(cfg: Config) -> FastAPI:
             connector=connector, trust_env=True
         )
         app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
+        worker_connector = create_worker_tcp_connector(
+            limit=envs.TCP_CONNECTOR_LIMIT,
+            force_close=True,
+        )
+        app.state.worker_http_client = aiohttp.ClientSession(
+            connector=worker_connector, trust_env=True
+        )
+        app.state.worker_http_client_no_proxy = aiohttp.ClientSession(
+            connector=worker_connector
+        )
         tempo_client = None
         ingest_client = None
         try:
@@ -127,6 +138,8 @@ def create_app(cfg: Config) -> FastAPI:
                 await tempo_client.close()
             await app.state.http_client.close()
             await app.state.http_client_no_proxy.close()
+            await app.state.worker_http_client.close()
+            await app.state.worker_http_client_no_proxy.close()
 
     app = FastAPI(
         title="GPUStack",

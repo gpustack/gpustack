@@ -9,13 +9,26 @@ HTTP callers do not hand-roll inconsistent checks.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import re
 import socket
-from typing import TYPE_CHECKING, Awaitable, Callable, Iterable, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 from urllib.parse import ParseResult, urlparse
 
 if TYPE_CHECKING:
+    import aiohttp
     import httpx
 
 
@@ -24,6 +37,9 @@ IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 _HEX_LITERAL_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
 _DISALLOWED_HOST_CHARS = frozenset("/?#@[]\\%")
+_ALLOWED_PROXY_ENDPOINT: ContextVar[Optional[Tuple[str, int]]] = ContextVar(
+    "_allowed_proxy_endpoint", default=None
+)
 
 # Cloud instance-metadata and link-local address ranges that must never be
 # targeted by user-influenced outbound requests.
@@ -453,3 +469,124 @@ def make_ssrf_request_hook(
         )
 
     return _hook
+
+
+def _proxy_endpoint_from_url(proxy_url: Optional[str]) -> Optional[Tuple[str, int]]:
+    if not proxy_url:
+        return None
+    try:
+        parsed = urlparse(proxy_url)
+        host = parsed.hostname
+        if not host:
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if (parsed.scheme or "").lower() == "https" else 80
+    return host.lower(), port
+
+
+@contextmanager
+def allow_proxy_target(proxy_url: Optional[str]) -> Iterator[None]:
+    """Permit ``SafeWorkerResolver`` to connect to an explicit proxy hop in this task."""
+    endpoint = _proxy_endpoint_from_url(proxy_url)
+    if endpoint is None:
+        yield
+        return
+    token = _ALLOWED_PROXY_ENDPOINT.set(endpoint)
+    try:
+        yield
+    finally:
+        _ALLOWED_PROXY_ENDPOINT.reset(token)
+
+
+def create_worker_tcp_connector(**kwargs) -> "aiohttp.TCPConnector":
+    """Build an ``aiohttp.TCPConnector`` that enforces worker SSRF checks at connect time."""
+    import aiohttp
+
+    return aiohttp.TCPConnector(
+        resolver=SafeWorkerResolver(),
+        use_dns_cache=False,
+        **kwargs,
+    )
+
+
+def uses_safe_worker_resolver(client: object) -> bool:
+    """Return True when ``client`` is wired with ``SafeWorkerResolver``."""
+    connector = getattr(client, "connector", None)
+    resolver = getattr(connector, "_resolver", None)
+    return isinstance(resolver, SafeWorkerResolver)
+
+
+class SafeWorkerResolver:
+    """``aiohttp`` resolver that validates worker destinations at connection time.
+
+    Validating inside ``resolve()`` binds the security check to the exact IP
+    passed to ``create_connection()`` (preventing DNS rebinding), inherits
+    ``aiohttp``'s connect/total timeouts, and surfaces failures as standard
+    ``aiohttp.ClientConnectorError`` exceptions.
+    """
+
+    def __init__(self, resolver: Optional[object] = None):
+        if resolver is None:
+            from aiohttp.resolver import DefaultResolver
+
+            resolver = DefaultResolver()
+        self._resolver = resolver
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> List[dict]:
+        lookup_host = (
+            host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        )
+        allowed_proxy = _ALLOWED_PROXY_ENDPOINT.get()
+        if allowed_proxy is not None and allowed_proxy == (lookup_host.lower(), port):
+            return await self._resolver.resolve(host, port, family)
+
+        # Validate literal IP targets before calling the underlying resolver so
+        # scoped or embedded IPv6 literals cannot slip through.
+        try:
+            extract_effective_ips(lookup_host)
+        except ValueError:
+            is_literal_ip = False
+        else:
+            is_literal_ip = True
+
+        if is_literal_ip:
+            try:
+                validate_resolved_addresses(
+                    lookup_host,
+                    (lookup_host,),
+                    block_metadata=True,
+                    block_private=False,
+                    block_loopback=True,
+                    block_unspecified=True,
+                    block_multicast=True,
+                )
+            except URLSecurityError as exc:
+                raise OSError(str(exc)) from exc
+
+        results = await self._resolver.resolve(host, port, family)
+        if not results:
+            raise OSError(f"Host {lookup_host!r} resolved to no addresses")
+        try:
+            validate_resolved_addresses(
+                lookup_host,
+                (entry["host"] for entry in results),
+                block_metadata=True,
+                block_private=False,
+                block_loopback=True,
+                block_unspecified=True,
+                block_multicast=True,
+            )
+        except URLSecurityError as exc:
+            raise OSError(str(exc)) from exc
+        return results
+
+    async def close(self) -> None:
+        await self._resolver.close()
