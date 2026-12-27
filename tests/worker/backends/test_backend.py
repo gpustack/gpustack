@@ -5028,6 +5028,7 @@ def test_external_cross_worker_rank_commands_and_device_slices(worker_index, ven
         assert value('--node-rank') == str(rank * 2 + worker_index)
         assert value('--master-port') == '40100'
         assert value('--master-addr') == '10.0.0.7'
+        assert value('--data-parallel-address') == '10.0.0.7'
         assert value('--data-parallel-rpc-port') == '40010'
         assert value('--data-parallel-size-local') == '1'
         assert ('--headless' in argv) == bool(worker_index)
@@ -5195,6 +5196,7 @@ def test_multi_port_external_cross_worker_apis_have_real_global_ranks(worker_ind
     )
     argv = plan.containers[0].execution.command
     assert argv[argv.index('--port') + 1] == str(40000 + 2 * worker_index)
+    assert argv[argv.index('--data-parallel-address') + 1] == '10.0.0.7'
     assert argv[argv.index('--data-parallel-start-rank') + 1] == str(2 * worker_index)
     assert '--headless' not in argv
     assert [p.dp_rank for p in manifest.dp_rank_placements] == [
@@ -7144,6 +7146,7 @@ def test_hybrid_cross_worker_single_fragment_has_true_api_owner(worker_index, ve
     assert argv[argv.index('--nnodes') + 1] == '4'
     assert argv[argv.index('--node-rank') + 1] == str(worker_index)
     assert argv[argv.index('--master-addr') + 1] == '10.0.0.7'
+    assert argv[argv.index('--data-parallel-address') + 1] == '10.0.0.7'
     assert argv[argv.index('--master-port') + 1] == '40100'
     assert argv[argv.index('--data-parallel-start-rank') + 1] == str(worker_index // 2)
 
