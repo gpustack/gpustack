@@ -417,23 +417,26 @@ def test_single_node_auto_tp_respects_command(command, parameters, expected):
     ],
 )
 @pytest.mark.parametrize("inline", [False, True])
-def test_legacy_vllm_parallel_options_keep_command_and_user_order(short, long, inline):
+@pytest.mark.parametrize("options", [[], ["--omni"]])
+def test_legacy_vllm_parallel_options_keep_command_and_user_order(
+    short, long, inline, options
+):
     server = _vllm_server(None, 1)
     server._model_instance.gpu_indexes = [0, 1]
     command = f"{short}=1" if inline else f"{short} 1"
     override = f"{short} 2" if inline else f"{short}=2"
     prefix = {"--pcp": ["-tp=1"], "--dpl": ["-dp=2"]}.get(short, [])
     server._model.run_command = " ".join(["serve", "{{model_path}}", *prefix, command])
-    server._model.backend_parameters = [override]
+    server._model.backend_parameters = [*options, override]
 
     argv, injected = server._build_command_args(40000, False, entrypoint=["vllm"])
 
     default = [f"{long}=1"] if inline else [long, "1"]
     user = [long, "2"] if inline else [f"{long}=2"]
-    expected = ["serve", "/weights", *prefix, *default, *user]
+    expected = ["serve", "/weights", *prefix, *default, *options, *user]
     assert argv[: len(expected)] == expected
     assert injected == [*prefix, *default, *argv[len(expected) :]]
-    assert server._model.backend_parameters == [override]
+    assert server._model.backend_parameters == [*options, override]
 
 
 @pytest.mark.parametrize("executable", ["/usr/bin/vllm", "gpustack-vllm-kv-events"])
@@ -461,14 +464,50 @@ def test_legacy_vllm_only_expands_exact_double_dash_parallel_options(executable)
     ]
 
 
-@pytest.mark.parametrize(
-    "entrypoint,options", [(["vendor-vllm"], []), (["vllm"], ["--omni"])]
-)
-def test_legacy_vllm_preserves_custom_and_omni_options(entrypoint, options):
+@pytest.mark.parametrize("options", [[], ["--omni"]])
+def test_legacy_vllm_preserves_custom_executable_options(options):
     server = _vllm_server(None, 1)
     server._model.backend_parameters = [*options, "--tp=1"]
-    argv, _ = server._build_command_args(40000, False, entrypoint=entrypoint)
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vendor-vllm"])
     assert "--tp=1" in argv
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        (
+            "--tp=1 --pp 2",
+            ["--tensor-parallel-size=1", "--pipeline-parallel-size", "2"],
+        ),
+        ("--tensor-parallel-size=1 -pp 2", ["--tensor-parallel-size=1", "-pp", "2"]),
+        ("--pp=2", ["--pipeline-parallel-size=2"]),
+        ("--pcp=2", ["--prefill-context-parallel-size=2"]),
+    ],
+)
+def test_omni_command_parallelism_prevents_extra_auto_tp(command, expected):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.run_command = "serve {{model_path}} " + command
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert argv[: argv.index("--host")] == ["serve", "/weights", *expected, "--omni"]
+
+
+def test_omni_template_and_local_replica_option_preserve_auto_tp():
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.run_command = "serve {{model_path}} --chat-template='text --tp=1'"
+    server._model.backend_parameters = ["--omni", "--omni-dp-size-local=1"]
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert "--chat-template=text --tp=1" in argv
+    assert "--omni-dp-size-local=1" in argv
+    assert _argument_value(argv, "--tensor-parallel-size") == "2"
 
 
 @pytest.mark.parametrize("reserved", [None, (40004, 1), (40005, 10), (40004, 10)])
