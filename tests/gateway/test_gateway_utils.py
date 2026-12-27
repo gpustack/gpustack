@@ -1493,7 +1493,7 @@ async def test_tunnel_resolver_rechecks_maintenance_path(
     else:
         with pytest.raises(HTTPException) as error:
             await utils.resolve_instance_address_from_model_header(headers)
-        assert error.value.status_code == 404
+        assert error.value.status_code == 503
 
 
 def test_registry_list_expands_ranks_and_keeps_lora_identity(

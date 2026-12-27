@@ -1520,8 +1520,8 @@ async def test_tunnel_model_resolver_checks_identity_and_releases_session(
         ):
             assert exc.value.status_code == {
                 'unbound_system': 403,
-                'stale_cluster_binding': 404 if kind == 'sglang_engine' else 403,
-            }.get(case, 404)
+                'stale_cluster_binding': 503 if kind == 'sglang_engine' else 403,
+            }.get(case, 503)
     assert closed == ([] if case == 'user' else [True])
 
 
@@ -1556,7 +1556,7 @@ async def test_legacy_header_checks_visibility_before_rejecting_managed_instance
         await utils.resolve_instance_address_from_model_header(
             {utils.router_header_key: 'model-1-7.static'}
         )
-    assert error.value.status_code == 404
+    assert error.value.status_code == 503
     authenticate.assert_awaited_once()
     visibility.assert_awaited_once()
     worker_lookup.assert_not_awaited()
@@ -1715,7 +1715,7 @@ async def test_tunnel_hides_invisible_model_state(
         assert headers.startswith(b'HTTP/1.1 403 ')
         assert body == b'System principal has no cluster scope'
     else:
-        assert headers.startswith(b'HTTP/1.1 404 ')
+        assert headers.startswith(b'HTTP/1.1 503 ')
         assert body == b'Model destination not found'
     resolve.assert_not_called()
     worker_lookup.assert_not_awaited()
@@ -2690,3 +2690,67 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         }
     else:
         assert response.json()["code"] == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [
+        # Another replica can serve these, so the gateway has to be able to
+        # re-select.
+        ("POST", "/v1/chat/completions", 503),
+        ("POST", "/v1/videos", 503),
+        ("POST", "/v1/videos/sync", 503),
+        ("GET", "/v1/models?limit=1", 503),
+        # A video job is lost together with the instance that created it.
+        ("GET", "/v1/videos/job-1", 404),
+        ("GET", "/v1/videos/job-1?source=playground", 404),
+        ("GET", "/v1/videos/job-1/content", 404),
+        ("DELETE", "/v1/videos/job-1", 404),
+    ],
+)
+async def test_tunnel_request_to_a_removed_instance_is_retryable(
+    monkeypatch, method, path, expected_status
+):
+    from types import SimpleNamespace
+    from gpustack.gateway import utils
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.schemas.principals import PrincipalType
+    from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
+    from tests.utils.mock import mock_async_session
+
+    monkeypatch.setattr(utils, "async_session", lambda: mock_async_session())
+    monkeypatch.setattr(
+        "gpustack.api.auth.authenticate_worker_by_request_headers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=9,
+                kind=PrincipalType.SYSTEM,
+                is_admin=False,
+                worker=None,
+                cluster=SimpleNamespace(id=11, owner_principal_id=20),
+            )
+        ),
+    )
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=None))
+    connections = Mock()
+    proxy = HTTPSProxyServer(
+        "127.0.0.1",
+        0,
+        connections,
+        header_router=utils.resolve_instance_address_from_model_header,
+    )
+    async with await asyncio.start_server(
+        proxy._handle_client, "127.0.0.1", 0
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with AsyncClient(
+            proxy=f"http://127.0.0.1:{port}", trust_env=False
+        ) as client:
+            response = await client.request(
+                method,
+                f"http://10.0.0.2:40000{path}",
+                headers={router_header_key: "model-1-7.static"},
+            )
+    assert response.status_code == expected_status
+    connections.assert_not_called()
