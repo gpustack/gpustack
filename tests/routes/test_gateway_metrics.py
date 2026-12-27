@@ -217,3 +217,41 @@ async def test_accumulate_gateway_metrics_clones_each_report(monkeypatch):
         assert detail is not rollup
         assert detail.request_count == 1
         assert detail.attributes == {"app": f"client-{i}"}
+
+
+def test_report_gateway_metrics_preserves_captured_key_and_consumer_fields(
+    config, monkeypatch
+):
+    accumulate = AsyncMock()
+    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+
+    app = FastAPI()
+    app.state.server_config = config
+    exceptions.register_handlers(app)
+    app.include_router(gateway_metrics.router, prefix="/v2/usage")
+    client = TestClient(app)
+
+    response = client.post(
+        "/v2/usage/gateway-metrics",
+        json={
+            "model": "qwen3-4b",
+            "input_token": 14,
+            "output_token": 12,
+            "user_id": 5,
+            "access_key": "ak_org",
+            "api_key_id": 31,
+            "api_key_name": "org-a-key",
+            "api_key_is_custom": False,
+            "consumer_principal_id": 42,
+        },
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+    )
+
+    assert response.status_code == 200
+    accumulate.assert_awaited_once()
+    (items,) = accumulate.await_args.args
+    assert len(items) == 1
+    assert items[0].api_key_id == 31
+    assert items[0].api_key_name == "org-a-key"
+    assert items[0].api_key_is_custom is False
+    assert items[0].consumer_principal_id == 42

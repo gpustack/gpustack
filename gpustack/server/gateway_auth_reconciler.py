@@ -296,6 +296,43 @@ def gateway_key_unrestricted(
     return not allowed_model_names
 
 
+def _build_local_auth_entry(
+    expires_at: Optional[datetime],
+    scope: Any,
+    allowed_model_names: Any,
+    principal_kind: PrincipalType,
+    key_class_value: Optional[int],
+    user_class_value: Optional[int],
+    user_policy: Any,
+    key_name: Optional[str],
+    is_custom: bool,
+    owner_principal_id: Optional[int],
+) -> Dict[str, Any]:
+    """Assemble common ``local_auth`` entry fields shared by ``keys`` and ``refs``."""
+    entry: Dict[str, Any] = {}
+    if expires_at is not None:
+        entry["exp"] = int(expires_at.timestamp())
+    # Emitted only when true, never as ``false``. Absent already means
+    # false to the plugin, so writing the negative case would spend ~20
+    # bytes of the shared budget per entry to say what silence says.
+    if gateway_key_unrestricted(scope, allowed_model_names, principal_kind):
+        entry["unrestricted"] = True
+    # Emitted only when one is configured, like ``unrestricted``: absent
+    # already means "no priority" to the plugin.
+    priority = resolve_request_priority(key_class_value, user_class_value, user_policy)
+    if priority is not None:
+        entry["priority"] = priority
+    # Verified key attribution metadata so gpustack-ext-auth can stamp it
+    # on locally-allowed (PUBLIC/AUTHED) and outage-fallback requests.
+    if key_name:
+        entry["name"] = key_name
+    if is_custom:
+        entry["is_custom"] = True
+    if owner_principal_id is not None:
+        entry["owner_principal_id"] = owner_principal_id
+    return entry
+
+
 async def build_local_auth_tables(
     session: AsyncSession, max_entries: Optional[int] = None
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -410,6 +447,8 @@ async def build_local_auth_tables(
             UserClass.c.value,
             Principal.request_priority_policy,
             Principal.kind,
+            ApiKey.name,
+            ApiKey.owner_principal_id,
         )
         .join(Principal, Principal.id == ApiKey.user_id)
         .outerjoin(KeyClass, KeyClass.c.id == ApiKey.request_priority_class_id)
@@ -463,6 +502,8 @@ async def build_local_auth_tables(
         user_class_value,
         user_policy,
         principal_kind,
+        key_name,
+        owner_principal_id,
     ) in rows:
         publishable = gateway_digest_publishable(is_custom, digest)
         if not publishable and not gateway_ref_eligible(is_custom):
@@ -486,21 +527,18 @@ async def build_local_auth_tables(
         # that immediate instead of waiting one out. Unix seconds rather than
         # RFC 3339, so the plugin compares against proxy-wasm's integer clock
         # instead of parsing timestamps.
-        entry: Dict[str, Any] = {}
-        if expires_at is not None:
-            entry["exp"] = int(expires_at.timestamp())
-        # Emitted only when true, never as ``false``. Absent already means
-        # false to the plugin, so writing the negative case would spend ~20
-        # bytes of the shared budget per entry to say what silence says.
-        if gateway_key_unrestricted(scope, allowed_model_names, principal_kind):
-            entry["unrestricted"] = True
-        # Emitted only when one is configured, like ``unrestricted``: absent
-        # already means "no priority" to the plugin.
-        priority = resolve_request_priority(
-            key_class_value, user_class_value, user_policy
+        entry = _build_local_auth_entry(
+            expires_at=expires_at,
+            scope=scope,
+            allowed_model_names=allowed_model_names,
+            principal_kind=principal_kind,
+            key_class_value=key_class_value,
+            user_class_value=user_class_value,
+            user_policy=user_policy,
+            key_name=key_name,
+            is_custom=is_custom,
+            owner_principal_id=owner_principal_id,
         )
-        if priority is not None:
-            entry["priority"] = priority
         if publishable:
             gateway_digest_value = gateway_digest(digest)
             if gateway_digest_value is None:
@@ -518,6 +556,8 @@ async def build_local_auth_tables(
             # locally on any route it skips, and a few bytes of integer replace
             # a ~40-byte string on the larger of the two tables.
             entry["user_id"] = user_id
+            if key_id is not None:
+                entry["key_id"] = key_id
             keys[access_key] = entry
         else:
             # A custom key in a deployment that publishes none of them, whatever

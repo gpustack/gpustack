@@ -26,9 +26,13 @@ from starlette.datastructures import Headers
 
 from gpustack import envs
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
+    GATEWAY_API_KEY_IS_CUSTOM_HEADER,
+    GATEWAY_API_KEY_NAME_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -562,9 +566,9 @@ async def test_the_marker_carries_no_upstream_credential(monkeypatch, route_poli
     claims = request.app.state.jwt_manager.decode_jwt_data(
         response.headers[AUTH_CACHE_HEADER]
     )
-    # ``key`` names the key row the caller authenticated as -- an identifier
-    # for the cache-hit re-read, not a credential.
-    assert set(claims) == {"consumer", "model", "conn", "key"}
+    # ``key`` and ``key_is_custom`` carry verified key attribution metadata,
+    # not a credential.
+    assert set(claims) == {"consumer", "model", "conn", "key", "key_is_custom"}
 
 
 CONN = "10.42.0.1:64586"
@@ -1069,3 +1073,67 @@ async def test_form_a_invalid_bearer_with_session_cookie_is_rejected(
         await server_auth(req, session=object())
 
     cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_token_auth_emits_verified_api_key_identity_headers_and_marker(
+    monkeypatch, route_policy
+):
+    """``/token-auth`` publishes verified API-key identity headers (with
+    percent-encoded UTF-8 name) on both the initial response and a signed
+    auth-cache marker hit after the key has been deleted."""
+    user = _principal(id=7)
+    key = _api_key(
+        id=31,
+        name="org-key / 测试",
+        is_custom=True,
+        owner_principal_id=42,
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.token.authenticate_gateway_asserted_identity",
+        AsyncMock(return_value=(user, key)),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.token.UserService.model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+
+    resp = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                "x-higress-llm-model": MODEL,
+            }
+        ),
+        session=object(),
+    )
+
+    expected_name = "org-key%20%2F%20%E6%B5%8B%E8%AF%95"
+    assert resp.status_code == 200
+    assert resp.headers[GATEWAY_API_KEY_ID_HEADER] == "31"
+    assert resp.headers[GATEWAY_API_KEY_NAME_HEADER] == expected_name
+    assert resp.headers[GATEWAY_API_KEY_IS_CUSTOM_HEADER] == "true"
+    assert resp.headers[GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER] == "42"
+
+    # Even if the key is deleted before an internal fallback redirect hits the
+    # signed marker, the marker hit still carries the verified identity headers.
+    marker = resp.headers[AUTH_CACHE_HEADER]
+    _live["keys"].clear()
+    _live["keys_by_id"].clear()
+    hit = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+    assert hit.status_code == 200
+    assert hit.headers[GATEWAY_API_KEY_ID_HEADER] == "31"
+    assert hit.headers[GATEWAY_API_KEY_NAME_HEADER] == expected_name
+    assert hit.headers[GATEWAY_API_KEY_IS_CUSTOM_HEADER] == "true"
+    assert hit.headers[GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER] == "42"

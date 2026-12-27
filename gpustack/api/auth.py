@@ -90,6 +90,14 @@ GATEWAY_ASSERTED_KEY_REF_HEADER = "X-GPUStack-Key-Ref"
 # relays it to ai-proxy, which turns it into the engine's scheduling input.
 # Server-produced like the consumer: the gateway strips any client copy.
 GATEWAY_REQUEST_PRIORITY_HEADER = "X-GPUStack-Request-Priority"
+# Verified API-key identity headers stamped at authentication time (/token-auth
+# or gpustack-ext-auth local_auth) and consumed by gpustack-token-usage so
+# usage attribution survives key deletion before flush (ref #7584). Stripped by
+# the transformer plugin at priority 810 so clients cannot spoof them.
+GATEWAY_API_KEY_ID_HEADER = "X-GPUStack-Api-Key-Id"
+GATEWAY_API_KEY_NAME_HEADER = "X-GPUStack-Api-Key-Name"
+GATEWAY_API_KEY_IS_CUSTOM_HEADER = "X-GPUStack-Api-Key-Is-Custom"
+GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER = "X-GPUStack-Consumer-Principal-Id"
 # The client connection the gateway plugin observed for this request, used to
 # bind an auth-cache marker to it. The server never derives this -- only the
 # plugin can read source.address -- so it embeds whatever the plugin sends at

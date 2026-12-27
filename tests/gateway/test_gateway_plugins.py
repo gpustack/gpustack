@@ -20,9 +20,13 @@ from gpustack.gateway.plugins import (
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
+    GATEWAY_API_KEY_IS_CUSTOM_HEADER,
+    GATEWAY_API_KEY_NAME_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER,
     GATEWAY_HOP_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -457,6 +461,10 @@ class TestTransformerPlugin:
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
             GATEWAY_REQUEST_PRIORITY_HEADER,
+            GATEWAY_API_KEY_ID_HEADER,
+            GATEWAY_API_KEY_NAME_HEADER,
+            GATEWAY_API_KEY_IS_CUSTOM_HEADER,
+            GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER,
             GATEWAY_HOP_HEADER,
         } <= removed
 

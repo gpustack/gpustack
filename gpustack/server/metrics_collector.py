@@ -183,6 +183,15 @@ class ModelUsageMetrics(BaseModel):
     provider_name: Optional[str] = None
     provider_type: Optional[str] = None
     access_key: Optional[str] = None
+    # Verified API-key and consumer identity captured at authentication time
+    # (/token-auth or gpustack-ext-auth local_auth) and reported by
+    # gpustack-token-usage so deleting or replacing a key before the flush
+    # preserves historical attribution instead of losing key metadata or
+    # falling back to the caller's personal domain.
+    api_key_id: Optional[int] = None
+    api_key_name: Optional[str] = None
+    api_key_is_custom: Optional[bool] = None
+    consumer_principal_id: Optional[int] = None
     # Inference operation type (chat_completion / embedding / rerank / ...).
     # None when the gateway report doesn't carry it; middleware-fed metrics
     # always populate it so per-operation rollups survive unification.
@@ -441,6 +450,8 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.model,
             metric.user_id,
             metric.access_key,
+            metric.api_key_id,
+            metric.consumer_principal_id,
             metric.organization_id,
             metric.model_route_id,
             metric.cluster_id,
@@ -610,6 +621,14 @@ def _buffer_reports_locked(
         # eviction, avoiding a scan of the entire buffer on each fallback.
         gateway_details_buffer.append(detail)
     return duplicates
+
+
+def _is_api_key_request(metric: ModelUsageMetrics) -> bool:
+    """Return True when the metric represents an API-key authenticated call."""
+    access_key = getattr(metric, "access_key", None)
+    return (access_key is not None and access_key != "") or (
+        getattr(metric, "api_key_id", None) is not None
+    )
 
 
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
@@ -1239,6 +1258,72 @@ def _validate_usage_metric(
     return True
 
 
+def _matching_live_api_key(
+    metric: ModelUsageMetrics,
+    api_key_by_access_key: Dict[str, ApiKey],
+) -> Optional[ApiKey]:
+    api_key = api_key_by_access_key.get(metric.access_key)
+    if (
+        api_key is not None
+        and metric.api_key_id is not None
+        and api_key.id != metric.api_key_id
+    ):
+        # The access_key now resolves to a replacement key row; do not
+        # attribute this historical request to the replacement key.
+        return None
+    return api_key
+
+
+def _apply_captured_api_key_snapshot(snapshot: dict, metric: ModelUsageMetrics) -> None:
+    """Prefer verified API-key and consumer metadata captured at auth time."""
+    if metric.api_key_id is not None:
+        snapshot["api_key_id"] = metric.api_key_id
+    if metric.api_key_name is not None:
+        snapshot["api_key_name"] = metric.api_key_name
+    if metric.api_key_is_custom is not None:
+        snapshot["api_key_is_custom"] = metric.api_key_is_custom
+    if metric.consumer_principal_id is not None:
+        snapshot["consumer_principal_id"] = metric.consumer_principal_id
+
+
+def _apply_consumer_principal_fallback(
+    snapshot: dict,
+    metric: ModelUsageMetrics,
+    user: Optional[Principal],
+    api_key: Optional[ApiKey],
+    is_api_key_request: bool,
+) -> None:
+    """Fill ``consumer_principal_id`` for cookie traffic and no-Org keys.
+
+    For API-key requests, only fall back to the caller's personal principal
+    when the key is known to have ``owner_principal_id is None`` — either from
+    the live matching row or because auth-time verification emitted
+    ``api_key_id`` without ``consumer_principal_id`` (an admin All-scope key).
+    When an older gateway omits ``api_key_id`` and the key was deleted before
+    flush, leave ``consumer_principal_id`` unset instead of misattributing an
+    unknown organization key to the user's personal account.
+    """
+    if "consumer_principal_id" in snapshot:
+        return
+    if not is_api_key_request and metric.organization_id:
+        try:
+            snapshot["consumer_principal_id"] = int(metric.organization_id)
+            return
+        except (TypeError, ValueError):
+            pass
+    can_fallback_to_personal = (
+        not is_api_key_request
+        or (api_key is not None and api_key.owner_principal_id is None)
+        or (api_key is None and metric.api_key_id is not None)
+    )
+    if (
+        can_fallback_to_personal
+        and user is not None
+        and user.kind == PrincipalType.USER
+    ):
+        snapshot["consumer_principal_id"] = user.id
+
+
 def _build_metric_snapshot(
     metric: ModelUsageMetrics,
     model_by_id: Dict[int, Model],
@@ -1250,7 +1335,8 @@ def _build_metric_snapshot(
     route_owner_by_id: Dict[int, int],
 ) -> dict:
     user = user_by_id.get(metric.user_id)
-    api_key = api_key_by_access_key.get(metric.access_key)
+    is_api_key_request = _is_api_key_request(metric)
+    api_key = _matching_live_api_key(metric, api_key_by_access_key)
     model = model_by_id.get(metric.model_id)
     provider = provider_by_id.get(metric.provider_id)
     # Route name is resolved from the live table; falls back to None when
@@ -1334,54 +1420,16 @@ def _build_metric_snapshot(
             model_route_id=model_route_id,
             model_route_name=model_route_name,
         )
+    _apply_captured_api_key_snapshot(snapshot, metric)
     snapshot.setdefault("user_id", metric.user_id)
     snapshot.setdefault("provider_id", metric.provider_id)
     snapshot.setdefault("provider_name", metric.provider_name)
     snapshot.setdefault("provider_type", metric.provider_type)
     snapshot.setdefault("access_key", metric.access_key)
     snapshot.setdefault("api_key_is_custom", None)
-    # For cookie-authed traffic (no api_key) the gateway plugin provides the
-    # active tenant via the wire-format ``organization_id`` header — parse it
-    # back to int so the row carries its Org scope.
-    #
-    # The raw header is client-controlled, so it must be validated before it
-    # becomes an attribution: a spoofed / stale id would silently mis-attribute
-    # usage to the wrong (or a non-existent) principal. This branch is therefore
-    # gated on ``api_key is None`` — only the direct (cookie) path validates the
-    # header against ``get_tenant_context`` before stamping the metric (see
-    # ``_resolve_direct_consumer_org`` in ``api/middlewares.py``). The gateway /
-    # api_key path never trusts the raw header: a NULL-owner key leaves
-    # ``consumer_principal_id`` unset (above) and falls through to the
-    # personal-domain fallback below rather than the unvalidated header.
-    if (
-        "consumer_principal_id" not in snapshot
-        and api_key is None
-        and metric.organization_id
-    ):
-        try:
-            snapshot["consumer_principal_id"] = int(metric.organization_id)
-        except (TypeError, ValueError):
-            pass
-    # Fallback for no-Org traffic — attribute the usage to the caller's
-    # personal domain (their own USER-principal). This is the same rule for
-    # everyone, admin included: there is no active Org to bill, so consumption
-    # is personal. It covers
-    #   * OSS regular users (never in an Org; the OSS UI omits the header),
-    #   * cookie-authed Playground traffic with no Org header,
-    #   * admin / "All"-scope callers whose api_key has a NULL owner (the
-    #     api_key branch above intentionally leaves the field unset for them).
-    # Recording to the personal domain keeps NULL off new rows and mirrors the
-    # read side's self-scope filter (``consumer_principal_id == user.id OR IS
-    # NULL``) so the caller sees their own usage. Enterprise Org traffic is
-    # unaffected — either ``organization_id`` or the api_key owner is set, so
-    # this branch never runs. SYSTEM callers (worker-proxied inference) are
-    # left unattributed.
-    if (
-        "consumer_principal_id" not in snapshot
-        and user is not None
-        and user.kind == PrincipalType.USER
-    ):
-        snapshot["consumer_principal_id"] = user.id
+    _apply_consumer_principal_fallback(
+        snapshot, metric, user, api_key, is_api_key_request
+    )
     return snapshot
 
 
@@ -1405,6 +1453,11 @@ async def _resolve_consumer_info_by_id(
     # may be a non-numeric / empty string — coerce defensively (mirrors the
     # guarded parse in _build_metric_snapshot) rather than crashing the batch.
     for m in all_metrics:
+        captured_consumer = getattr(m, "consumer_principal_id", None)
+        if captured_consumer is not None:
+            consumer_ids.add(captured_consumer)
+        if _is_api_key_request(m):
+            continue
         org = getattr(m, "organization_id", None)
         if not org:
             continue

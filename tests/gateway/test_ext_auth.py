@@ -110,6 +110,8 @@ def _key(**overrides):
         "key_class_value": None,
         "user_class_value": None,
         "user_policy": None,
+        "name": None,
+        "owner_principal_id": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -142,6 +144,8 @@ def _row(**overrides):
         k.user_class_value,
         k.user_policy,
         k.principal_kind,
+        k.name,
+        k.owner_principal_id,
     )
 
 
@@ -185,7 +189,7 @@ async def test_refs_holds_a_custom_key_only_where_none_may_be_published(monkeypa
     # the consumer anyway. ``unrestricted`` is the one thing a refs entry does
     # share with a keys entry -- a marker or a cache hit can name a ref, and
     # both may then skip an authed route's call.
-    assert refs["2"] == {"unrestricted": True}
+    assert refs["2"] == {"unrestricted": True, "is_custom": True}
     assert "user_id" not in refs["2"]
 
 
@@ -378,6 +382,7 @@ async def test_keys_carry_the_user_id_for_local_consumer_rebuilding():
     assert keys["3192253c1f4a9b7e"] == {
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
+        "key_id": 1,
         "unrestricted": True,
     }
 
@@ -599,6 +604,47 @@ async def test_the_flag_rides_the_entry_it_belongs_to():
     assert keys["3192253c1f4a9b7e"] == {
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
+        "key_id": 1,
+        "unrestricted": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_local_auth_tables_publish_verified_key_identity(monkeypatch):
+    """Both ``keys`` and ``refs`` carry verified key attribution metadata so
+    gpustack-ext-auth can stamp it when /token-auth is skipped."""
+    monkeypatch.setattr(envs, "GATEWAY_AUTH_ALLOW_CUSTOM_KEYS", False)
+    rows = [
+        _row(
+            id=31,
+            access_key="ak-org",
+            name="org-key",
+            is_custom=False,
+            owner_principal_id=42,
+        ),
+        _row(
+            id=32,
+            access_key="ak-custom",
+            name="custom-org-key",
+            is_custom=True,
+            owner_principal_id=43,
+        ),
+    ]
+
+    keys, refs = await build_local_auth_tables(_FakeSession(rows))
+
+    assert keys["ak-org"] == {
+        "digest": _CONFIG_DIGEST,
+        "user_id": 7,
+        "key_id": 31,
+        "name": "org-key",
+        "owner_principal_id": 42,
+        "unrestricted": True,
+    }
+    assert refs["32"] == {
+        "name": "custom-org-key",
+        "is_custom": True,
+        "owner_principal_id": 43,
         "unrestricted": True,
     }
 

@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Annotated, Tuple
+from urllib.parse import quote
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import APIRouter, Request, Response, Depends
 from gpustack.api.exceptions import (
@@ -25,7 +26,11 @@ from gpustack.api.auth import (
     gateway_token_auth,
     inference_scope,
     is_policy_rejection,
+    GATEWAY_API_KEY_ID_HEADER,
+    GATEWAY_API_KEY_IS_CUSTOM_HEADER,
+    GATEWAY_API_KEY_NAME_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
+    GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -85,6 +90,57 @@ def _priority_headers(priority: Optional[int]) -> dict:
     if priority is None:
         return {}
     return {GATEWAY_REQUEST_PRIORITY_HEADER: str(priority)}
+
+
+def _api_key_identity_headers(api_key: Optional[ApiKey]) -> dict:
+    """Verified API-key identity headers for ``gpustack-token-usage``.
+
+    ``api_key.name`` is percent-encoded so non-ASCII key names travel safely in
+    HTTP response headers without triggering latin-1 encoding errors.
+    """
+    key_id = getattr(api_key, "id", None)
+    if api_key is None or key_id is None:
+        return {}
+    is_custom = bool(getattr(api_key, "is_custom", False))
+    headers = {
+        GATEWAY_API_KEY_ID_HEADER: str(key_id),
+        GATEWAY_API_KEY_IS_CUSTOM_HEADER: "true" if is_custom else "false",
+    }
+    key_name = getattr(api_key, "name", None)
+    if isinstance(key_name, str) and key_name:
+        headers[GATEWAY_API_KEY_NAME_HEADER] = quote(key_name, safe="")
+    owner_principal_id = getattr(api_key, "owner_principal_id", None)
+    if owner_principal_id is not None:
+        headers[GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER] = str(owner_principal_id)
+    return headers
+
+
+def _marker_api_key_identity_headers(marker: dict) -> dict:
+    """Verified API-key identity headers recovered from a signed auth marker."""
+    key_id = marker.get("key")
+    key_is_custom = marker.get("key_is_custom")
+    if (
+        not isinstance(key_id, int)
+        or isinstance(key_id, bool)
+        or key_id <= 0
+        or not isinstance(key_is_custom, bool)
+    ):
+        return {}
+    headers = {
+        GATEWAY_API_KEY_ID_HEADER: str(key_id),
+        GATEWAY_API_KEY_IS_CUSTOM_HEADER: "true" if key_is_custom else "false",
+    }
+    key_name = marker.get("key_name")
+    if isinstance(key_name, str) and key_name:
+        headers[GATEWAY_API_KEY_NAME_HEADER] = quote(key_name, safe="")
+    consumer_id = marker.get("consumer_principal_id")
+    if (
+        isinstance(consumer_id, int)
+        and not isinstance(consumer_id, bool)
+        and consumer_id > 0
+    ):
+        headers[GATEWAY_CONSUMER_PRINCIPAL_ID_HEADER] = str(consumer_id)
+    return headers
 
 
 def _granted_class_id(api_key) -> Optional[int]:
@@ -292,6 +348,7 @@ async def server_auth(
                             # on the next request rather than at the
                             # marker's expiry.
                             **_priority_headers(await _marker_priority(session, data)),
+                            **_marker_api_key_identity_headers(data),
                         },
                     )
                 # Model matches but the connection binding does not, so the
@@ -373,6 +430,10 @@ async def server_auth(
     # another connection. Empty when the plugin had no address to send; such a
     # marker simply never satisfies the verify path, matching the plugin's own
     # "no address, no marker" behaviour.
+    key_id = getattr(api_key, "id", None)
+    key_name = getattr(api_key, "name", None)
+    key_is_custom = bool(getattr(api_key, "is_custom", False))
+    key_owner_principal_id = getattr(api_key, "owner_principal_id", None)
     cache_token = jwt_manager.create_token(
         {
             "consumer": consumer,
@@ -382,7 +443,24 @@ async def server_auth(
             # access key: access keys can be recreated under the same name
             # by a different owner, and a hit must then not resolve the
             # replacement row for this marker's user.
-            **({"key": api_key.id} if api_key is not None else {}),
+            **({"key": key_id} if key_id is not None else {}),
+            **(
+                {
+                    **(
+                        {"key_name": key_name}
+                        if isinstance(key_name, str) and key_name
+                        else {}
+                    ),
+                    "key_is_custom": key_is_custom,
+                }
+                if key_id is not None
+                else {}
+            ),
+            **(
+                {"consumer_principal_id": key_owner_principal_id}
+                if key_id is not None and key_owner_principal_id is not None
+                else {}
+            ),
             **({"priority": priority} if priority is not None else {}),
         },
         expires_delta=timedelta(minutes=5),
@@ -397,6 +475,7 @@ async def server_auth(
         "X-Mse-Consumer": consumer,
         AUTH_CACHE_HEADER: cache_token,
         **_priority_headers(priority),
+        **_api_key_identity_headers(api_key),
     }
     if (
         not identity_asserted
