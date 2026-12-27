@@ -482,6 +482,33 @@ def test_legacy_vllm_only_expands_exact_double_dash_parallel_options(executable)
     ]
 
 
+@pytest.mark.parametrize(
+    "layout,defaults",
+    [
+        (["--tensor-parallel-size=1", "--pipeline-parallel-size", "2"], []),
+        (["--tp", "1"], []),
+        (["--pp=2"], []),
+        (["--dp=2"], []),
+        (["--pcp=2"], []),
+        ([], ["--tensor-parallel-size", "2"]),
+    ],
+)
+def test_omni_custom_executable_respects_command_parallelism(layout, defaults):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1, backend="vendor-vllm")
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.run_command = "serve {{model_path}} " + " ".join(layout)
+    entrypoint = server.inference_backend.get_container_entrypoint("nightly")
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=entrypoint)
+
+    expected = ["serve", "/weights", *layout, "--omni", *defaults]
+    assert argv[: argv.index("--host")] == expected
+    assert injected == argv[2:]
+
+
 @pytest.mark.parametrize("options", [[], ["--omni"]])
 def test_legacy_vllm_preserves_custom_executable_options(options):
     server = _vllm_server(None, 1)
