@@ -70,6 +70,7 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 )
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
+    omni_placement_model,
     parse_explicit_omni_parallelism,
     should_skip_auto_omni_tp,
 )
@@ -3135,7 +3136,9 @@ async def evaluate_pretrained_config(
     )
     family = get_backend_family(model, backend_families)
     try:
-        width_changed = set_model_gpus_per_replica(model, backend_family=family)
+        width_changed = await set_placement_gpus_per_replica(
+            model, backend_family=family
+        )
     except EngineCompatibilityError:
         # MindIE parses engine rules while inferring a manual pool's width.
         # Let its selector report the same retryable refusal as for automatic sizing.
@@ -3531,7 +3534,8 @@ def model_gpus_per_replica(
     is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
         model, backend_family=family
     )
-    if is_vllm_omni and should_skip_auto_omni_tp(model, declared_omni_arguments(model)):
+    omni_args = declared_omni_arguments(model) if is_vllm_omni else []
+    if is_vllm_omni and should_skip_auto_omni_tp(model, omni_args):
         # Explicit stage topologies and unmodeled advanced omni configs own
         # their GPU layout and must not be clamped by a flat per-stage TP flag.
         if selector and selector.gpu_ids:
@@ -3540,9 +3544,7 @@ def model_gpus_per_replica(
         return None
     if not should_skip_gpu_count_check(model, backend_family=family):
         if is_vllm_omni:
-            width, _, _ = parse_explicit_omni_parallelism(
-                declared_omni_arguments(model)
-            )
+            width, _, _ = parse_explicit_omni_parallelism(omni_args)
             if (
                 width
                 and width > 0
@@ -3569,8 +3571,28 @@ def model_gpus_per_replica(
     return None
 
 
+async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
+    """Use the same backend defaults as candidate selection for manual pools."""
+    selector = model.gpu_selector
+    placement = model
+    if (
+        selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+        and backend_family == BackendEnum.VLLM
+        and is_omni_model(model, backend_family=backend_family)
+    ):
+        placement = await omni_placement_model(model)
+    return set_model_gpus_per_replica(
+        model, backend_family=backend_family, placement_model=placement
+    )
+
+
 def set_model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    placement_model: Optional[Model] = None,
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
@@ -3579,7 +3601,9 @@ def set_model_gpus_per_replica(
     if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
         return False
 
-    gpus_per_replica = model_gpus_per_replica(model, backend_family=backend_family)
+    gpus_per_replica = model_gpus_per_replica(
+        placement_model or model, backend_family=backend_family
+    )
     model.gpu_selector.gpus_per_replica = gpus_per_replica
     try:
         flag_modified(model, "gpu_selector")
