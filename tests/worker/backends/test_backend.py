@@ -840,14 +840,19 @@ def _assert_managed_serve_args(argv, mode, template):
     assert args.model == '/models/moe'
     assert args.chat_template == [template]
     assert args.lb == 1
-    assert args.rank is not None
+    assert args.rank is not None and len(args.rank) == 1
     assert args.data_parallel_size == [2]
     assert args.data_parallel_size_local == ([1] if mode == 'external' else [2])
     assert args.tensor_parallel_size == [2]
     assert args.pipeline_parallel_size == [1]
-    for name, values in vars(args).items():
-        if isinstance(values, list):
-            assert len(values) == 1, name
+    assert args.data_parallel_address == ['10.0.0.7']
+    assert args.data_parallel_rpc_port == ['40010']
+    assert args.host == ['10.0.0.7']
+    assert args.port == [str(40000 + args.rank[0])]
+    if mode != 'hybrid':
+        assert args.api_server_count == ['1']
+    if mode == 'multi_port_external':
+        assert args.data_parallel_supervisor_port == ['40030']
     return args.rank[0]
 
 
