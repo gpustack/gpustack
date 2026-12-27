@@ -1732,6 +1732,9 @@ class VLLMServer(InferenceServer):
         entrypoint = ctx.entrypoint
         arguments = ctx.generated_arguments
         legacy_launch = get_model_instance_workloads(self._model_instance) is None
+        direct_launch = legacy_launch and (
+            not entrypoint or Path(entrypoint[0]).name in _VLLM_ENTRYPOINTS
+        )
         parallelism_parameters = ctx.parallelism_arguments
         # EPD engine commands affect automatic defaults only. Their ports and
         # distributed coordination follow the role's backend parameters.
@@ -1742,12 +1745,8 @@ class VLLMServer(InferenceServer):
             )
             parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
-        if not (
-            ctx.is_omni
-            and not ctx.is_distributed
-            and self._should_skip_auto_omni_tp(
-                [*arguments, *(parallelism_parameters or [])]
-            )
+        if not self._should_skip_auto_tp(
+            ctx, parallelism_parameters, direct_launch=direct_launch
         ):
             arguments.extend(
                 get_auto_parallelism_arguments(
@@ -1849,11 +1848,7 @@ class VLLMServer(InferenceServer):
         )
         # Identify user parameters in their original spelling before expanding
         # aliases in both the launch command and its recorded injected options.
-        if (
-            legacy_launch
-            and not ctx.is_omni
-            and (not entrypoint or Path(entrypoint[0]).name in _VLLM_ENTRYPOINTS)
-        ):
+        if direct_launch:
             arguments = _expand_vllm_parallel_aliases(arguments)
             injected = _expand_vllm_parallel_aliases(injected)
         return arguments, injected
@@ -1998,6 +1993,31 @@ class VLLMServer(InferenceServer):
         if find_bool_parameter(self._model.backend_parameters, ["omni"]):
             return []
         return ["--omni"]
+
+    def _should_skip_auto_tp(
+        self,
+        ctx: _VLLMArgsContext,
+        parallelism_parameters: Optional[List[str]],
+        *,
+        direct_launch: bool,
+    ) -> bool:
+        if not ctx.is_omni or ctx.is_distributed:
+            return False
+
+        # Match the flat layout used by the Omni planner. A TP default after
+        # the rendered command would override its explicit parallelism.
+        if direct_launch:
+            flat = parse_user_parallelism(
+                [*ctx.generated_arguments, *ctx.user_arguments],
+                last_wins=True,
+                tokenized=True,
+            )
+            if any(v is not None for v in (flat.tp, flat.pp, flat.dp, flat.pcp)):
+                return True
+
+        return self._should_skip_auto_omni_tp(
+            [*ctx.generated_arguments, *(parallelism_parameters or [])]
+        )
 
     def _should_skip_auto_omni_tp(
         self, declared_arguments: Optional[List[str]]
