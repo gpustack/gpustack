@@ -231,6 +231,38 @@ async def merged_log_generator(
         stop_event=stop_event,
         drain_on_stop=container_source is not None and options.follow,
     )
+    # A finite replay has no monitor that could introduce another group.
+    # Let the consumer drive reads instead of scheduling a task per line.
+    if len(log_path_groups) == 1 and not options.follow and options.tail <= 0:
+        async with aclosing(_group_log_generator(log_path_groups[0], options)) as lines:
+            while True:
+                try:
+                    chunk = await anext(lines)
+                except StopAsyncIteration:
+                    return
+                except Exception as exc:
+                    logger.error(f"Error reading logs: {exc}")
+                    return
+                yield chunk
+                # A batch of short lines may otherwise run without suspending.
+                await asyncio.sleep(0)
+
+    async with aclosing(
+        _interleave_log_groups(
+            log_path_groups, options, container_source, pending_source
+        )
+    ) as merged:
+        async for chunk in merged:
+            yield chunk
+
+
+async def _interleave_log_groups(
+    log_path_groups: List[List[str]],
+    options: LogOptions,
+    container_source: Optional[ContainerLogSource],
+    pending_source: Optional[LogSource],
+):
+    stop_event = options.stop_event
     reads = {}
 
     def start_reader(paths):

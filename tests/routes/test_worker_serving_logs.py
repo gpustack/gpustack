@@ -1,6 +1,7 @@
 """Route behavior for paged worker serving logs."""
 
 import asyncio
+from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -8,7 +9,11 @@ import pytest
 
 from gpustack.api.exceptions import BadRequestException, NotFoundException
 from gpustack.routes.model_instances import _exact_length_chunks
-from gpustack.routes.worker.logs import get_serve_log_options, get_serve_logs
+from gpustack.routes.worker.logs import (
+    get_serve_log_options,
+    get_serve_logs,
+    merged_log_generator,
+)
 from gpustack.worker import logs as worker_logs
 from gpustack.worker.logs import LogOptions
 from gpustack.worker.log_sources import (
@@ -772,3 +777,36 @@ async def test_source_removed_during_planning_reports_expiration(tmp_path, failu
     assert 'expired' in error.value.message
     assert error.value.details == {"code": "historical_logs_unavailable"}
     assert plan.call_args.args[-1].is_set()
+
+
+@pytest.mark.asyncio
+async def test_single_replay_stops_reading_while_consumer_is_paused():
+    events = []
+
+    async def reader(path, options):
+        try:
+            yield "first\n"
+            events.append("next")
+            yield "second\n"
+        finally:
+            events.append("closed")
+
+    with patch(f"{MODULE}.log_generator", reader):
+        async with aclosing(merged_log_generator([["main"]], LogOptions())) as lines:
+            assert await anext(lines) == "first\n"
+            await asyncio.sleep(0)  # Let any scheduled read run.
+            assert events == []
+        assert events == ["closed"]
+
+
+@pytest.mark.asyncio
+async def test_single_replay_stops_at_reader_error(caplog):
+    async def reader(path, options):
+        yield f"{path}\n"
+        if path == "second":
+            raise OSError("read failed")
+
+    with patch(f"{MODULE}.log_generator", reader):
+        lines = merged_log_generator([["first", "second", "third"]], LogOptions())
+        assert [line async for line in lines] == ["first\n", "second\n"]
+    assert "Error reading logs: read failed" in caplog.text
