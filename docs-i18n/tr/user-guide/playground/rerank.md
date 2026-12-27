@@ -4,11 +4,17 @@ translation_status: translated
 
 # Yeniden Sıralama Deneme Alanı { #rerank-playground }
 
-Yeniden Sıralama Deneme Alanı, birden fazla metni sorguyla ilgisine göre yeniden sıralayan modelleri test etmenizi sağlar. Çeşitli giriş metinlerini deneyin, parametreleri özelleştirin ve API entegrasyonu için kod örneklerini inceleyin.
+Yeniden Sıralama Deneme Alanı, birden fazla belgeyi—metin, görsel veya metin ve görsel karışımı—sorguyla ilgisine göre yeniden sıralayan modelleri test etmenizi sağlar. Çeşitli girişleri deneyin, parametreleri özelleştirin ve API entegrasyonu için kod örneklerini inceleyin.
 
 ## Metin Ekleme { #add-text }
 
 Yeniden sıralamak için belgeye birden fazla metin girişi ekleyin.
+
+## Görsel Girişi { #image-input }
+
+Çok modlu yeniden sıralama modelleri için dosya yükleyerek, panodan yapıştırarak veya görsel URL'si girerek sorguya ve her belgeye en fazla bir görsel ekleyebilirsiniz (`PNG`, `JPG`, `JPEG` veya `WEBP`, en fazla `1 MB`).
+
+Görseller eklendiğinde Deneme Alanı, [Çok Modlu Yeniden Sıralama](../../integrations/inference-apis.md#multimodal-rerank) bölümünde açıklanan çok modlu yük biçimini gönderir (vLLM `>= 0.16.0` veya GPUStack ağ geçidi üzerinden SGLang gerekir).
 
 ## Toplu Metin Girişi { #batch-input-text }
 
