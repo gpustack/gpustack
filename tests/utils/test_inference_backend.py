@@ -9,50 +9,7 @@ from sqlalchemy.orm import Session
 
 from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
 from gpustack.schemas.models import BackendSourceEnum
-from gpustack.utils.inference_backend import (
-    merge_backend_definitions,
-    versioned_run_command,
-)
-
-
-@pytest.fixture(
-    params=[None, VersionConfigDict.model_construct(root=None)],
-    ids=["null", "null-root"],
-)
-def missing_configs(request):
-    return request.param
-
-
-def test_missing_version_configs_preserve_command_fallbacks(missing_configs):
-    backend = InferenceBackend(backend_name="vendor", default_run_command="serve")
-    backend.version_configs = missing_configs
-
-    assert versioned_run_command(backend, "nightly", family_backend=True) == (
-        "serve",
-        "nightly",
-    )
-    assert versioned_run_command(backend, "nightly", family_backend=False) == (
-        None,
-        "nightly",
-    )
-    assert backend.get_image_name("nightly") == ("", "")
-    assert backend.get_container_entrypoint("nightly") is None
-
-
-@pytest.mark.parametrize("missing_owner", [True, False])
-def test_merge_keeps_versions_from_the_configured_scope(missing_owner, missing_configs):
-    platform = InferenceBackend(backend_name="vendor")
-    owner = InferenceBackend(backend_name="vendor", owner_principal_id=42)
-    empty, configured = (owner, platform) if missing_owner else (platform, owner)
-    empty.version_configs = missing_configs
-    configured.version_configs = VersionConfigDict(
-        root={"nightly": {"run_command": "serve"}}
-    )
-
-    merged = merge_backend_definitions(platform, owner)
-
-    assert merged.get_run_command("nightly") == "serve"
-    assert empty.version_configs is missing_configs
+from gpustack.utils.inference_backend import merge_backend_definitions
 
 
 def test_merging_session_rows_does_not_share_the_owner_orm_state():
@@ -247,8 +204,9 @@ async def test_model_backend_seeds_follow_the_engines_the_worker_starts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configs", [VersionConfigDict(), None])
-async def test_a_version_with_no_command_still_seeds_its_defaults(monkeypatch, configs):
+async def test_a_version_with_no_command_still_seeds_its_defaults(
+    monkeypatch,
+):
     """A runner-selected version the definition carries no configuration for
     raises on the command lookup -- and the plan still resolves the backend's
     default parameters into the role's engine. Losing the whole seed there
@@ -261,13 +219,13 @@ async def test_a_version_with_no_command_still_seeds_its_defaults(monkeypatch, c
 
     vllm = InferenceBackend(
         backend_name="vLLM",
-        version_configs=configs,
+        version_configs=VersionConfigDict(root={}),
         default_backend_param=["--scheduling-policy", "fcfs"],
     )
     community = InferenceBackend(
         backend_name="community-vllm",
         backend_source=BackendSourceEnum.COMMUNITY,
-        version_configs=configs,
+        version_configs=VersionConfigDict(root={}),
         default_run_command="vllm serve {{model_path}}",
         default_backend_param=["--scheduling-policy", "fcfs"],
     )

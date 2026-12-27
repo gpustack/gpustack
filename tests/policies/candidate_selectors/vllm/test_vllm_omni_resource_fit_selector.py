@@ -849,6 +849,33 @@ async def test_omni_version_command_placement(config, command, env, width):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag", ["GPUSTACK_MANUAL_DP", "GPUSTACK_SKIP_GPU_COUNT_CHECK"]
+)
+@pytest.mark.parametrize("on_model,expected", [(False, 2), (True, 4)])
+async def test_omni_pool_policy_uses_only_model_env(flag, on_model, expected):
+    from gpustack.scheduler.scheduler import set_placement_gpus_per_replica
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        env={flag: "1"} if on_model else {},
+        gpu_ids=[f"worker:cuda:{i}" for i in range(4)],
+    )
+    model.backend = "vendor-vllm"
+    model.run_command = "serve {{model_path}} --tp={{TP}}"
+    definition = InferenceBackend(
+        backend_name=model.backend,
+        backend_family=BackendEnum.VLLM,
+        default_env={"TP": "2"} if on_model else {"TP": "2", flag: "1"},
+    )
+    with patch.object(InferenceBackend, "cached_all", return_value=[definition]):
+        await set_placement_gpus_per_replica(model, backend_family=BackendEnum.VLLM)
+    assert model.gpu_selector.gpus_per_replica == expected
+
+
+@pytest.mark.asyncio
 async def test_omni_builtin_version_command_requires_a_custom_version():
     from gpustack.policies.omni_profiles import omni_placement_model
     from gpustack.schemas.inference_backend import InferenceBackend

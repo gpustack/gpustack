@@ -3522,7 +3522,10 @@ def _backend_world_size(model, backend_family):
 
 
 def model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Return the requested width, or None for capacity-based automatic sizing."""
     family = require_backend_family(get_backend(model), backend_family)
@@ -3534,7 +3537,8 @@ def model_gpus_per_replica(
     is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
         model, backend_family=family
     )
-    omni_args = declared_omni_arguments(model) if is_vllm_omni else []
+    if omni_args is None:
+        omni_args = declared_omni_arguments(model) if is_vllm_omni else []
     if is_vllm_omni and should_skip_auto_omni_tp(model, omni_args):
         # Explicit stage topologies and unmodeled advanced omni configs own
         # their GPU layout and must not be clamped by a flat per-stage TP flag.
@@ -3583,8 +3587,12 @@ async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -
     ):
         placement = await omni_placement_model(model)
         if placement is not model:
+            # Backend defaults render the command. Only the deployment can
+            # opt out of GPU count checks for a manually selected pool.
             return set_model_gpus_per_replica(
-                model, backend_family=backend_family, placement_model=placement
+                model,
+                backend_family=backend_family,
+                omni_args=declared_omni_arguments(placement),
             )
     return set_model_gpus_per_replica(model, backend_family=backend_family)
 
@@ -3593,7 +3601,7 @@ def set_model_gpus_per_replica(
     model: Model,
     *,
     backend_family: Optional[str] = None,
-    placement_model: Optional[Model] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
@@ -3603,7 +3611,7 @@ def set_model_gpus_per_replica(
         return False
 
     gpus_per_replica = model_gpus_per_replica(
-        placement_model or model, backend_family=backend_family
+        model, backend_family=backend_family, omni_args=omni_args
     )
     model.gpu_selector.gpus_per_replica = gpus_per_replica
     try:
