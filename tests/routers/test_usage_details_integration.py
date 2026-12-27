@@ -223,6 +223,22 @@ async def app_and_engine():
                         request_path="/v1/images/generations",
                     )
                 ),
+                # An archived failure carrying Envoy's 503 for an offline
+                # worker; read alongside the hot row 8 in the January range.
+                ModelUsageDetailsArchive(
+                    **_detail(
+                        9,
+                        day=date(2026, 1, 20),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=503,
+                        completed=False,
+                        tokens=0,
+                    )
+                ),
                 # Bob's personal-scope traffic: a different tenant entirely.
                 ModelUsageDetails(
                     **_detail(
@@ -264,6 +280,23 @@ async def app_and_engine():
                         key_id=200,
                         route_id=100,
                         status=None,
+                        completed=False,
+                        tokens=0,
+                    )
+                ),
+                # A failure carrying the gateway's own status: the worker was
+                # offline, so Envoy answered 503. Outside every other test's
+                # range.
+                ModelUsageDetails(
+                    **_detail(
+                        8,
+                        day=date(2026, 1, 15),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=10,
+                        key_id=200,
+                        route_id=100,
+                        status=503,
                         completed=False,
                         tokens=0,
                     )
@@ -583,6 +616,48 @@ async def test_a_row_an_older_replica_wrote_without_an_outcome_is_classed_by_com
     status_index = lines[0].index("Status Code")
     # Newest first: the failed request of the second day, then the completed.
     assert [row[status_index] for row in lines[1:-1]] == ["500", "200"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_request_keeps_its_reported_status(app_and_engine):
+    # Envoy's 503 for an offline worker is stored and read back as 503, not
+    # folded into 500: the list, the options, the summary and the status
+    # filters all agree on the stored code.
+    client, _ = app_and_engine
+    jan = {"start_date": "2026-01-01", "end_date": "2026-01-31"}
+
+    body = (
+        await client.get("/usage/details", params={**jan, "status_code": 503})
+    ).json()
+    assert [item["id"] for item in body["items"]] == [9, 8]
+    assert {item["id"]: item["status_code"] for item in body["items"]} == {
+        9: 503,
+        8: 503,
+    }
+    assert all(item["completed"] is False for item in body["items"])
+    assert [item["archived"] for item in body["items"]] == [True, False]
+    assert body["summary"]["requests"] == 2
+    assert body["summary"]["failed_requests"] == 2
+
+    meta = (await client.get("/usage/details/meta", params=jan)).json()
+    assert meta["status_codes"] == [503]
+
+    failure = (
+        await client.get("/usage/details", params={**jan, "status": "failure"})
+    ).json()
+    assert [i["id"] for i in failure["items"]] == [9, 8]
+    success = (
+        await client.get("/usage/details", params={**jan, "status": "success"})
+    ).json()
+    assert success["items"] == []
+
+    response = await client.post("/usage/details/export", json={**jan, "format": "csv"})
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    status_index = lines[0].index("Status Code")
+    assert [row[status_index] for row in lines[1:-1]] == ["503", "503"]
+
+    refused = await client.get("/usage/details", params={**jan, "status_code": 600})
+    assert refused.status_code == 422
 
 
 @pytest.mark.asyncio

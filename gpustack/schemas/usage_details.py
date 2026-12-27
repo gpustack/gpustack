@@ -18,7 +18,9 @@ from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_DETAILS_STATUSES,
-    USAGE_STATUS_CODES,
+    USAGE_STATUS_CODE_MAX,
+    USAGE_STATUS_CODE_MIN,
+    USAGE_STATUS_OK,
 )
 from gpustack.schemas.usage import (
     USAGE_EXPORT_FORMAT_XLSX,
@@ -93,10 +95,15 @@ class RequestAttributeValidators:
     @field_validator("status_code")
     @classmethod
     def validate_status_code(cls, value: Optional[int]) -> Optional[int]:
-        if value is not None and value not in USAGE_STATUS_CODES:
+        if (
+            value is not None
+            and value != USAGE_STATUS_OK
+            and not (USAGE_STATUS_CODE_MIN <= value <= USAGE_STATUS_CODE_MAX)
+        ):
             raise ValueError(
-                f"Unsupported status_code: {value}. Expected one of: "
-                f"{', '.join(str(code) for code in USAGE_STATUS_CODES)}"
+                f"Unsupported status_code: {value}. Expected "
+                f"{USAGE_STATUS_OK} or an HTTP error status between "
+                f"{USAGE_STATUS_CODE_MIN} and {USAGE_STATUS_CODE_MAX}."
             )
         return value
 
