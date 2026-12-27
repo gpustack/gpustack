@@ -76,8 +76,9 @@ class StreamingResponseWithStatusCode(StreamingResponse):
             if not isinstance(first_chunk_content, bytes):
                 first_chunk_content = first_chunk_content.encode(self.charset)
 
+            # ASGI header names are lower case, and middlewares look them up so.
             asgi_headers: List[Tuple[bytes, bytes]] = [
-                (key.encode("latin-1"), value.encode("latin-1"))
+                (key.lower().encode("latin-1"), value.encode("latin-1"))
                 for key, value in headers.items()
             ]
             await send(

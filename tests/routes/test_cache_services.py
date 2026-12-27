@@ -2776,7 +2776,7 @@ async def test_log_proxy_streams_pages_and_preserves_range_headers(monkeypatch):
             assert advanced == [1]
 
     await response.stream_response(send)
-    assert (b"X-Log-Offset", b"4") in sent[0]["headers"]
+    assert (b"x-log-offset", b"4") in sent[0]["headers"]
     assert advanced == [1, 2]
 
 

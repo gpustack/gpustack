@@ -58,6 +58,7 @@ from gpustack.server.metrics_collector import (
     accumulate_gateway_metrics,
 )
 from gpustack.server.services import RevokedSessionService
+from gpustack.server.worker_request import is_event_stream
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 from gpustack.utils.asgi import get_route_path
 
@@ -348,6 +349,14 @@ async def _record_non_streaming_usage(
         logger.error("Error processing model usage (%s)", type(e).__name__)
 
 
+async def _record_raw_stream_usage(request: Request, operation: OperationEnum) -> None:
+    """Record a streamed response that carries no usage of its own."""
+    try:
+        await record_model_usage(request, None, operation)
+    except Exception as e:
+        logger.error("Error processing model usage (%s)", type(e).__name__)
+
+
 async def _process_streaming_chunk_bytes(
     chunk: bytes,
     request: Request,
@@ -392,6 +401,7 @@ class _ModelUsageResponder:
         self._request: Optional[Request] = None
         self._passthrough = False
         self._is_stream = False
+        self._is_raw_stream = False
         self._status_code = 200
         self._stream_response_class = response_class
         self._start_message: Optional[Message] = None
@@ -454,8 +464,20 @@ class _ModelUsageResponder:
             return
 
         self._request = Request(self._scope)
-        self._is_stream = bool(getattr(self._request.state, "stream", False))
-        if self._is_stream:
+        content_type = Headers(raw=message.get("headers", ())).get("content-type")
+        stream = bool(getattr(self._request.state, "stream", False))
+        self._is_stream = stream and is_event_stream(content_type)
+        # Streamed audio is neither SSE to parse nor a body to buffer. A JSON
+        # answer to a streaming request is complete and carries its usage, so
+        # it takes the buffered path.
+        self._is_raw_stream = (
+            stream
+            and not self._is_stream
+            and not content_type.lower().startswith("application/json")
+        )
+        if self._is_raw_stream:
+            await self._send(message)
+        elif self._is_stream:
             self._stream_response_class = _stream_response_class_for(
                 self._response_class
             )
@@ -467,6 +489,15 @@ class _ModelUsageResponder:
     async def _handle_body(self, message: Message) -> None:
         chunk = message.get("body", b"")
         more_body = message.get("more_body", False)
+        if self._is_raw_stream:
+            if chunk and not hasattr(self._request.state, "first_token_time"):
+                self._request.state.first_token_time = datetime.now(timezone.utc)
+            # Record before the terminal frame, like streamed images below.
+            if not more_body:
+                await _record_raw_stream_usage(self._request, self._operation)
+            await self._send(message)
+            return
+
         if self._is_stream:
             out_message = message
             if chunk:
