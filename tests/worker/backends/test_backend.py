@@ -4352,6 +4352,26 @@ def _make_versioned_args_server(run_command=None, backend_version=None):
     return server
 
 
+def test_family_command_uses_defaults_for_legacy_version_map(
+    read_backend_version_configs,
+):
+    server = _make_versioned_args_server(backend_version="nightly")
+    server._model.backend = "vendor-vllm"
+    server.inference_backend = InferenceBackend(
+        backend_name="vendor-vllm",
+        backend_family=BackendEnum.VLLM,
+        default_run_command="serve {{model_path}} --tp={{TP}}",
+        default_env={"TP": "2"},
+    )
+    server.inference_backend.version_configs = read_backend_version_configs("null")
+
+    args, uses_default = server.build_versioned_command_args(
+        ["--model", "/models/qwen"]
+    )
+    assert not uses_default
+    assert args == ["serve", "/models/qwen", "--tp=2"]
+
+
 def test_a_run_command_on_the_model_replaces_the_initial_arguments():
     """The model's own run_command wins over both the backend's default
     arguments and a version config's command, and its placeholders resolve.

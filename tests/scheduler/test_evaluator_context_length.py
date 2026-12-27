@@ -564,12 +564,10 @@ async def test_apply_context_length_evaluation_honors_explicit_run_command(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", [None, "nightly"])
 @pytest.mark.parametrize(
-    "configs",
-    [VersionConfigDict(), None, VersionConfigDict.model_construct(root=None)],
-    ids=["empty", "null", "null-root"],
+    "raw", ["{}", "null", None], ids=["empty", "json-null", "sql-null"]
 )
 async def test_missing_version_map_preserves_explicit_context_limit(
-    monkeypatch, version, configs
+    monkeypatch, read_backend_version_configs, version, raw
 ):
     backend = InferenceBackend(
         backend_name="vendor",
@@ -578,7 +576,7 @@ async def test_missing_version_map_preserves_explicit_context_limit(
         default_run_command="serve {{model_path}} --max-model-len={{LIMIT}}",
         default_env={"LIMIT": "8192"},
     )
-    backend.version_configs = configs
+    backend.version_configs = read_backend_version_configs(raw)
     monkeypatch.setattr(
         InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
     )
@@ -595,7 +593,7 @@ async def test_missing_version_map_preserves_explicit_context_limit(
     assert param == "max-model-len"
     assert explicit
     assert entries[0][-1] == ["vllm", "serve", "/model", "--max-model-len=8192"]
-    assert backend.version_configs is configs
+    assert backend.version_configs.root == {}
 
 
 @pytest.mark.parametrize(
