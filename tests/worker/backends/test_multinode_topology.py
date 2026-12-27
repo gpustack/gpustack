@@ -406,6 +406,24 @@ def test_single_node_auto_tp_respects_command(command, parameters, expected):
     assert (parallelism.tp, parallelism.pp) == expected
 
 
+@pytest.mark.parametrize("mode", ["external", "hybrid", "multi-port-external"])
+def test_managed_vllm_keeps_parallel_aliases_for_workload_builder(mode):
+    from gpustack.schemas.models import DistributedServers
+
+    server = _vllm_server(None, 1)
+    server._model_instance.distributed_servers = DistributedServers(workloads=[])
+    server._model_instance.gpu_indexes = [0, 1, 2, 3]
+    server._model.run_command = "serve {{model_path}} --tp=1"
+    user = [f"--data-parallel-{mode}-lb", "--dp=2", "--tp", "2"]
+    server._model.backend_parameters = user
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    expected = ["serve", "/weights", "--tp=1", *user]
+    assert argv[: len(expected)] == expected
+    assert injected == ["--tp=1", *argv[len(expected) :]]
+
+
 @pytest.mark.parametrize(
     "short,long",
     [
