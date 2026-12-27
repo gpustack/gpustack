@@ -1038,7 +1038,8 @@ def test_cloud_config_renders_as_a_shell_script():
     assert "secret-token\nGPUSTACK_EOF_" in script
     assert script.count("apt-get update") == 1
     assert "apt-get -y upgrade" in script
-    assert "apt-get install -y docker.io jq" in script
+    assert "apt-get install -y jq\n" in script
+    assert script.count("apt-get install -y docker.io") == 1
     assert "mkdir -p /var/lib/gpustack" in script
     assert "echo 'two words'" in script
     assert script.rstrip().splitlines()[-1].startswith("nohup sh -c 'sleep 30; reboot'")
@@ -1103,22 +1104,27 @@ async def format_user_data(os_image):
     return user_data.format()
 
 
+INSTALL_DOCKER_IF_MISSING = (
+    "command -v docker >/dev/null || "
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io\n"
+)
+
+
 @pytest.mark.asyncio
-async def test_cuda_docker_image_needs_no_driver_and_no_docker_package():
-    script = await format_user_data("ubuntu-24.04-cuda12.8-docker")
+@pytest.mark.parametrize(
+    "os_image",
+    ["ubuntu-24.04-cuda12.8-docker", "ubuntu-24.04-cuda12.9", "ubuntu-22.04-cuda12.4"],
+)
+async def test_cuda_image_needs_no_driver_and_installs_docker_only_if_missing(
+    os_image,
+):
+    script = await format_user_data(os_image)
 
     assert "nvidia-ctk runtime configure" in script
-    assert "docker.io" not in script
     assert "cuda-toolkit" not in script
     assert "sleep 30; reboot" not in script
-
-
-@pytest.mark.asyncio
-async def test_cuda_image_without_docker_gets_docker_installed():
-    script = await format_user_data("ubuntu-22.04-cuda12.4")
-
-    assert "docker.io" in script
-    assert "cuda-toolkit" not in script
+    assert INSTALL_DOCKER_IF_MISSING in script
+    assert script.count("docker.io") == 1
 
 
 @pytest.mark.asyncio

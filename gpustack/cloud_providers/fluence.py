@@ -419,6 +419,10 @@ def _cloud_config_to_shell(config: Dict[str, Any]) -> str:
     apt ones (``package_update``, ``package_upgrade``, ``packages``), ``runcmd``
     and ``power_state`` for a reboot. Like cloud-init, a failing command does not
     stop the ones after it.
+
+    ``docker.io`` is installed only when the image has no ``docker``: it
+    conflicts with Docker's own packages, and an image's name does not say
+    whether it ships them.
     """
     lines = [
         "#!/bin/bash",
@@ -433,10 +437,16 @@ def _cloud_config_to_shell(config: Dict[str, Any]) -> str:
         lines.append("apt-get update")
     if config.get("package_upgrade"):
         lines.append("DEBIAN_FRONTEND=noninteractive apt-get -y upgrade")
-    if packages:
+    others = [p for p in packages if p != "docker.io"]
+    if others:
         lines.append(
             "DEBIAN_FRONTEND=noninteractive apt-get install -y "
-            + " ".join(shlex.quote(p) for p in packages)
+            + " ".join(shlex.quote(p) for p in others)
+        )
+    if "docker.io" in packages:
+        lines.append(
+            "command -v docker >/dev/null || "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io"
         )
     for command in config.get("runcmd") or []:
         if isinstance(command, str):
@@ -471,17 +481,8 @@ def _write_file_lines(entry: Dict[str, Any]) -> List[str]:
 class FluenceUserDataTemplate(UserDataTemplate):
     """The worker's first-boot document, rendered as a shell script."""
 
-    # An image that ships Docker must not also get ``docker.io``, which
-    # conflicts with the Docker packages already on it.
-    image_has_docker: bool = False
-
     def format(self) -> str:
-        config = yaml.safe_load(super().format())
-        if self.image_has_docker:
-            config["packages"] = [
-                p for p in config.get("packages") or [] if p != "docker.io"
-            ]
-        return _cloud_config_to_shell(config)
+        return _cloud_config_to_shell(yaml.safe_load(super().format()))
 
 
 @dataclass(frozen=True)
@@ -490,7 +491,6 @@ class BootstrapProfile:
 
     distribution: str
     driver_shipped: bool
-    docker_shipped: bool
 
 
 def _bootstrap_profile(os_image: Optional[str]) -> BootstrapProfile:
@@ -502,7 +502,7 @@ def _bootstrap_profile(os_image: Optional[str]) -> BootstrapProfile:
     """
     slug = (os_image or "").strip().lower()
     if not slug:
-        return BootstrapProfile("ubuntu", driver_shipped=True, docker_shipped=True)
+        return BootstrapProfile("ubuntu", driver_shipped=True)
     match = re.match(r"[a-z]+", slug)
     distribution = match.group(0) if match else ""
     if distribution not in SUPPORTED_DISTRIBUTIONS:
@@ -515,7 +515,6 @@ def _bootstrap_profile(os_image: Optional[str]) -> BootstrapProfile:
     return BootstrapProfile(
         distribution,
         driver_shipped=any(part.startswith("cuda") for part in parts),
-        docker_shipped="docker" in parts,
     )
 
 
@@ -710,7 +709,6 @@ class FluenceProviderClient(ProviderClientBase):
         user_data.install_driver = (
             None if profile.driver_shipped else ManufacturerEnum.NVIDIA
         )
-        user_data.image_has_docker = profile.docker_shipped
         user_data.insert_runcmd("mkdir -p /var/lib/gpustack")
         return user_data
 

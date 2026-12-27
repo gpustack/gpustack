@@ -42,7 +42,8 @@ Worker 的安装通过 `apt` 进行，因此只有 Ubuntu 和 Debian 镜像可�
 | --- | --- |
 | `cuda` | 使用镜像自带的 NVIDIA 驱动，并将 Docker 指向 NVIDIA 运行时。 |
 | 不含 `cuda`（例如 `debian-12`） | 安装 NVIDIA 驱动和工具包，然后重启，这会多花几分钟。 |
-| `docker` | 使用镜像自带的 Docker。如果没有，GPUStack 会安装 `docker.io`。 |
+
+镜像自带的 Docker 会保留。只有在没有 Docker 时，GPUStack 才安装 `docker.io`。
 
 支持标签，每个实例最多 16 个。暂不支持卷。
 

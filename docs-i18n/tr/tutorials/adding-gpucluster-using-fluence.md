@@ -42,7 +42,8 @@ Her teklif, GPU modelini ve sayısını, konumu, saatlik fiyatı ve başlatabild
 | --- | --- |
 | `cuda` | İmajla gelen NVIDIA sürücüsünü kullanır ve Docker'ı NVIDIA çalışma zamanını kullanacak şekilde ayarlar. |
 | `cuda` yok (örneğin `debian-12`) | NVIDIA sürücüsünü ve araç takımını yükler, ardından yeniden başlatır; bu da birkaç dakika ekler. |
-| `docker` | İmajla gelen Docker'ı kullanır. Yoksa GPUStack `docker.io` paketini yükler. |
+
+Her imajda hazır gelen Docker korunur. GPUStack `docker.io` paketini yalnızca Docker yoksa yükler.
 
 Etiketler desteklenir, örnek başına en fazla 16 tane. Birimler henüz desteklenmiyor.
 

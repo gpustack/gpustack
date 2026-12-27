@@ -42,7 +42,8 @@ curl "https://api.fluence.dev/v3/gpu/offers?workload=vm"
 | --- | --- |
 | `cuda` | イメージに含まれる NVIDIA ドライバーを使い、Docker が NVIDIA ランタイムを使うように設定します。 |
 | `cuda` を含まない (たとえば `debian-12`) | NVIDIA ドライバーとツールキットをインストールしてから再起動するため、数分余計にかかります。 |
-| `docker` | イメージに含まれる Docker を使います。含まれていない場合、GPUStack は `docker.io` をインストールします。 |
+
+どのイメージでも、すでに含まれている Docker はそのまま使います。Docker がない場合にのみ、GPUStack は `docker.io` をインストールします。
 
 ラベルはインスタンスごとに最大 16 個まで使えます。ボリュームはまだサポートされていません。
 

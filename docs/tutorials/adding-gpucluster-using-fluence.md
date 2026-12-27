@@ -38,7 +38,8 @@ The worker setup installs with `apt`, so only Ubuntu and Debian images work, and
 | --- | --- |
 | `cuda` | Uses the NVIDIA driver that ships with the image and points Docker at the NVIDIA runtime. |
 | no `cuda` (for example `debian-12`) | Installs the NVIDIA driver and toolkit, then reboots, which adds several minutes. |
-| `docker` | Uses the Docker that ships with the image. Without it, GPUStack installs `docker.io`. |
+
+Every image keeps the Docker it already ships. GPUStack installs `docker.io` only when there is none.
 
 Labels are supported, up to 16 per instance. Volumes are not supported yet.
 
