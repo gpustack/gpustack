@@ -629,7 +629,12 @@ async def test_split_delivers_an_over_limit_resource_export_as_periods(
     monkeypatch.setattr(resource_routes.envs, "USAGE_EXPORT_MAX_ROWS", 4)
     response = await client.post(
         "/usage/gpu-instances/breakdown/export",
-        json={**RANGE, "group_by": ["date", "instance"], "split": "auto"},
+        json={
+            **RANGE,
+            "format": "csv",
+            "group_by": ["date", "instance"],
+            "split": "auto",
+        },
     )
 
     assert response.status_code == 200, response.text
@@ -715,8 +720,8 @@ async def test_ascending_request_orders_the_dates_ascending_too(client):
 
 
 @pytest.mark.asyncio
-async def test_resource_split_is_csv_even_when_xlsx_was_requested(client, monkeypatch):
-    """Same rule as the token side: splitting needs the format that streams."""
+async def test_resource_split_honors_the_requested_xlsx_format(client, monkeypatch):
+    """Same rule as the token side: parts keep the requested format."""
     monkeypatch.setattr(resource_routes.envs, "USAGE_EXPORT_MAX_ROWS", 4)
     response = await client.post(
         "/usage/gpu-instances/breakdown/export",
@@ -729,8 +734,12 @@ async def test_resource_split_is_csv_even_when_xlsx_was_requested(client, monkey
     )
 
     assert response.status_code == 200, response.text
-    names = zipfile.ZipFile(io.BytesIO(response.content)).namelist()
-    assert all(name.endswith(".csv") for name in names)
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    names = archive.namelist()
+    assert names and all(name.endswith(".xlsx") for name in names)
+    for name in names:
+        member = zipfile.ZipFile(io.BytesIO(archive.read(name)))
+        assert "xl/workbook.xml" in member.namelist()
 
 
 @pytest.mark.asyncio
@@ -776,7 +785,7 @@ async def test_a_dateless_resource_grouping_can_still_be_split(client, monkeypat
     monkeypatch.setattr(resource_routes.envs, "USAGE_EXPORT_MAX_ROWS", 2)
     response = await client.post(
         "/usage/gpu-instances/breakdown/export",
-        json={**RANGE, "group_by": ["instance"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["instance"], "split": "auto"},
     )
 
     assert response.status_code == 200, response.text
@@ -962,7 +971,12 @@ async def test_split_members_are_named_after_the_export_they_came_from(
     monkeypatch.setattr(resource_routes.envs, "USAGE_EXPORT_MAX_ROWS", 4)
     response = await client.post(
         "/usage/gpu-instances/breakdown/export",
-        json={**RANGE, "group_by": ["date", "instance"], "split": "auto"},
+        json={
+            **RANGE,
+            "format": "csv",
+            "group_by": ["date", "instance"],
+            "split": "auto",
+        },
     )
 
     names = zipfile.ZipFile(io.BytesIO(response.content)).namelist()
