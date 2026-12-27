@@ -95,6 +95,7 @@ def reserve_sglang_smg_ram(
 
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
+_VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
@@ -1090,7 +1091,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         With tensor parallelism, every GPU of all pipeline stages needs at least 90%
         of the free VRAM of any other.
         """
-        check = (self._model.env or {}).get("SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK")
+        check = (self._model.env or {}).get(_VRAM_BALANCE_CHECK_ENV)
         if str(check).lower() in ("false", "0", "no", "n"):
             return False
         layout = placement_parallelism(
@@ -1105,6 +1106,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         Sets are in ascending order of VRAM and may overlap: a worker can be similar
         to two others that are not similar to each other.
+
+        VRAM reserved for the system counts as used, because it usually stands for
+        programs that GPUStack does not manage, and SGLang finds less free VRAM then.
         """
         vram_ranges = []
         for worker in workers:
@@ -1227,7 +1231,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # Store the optimal combination info to show
         workers_combination: List[Worker] = []
         largest_vram = 0
-        for pool in self._worker_pools(usable_workers, gpu_type):
+        pools = self._worker_pools(usable_workers, gpu_type)
+        for pool in pools:
             for size, vram_sum in self._combination_sizes(pool, gpu_type):
                 if vram_sum > largest_vram:
                     workers_combination = pool[:size]
@@ -1248,6 +1253,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._report_no_worker_combination(
             workers_by_gpu_count,
             usable_workers,
+            pools,
             workers_combination,
             largest_vram,
             gpu_type,
@@ -1275,10 +1281,25 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_count = len(pool[0].status.gpu_devices)
         return size > 1 and size * gpu_count >= self._gpu_count
 
+    def _full_combination_vram(
+        self, pools: List[List[Worker]], gpu_type: Optional[str]
+    ) -> int:
+        """The most VRAM that workers of one pool with all required GPUs provide."""
+        return max(
+            (
+                vram_sum
+                for pool in pools
+                for size, vram_sum in self._combination_sizes(pool, gpu_type)
+                if self._is_full_combination(pool, size)
+            ),
+            default=0,
+        )
+
     def _report_no_worker_combination(
         self,
         workers_by_gpu_count: Dict[int, List[Worker]],
         usable_workers: List[Worker],
+        pools: List[List[Worker]],
         workers_combination: List[Worker],
         largest_vram: int,
         gpu_type: Optional[str],
@@ -1288,6 +1309,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         Args:
             workers_by_gpu_count: The workers considered, by their number of GPUs.
             usable_workers: Those that can join a placement, with most VRAM first.
+            pools: Those that SGLang can start on together.
             workers_combination: The combination with most VRAM, if any.
             largest_vram: The VRAM that combination provides.
             gpu_type: The GPU type being placed.
@@ -1314,18 +1336,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {gpu_count} {'GPUs' if gpu_count > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
             event_message.append(message)
 
-        dissimilar_vram = max(
-            (
-                vram_sum
-                for pool in self._split_by_gpu_count(usable_workers)
-                for size, vram_sum in self._combination_sizes(pool, gpu_type)
-                if self._is_full_combination(pool, size)
-            ),
-            default=0,
+        # The largest combination can be one worker with too few GPUs, so compare
+        # only combinations that a replica could run on.
+        similar_vram = self._full_combination_vram(pools, gpu_type)
+        any_vram = self._full_combination_vram(
+            self._split_by_gpu_count(usable_workers), gpu_type
         )
-        if largest_vram < self._vram_claim <= dissimilar_vram:
+        if similar_vram < self._vram_claim <= any_vram:
             event_message.append(
-                f"Workers with different allocatable VRAM could provide {byte_to_gib(dissimilar_vram)} GiB together, but SGLang needs GPUs with similar allocatable VRAM."
+                f"Workers with different allocatable VRAM could provide {byte_to_gib(any_vram)} GiB together, but SGLang needs GPUs with similar allocatable VRAM. "
+                f"To turn off this check, set {_VRAM_BALANCE_CHECK_ENV}=false in the model's environment variables."
             )
 
         event_message.append(

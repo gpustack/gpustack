@@ -29,7 +29,7 @@ from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_4_4080_16gx4,
 )
-from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance
+from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance, SystemReserved
 from gpustack.utils.context_length import estimate_available_kv_bytes_per_gpu
 from tests.utils.model import new_model
 
@@ -528,6 +528,35 @@ async def test_multi_worker_needs_similar_free_vram_when_sglang_checks_it(
     assert len(candidates) == placed
     message = "".join(selector.get_messages())
     assert ("SGLang needs GPUs with similar allocatable VRAM" in message) != placed
+    assert ("set SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false" in message) != placed
+
+
+@pytest.mark.parametrize("claim_gib", [70, 90])
+@pytest.mark.asyncio
+async def test_different_free_vram_is_named_when_one_worker_lacks_only_gpus(
+    config, claim_gib
+):
+    """ "b" alone provides 76.8 GiB, but has four of the eight required GPUs."""
+    workers = _workers_of({"a": (4, 16), "b": (4, 24)})
+    selector = _selector(
+        config, workers, {}, claim_gib * GIB, 0.8, parameters=["--tp-size=8"]
+    )
+
+    assert await selector.select_candidates(workers) == []
+    message = "".join(selector.get_messages())
+    assert "could provide 102.4 GiB together" in message
+
+
+@pytest.mark.parametrize("reserved_gib, placed", [(0, True), (1, True), (2, False)])
+@pytest.mark.asyncio
+async def test_multi_worker_counts_reserved_vram_as_used(config, reserved_gib, placed):
+    workers = _workers_of({"a": (4, 16), "b": (4, 16)})
+    for worker, gib in zip(workers, (reserved_gib, 0)):
+        worker.system_reserved = SystemReserved(ram=0, vram=gib * GIB)
+
+    candidates = await _select(config, workers, {}, 75 * GIB, 0.8)
+
+    assert len(candidates) == placed
 
 
 @pytest.mark.asyncio
