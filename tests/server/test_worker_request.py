@@ -241,6 +241,101 @@ def test_build_url_brackets_ipv6_worker_address(
     assert URL(url).port == 10150
 
 
+@pytest.mark.parametrize(
+    ("ip", "advertise_address", "port", "proxy_address"),
+    [
+        ("10.0.0.5", "127.0.0.1:15000/config_dump#", 10150, None),
+        ("10.0.0.5", "127.0.0.1", 15000, None),
+        ("127.0.0.1", None, 10150, None),
+        ("::1", None, 10150, None),
+        ("10.0.0.5", "localhost", 15000, None),
+        ("10.0.0.5", "169.254.169.254", 80, None),
+        ("10.0.0.5", "::ffff:127.0.0.1", 15000, None),
+        ("10.0.0.5", "64:ff9b::169.254.169.254", 80, None),
+        ("10.0.0.5", "10.0.0.5/evil#", 10150, None),
+        ("10.0.0.5", None, 0, None),
+        ("10.0.0.5", None, 70000, None),
+        # Tunnel mode still validates the worker IP against injection and loopback.
+        ("127.0.0.1:15000/config_dump#", "10.0.0.5", 10150, "http://10.0.0.1:30079"),
+        ("127.0.0.1", "10.0.0.5", 10150, "http://10.0.0.1:30079"),
+    ],
+)
+def test_build_url_rejects_disallowed_worker_targets(
+    ip, advertise_address, port, proxy_address
+):
+    from gpustack.utils.url_security import URLSecurityError
+
+    worker = SimpleNamespace(
+        ip=ip,
+        advertise_address=advertise_address,
+        port=port,
+        get_proxy_address=lambda: proxy_address,
+    )
+
+    with pytest.raises(URLSecurityError):
+        worker_request._build_url(worker, "/healthz")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resolved_ip",
+    ["127.0.0.1", "::1", "169.254.169.254", "::ffff:127.0.0.1"],
+)
+async def test_request_to_worker_blocks_hostname_resolving_to_disallowed_ip(
+    monkeypatch, resolved_ip
+):
+    from gpustack.utils.url_security import URLSecurityError
+
+    async def fake_getaddrinfo(host, port):
+        return [(0, 0, 0, "", (resolved_ip, 0))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake_getaddrinfo)
+    client = SimpleNamespace(request=AsyncMock())
+    worker = SimpleNamespace(
+        id=1,
+        ip="10.0.0.5",
+        advertise_address="evil.example.com",
+        port=15000,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+
+    with pytest.raises(URLSecurityError):
+        await worker_request.request_to_worker(
+            worker=worker,
+            method="GET",
+            path="config_dump",
+            proxy_client=client,
+            no_proxy_client=client,
+        )
+
+    client.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_disables_http_redirects():
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
+    resp, body = await worker_request.request_to_worker(
+        worker=_worker(),
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+    )
+
+    assert resp.status == 200
+    assert body == b"ok"
+    assert captured["allow_redirects"] is False
+
+
 @pytest.mark.asyncio
 async def test_stream_response_chunks_yields_long_line_before_reading_more():
     prefix = b"data: " + b"x" * 4096

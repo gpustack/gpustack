@@ -28,6 +28,11 @@ from gpustack.observability.tracing import (
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
+from gpustack.utils.url_security import (
+    async_check_host_addresses,
+    validate_host_address,
+    validate_port,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -207,14 +212,30 @@ async def is_worker_reachable(
         await asyncio.sleep(retry_delay)
 
 
-def _build_url(worker: Worker, path: str) -> str:
-    """Build URL for a worker request."""
+def _resolve_worker_target(worker: Worker) -> Tuple[str, int]:
+    """Resolve and validate the host and port used to dial a worker."""
     hostname = (
         worker.advertise_address
         if worker.advertise_address and not worker.get_proxy_address()
         else worker.ip
     )
-    return f"http://{format_url_host(hostname)}:{worker.port}/{path.lstrip('/')}"
+    validate_host_address(
+        hostname,
+        field_name="worker address",
+        block_metadata=True,
+        block_private=False,
+        block_loopback=True,
+        block_unspecified=True,
+        block_multicast=True,
+    )
+    validate_port(worker.port, field_name="worker port")
+    return hostname, worker.port
+
+
+def _build_url(worker: Worker, path: str) -> str:
+    """Build URL for a worker request."""
+    hostname, port = _resolve_worker_target(worker)
+    return f"http://{format_url_host(hostname)}:{port}/{path.lstrip('/')}"
 
 
 def _convert_params(params: Optional[Dict]) -> Optional[Dict]:
@@ -246,10 +267,21 @@ async def _request_to_worker(
         aiohttp.ClientError: If raise_on_error=True and response is non-2xx.
     """
     _ensure_dialable(worker)
-    url = _build_url(worker, path)
+    hostname, port = _resolve_worker_target(worker)
+    url = f"http://{format_url_host(hostname)}:{port}/{path.lstrip('/')}"
     params = _convert_params(params)
 
     proxy_address = worker.get_proxy_address()
+    if proxy_address is None:
+        await async_check_host_addresses(
+            hostname,
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+            fail_closed_on_dns_error=True,
+        )
     use_env_proxy = use_proxy_env_for_url(url)
     client = (
         proxy_client if use_env_proxy and proxy_address is None else no_proxy_client
@@ -279,6 +311,7 @@ async def _request_to_worker(
                 headers=req_headers,
                 timeout=timeout,
                 proxy=proxy_address,
+                allow_redirects=False,
             )
             set_http_status(span, resp.status, client=True)
             if resp.status >= 400 and raise_on_error:

@@ -98,6 +98,11 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
 from gpustack.utils.network import is_ipaddress
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -1245,7 +1250,7 @@ def model_instance_registry(
         elif worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return _worker_tunnel_proxy_registry(worker, name)
     address = model_instance.worker_advertise_address or model_instance.worker_ip
-    if address is None or address == "" or model_instance.port is None:
+    if not _is_valid_worker_endpoint(address, model_instance.port):
         return None
     domain = address
     port = model_instance.port
@@ -1263,6 +1268,25 @@ def model_instance_registry(
     )
 
 
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if not address or port is None:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+        validate_port(port, field_name="worker port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
 ) -> McpBridgeRegistry:
@@ -1276,7 +1300,7 @@ def _worker_reserve_proxy_registry(
     Returns ``None`` if the worker has no resolvable address or port.
     """
     address = worker.advertise_address or worker.ip
-    if address is None or address == "" or worker.port is None:
+    if not _is_valid_worker_endpoint(address, worker.port):
         return None
     domain = address
     port = worker.port
@@ -2205,7 +2229,7 @@ def _prospective_registry_service_name(
         registry = _worker_tunnel_proxy_registry(worker, name)
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
-    if not address:
+    if not _is_valid_worker_endpoint(address, endpoint.port):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 

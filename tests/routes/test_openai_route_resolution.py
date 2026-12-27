@@ -367,6 +367,16 @@ async def test_server_proxy_sends_component_specific_payload(
 
     async with _fake_inference_server(handler) as port:
         worker = Worker(id=1, ip='127.0.0.1', port=port, token='worker-token')
+        # The local fake inference server binds to 127.0.0.1; allow loopback
+        # dialing only within this test harness.
+        monkeypatch.setattr(
+            'gpustack.server.worker_request.validate_host_address',
+            lambda host, **_kwargs: host,
+        )
+        monkeypatch.setattr(
+            'gpustack.server.worker_request.async_check_host_addresses',
+            AsyncMock(return_value=None),
+        )
         monkeypatch.setattr(Worker, 'all_by_ids', AsyncMock(return_value=[worker]))
         monkeypatch.setattr(
             openai_route.WorkerService, 'get_by_id', AsyncMock(return_value=worker)

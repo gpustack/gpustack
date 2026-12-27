@@ -36,6 +36,11 @@ from gpustack.server.deps import SessionDep
 from gpustack.utils.grafana import counted_role
 from gpustack.utils.name import metric_name
 from gpustack.utils.process import create_managed_uvicorn_server
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from gpustack.utils.model_instance_workers import (
     model_instance_metrics_source_inventory,
     model_instance_metrics_placements,
@@ -591,6 +596,25 @@ class MetricExporter(Collector):
             logger.error(f"Failed to start metric exporter: {e}")
 
 
+def _is_valid_scrape_target(address: Optional[str], port: Optional[int]) -> bool:
+    if not address or port is None:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+        validate_port(port, field_name="metrics_port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """Prometheus HTTP SD target list. The direct list (is_proxy=False)
     holds targets the Prometheus server reaches on its own network; the
@@ -662,6 +686,7 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
             and worker.metrics_port
             and worker.metrics_port > 0
             and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
+            and _is_valid_scrape_target(preferred_address, worker.metrics_port)
         ):
             key = (worker.cluster_id, worker.cluster.name)
             if key not in cluster_workers:
@@ -855,7 +880,7 @@ def _managed_cache_service_groups(
         if is_proxy != (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL):
             continue
         address = worker.advertise_address if not is_proxy else worker.ip
-        if not address:
+        if not _is_valid_scrape_target(address, metrics_port):
             continue
         labels = _cache_service_labels(service, cluster_names)
         labels["worker_name"] = worker.name
