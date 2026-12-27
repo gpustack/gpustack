@@ -499,6 +499,7 @@ def test_legacy_vllm_preserves_custom_executable_options(options):
         ),
         ("--tensor-parallel-size=1 -pp 2", ["--tensor-parallel-size=1", "-pp", "2"]),
         ("--pp=2", ["--pipeline-parallel-size=2"]),
+        ("--dp=2", ["--data-parallel-size=2"]),
         ("--pcp=2", ["--prefill-context-parallel-size=2"]),
     ],
 )
@@ -513,6 +514,18 @@ def test_omni_command_parallelism_prevents_extra_auto_tp(command, expected):
     argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
 
     assert argv[: argv.index("--host")] == ["serve", "/weights", *expected, "--omni"]
+
+
+def test_omni_command_local_dp_alone_preserves_auto_tp():
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.run_command = "serve {{model_path}} --dpl=1"
+    server._model.backend_parameters = ["--omni"]
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert "--data-parallel-size-local=1" in argv
+    assert _argument_value(argv, "--tensor-parallel-size") == "2"
 
 
 def test_omni_template_and_local_replica_option_preserve_auto_tp():
