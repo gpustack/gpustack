@@ -2245,16 +2245,28 @@ def test_epd_prefill_requires_the_allocated_ec_control_port(epd_execution_model)
 
 
 @pytest.mark.parametrize(
-    "role,parameters",
+    "role,parameters,expected",
     [
-        ("encoder", ["--tp=2", "--pipeline-parallel-size", "2"]),
-        ("prefill", ["--tp=2", "--dp", "2"]),
-        ("prefill", ["--data_parallel_size=2"]),
-        ("decode", ["--tp=2", "--dp", "2"]),
+        (
+            "encoder",
+            ["--tp=2", "--pipeline-parallel-size", "2"],
+            ["--tensor-parallel-size=2", "--pipeline-parallel-size", "2"],
+        ),
+        (
+            "prefill",
+            ["--tp=2", "--dp", "2"],
+            ["--tensor-parallel-size=2", "--data-parallel-size", "2"],
+        ),
+        ("prefill", ["--data_parallel_size=2"], ["--data_parallel_size=2"]),
+        (
+            "decode",
+            ["--tp=2", "--dp", "2"],
+            ["--tensor-parallel-size=2", "--data-parallel-size", "2"],
+        ),
     ],
 )
 def test_epd_engine_command_keeps_user_parallelism(
-    epd_execution_model, role, parameters
+    epd_execution_model, role, parameters, expected
 ):
     from gpustack.worker.backends.vllm import VLLMServer
 
@@ -2272,8 +2284,8 @@ def test_epd_engine_command_keeps_user_parallelism(
     backend = _backend(epd_execution_model, instance, server_class=VLLMServer)
     backend._derive_max_model_len = lambda: None
     args, injected = backend._build_command_args(port=40000, is_distributed=False)
-    start = args.index(parameters[0])
-    assert args[start : start + len(parameters)] == parameters
+    start = args.index(expected[0])
+    assert args[start : start + len(expected)] == expected
     assert not any(
         arg.startswith(
             (
