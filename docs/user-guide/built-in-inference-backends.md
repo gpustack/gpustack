@@ -112,6 +112,7 @@ When needed, GPUStack also sets several parameters automatically for large-conte
 - `--tp-size`: Tensor parallel size. When not explicitly provided, GPUStack infers and sets this parameter based on the selected GPUs.
 - `--pp-size`: Pipeline parallel size. In multi-node deployments, GPUStack determines a combination of `--tp-size` and `--pp-size` according to the model and cluster configuration.
 - Multi-node arguments: `--nnodes`, `--node-rank`, `--dist-init-addr`. When distributed inference is enabled, GPUStack injects these arguments to initialize multi-node communication.
+- GPU memory balance: With tensor parallelism, SGLang refuses to start when the free VRAM of any GPU is below 90% of that of another, including across workers. Automatic scheduling only combines such workers when the check is off, which you can do by setting the model environment variable `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`.
 
 For more details, please refer to [SGLang documentation](https://docs.sglang.ai/index.html).
 

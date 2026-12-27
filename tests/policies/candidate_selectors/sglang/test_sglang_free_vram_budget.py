@@ -29,7 +29,7 @@ from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_4_4080_16gx4,
 )
-from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance
+from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance, SystemReserved
 from gpustack.utils.context_length import estimate_available_kv_bytes_per_gpu
 from tests.utils.model import new_model
 
@@ -476,3 +476,164 @@ async def test_manual_multi_worker_skips_a_worker_without_usable_gpus(
     )
 
     assert [set(_placement(c)) for c in candidates] == ([{"a", "c"}] if placed else [])
+
+
+def _workers_of(sizes):
+    """Build workers from ``{name: (GPU count, GiB per GPU)}``."""
+    workers = []
+    for worker_id, (name, (count, gib)) in enumerate(sizes.items(), 1):
+        worker = _worker(worker_id, name, total=int(gib * GIB))
+        worker.status.gpu_devices = worker.status.gpu_devices[:count]
+        workers.append(worker)
+    return workers
+
+
+CHECK_OFF = {"SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false"}
+
+
+@pytest.mark.parametrize(
+    "sizes, used, claim_gib",
+    [
+        ({"a": (4, 16), "b": (4, 24)}, {}, 90),
+        ({"a": (4, 16), "b": (2, 16), "c": (4, 24)}, {}, 90),
+        ({"a": (4, 16), "b": (4, 16)}, {"a": [0.18] * 4}, 75),
+        ({"a": (4, 16), "b": (4, 16)}, {"a": [0.18]}, 75),
+    ],
+    ids=["sizes", "other-gpu-count", "used", "one-gpu-used"],
+)
+@pytest.mark.parametrize(
+    "parameters, env, placed",
+    [
+        ([], {}, False),
+        # SGLang compares the GPUs of all pipeline stages.
+        (["--tp-size=2", "--pp-size=4"], {}, False),
+        # Without tensor parallelism it does not compare them.
+        (["--tp-size=1", "--pp-size=8"], {}, True),
+        ([], CHECK_OFF, True),
+    ],
+    ids=["default", "tp-and-pp", "pp-only", "check-off"],
+)
+@pytest.mark.asyncio
+async def test_multi_worker_needs_similar_free_vram_when_sglang_checks_it(
+    config, sizes, used, claim_gib, parameters, env, placed
+):
+    workers = _workers_of(sizes)
+    selector = _selector(
+        config, workers, used, claim_gib * GIB, 0.8, parameters=parameters
+    )
+    selector._model.env.update(env)
+
+    candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == placed
+    message = "".join(selector.get_messages())
+    assert ("SGLang needs GPUs with similar allocatable VRAM" in message) != placed
+    assert ("set SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false" in message) != placed
+
+
+@pytest.mark.parametrize("claim_gib", [70, 90])
+@pytest.mark.asyncio
+async def test_different_free_vram_is_named_when_one_worker_lacks_only_gpus(
+    config, claim_gib
+):
+    """ "b" alone provides 76.8 GiB, but has four of the eight required GPUs."""
+    workers = _workers_of({"a": (4, 16), "b": (4, 24)})
+    selector = _selector(
+        config, workers, {}, claim_gib * GIB, 0.8, parameters=["--tp-size=8"]
+    )
+
+    assert await selector.select_candidates(workers) == []
+    message = "".join(selector.get_messages())
+    assert "could provide 102.4 GiB together" in message
+
+
+@pytest.mark.parametrize("reserved_gib, placed", [(0, True), (1, True), (2, False)])
+@pytest.mark.asyncio
+async def test_multi_worker_counts_reserved_vram_as_used(config, reserved_gib, placed):
+    workers = _workers_of({"a": (4, 16), "b": (4, 16)})
+    for worker, gib in zip(workers, (reserved_gib, 0)):
+        worker.system_reserved = SystemReserved(ram=0, vram=gib * GIB)
+
+    candidates = await _select(config, workers, {}, 75 * GIB, 0.8)
+
+    assert len(candidates) == placed
+
+
+@pytest.mark.asyncio
+async def test_multi_worker_pairs_any_two_workers_with_similar_free_vram(config):
+    """ "b" is similar to both others, which are not similar to each other."""
+    workers = _workers_of({"a": (4, 22), "b": (4, 24.4), "c": (4, 26)})
+
+    placed = [
+        [set(_placement(c)) for c in await _select(config, workers, {}, claim, 0.8)]
+        for claim in (140 * GIB, 150 * GIB, 160 * GIB)
+    ]
+
+    assert placed == [[{"a", "b"}], [{"b", "c"}], []]
+
+
+@pytest.mark.parametrize(
+    "sizes, claim_gib, placed",
+    [
+        # One GPU per worker makes each of them a pipeline stage, without tensor
+        # parallelism.
+        ({"a": (1, 16), "b": (1, 24)}, 25, [{"a", "b"}]),
+        ({"a": (1, 16), "b": (1, 24)}, 28, []),
+        ({"a": (4, 16), "b": (2, 16), "c": (4, 24), "d": (2, 24)}, 90, []),
+    ],
+    ids=["one-gpu-each", "one-gpu-each-too-small", "no-similar-pair"],
+)
+@pytest.mark.asyncio
+async def test_multi_worker_compares_vram_only_with_tensor_parallelism(
+    config, sizes, claim_gib, placed
+):
+    candidates = await _select(config, _workers_of(sizes), {}, claim_gib * GIB, 0.8)
+
+    assert [set(_placement(c)) for c in candidates] == placed
+
+
+@pytest.mark.parametrize("used", [0.18, 0.5], ids=["different", "below-the-ratio"])
+@pytest.mark.asyncio
+async def test_a_required_gpu_count_is_met_by_similar_workers(config, used):
+    """Three workers would have enough VRAM, but a replica needs exactly eight GPUs."""
+    workers = _workers_of({name: (4, 16) for name in "abc"})
+    pool = GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=8)
+
+    placed = [
+        [
+            set(_placement(c))
+            for c in await _select(
+                config,
+                workers,
+                {"b": [used] * 4},
+                claim * GIB,
+                0.8,
+                gpu_selector=pool,
+            )
+        ]
+        for claim in (100, 110)
+    ]
+
+    assert placed == [[{"a", "c"}], []]
+
+
+@pytest.mark.asyncio
+async def test_workers_below_the_ratio_are_reported_as_such(config):
+    workers = _workers_of({"a": (4, 16), "b": (4, 16)})
+    used = {"a": [0.5] * 4, "b": [0.5] * 4}
+    selector = _selector(config, workers, used, 40 * GIB, 0.8)
+
+    assert await selector.select_candidates(workers) == []
+    message = "".join(selector.get_messages())
+    assert "0/4 of GPUs meet the VRAM utilization ratio" in message
+
+
+@pytest.mark.asyncio
+async def test_a_vram_shortage_is_not_blamed_on_different_free_vram(config):
+    workers = _workers_of({"a": (4, 16), "b": (4, 24)})
+    selector = _selector(config, workers, {}, 200 * GIB, 0.8)
+
+    assert await selector.select_candidates(workers) == []
+    message = "".join(selector.get_messages())
+    assert "similar allocatable VRAM" not in message
+    assert "Cannot find a suitable worker combination" in message
