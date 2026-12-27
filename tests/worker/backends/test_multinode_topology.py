@@ -509,6 +509,23 @@ def test_omni_custom_executable_respects_command_parallelism(layout, defaults):
     assert injected == argv[2:]
 
 
+@pytest.mark.parametrize("pcp", ["--pcp=2", "--prefill-context-parallel-size 2"])
+def test_omni_custom_executable_user_pcp_skips_auto_tp(pcp):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1, backend="vendor-vllm")
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.backend_parameters = [pcp]
+    entrypoint = server.inference_backend.get_container_entrypoint("nightly")
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=entrypoint)
+
+    host = argv.index("--host")
+    assert argv[:host] == ["serve", "/weights", "--omni", *shlex.split(pcp)]
+    assert injected == ["--omni", *argv[host:]]
+
+
 @pytest.mark.parametrize("options", [[], ["--omni"]])
 def test_legacy_vllm_preserves_custom_executable_options(options):
     server = _vllm_server(None, 1)
