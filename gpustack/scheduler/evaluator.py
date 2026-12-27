@@ -2650,7 +2650,7 @@ async def set_default_spec(
         and not is_omni_model(model, backend_family=family)
     ):
         return modified
-    gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
+    gpus_per_replica_modified = await scheduler.set_placement_gpus_per_replica(
         model, backend_family=family
     )
     return modified or gpus_per_replica_modified

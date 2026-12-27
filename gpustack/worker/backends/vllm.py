@@ -2004,8 +2004,8 @@ class VLLMServer(InferenceServer):
         if not ctx.is_omni or ctx.is_distributed:
             return False
 
-        # The Omni planner reads the rendered layout even for custom
-        # executables whose option spelling must be preserved.
+        # Respect the actual rendered layout even when the executable
+        # requires its original option spelling or values depend on placement.
         if legacy_launch:
             flat = parse_user_parallelism(
                 [*ctx.generated_arguments, *ctx.user_arguments],

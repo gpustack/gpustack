@@ -51,15 +51,20 @@ import json
 import logging
 from pathlib import Path
 import re
-import shlex
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum
 import yaml
 
 from gpustack.policies.utils import get_vram_claim_from_model_env
-from gpustack.schemas.models import CategoryEnum, Model
+from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.schemas.models import CategoryEnum, Model, get_backend
 from gpustack.utils.command import find_bool_parameter, find_last_parameter
+from gpustack.utils.context_length import vllm_placement_arguments
+from gpustack.utils.inference_backend import (
+    cached_backend_definition,
+    versioned_run_command,
+)
 from gpustack.utils.vllm_topology import parse_user_parallelism
 
 logger = logging.getLogger(__name__)
@@ -394,7 +399,7 @@ def _extract_config_metadata(
             model_type = mt
 
     hf_overrides = find_last_parameter(
-        list(declared_arguments), ["hf-overrides", "hf_overrides"]
+        list(declared_arguments), ["hf-overrides", "hf_overrides"], tokenized=True
     )
     if hf_overrides:
         try:
@@ -533,14 +538,19 @@ def _parse_valid_fraction(raw: Any) -> Optional[float]:
 
 def _parse_deploy_config_arg(declared_arguments: Sequence[str]) -> Optional[str]:
     args = list(declared_arguments)
-    stage_path = find_last_parameter(args, ["stage-configs-path", "stage_configs_path"])
-    deploy_cfg = find_last_parameter(args, ["deploy-config", "deploy_config"])
+    stage_path = find_last_parameter(
+        args, ["stage-configs-path", "stage_configs_path"], tokenized=True
+    )
+    deploy_cfg = find_last_parameter(
+        args, ["deploy-config", "deploy_config"], tokenized=True
+    )
     # Respect last-wins when both flags appear; explicit file paths (containing
     # path separators or passed via --stage-configs-path) must not collide with
     # same-named bundled deploy configs.
     raw = find_last_parameter(
         args,
         ["deploy-config", "deploy_config", "stage-configs-path", "stage_configs_path"],
+        tokenized=True,
     )
     if not raw:
         return None
@@ -557,7 +567,7 @@ def _parse_stage_overrides(
     declared_arguments: Sequence[str],
 ) -> Optional[Dict[int, Dict[str, Any]]]:
     raw = find_last_parameter(
-        list(declared_arguments), ["stage-overrides", "stage_overrides"]
+        list(declared_arguments), ["stage-overrides", "stage_overrides"], tokenized=True
     )
     if not raw:
         return None
@@ -580,7 +590,9 @@ def _parse_stage_overrides(
 
 
 def _parse_stage_id_filter(declared_arguments: Sequence[str]) -> Optional[int]:
-    raw = find_last_parameter(list(declared_arguments), ["stage-id", "stage_id"])
+    raw = find_last_parameter(
+        list(declared_arguments), ["stage-id", "stage_id"], tokenized=True
+    )
     if raw is None:
         return None
     try:
@@ -593,6 +605,7 @@ def _parse_flat_gmu(declared_arguments: Sequence[str]) -> Optional[float]:
     raw = find_last_parameter(
         list(declared_arguments),
         ["gpu-memory-utilization", "gpu_memory_utilization"],
+        tokenized=True,
     )
     return _parse_valid_fraction(raw)
 
@@ -816,16 +829,42 @@ _ADVANCED_OMNI_BOOL_NEG_FLAGS = ("no-use-hsdp", "no_use_hsdp")
 
 
 def declared_omni_arguments(model: Model) -> List[str]:
-    """Return tokenized ``run_command`` plus ``backend_parameters`` in order."""
-    tokens: List[str] = []
-    command = getattr(model, "run_command", None)
-    if command:
-        try:
-            tokens.extend(shlex.split(command))
-        except ValueError:
-            pass
-    tokens.extend(model.backend_parameters or [])
-    return tokens
+    """Return argv with static variables rendered and placement values unresolved.
+
+    As on the Worker, packed backend parameters are split here. Profile readers
+    must treat each resulting token as one argument, including quoted values.
+    """
+    return vllm_placement_arguments(model)
+
+
+async def omni_placement_model(model: Model) -> Model:
+    """Apply launch defaults for planning without writing them to the deployment."""
+    name = get_backend(model)
+    if getattr(model, "_frozen_pd_mode", None) or (
+        is_built_in_backend(name) and (model.run_command or not model.backend_version)
+    ):
+        return model
+
+    definition = await cached_backend_definition(
+        name, getattr(model, "owner_principal_id", None)
+    )
+    if definition is None:
+        return model
+
+    family_backend = bool(definition.backend_family)
+    command = model.run_command
+    if not command:
+        command, _ = versioned_run_command(
+            definition, model.backend_version, family_backend=family_backend
+        )
+    if not command:
+        return model
+
+    env = model.env
+    if family_backend:
+        version = definition.resolve_target_version(model.backend_version)
+        env = {**definition.get_backend_env(version), **(env or {})}
+    return model.model_copy(update={"run_command": command, "env": env})
 
 
 def parse_explicit_omni_parallelism(
@@ -837,7 +876,9 @@ def parse_explicit_omni_parallelism(
     is ``TP * PP`` and ``weight_replicas`` is ``DP * PCP`` when any flat parallel
     dimension is explicitly set, or ``(None, None, 1)`` otherwise.
     """
-    parallelism = parse_user_parallelism(list(declared_arguments or []), last_wins=True)
+    parallelism = parse_user_parallelism(
+        list(declared_arguments or []), last_wins=True, tokenized=True
+    )
     for name, value in (
         ("tensor-parallel-size", parallelism.tp),
         ("pipeline-parallel-size", parallelism.pp),
@@ -869,10 +910,11 @@ def has_advanced_omni_parallel_flags(declared_arguments: Sequence[str] = ()) -> 
         _ADVANCED_OMNI_BOOL_FLAGS,
         last_wins=True,
         negative_param_names=_ADVANCED_OMNI_BOOL_NEG_FLAGS,
+        tokenized=True,
     ):
         return True
     return any(
-        find_last_parameter(args, list(names)) is not None
+        find_last_parameter(args, list(names), tokenized=True) is not None
         for names in _ADVANCED_OMNI_VALUE_FLAGS
     )
 
