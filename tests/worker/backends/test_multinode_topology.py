@@ -1023,7 +1023,10 @@ def test_nested_mp_uses_leader_dp_address(worker_id):
     )
 
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--nnodes") == "4"
+    assert _argument_value(argv, "--master-addr") == mi.worker_ip
     assert _argument_value(argv, "--data-parallel-address") == mi.worker_ip
+    assert _argument_value(argv, "--data-parallel-rpc-port") == str(mi.ports[1])
 
 
 def test_nested_rejects_non_divisible_nnodes():
