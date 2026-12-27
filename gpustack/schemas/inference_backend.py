@@ -211,6 +211,14 @@ class InferenceBackendBase(SQLModel):
             raise ValueError("backend_family cannot be set on a built-in backend")
         return family
 
+    @property
+    def configured_versions(self) -> Dict[str, VersionConfig]:
+        """Read a missing version map from a nullable catalog row as empty."""
+        configs = self.version_configs
+        if configs is None or configs.root is None:
+            return {}
+        return configs.root
+
     def resolve_target_version(self, version: Optional[str] = None) -> Optional[str]:
         """
         Resolve the target version to use based on the requested version, default version,
@@ -223,7 +231,7 @@ class InferenceBackendBase(SQLModel):
           (by compare_versions, falling back to lexicographical sort).
         - Otherwise, return None.
         """
-        version_configs_dict = self.version_configs.root
+        version_configs_dict = self.configured_versions
         if version is not None:
             return version if version in version_configs_dict else None
         target_version = self.default_version
@@ -240,14 +248,14 @@ class InferenceBackendBase(SQLModel):
         return None
 
     def _latest_configured_version(self) -> str:
-        versions = iter(self.version_configs.root)
+        versions = iter(self.configured_versions)
         latest = next(versions)
         try:
             for version in versions:
                 if compare_versions(version, latest) > 0:
                     latest = version
         except Exception:
-            return max(self.version_configs.root)
+            return max(self.configured_versions)
         return latest
 
     def get_version_config(
@@ -270,7 +278,7 @@ class InferenceBackendBase(SQLModel):
             raise KeyError(
                 f"Version '{version or self.default_version}' not found in backend '{self.backend_name}'"
             )
-        return self.version_configs.root[target_version], target_version
+        return self.configured_versions[target_version], target_version
 
     def _get_runtime_version_config(
         self, version: Optional[str]
@@ -279,7 +287,7 @@ class InferenceBackendBase(SQLModel):
         try:
             return self.get_version_config(version or None)
         except KeyError:
-            configs = self.version_configs.root
+            configs = self.configured_versions
             # Legacy custom and community engines keep launching when a catalog
             # refresh removes a version. PD role artifacts keep explicit pins.
             if (

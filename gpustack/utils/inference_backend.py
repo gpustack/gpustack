@@ -78,7 +78,9 @@ def merge_backend_definitions(
         return owner
     # A pydantic copy of a table model shares its SQLAlchemy InstanceState.
     # Revalidation creates a transient object that cannot dirty the source row.
-    merged = InferenceBackend.model_validate(owner.model_dump())
+    merged = InferenceBackend.model_validate(
+        owner.model_dump(exclude={"version_configs"})
+    )
     for name in type(owner).model_fields:
         if name not in _IDENTITY_FIELDS and getattr(merged, name) is None:
             setattr(merged, name, getattr(platform, name))
@@ -87,10 +89,7 @@ def merge_backend_definitions(
     merged.enabled = bool(owner.enabled) or bool(platform.enabled)
     merged.is_built_in = owner.is_built_in or platform.is_built_in
     merged.version_configs = VersionConfigDict(
-        root={
-            **(platform.version_configs.root if platform.version_configs else {}),
-            **(owner.version_configs.root if owner.version_configs else {}),
-        }
+        root={**platform.configured_versions, **owner.configured_versions}
     )
     return merged
 
@@ -109,7 +108,7 @@ def versioned_run_command(
         config, version = definition.get_version_config(version)
     except Exception:
         # Preserve the Worker's exact-key fallback for unavailable versions.
-        config = definition.version_configs.root.get(version)
+        config = definition.configured_versions.get(version)
 
     command = None
     if config and (
@@ -302,7 +301,7 @@ async def load_model_backend_seeds(
         definition = await load_backend_definition(session, name, owner, cached=cached)
         if definition is None:
             continue
-        configs = definition.version_configs.root
+        configs = definition.configured_versions
         if version and version not in configs:
             # A version the definition carries no configuration for -- a
             # runner-selected one, or one a catalog refresh removed after the
