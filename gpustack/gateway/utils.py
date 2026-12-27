@@ -23,7 +23,7 @@ from typing import (
     Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlmodel import col, select
 from starlette.datastructures import Headers
@@ -1048,6 +1048,28 @@ async_video_regexes: List[Dict[str, str]] = [
         "path": "/v1/videos/{origin}/content",
     },
 ]
+
+# The follow-ups above as the instance receives them, with the native id.
+_video_job_path = re.compile(r"/v1/videos/[^/]+(?:/content)?")
+
+
+def unavailable_instance_status(method: str, path: str) -> int:
+    """The status for a request whose target instance is not available.
+
+    The gateway picks an instance before the request arrives, and an instance
+    that stops in between leaves requests with a target nobody serves. Another
+    replica can answer them, so they get 503: the gateway re-selects on it and
+    clients retry it. A video job lives only on the instance that created it,
+    so its follow-ups get 404 instead.
+
+    Args:
+        method: The HTTP method.
+        path: The request path as sent to the instance, without a query.
+    """
+    if method.upper() != "POST" and _video_job_path.fullmatch(path):
+        return status.HTTP_404_NOT_FOUND
+    return status.HTTP_503_SERVICE_UNAVAILABLE
+
 
 # The model category of a deployment that serves the OpenAI video protocol
 # (SGLang Diffusion, vLLM-Omni). A route of such a deployment takes part in
@@ -3758,11 +3780,15 @@ def ai_proxy_diff_spec(
 
 async def resolve_instance_address_from_model_header(
     headers: Dict[str, str],
+    method: str = "POST",
+    uri: str = "",
 ) -> Tuple[Optional[str], int]:
     """Resolve a model identity; recognized invalid targets never use URI fallback.
 
     Non-model requests retain URI-based routing. Model targets require internal
     credentials and are rechecked against the current endpoints and Worker.
+    A target that cannot serve the request now, whether missing, not visible to
+    the caller or stopped, gets ``unavailable_instance_status``.
     The read session closes before any tunnel connection or response stream.
     """
     destination = Headers(headers).get(router_header_key)
@@ -3782,17 +3808,24 @@ async def resolve_instance_address_from_model_header(
         raise HTTPException(
             status_code=404, detail="Invalid model destination"
         ) from exc
+    unavailable_status = unavailable_instance_status(method, urlparse(uri).path)
     async with async_session() as session:
         instance = await ModelInstance.one_by_id(
             session, target.instance_id, refresh=True
         )
-        await _assert_rank_destination_visible(session, principal, instance)
+        await _assert_rank_destination_visible(
+            session, principal, instance, unavailable_status
+        )
         if instance.model_id != target.model_id:
-            raise HTTPException(status_code=404, detail="Model destination not found")
+            raise HTTPException(
+                status_code=unavailable_status, detail="Model destination not found"
+            )
         try:
             endpoint = resolve_model_instance_endpoint(instance, target)
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=unavailable_status, detail=str(exc)
+            ) from exc
         worker = await Worker.one_by_id(session, endpoint.worker_id, refresh=True)
         if (
             worker is None
@@ -3805,13 +3838,16 @@ async def resolve_instance_address_from_model_header(
             or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
-                status_code=404, detail="Destination Worker is unavailable"
+                status_code=unavailable_status,
+                detail="Destination Worker is unavailable",
             )
         await _assert_rank_destination_binding(session, principal, instance, worker)
         return worker.ip, endpoint.port
 
 
-async def _assert_rank_destination_visible(session, principal, instance):
+async def _assert_rank_destination_visible(
+    session, principal, instance, unavailable_status
+):
     """Check tenant visibility before resolving endpoints or Worker state."""
     from fastapi import Request
     from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
@@ -3823,7 +3859,7 @@ async def _assert_rank_destination_visible(session, principal, instance):
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
-        raise HTTPException(status_code=404, detail=exc.message) from exc
+        raise HTTPException(status_code=unavailable_status, detail=exc.message) from exc
     except ForbiddenException as exc:
         raise HTTPException(status_code=403, detail=exc.message) from exc
 
