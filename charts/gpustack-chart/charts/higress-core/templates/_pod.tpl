@@ -28,6 +28,11 @@ template:
     {{- if .Values.global.priorityClassName }}
     priorityClassName: "{{ .Values.global.priorityClassName }}"
     {{- end }}
+    terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds | default 30 }}
+    {{- with .Values.gateway.lifecycle }}
+    lifecycle:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     securityContext:
     {{- if .Values.gateway.securityContext }}
       {{- toYaml .Values.gateway.securityContext | nindent 6 }}

@@ -478,6 +478,11 @@ gateway:
 
   # -- Pod environment variables
   env: {}
+  # -- Optional pod lifecycle hooks (for example a preStop sleep to let
+  # endpoint updates propagate before SIGTERM).
+  lifecycle: {}
+  # -- Container termination grace period in seconds.
+  terminationGracePeriodSeconds: 30
   httpPort: 80
   httpsPort: 443
   hostNetwork: false

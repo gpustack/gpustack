@@ -174,6 +174,9 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | higress-core.gateway.hub                 | null                              | Image hub override for the gateway component                              |
 | higress-core.gateway.image               | gpustack/mirrored-higress-gateway | Gateway image name (with namespace)                                       |
 | higress-core.gateway.imagePullSecrets    | [gpustack-image-pull-secret]      | Gateway pull secrets; pre-populated to pick up the auto-created Secret    |
+| higress-core.gateway.env                 | EXIT_ON_ZERO_ACTIVE_CONNECTIONS=true, MINIMUM_DRAIN_DURATION=15s | Gateway proxy connection-draining settings                                |
+| higress-core.gateway.lifecycle           | preStop sleep 15s                 | Gateway pod lifecycle hook; delays SIGTERM for endpoint propagation       |
+| higress-core.gateway.terminationGracePeriodSeconds | 600                      | Gateway pod grace period, including preStop and active-request drain      |
 | higress-core.controller.hub              | null                              | Image hub override for the controller component                           |
 | higress-core.controller.image            | gpustack/mirrored-higress-higress | Controller image name (with namespace)                                    |
 | higress-core.controller.imagePullSecrets | [gpustack-image-pull-secret]      | Controller pull secrets; pre-populated to pick up the auto-created Secret |
