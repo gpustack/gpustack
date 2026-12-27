@@ -216,6 +216,15 @@ async def is_worker_reachable(
         await asyncio.sleep(retry_delay)
 
 
+def is_event_stream(content_type: Optional[str]) -> bool:
+    """Whether a streamed response is SSE.
+
+    A response without a content type counts as SSE. Anything else, such as the
+    PCM audio of a streamed speech request, has no line structure to rely on.
+    """
+    return not content_type or "text/event-stream" in content_type.lower()
+
+
 def _resolve_worker_target(worker: Worker) -> Tuple[str, int]:
     """Resolve and validate the host and port used to dial a worker."""
     hostname = (
@@ -656,7 +665,8 @@ async def stream_to_worker(
             Called when an exception occurs during streaming. If not provided,
             the exception is raised.
         raw: If True, yield raw bytes without SSE line formatting (use for log streams).
-            If False (default), format each line as SSE (use for OpenAI-compatible streams).
+            If False (default), format each line of an SSE response and yield any
+            other response as raw bytes (use for OpenAI-compatible streams).
         classify_log_connection_errors: Return model log connection failures as JSON
             before the first chunk and interrupt the response on a later disconnect.
             A configured follow deadline still ends with the normal timeout hint.
@@ -696,7 +706,11 @@ async def stream_to_worker(
                 yield body, dict(resp.headers), resp.status
                 return
 
-            chunks = resp.content.iter_any() if raw else _stream_response_chunks(resp)
+            chunks = (
+                resp.content.iter_any()
+                if raw or not is_event_stream(resp.headers.get("content-type"))
+                else _stream_response_chunks(resp)
+            )
             async for chunk in chunks:
                 produced = True
                 yield chunk, dict(resp.headers), resp.status

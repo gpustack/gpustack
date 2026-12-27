@@ -7,6 +7,7 @@ from typing import Any, AsyncGenerator, Coroutine, List, Optional, Tuple, Union,
 import aiohttp
 import logging
 
+from multidict import CIMultiDict
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
@@ -26,7 +27,7 @@ from gpustack.api.exceptions import (
     ServiceUnavailableException,
     GatewayTimeoutException,
 )
-from gpustack.api.responses import StreamingResponseWithStatusCode
+from gpustack.api.responses import StreamInterrupted, StreamingResponseWithStatusCode
 from gpustack import envs
 from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.observability.tracing import current_inference_span, set_span_error
@@ -63,6 +64,7 @@ from gpustack.server.services import (
 )
 from gpustack.server.worker_request import (
     get_worker_http_clients,
+    is_event_stream,
     request_to_worker,
     stream_to_worker,
 )
@@ -740,8 +742,13 @@ async def _stream_response(
 ) -> AsyncGenerator[Tuple[Union[bytes, str], Dict[str, str], int], None]:
     """
     Stream response from worker. Yields (chunk, headers, status) tuples.
+
+    An error after the first chunk ends an SSE response with an error event. Any
+    other response, such as streamed audio, has no place for one, so the
+    connection is closed instead.
     """
     yielded_any = False
+    event_stream = True
     try:
         async with aclosing(
             stream_to_worker(
@@ -756,11 +763,17 @@ async def _stream_response(
             )
         ) as upstream:
             async for chunk, resp_headers, resp_status in upstream:
+                if not yielded_any:
+                    event_stream = is_event_stream(
+                        CIMultiDict(resp_headers).get("content-type")
+                    )
                 yielded_any = True
                 yield chunk, resp_headers, resp_status
     except aiohttp.ClientError as e:
         set_span_error(current_inference_span(), type(e).__name__)
         logger.error(f"Error streaming from worker {worker.id}: {e}", exc_info=True)
+        if not event_stream:
+            raise StreamInterrupted("Worker response interrupted") from e
         error_response = OpenAIAPIErrorResponse(
             error=OpenAIAPIError(
                 message="Service unavailable. Please retry your requests after a brief wait.",
@@ -774,6 +787,8 @@ async def _stream_response(
     except Exception as e:
         set_span_error(current_inference_span(), type(e).__name__)
         logger.error(f"Error streaming from worker {worker.id}: {e}", exc_info=True)
+        if not event_stream:
+            raise StreamInterrupted("Worker response interrupted") from e
         error_response = OpenAIAPIErrorResponse(
             error=OpenAIAPIError(
                 message="Internal server error.",
