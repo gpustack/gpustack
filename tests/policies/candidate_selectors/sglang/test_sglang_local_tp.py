@@ -437,3 +437,280 @@ async def test_missing_catalog_does_not_guess_layout(config, monkeypatch, catalo
     assert candidate is None
     assert "SGLang" in " ".join(messages)
     assert "private details" not in " ".join(messages)
+
+
+def _stage_workers():
+    return [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+
+
+def _stage_pool(widths, per_replica):
+    return GPUSelector(
+        gpu_ids=[
+            f"{worker.name}:cuda:{index}"
+            for worker, width in zip(_stage_workers(), widths)
+            for index in range(width)
+        ],
+        gpus_per_replica=per_replica,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "widths,stages,per_replica,replicas",
+    [
+        ([2, 2], 2, 2, 1),
+        ([2, 2], 2, 2, 2),
+        ([2, 2, 2], 3, 3, 1),
+        ([2, 1, 2], 2, 4, 1),
+        ([2, 2], 2, 4, 1),
+        ([2, 2], 2, None, 2),
+    ],
+)
+async def test_manual_stage_pool_split(
+    config, monkeypatch, catalog, widths, stages, per_replica, replicas
+):
+    pool = _stage_pool(widths, per_replica)
+    original = pool.model_copy(deep=True)
+    candidate, messages, model = await _select(
+        config,
+        monkeypatch,
+        widths,
+        run_command=COMMAND.replace("size=2", f"size={stages}"),
+        gpu_selector=pool,
+        replicas=replicas,
+    )
+    assert candidate, messages
+    assert model.gpu_selector == original
+    local = (per_replica or sum(widths)) // stages
+    assert candidate.parallelism == {"tp": local, "pp": stages, "dp": 1}
+    members = [candidate, *candidate.subordinate_workers]
+    assert len(members) == stages
+    for member in members:
+        assert len(member.gpu_indexes) == local
+        assert set(member.computed_resource_claim.vram) == set(member.gpu_indexes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "widths,per_replica,replicas",
+    [
+        ([1, 1, 1], None, 1),
+        ([2, 2, 2], None, 2),
+        ([2, 2], 3, 1),
+        ([2], 2, 1),
+    ],
+)
+async def test_manual_stage_pool_width_guidance(
+    config, monkeypatch, catalog, widths, per_replica, replicas
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        widths,
+        backend_version=VERSION,
+        gpu_selector=_stage_pool(widths, per_replica),
+        replicas=replicas,
+    )
+    assert candidate is None
+    assert "gpus_per_replica to PP times the number of GPUs per worker" in " ".join(
+        messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "distributed,claim_gib,can_place",
+    [(True, 50, True), (False, 50, False), (True, 90, False)],
+)
+async def test_stage_pool_uses_available_pinned_devices(
+    config, catalog, distributed, claim_gib, can_place
+):
+    from tests.policies.candidate_selectors.sglang.test_sglang_free_vram_budget import (
+        _selector,
+    )
+
+    workers = _stage_workers()
+    a, b, c = workers
+    selector = _selector(
+        config,
+        workers,
+        {a.name: [0.8], b.name: [0.8]},
+        claim_gib << 30,
+        0.5,
+        run_command=COMMAND,
+        distributed_inference_across_workers=distributed,
+        replicas=2,
+        gpu_selector=_stage_pool([2, 1, 2], 2),
+    )
+    candidates = await selector.select_candidates(workers)
+    assert [len(w.status.gpu_devices) for w in workers] == [2, 2, 2]
+    if not can_place:
+        assert not candidates
+        return
+    [candidate] = candidates
+    [other] = candidate.subordinate_workers
+    placement = {
+        candidate.worker.id: candidate.gpu_indexes,
+        other.worker_id: other.gpu_indexes,
+    }
+    assert placement == {a.id: [1], c.id: [0]}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize("limited", [1, 2])
+async def test_stage_pool_prefers_workers_with_enough_ram(
+    config, catalog, replicas, limited
+):
+    workers = _stage_workers()
+    for worker in workers[:limited]:
+        worker.system_reserved.ram = worker.status.memory.total - (2 << 30)
+    model = Model(
+        name="stage-ram",
+        backend=BackendEnum.SGLANG,
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        distributed_inference_across_workers=True,
+        replicas=replicas,
+        run_command=COMMAND,
+        gpu_selector=_stage_pool([2, 2, 2], 2),
+        env={
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30),
+            "GPUSTACK_MODEL_RAM_CLAIM": str(30 << 30),
+        },
+    )
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    if limited == 2 and replicas == 2:
+        assert not candidates
+        return
+    assert candidates, selector.get_messages()
+    [candidate] = candidates
+    assert candidate.overcommit is (limited == 2)
+    if limited == 1:
+        [other] = candidate.subordinate_workers
+        assert {candidate.worker.id, other.worker_id} == {w.id for w in workers[1:]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [1, 2])
+async def test_stage_pool_prefers_gpus_with_enough_vram(config, catalog, replicas):
+    from tests.policies.candidate_selectors.sglang.test_sglang_free_vram_budget import (
+        _selector,
+    )
+
+    workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
+    for worker in workers:
+        worker.status.gpu_devices[0].memory.total = 24 << 30
+    selector = _selector(
+        config,
+        workers,
+        {},
+        50 << 30,
+        0.5,
+        run_command=COMMAND,
+        replicas=replicas,
+        gpu_selector=_stage_pool([2, 2], 2),
+    )
+    candidates = await selector.select_candidates(workers)
+    assert candidates, selector.get_messages()
+    [candidate] = candidates
+    [other] = candidate.subordinate_workers
+    assert candidate.gpu_indexes == other.gpu_indexes == [1]
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [2, 3])
+async def test_default_stage_width_respects_distributed_instance_limit(
+    config, catalog, monkeypatch, count
+):
+    from gpustack.schemas.models import DistributedServers
+    from tests.utils.model import new_model, new_model_instance
+
+    workers = _stage_workers()[:count]
+    model = new_model(
+        1,
+        "default-width",
+        backend=BackendEnum.SGLANG,
+        huggingface_repo_id="test/model",
+        replicas=2,
+        run_command=COMMAND,
+        gpu_selector=_stage_pool([2] * count, None),
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    await evaluator.set_default_spec(AsyncMock(), model, [], backend_families={})
+    assert model.gpu_selector.gpus_per_replica == 2
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    [first] = await selector.select_candidates(workers)
+    assert first.parallelism == {"tp": 1, "pp": 2, "dp": 1}
+    assert not first.overcommit
+
+    instance = new_model_instance(
+        1,
+        "first",
+        model.id,
+        worker_id=first.worker.id,
+        gpu_indexes=first.gpu_indexes,
+        computed_resource_claim=first.computed_resource_claim,
+    )
+    instance.model = model
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=first.subordinate_workers
+    )
+    selector = scheduler.build_candidate_selector(
+        config, model, [instance], resource_view=ResourceView([instance])
+    )
+    assert not await selector.select_candidates(workers)
+    messages = " ".join(selector.get_messages())
+    assert "only one distributed SGLang instance" in messages
+    assert "gpus_per_replica" not in messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [None, 0, -1])
+@pytest.mark.parametrize("healthy", [0, 1, 2])
+async def test_stage_pool_excludes_gpus_without_usable_memory(
+    config, catalog, total, healthy
+):
+    from tests.policies.candidate_selectors.sglang.test_sglang_free_vram_budget import (
+        _selector,
+    )
+
+    workers = _stage_workers()
+    for worker in workers[healthy:]:
+        for gpu in worker.status.gpu_devices:
+            if total is None:
+                gpu.memory = None
+            else:
+                gpu.memory.total = total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        50 << 30,
+        0.5,
+        run_command=COMMAND,
+        gpu_selector=_stage_pool([2, 2, 1], 2),
+    )
+    candidates = await selector.select_candidates(workers)
+    if healthy < 2:
+        assert not candidates
+        return
+    [candidate] = candidates
+    [other] = candidate.subordinate_workers
+    assert {candidate.worker.id, other.worker_id} == {w.id for w in workers[:2]}
+    assert not candidate.overcommit
