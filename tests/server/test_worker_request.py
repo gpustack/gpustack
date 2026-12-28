@@ -707,8 +707,19 @@ async def test_request_to_worker_env_proxy_pins_validated_ip_and_honors_no_proxy
             else (_ for _ in ()).throw(LookupError("no proxy"))
         ),
     )
-    client = SimpleNamespace(
+    proxy_client = SimpleNamespace(
         trust_env=True, request=AsyncMock(side_effect=fake_request)
+    )
+    no_proxy_captured = {}
+
+    async def fake_no_proxy_request(**kwargs):
+        no_proxy_captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    no_proxy_client = SimpleNamespace(
+        trust_env=False, request=AsyncMock(side_effect=fake_no_proxy_request)
     )
 
     # Proxied hostname is pre-resolved and pinned to the validated IP + Host header.
@@ -724,17 +735,19 @@ async def test_request_to_worker_env_proxy_pins_validated_ip_and_honors_no_proxy
         worker=proxied_worker,
         method="GET",
         path="healthz",
-        proxy_client=client,
-        no_proxy_client=client,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
     )
     assert resolve_calls == ["proxied.internal"]
     assert captured["url"] == "http://10.20.30.40:10150/healthz"
     assert captured["proxy"] == "http://127.0.0.1:8888"
     assert captured["headers"]["Host"] == "proxied.internal:10150"
+    no_proxy_client.request.assert_not_awaited()
 
-    # NO_PROXY hostname skips the pre-check when SafeWorkerResolver is wired.
+    # NO_PROXY hostname skips the pre-check when SafeWorkerResolver is wired
+    # and switches to no_proxy_client so aiohttp does not re-read env proxies.
     resolve_calls.clear()
-    captured.clear()
+    proxy_client.request.reset_mock()
     bypass_worker = SimpleNamespace(
         id=2,
         ip="10.0.0.6",
@@ -747,12 +760,13 @@ async def test_request_to_worker_env_proxy_pins_validated_ip_and_honors_no_proxy
         worker=bypass_worker,
         method="GET",
         path="healthz",
-        proxy_client=client,
-        no_proxy_client=client,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
     )
     assert resolve_calls == []
-    assert captured["url"] == "http://bypass.internal:10150/healthz"
-    assert captured["proxy"] is None
+    proxy_client.request.assert_not_awaited()
+    assert no_proxy_captured["url"] == "http://bypass.internal:10150/healthz"
+    assert no_proxy_captured["proxy"] is None
 
 
 @pytest.mark.asyncio

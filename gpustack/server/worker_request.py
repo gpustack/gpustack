@@ -377,6 +377,7 @@ async def _resolve_env_proxy_async(
 async def _prepare_direct_worker_request(
     *,
     client: aiohttp.ClientSession,
+    no_proxy_client: Optional[aiohttp.ClientSession],
     hostname: str,
     port: int,
     path: str,
@@ -384,10 +385,17 @@ async def _prepare_direct_worker_request(
     use_env_proxy: bool,
     req_headers: Dict[str, str],
     timeout: aiohttp.ClientTimeout,
-) -> Tuple[str, Optional[str], Optional[aiohttp.BasicAuth], aiohttp.ClientTimeout]:
+) -> Tuple[
+    aiohttp.ClientSession,
+    str,
+    Optional[str],
+    Optional[aiohttp.BasicAuth],
+    aiohttp.ClientTimeout,
+]:
     """Resolve optional env proxy and direct DNS checks within one shared deadline."""
     env_proxy: Optional[str] = None
     env_proxy_auth: Optional[aiohttp.BasicAuth] = None
+    request_client = client
     request_url = url
     request_proxy: Optional[str] = None
     effective_timeout = timeout
@@ -400,8 +408,10 @@ async def _prepare_direct_worker_request(
         effective_timeout = _remaining_timeout(
             effective_timeout, time.monotonic() - started
         )
+        if env_proxy is None and no_proxy_client is not None:
+            request_client = no_proxy_client
 
-    if env_proxy is not None or not uses_safe_worker_resolver(client):
+    if env_proxy is not None or not uses_safe_worker_resolver(request_client):
         started = time.monotonic()
         resolved_ips = await _check_direct_worker_host(hostname, effective_timeout)
         effective_timeout = _remaining_timeout(
@@ -417,7 +427,13 @@ async def _prepare_direct_worker_request(
                     req_headers["Host"] = f"{format_url_host(hostname)}:{port}"
             request_proxy = env_proxy
 
-    return request_url, request_proxy, env_proxy_auth, effective_timeout
+    return (
+        request_client,
+        request_url,
+        request_proxy,
+        env_proxy_auth,
+        effective_timeout,
+    )
 
 
 @asynccontextmanager
@@ -472,12 +488,14 @@ async def _request_to_worker(
     effective_timeout = timeout
     if proxy_address is None:
         (
+            client,
             request_url,
             request_proxy,
             env_proxy_auth,
             effective_timeout,
         ) = await _prepare_direct_worker_request(
             client=client,
+            no_proxy_client=no_proxy_client,
             hostname=hostname,
             port=port,
             path=path,
