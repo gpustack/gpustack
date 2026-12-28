@@ -52,6 +52,7 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.context_length import split_command_arguments
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.inference_backend import versioned_run_command
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
     SGLANG_SMG_METRICS_BAND,
@@ -642,10 +643,11 @@ class SGLangServer(InferenceServer):
         """Distinguish Worker-local TP from an equally sized literal TP."""
         command = self._model.run_command
         if not command:
-            definition = self.inference_backend
-            version = definition.resolve_target_version(self._model.backend_version)
-            config = definition.version_configs.root.get(version)
-            command = (config and config.run_command) or definition.default_run_command
+            command, _ = versioned_run_command(
+                self.inference_backend,
+                self._model.backend_version,
+                family_backend=self._uses_backend_family(),
+            )
         if not command or "{{" not in command:
             return False
         # An environment expansion may supply a later TP override. Keep
