@@ -558,6 +558,204 @@ async def test_request_to_worker_disables_http_redirects():
 
 
 @pytest.mark.asyncio
+async def test_request_to_worker_rejects_3xx_redirect_when_raise_on_error():
+    import aiohttp
+
+    client = SimpleNamespace(
+        request=AsyncMock(
+            return_value=SimpleNamespace(
+                status=307,
+                text=AsyncMock(return_value="Temporary Redirect"),
+                close=Mock(),
+            )
+        )
+    )
+
+    with pytest.raises(aiohttp.ClientError, match="status=307"):
+        await worker_request.request_to_worker(
+            worker=_worker(),
+            method="GET",
+            path="healthz",
+            proxy_client=client,
+            no_proxy_client=client,
+            raise_on_error=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ip", "advertise_address"),
+    [
+        ("127.0.0.1", None),
+        ("10.0.0.5", "127.0.0.1:15000/config_dump#"),
+        ("169.254.169.254", None),
+    ],
+)
+async def test_request_to_worker_translates_invalid_persisted_host_to_client_error(
+    ip, advertise_address
+):
+    import aiohttp
+
+    client = SimpleNamespace(request=AsyncMock())
+    worker = SimpleNamespace(
+        id=1,
+        ip=ip,
+        advertise_address=advertise_address,
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+
+    with pytest.raises(aiohttp.ClientConnectionError) as exc_info:
+        await worker_request.request_to_worker(
+            worker=worker,
+            method="GET",
+            path="serveLogs/1",
+            proxy_client=client,
+            no_proxy_client=client,
+        )
+
+    client.request.assert_not_awaited()
+    classified = worker_request.classify_log_connection_error(exc_info.value)
+    assert classified is not None
+    assert classified.code == 502
+    assert classified.details == {"code": "worker_unreachable"}
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_dns_precheck_shares_single_deadline(monkeypatch):
+    import aiohttp
+
+    now = 100.0
+
+    def fake_monotonic():
+        return now
+
+    async def slow_resolve(host, **_kwargs):
+        nonlocal now
+        now += 0.06
+        return ("10.0.0.5",)
+
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    monkeypatch.setattr(
+        worker_request, "time", SimpleNamespace(monotonic=fake_monotonic)
+    )
+    monkeypatch.setattr(worker_request, "async_resolve_host_addresses", slow_resolve)
+    client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
+    worker = SimpleNamespace(
+        id=1,
+        ip="10.0.0.5",
+        advertise_address="worker.internal",
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+
+    await worker_request.request_to_worker(
+        worker=worker,
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+        timeout=aiohttp.ClientTimeout(total=0.1, sock_connect=0.1),
+    )
+
+    assert captured["timeout"].total == pytest.approx(0.04, abs=1e-6)
+    assert captured["timeout"].sock_connect == pytest.approx(0.04, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_env_proxy_pins_validated_ip_and_honors_no_proxy(
+    monkeypatch,
+):
+    import aiohttp
+    from yarl import URL
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("NO_PROXY", "bypass.internal")
+    resolve_calls = []
+
+    async def fake_resolve(host, **_kwargs):
+        resolve_calls.append(host)
+        return ("10.20.30.40",)
+
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    monkeypatch.setattr(worker_request, "async_resolve_host_addresses", fake_resolve)
+    monkeypatch.setattr(
+        worker_request, "uses_safe_worker_resolver", lambda _client: True
+    )
+    monkeypatch.setattr(
+        aiohttp.helpers,
+        "get_env_proxy_for_url",
+        lambda url: (
+            (URL("http://127.0.0.1:8888"), None)
+            if url.host == "proxied.internal"
+            else (_ for _ in ()).throw(LookupError("no proxy"))
+        ),
+    )
+    client = SimpleNamespace(
+        trust_env=True, request=AsyncMock(side_effect=fake_request)
+    )
+
+    # Proxied hostname is pre-resolved and pinned to the validated IP + Host header.
+    proxied_worker = SimpleNamespace(
+        id=1,
+        ip="10.0.0.5",
+        advertise_address="proxied.internal",
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+    await worker_request.request_to_worker(
+        worker=proxied_worker,
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+    )
+    assert resolve_calls == ["proxied.internal"]
+    assert captured["url"] == "http://10.20.30.40:10150/healthz"
+    assert captured["proxy"] == "http://127.0.0.1:8888"
+    assert captured["headers"]["Host"] == "proxied.internal:10150"
+
+    # NO_PROXY hostname skips the pre-check when SafeWorkerResolver is wired.
+    resolve_calls.clear()
+    captured.clear()
+    bypass_worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.6",
+        advertise_address="bypass.internal",
+        port=10150,
+        token="secret-token",
+        get_proxy_address=lambda: None,
+    )
+    await worker_request.request_to_worker(
+        worker=bypass_worker,
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+    )
+    assert resolve_calls == []
+    assert captured["url"] == "http://bypass.internal:10150/healthz"
+    assert captured["proxy"] is None
+
+
+@pytest.mark.asyncio
 async def test_stream_response_chunks_yields_long_line_before_reading_more():
     prefix = b"data: " + b"x" * 4096
     first_line_consumed = False

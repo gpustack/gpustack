@@ -120,9 +120,11 @@ def test_registration_denies_other_cluster_before_database_access(
         {"ip": "10.0.0.5:10150/path#"},
         {"port": 0},
         {"port": 65536},
+        {"port": True},
         {"metrics_port": 0},
         {"metrics_port": -2},
         {"metrics_port": 65536},
+        {"metrics_port": True},
     ],
 )
 def test_registration_rejects_disallowed_network_fields(registration, overrides):

@@ -360,7 +360,7 @@ def validate_resolved_addresses(
             )
 
 
-async def async_check_host_addresses(
+async def async_resolve_host_addresses(
     host: str,
     *,
     block_metadata: bool = True,
@@ -370,8 +370,8 @@ async def async_check_host_addresses(
     block_multicast: bool = True,
     block_reserved: bool = False,
     fail_closed_on_dns_error: bool = True,
-) -> None:
-    """Resolve ``host`` asynchronously and verify every address against SSRF policy."""
+) -> Tuple[str, ...]:
+    """Resolve ``host`` asynchronously, verify every address, and return validated IPs."""
     if not host:
         raise URLSecurityError("URL must include a host")
     lookup_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
@@ -397,7 +397,7 @@ async def async_check_host_addresses(
             block_multicast=block_multicast,
             block_reserved=block_reserved,
         )
-        return
+        return (lookup_host,)
 
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(lookup_host, None)
@@ -406,17 +406,55 @@ async def async_check_host_addresses(
             raise URLSecurityError(
                 f"Host {lookup_host!r} could not be resolved for SSRF verification"
             ) from None
-        return
+        return ()
+
+    resolved: List[str] = []
+    seen = set()
+    for info in infos:
+        address = info[4][0]
+        if address not in seen:
+            seen.add(address)
+            resolved.append(address)
+
+    if not resolved and fail_closed_on_dns_error:
+        raise URLSecurityError(
+            f"Host {lookup_host!r} resolved to no addresses for SSRF verification"
+        )
 
     validate_resolved_addresses(
         lookup_host,
-        (info[4][0] for info in infos),
+        resolved,
         block_metadata=block_metadata,
         block_private=block_private,
         block_loopback=block_loopback,
         block_unspecified=block_unspecified,
         block_multicast=block_multicast,
         block_reserved=block_reserved,
+    )
+    return tuple(resolved)
+
+
+async def async_check_host_addresses(
+    host: str,
+    *,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+    fail_closed_on_dns_error: bool = True,
+) -> None:
+    """Resolve ``host`` asynchronously and verify every address against SSRF policy."""
+    await async_resolve_host_addresses(
+        host,
+        block_metadata=block_metadata,
+        block_private=block_private,
+        block_loopback=block_loopback,
+        block_unspecified=block_unspecified,
+        block_multicast=block_multicast,
+        block_reserved=block_reserved,
+        fail_closed_on_dns_error=fail_closed_on_dns_error,
     )
 
 

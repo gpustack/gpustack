@@ -374,8 +374,8 @@ async def test_server_proxy_sends_component_specific_payload(
             lambda host, **_kwargs: host,
         )
         monkeypatch.setattr(
-            'gpustack.server.worker_request.async_check_host_addresses',
-            AsyncMock(return_value=None),
+            'gpustack.server.worker_request.async_resolve_host_addresses',
+            AsyncMock(return_value=('127.0.0.1',)),
         )
         monkeypatch.setattr(Worker, 'all_by_ids', AsyncMock(return_value=[worker]))
         monkeypatch.setattr(

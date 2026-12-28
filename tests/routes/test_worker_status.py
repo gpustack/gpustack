@@ -115,6 +115,14 @@ async def test_status_report_accepts_disabled_metrics_port_sentinel():
     assert buffered["advertise_address"] is None
 
 
+@pytest.mark.parametrize("field", ["port", "metrics_port"])
+def test_status_schema_rejects_boolean_ports(field):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        _status(**{field: True})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('empty', [True, False])
 async def test_flush_keeps_registered_version_instead_of_late_packet(

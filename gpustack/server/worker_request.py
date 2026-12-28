@@ -17,6 +17,7 @@ from typing import (
 import aiohttp
 from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from fastapi import status
+from yarl import URL
 
 from gpustack import envs
 from gpustack.api.exceptions import ErrorResponse
@@ -31,7 +32,7 @@ from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.url_security import (
     URLSecurityError,
     allow_proxy_target,
-    async_check_host_addresses,
+    async_resolve_host_addresses,
     uses_safe_worker_resolver,
     validate_host_address,
     validate_port,
@@ -293,13 +294,13 @@ def _dns_check_timeout(timeout: Optional[aiohttp.ClientTimeout]) -> Optional[flo
 async def _check_direct_worker_host(
     hostname: str,
     timeout: Optional[aiohttp.ClientTimeout],
-) -> None:
+) -> Tuple[str, ...]:
     """Validate direct worker DNS resolution within the request timeout budget.
 
     Translates resolution and policy errors to ``aiohttp.ClientConnectionError``
     so callers preserve standard 502/503 transport error classification.
     """
-    coro = async_check_host_addresses(
+    coro = async_resolve_host_addresses(
         hostname,
         block_metadata=True,
         block_private=False,
@@ -311,17 +312,49 @@ async def _check_direct_worker_host(
     budget = _dns_check_timeout(timeout)
     try:
         if budget is not None:
-            await asyncio.wait_for(coro, timeout=budget)
-        else:
-            await coro
+            return await asyncio.wait_for(coro, timeout=budget)
+        return await coro
     except URLSecurityError as exc:
         raise aiohttp.ClientConnectionError(str(exc)) from exc
 
 
-def _resolve_env_proxy_url(url: str) -> Optional[str]:
-    proxies = aiohttp.helpers.proxies_from_env()
-    info = proxies.get("http")
-    return str(info.proxy) if info is not None and info.proxy else None
+def _remaining_timeout(
+    timeout: aiohttp.ClientTimeout,
+    elapsed: float,
+) -> aiohttp.ClientTimeout:
+    """Subtract pre-request DNS elapsed time so total/connect share one deadline."""
+    if elapsed <= 0:
+        return timeout
+    remaining_total = timeout.total
+    if remaining_total is not None:
+        remaining_total = remaining_total - elapsed
+        if remaining_total <= 0:
+            raise TimeoutError("Worker request timed out during host resolution")
+    remaining_connect = timeout.connect
+    if remaining_connect is not None:
+        remaining_connect = remaining_connect - elapsed
+        if remaining_connect <= 0:
+            raise TimeoutError("Worker request timed out during host resolution")
+    remaining_sock_connect = timeout.sock_connect
+    if remaining_sock_connect is not None and remaining_total is not None:
+        remaining_sock_connect = min(remaining_sock_connect, remaining_total)
+    return aiohttp.ClientTimeout(
+        total=remaining_total,
+        connect=remaining_connect,
+        sock_connect=remaining_sock_connect,
+        sock_read=timeout.sock_read,
+        ceil_threshold=timeout.ceil_threshold,
+    )
+
+
+def _resolve_env_proxy(
+    url: str,
+) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
+    try:
+        proxy_url, proxy_auth = aiohttp.helpers.get_env_proxy_for_url(URL(url))
+    except LookupError:
+        return None, None
+    return str(proxy_url), proxy_auth
 
 
 @asynccontextmanager
@@ -344,7 +377,10 @@ async def _request_to_worker(
         aiohttp.ClientError: If raise_on_error=True and response is non-2xx.
     """
     _ensure_dialable(worker)
-    hostname, port = _resolve_worker_target(worker)
+    try:
+        hostname, port = _resolve_worker_target(worker)
+    except URLSecurityError as exc:
+        raise aiohttp.ClientConnectionError(str(exc)) from exc
     url = f"http://{format_url_host(hostname)}:{port}/{path.lstrip('/')}"
     params = _convert_params(params)
 
@@ -369,18 +405,47 @@ async def _request_to_worker(
     # Sessions wired with SafeWorkerResolver validate DNS at connect time
     # (preventing DNS rebinding and respecting aiohttp's timeout natively).
     # For custom/mock sessions or explicit environment proxies where the proxy
-    # resolves the host, perform a timeout-bounded check here.
-    env_proxy = (
-        _resolve_env_proxy_url(url)
-        if use_env_proxy and getattr(client, "trust_env", False)
-        else None
+    # would otherwise resolve the host independently, validate within the
+    # shared deadline and pin proxy requests to the validated IP.
+    env_proxy, env_proxy_auth = (
+        _resolve_env_proxy(url)
+        if proxy_address is None
+        and use_env_proxy
+        and getattr(client, "trust_env", False)
+        else (None, None)
     )
+    request_url = url
+    request_proxy = proxy_address
+    effective_timeout = timeout
     if proxy_address is None and (
         env_proxy is not None or not uses_safe_worker_resolver(client)
     ):
-        await _check_direct_worker_host(hostname, timeout)
+        started = time.monotonic()
+        resolved_ips = await _check_direct_worker_host(hostname, timeout)
+        effective_timeout = _remaining_timeout(timeout, time.monotonic() - started)
+        if env_proxy is not None and resolved_ips:
+            pinned_ip = resolved_ips[0]
+            if pinned_ip != hostname:
+                request_url = (
+                    f"http://{format_url_host(pinned_ip)}:{port}/{path.lstrip('/')}"
+                )
+                if not any(k.lower() == "host" for k in req_headers):
+                    req_headers["Host"] = f"{format_url_host(hostname)}:{port}"
+            request_proxy = env_proxy
 
     allowed_proxy = proxy_address or env_proxy
+    request_kwargs = {
+        "method": method,
+        "url": request_url,
+        "params": params,
+        "data": data,
+        "headers": req_headers,
+        "timeout": effective_timeout,
+        "proxy": request_proxy,
+        "allow_redirects": False,
+    }
+    if env_proxy is not None and env_proxy_auth is not None:
+        request_kwargs["proxy_auth"] = env_proxy_auth
 
     with worker_request_span(
         req_headers, method, worker.id, proxy_address is not None
@@ -388,18 +453,9 @@ async def _request_to_worker(
         resp = None
         try:
             with allow_proxy_target(allowed_proxy):
-                resp = await client.request(
-                    method=method,
-                    url=url,
-                    params=params,
-                    data=data,
-                    headers=req_headers,
-                    timeout=timeout,
-                    proxy=proxy_address,
-                    allow_redirects=False,
-                )
+                resp = await client.request(**request_kwargs)
             set_http_status(span, resp.status, client=True)
-            if resp.status >= 400 and raise_on_error:
+            if not (200 <= resp.status < 300) and raise_on_error:
                 error_text = await resp.text()
                 raise aiohttp.ClientError(
                     f"Worker request failed: {worker.id} {method} {url} "

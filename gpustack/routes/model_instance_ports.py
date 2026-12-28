@@ -92,7 +92,7 @@ async def _call(
         ) from exc
     if method == "DELETE" and response.status == 404:
         return None
-    if response.status >= 400:
+    if not (200 <= response.status < 300):
         raise ServiceUnavailableException(
             message=f"Worker {worker.id} rejected port coordination ({response.status})",
         )
