@@ -1681,7 +1681,8 @@ async def test_idle_homogeneous_full_node_cluster_guards_partial_and_reservation
     assert candidates == [cand_80g, cand_24g]
 
 
-def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
+@pytest.mark.parametrize("tp", ["{{gpu_count}}", "{{TP_SIZE}}"])
+def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card(tp):
     from gpustack.schemas.models import ModelInstanceSubordinateWorker
 
     model = ModelSpec(
@@ -1689,7 +1690,8 @@ def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
         huggingface_repo_id="org/qwen-72b",
         backend=BackendEnum.VLLM,
         categories=[CategoryEnum.LLM],
-        run_command="vllm serve {{model_path}} --tensor-parallel-size {{gpu_count}}",
+        run_command="vllm serve {{model_path}} --tensor-parallel-size " + tp,
+        env={"TP_SIZE": "{{gpu_count}}"},
     )
     cand = ModelInstanceScheduleCandidate(
         worker=SimpleNamespace(id=1, name="w1", cluster_id=1),
@@ -1710,8 +1712,8 @@ def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
     template = evaluator._ResolvedLaunchTemplate(
         entrypoint_args=[],
         run_command=model.run_command,
-        render_env={},
-        effective_env={},
+        render_env=model.env,
+        effective_env=model.env,
         backend_parameters=[],
     )
     args, resolvable = evaluator._render_launch_args(template, model, cand)
@@ -2170,8 +2172,10 @@ async def test_pd_runtime_placeholders_quiet_and_preserves_none_owner(
                 replicas=1,
                 run_command=(
                     "vllm serve {{model_path}} --host {{net_device}} "
-                    "--port {{ports.kv}} --peer {{roles.decode.host}}"
+                    "--port {{ports.kv}} --peer {{roles.decode.host}} "
+                    "--endpoint {{ENDPOINT}}"
                 ),
+                env={"ENDPOINT": "{{roles.decode.host}}:{{ports.kv}}"},
             ),
             RoleSpec(name="decode", replicas=1),
             RoleSpec(name="router", replicas=1),

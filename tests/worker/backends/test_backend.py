@@ -3714,6 +3714,51 @@ def test_replace_command_param_substitutes_all_placeholders_together():
     )
 
 
+def test_run_command_env_resolves_only_deployment_placeholders():
+    backend = InferenceBackend(backend_name="example")
+    env = {
+        "TARGET": "{{model_path}}:{{port}}:{{gpu_ids}}",
+        "port": "9999",
+        "OTHER": "{{SECRET}}",
+        "SECRET": "private",
+        "CYCLE": "{{CYCLE}}",
+        "EMPTY": "",
+    }
+    command = backend.replace_command_param(
+        version=None,
+        model_path="/models/{{port}}",
+        port=4000,
+        gpu_ids=[0, 2],
+        command="{{TARGET}} {{port}} {{OTHER}} {{CYCLE}} {{UNKNOWN}} [{{EMPTY}}]",
+        env=env,
+    )
+    assert command == (
+        "/models/{{port}}:4000:0,2 4000 {{SECRET}} {{CYCLE}} {{UNKNOWN}} []"
+    )
+    assert env["TARGET"] == "{{model_path}}:{{port}}:{{gpu_ids}}"
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+def test_sglang_run_command_uses_local_gpu_count_from_env(version_template):
+    backend = _sglang_command_contract_backend(
+        "--tp-size {{TP_SIZE}}", version_template=version_template
+    )
+    backend._model.disaggregation = None
+    backend._model.backend_parameters = []
+    backend._model.env = {"TP_SIZE": "{{gpu_count}}", "gpu_count": "9"}
+    mi = backend._model_instance
+    mi.role, mi.distributed_servers, mi.gpu_indexes = None, None, [0, 1]
+    mi.named_ports, mi.ports = None, [40000]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in mi.gpu_indexes
+    ]
+
+    argv, _ = backend._build_command_args(40000, False, True)
+
+    assert argv[argv.index("--tp-size") + 1] == "2"
+    assert backend._model.env["TP_SIZE"] == "{{gpu_count}}"
+
+
 @pytest.mark.parametrize(
     "command, command_args, command_script, expected_command, expected_args",
     [

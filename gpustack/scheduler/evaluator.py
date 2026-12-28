@@ -155,6 +155,7 @@ from gpustack.utils.context_length import (
     split_command_arguments,
 )
 from gpustack.utils.template import (
+    command_variables,
     deployment_variables,
     placeholders as template_placeholders,
     render as render_template,
@@ -3166,24 +3167,21 @@ def _render_launch_command(
         gpu_count = 1
         gpu_ids = [0]
 
-    variables: Dict[str, Any] = {
-        **template.render_env,
-        **deployment_variables(
-            model_path=getattr(spec, "local_path", None) or "/model",
-            port=8000,
-            worker_ip="127.0.0.1",
-            model_name=getattr(spec, "name", None) or "model",
-            gpu_count=gpu_count,
-            gpu_ids=gpu_ids,
-            role=template.role_name,
-            group_id="eval" if template.role_name else None,
-        ),
-    }
-    variables.update(
-        _runtime_placeholder_passthrough(
-            (*template.entrypoint_args, template.run_command), variables
-        )
+    deployment = deployment_variables(
+        model_path=getattr(spec, "local_path", None) or "/model",
+        port=8000,
+        worker_ip="127.0.0.1",
+        model_name=getattr(spec, "name", None) or "model",
+        gpu_count=gpu_count,
+        gpu_ids=gpu_ids,
+        role=template.role_name,
+        group_id="eval" if template.role_name else None,
     )
+    variables = {**template.render_env, **deployment}
+    passthrough = _runtime_placeholder_passthrough(
+        (*template.entrypoint_args, template.run_command), variables
+    )
+    variables.update(passthrough)
 
     resolvable = template.resolvable
     rendered_entrypoint: List[str] = []
@@ -3196,8 +3194,12 @@ def _render_launch_command(
 
     command_args: List[str] = []
     if template.run_command:
+        command_vars = command_variables(
+            template.run_command, template.render_env, deployment
+        )
+        command_vars.update(passthrough)
         rendered_cmd = render_template(
-            template.run_command, variables, context="run command"
+            template.run_command, command_vars, context="run command"
         )
         if _has_unresolved_command_placeholders(rendered_cmd):
             resolvable = False

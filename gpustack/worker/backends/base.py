@@ -95,7 +95,12 @@ from gpustack.utils.redaction import (
     mask_env_values,
     redact_parameters,
 )
-from gpustack.utils.template import deployment_variables, render, render_values
+from gpustack.utils.template import (
+    command_variables,
+    deployment_variables,
+    render,
+    render_values,
+)
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
 from gpustack.utils.model_config import (
@@ -2249,12 +2254,12 @@ exec "$@"
             variables.update(injection.variables)
         variables["model_path"] = resolved_model_path
         variables["port"] = resolved_port
+        command = self._model.run_command
         return render(
-            self._model.run_command,
+            command,
             {
                 **(injection.env if injection and injection.env else {}),
-                **(self._model.env or {}),
-                **variables,
+                **command_variables(command, self._model.env, variables),
             },
             context="run command",
         )
