@@ -4,6 +4,10 @@ GPUStack supports Single Sign-On (SSO) authentication methods such as OIDC, SAML
 
 One SSO method is active at a time, and the login page labels its SSO button with the protocol in use, e.g. `Log in with OIDC`. To name the identity provider instead, e.g. `Log in with Okta`, set `--external-auth-provider-name`.
 
+Platform administrators configure OIDC, SAML or CAS and attribute mappings in **Settings > Authentication & SSO**. Use the HTTPS callback registered with your identity provider. When accessing the console through an SSH tunnel, enter the registered domain instead of a loopback address. For CAS, allow the dynamic `gpustack_cas_state` parameter in the service URL. Saving client secrets or private keys requires a [Settings encryption key (automatic or `GPUSTACK_SYSTEM_SETTINGS_KEY`)](../environment-variables.md#authentication-security).
+
+Before enabling or switching SSO, verify local administrator access in a separate browser session. Test the configuration, save it, then verify sign-in and sign-out. A connection check alone cannot verify a user's identity or permissions. Existing accounts can prevent a change to the identity provider or username mapping. If the deployment specifies SSO options, the entire SSO group is read-only. Removing those options does not automatically reactivate settings suspended by the deployment.
+
 ## OIDC
 
 Any authentication provider that supports OIDC can be configured. The `email`, `name`, and `picture` claims are used if available. The allowed redirect URI should include `<server-url>/auth/oidc/callback`.
@@ -194,6 +198,8 @@ sudo docker run -d --name gpustack \
     Not all IdPs provide standard SAML Single Logout (SLO). Auth0 SAML connections commonly do not expose `singleLogoutService`. If unavailable, GPUStack will still clear local sessions on logout; for full browser sign-out with Auth0, consider using its OIDC `v2/logout` with `client_id` and `returnTo` allowed.
 
 ## CAS
+
+For CAS configured in Settings, start sign-in from the HTTPS host that receives the callback. Only a configured HTTPS external Server URL lets you leave the callback blank. Otherwise, verify and save the suggested HTTPS callback or enter the URL registered with your CAS server.
 
 !!! note
 

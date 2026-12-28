@@ -8,6 +8,10 @@ GPUStack, OIDC, SAML ve CAS gibi Tek Oturum Açma (SSO) kimlik doğrulama yönte
 
 Aynı anda bir SSO yöntemi etkindir ve oturum açma sayfası, SSO düğmesini kullanımdaki protokolle etiketler, ör. `Log in with OIDC`. Bunun yerine kimlik sağlayıcıyı adlandırmak için; `Log in with Okta`, `--external-auth-provider-name`'yi ayarlayın.
 
+Platform yöneticileri **Ayarlar > Kimlik doğrulama ve SSO** bölümünde OIDC, SAML veya CAS seçerek kimlik sağlayıcısını ve öznitelik eşlemelerini yapılandırabilir. Kimlik sağlayıcısına kaydettiğiniz HTTPS geri çağırma adresini kullanın. SSH tüneli üzerinden bağlanıyorsanız geri döngü adresi yerine kayıtlı alan adını girin. CAS için hizmet URL’sinde dinamik `gpustack_cas_state` parametresine izin verin. İstemci sırlarını veya özel anahtarları kaydetmek için [ayar şifreleme anahtarı (otomatik oluşturulan veya `GPUSTACK_SYSTEM_SETTINGS_KEY` ile belirtilen)](../environment-variables.md#authentication-security) gerekir.
+
+SSO’yu etkinleştirmeden veya sağlayıcıyı değiştirmeden önce ayrı bir tarayıcı oturumunda yerel yönetici olarak oturum açabildiğinizi doğrulayın. Ayarları test edip kaydedin, ardından oturum açma ve kapatma işlemlerini doğrulayın. Bağlantı denetimi tek başına kimliği ve yetkileri doğrulamaz. Mevcut hesaplar sağlayıcı veya kullanıcı adı eşlemesi değişikliklerini sınırlayabilir. Dağıtımda SSO ayarları belirtilirse grubun tümü salt okunur olur. Bu seçeneklerin kaldırılması askıya alınan ayarları otomatik olarak yeniden etkinleştirmez.
+
 ## OIDC { #oidc }
 
 OIDC'yi destekleyen herhangi bir kimlik doğrulama sağlayıcısı yapılandırılabilir. Varsa `email`, `name` ve `picture` talepleri kullanılır. İzin verilen yönlendirme URI'si `<server-url>/auth/oidc/callback` içermelidir.
@@ -198,6 +202,8 @@ sudo docker run -d --name gpustack \
     Tüm IdP'ler standart SAML Tek Oturum Kapatma (SLO) sağlamaz. Auth0 SAML bağlantıları genellikle `singleLogoutService`'i açığa çıkarmaz. Mevcut değilse GPUStack, oturum kapatıldığında yerel oturumları temizlemeye devam edecektir; Auth0 ile tarayıcıdan tam çıkış yapmak için, `client_id` ve `returnTo` izinli olarak OIDC `v2/logout`'yi kullanmayı düşünün.
 
 ## CAS { #cas }
+
+Ayarlar sayfasından yapılandırılan CAS için oturum açmayı geri çağırmayı alan ana bilgisayarda HTTPS üzerinden başlatın. CAS geri çağırma adresi yalnızca sunucu için geçerli bir harici HTTPS URL’si ayarlandığında boş bırakılabilir. Aksi halde önerilen HTTPS geri çağırma adresini doğrulayıp kaydedin veya CAS sunucusuna kaydettiğiniz URL’yi girin.
 
 !!! note
 

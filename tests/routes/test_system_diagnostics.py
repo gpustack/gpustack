@@ -1,19 +1,23 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
 from gpustack.api.auth import get_current_user
 from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.observability import log_query, managed_export
 from gpustack.observability.log_query import SystemLogEntry, SystemLogResponse
 from gpustack.routes import system_diagnostics
 from gpustack.schemas.models import ModelInstanceStateEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.db import get_session
+from gpustack.server.settings import storage
 
 
 @pytest.fixture
@@ -25,6 +29,7 @@ def api(management_app, monkeypatch, config):
         user=user, is_platform_admin=True, current_principal_id=None, org_role=None
     )
     session = AsyncMock()
+    session.get.return_value = None
     cfg = config.model_copy(
         update={
             "log_query_url": None,
@@ -61,7 +66,10 @@ def test_system_diagnostics_also_check_platform_context(api, endpoint):
     api.session.execute.assert_not_awaited()
 
 
-def test_platform_admin_health_has_bounded_db_and_bus_snapshot(api, monkeypatch):
+def test_platform_admin_health_has_bounded_db_and_bus_snapshot(
+    api, monkeypatch, caplog
+):
+    caplog.set_level(logging.ERROR, logger="gpustack")
     full_queue = asyncio.Queue(maxsize=1)
     full_queue.put_nowait(object())
     empty_queue = asyncio.Queue(maxsize=4)
@@ -133,6 +141,7 @@ def test_platform_admin_health_has_bounded_db_and_bus_snapshot(api, monkeypatch)
             api.session.exec.await_args_list[index].args[0].compile().params["param_1"]
             == 20
         )
+    assert data["logging"]["log_level"] == "ERROR"
     assert data["logging"]["log_export_enabled"] is False
     assert data["logging"]["log_query_configured"] is False
     assert data["tracing"] == {
@@ -158,6 +167,16 @@ def test_platform_admin_health_sanitizes_database_failure(api, monkeypatch, erro
     assert data["model_instances"] is None
     assert "postgresql://" not in response.text
     api.session.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("forwarding", [False, True])
+def test_log_collection_does_not_imply_external_export(api, monkeypatch, forwarding):
+    api.cfg.managed_log_export = True
+    api.session.execute.side_effect = SQLAlchemyError()
+    monkeypatch.setattr(managed_export, "is_log_forwarding", lambda cfg: forwarding)
+    with TestClient(api.app) as client:
+        response = client.get("/v2/system/health")
+    assert response.json()["logging"]["log_export_enabled"] is forwarding
 
 
 @pytest.mark.parametrize("error", [TimeoutError, ConnectionResetError])
@@ -221,3 +240,53 @@ def test_logs_reject_invalid_range_before_querying_loki(api):
     with TestClient(api.app) as client:
         response = client.get("/v2/system/logs", params={"window": "25h"})
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("token", [None, "Bearer query-token"])
+def test_logs_use_online_snapshot_and_respect_disable(api, monkeypatch, enabled, token):
+    monkeypatch.setattr(storage, "_deployment_key", Fernet.generate_key().decode())
+    api.session.get.return_value = SimpleNamespace(
+        format_version=1,
+        revision=5,
+        value={"enabled": enabled, "url": "https://online/base/"},
+        encrypted_secrets=storage.encrypt_secrets(
+            "log_query", 5, {"authorization": token} if token else {}
+        ),
+        suspended=False,
+    )
+
+    async def check_released(*args, **kwargs):
+        api.session.get.assert_awaited_once()
+        api.session.rollback.assert_awaited_once()
+
+    check = AsyncMock(side_effect=check_released)
+    read = AsyncMock(return_value=[])
+    monkeypatch.setattr(log_query, "async_check_host_addresses", check)
+    monkeypatch.setattr(log_query, "_read_loki_response", read)
+    with TestClient(api.app) as client:
+        response = client.get("/v2/system/logs")
+    api.session.get.assert_awaited_once()
+    assert response.status_code == 200
+    assert response.json()["available"] is enabled
+    assert api.cfg.log_query_url is None
+    assert api.cfg.log_query_authorization is None
+    assert "query-token" not in response.text
+    if enabled:
+        check.assert_awaited_once_with("online", block_loopback=True)
+        url, _, authorization, ca = read.await_args.args
+        assert url == "https://online/base/loki/api/v1/query_range"
+        assert authorization == token and ca is None
+    else:
+        read.assert_not_called()
+
+
+def test_log_settings_read_failure_does_not_query_another_target(api, monkeypatch):
+    api.session.get.side_effect = SQLAlchemyError("sensitive input")
+    read = AsyncMock()
+    monkeypatch.setattr(log_query, "_read_loki_response", read)
+    with TestClient(api.app) as client:
+        response = client.get("/v2/system/logs")
+    assert response.status_code == 503
+    assert "sensitive input" not in response.text
+    read.assert_not_called()

@@ -5,7 +5,7 @@ import.file "gpustack" {
 gpustack.logs "export" {
   endpoint = ${endpoint}
   headers = ${headers}
-  ca_file = ${ca_file}
+  ca_file = ${ca_file}${managed}
 }
 
 otelcol.storage.file "offsets" {

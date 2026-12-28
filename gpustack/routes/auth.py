@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shlex
+import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,12 +16,13 @@ import jwt
 from jwt.algorithms import RSAAlgorithm
 from gpustack.config.config import Config
 from typing import Annotated, Callable, Dict, List, Optional, Tuple
-from fastapi import APIRouter, Depends, Form, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from gpustack.api.exceptions import (
     ConflictException,
     ErrorResponse,
     InternalServerErrorException,
     InvalidException,
+    ServiceUnavailableException,
     UnauthorizedException,
     BadRequestException,
 )
@@ -49,7 +51,10 @@ from gpustack.server.services import (
     delete_accessible_model_cache,
     sync_user_group_memberships,
 )
+from gpustack.server.settings.authentication import SSOClient, resolve_authentication
 from onelogin.saml2.auth import OneLogin_Saml2_Auth
+from onelogin.saml2.constants import OneLogin_Saml2_Constants
+from onelogin.saml2.xml_utils import OneLogin_Saml2_XML
 from fastapi.responses import JSONResponse, RedirectResponse
 from lxml import etree
 from gpustack.utils.convert import safe_b64decode, inflate_data
@@ -428,6 +433,10 @@ def _auth_failed_redirect() -> RedirectResponse:
     return RedirectResponse(url=AUTH_FAILED_LOGIN_URL, status_code=303)
 
 
+class _SAMLCallbackError(UnauthorizedException):
+    """Fixed, log-safe category for an online SAML failure. Never include IdP data."""
+
+
 def _sso_callback_errors_to_redirect(fn):
     """Decorator: turn auth failures inside an SSO callback into a
     redirect to ``/login?error=<code>``.
@@ -445,6 +454,19 @@ def _sso_callback_errors_to_redirect(fn):
         except Exception as exc:
             if isinstance(exc, ConflictException) and not is_policy_rejection(exc):
                 return _source_conflict_redirect()
+
+            snapshot = kwargs.get("snapshot")
+            if snapshot and snapshot[0] is not None:
+                logger.warning(
+                    "SSO callback %s failed: %s",
+                    fn.__name__,
+                    (
+                        exc.message
+                        if isinstance(exc, _SAMLCallbackError)
+                        else type(exc).__name__
+                    ),
+                )
+                return _auth_failed_redirect()
 
             # ``HTTPException`` subclasses store the description on
             # ``.message`` and don't pass it to ``Exception.__init__``,
@@ -499,6 +521,7 @@ async def _resolve_or_provision_external_user(
     display_name: str = "",
     avatar_url: Optional[str] = None,
     is_active: bool = True,
+    revision: Optional[int] = None,
 ):
     """Resolve an SSO-callback user, provisioning a new principal row
     when the username is new.
@@ -510,6 +533,14 @@ async def _resolve_or_provision_external_user(
     so the resolve-or-create idiom (and the source-mismatch check
     inside it) stays identical across providers.
     """
+    if not isinstance(username, str) or not username.strip():
+        raise UnauthorizedException(message="Missing SSO username")
+    if revision is not None:
+        from gpustack.server.settings.service import lock_revision
+
+        # Keep the current-read lock through lookup and User.create's commit.
+        if await lock_revision(session, "authentication") != revision:
+            raise UnauthorizedException(message="SSO configuration changed")
     user = await _resolve_external_user(session, username, expected_source)
     if user is not None:
         return user
@@ -700,9 +731,31 @@ def _saml_settings(config: Config, *, xml_bytes: Optional[bytes] = None) -> Dict
     }
 
 
+async def _auth_snapshot(
+    request: Request, session: SessionDep
+) -> Tuple[Optional[int], Config]:
+    try:
+        revision, config = await resolve_authentication(
+            session, request.app.state.server_config
+        )
+        if revision is not None:
+            # Release the read transaction before contacting the IdP. Callbacks
+            # lock and recheck this revision before looking up the account.
+            await session.rollback()
+        return revision, config
+    except Exception:
+        # A broken online record must never reactivate another provider.
+        raise ServiceUnavailableException(
+            message="SSO configuration unavailable"
+        ) from None
+
+
+# FastAPI caches this dependency for both the sub-router gate and its handler.
+AuthDep = Annotated[Tuple[Optional[int], Config], Depends(_auth_snapshot)]
+
+
 def _provider_gate(provider: AuthProviderEnum):
-    """Build a FastAPI dependency that rejects a request with 400 unless
-    ``provider`` is the active auth provider.
+    """Allow only the active provider. Redirect superseded callbacks to login.
 
     Attached at the sub-router level (see ``oidc_router`` / ``saml_router``
     / ``cas_router``) so every current *and future* route under it is
@@ -718,9 +771,13 @@ def _provider_gate(provider: AuthProviderEnum):
     needless attack surface.
     """
 
-    def _dependency(request: Request) -> None:
-        config: Config = request.app.state.server_config
+    def _dependency(request: Request, snapshot: AuthDep) -> None:
+        revision, config = snapshot
         if config.external_auth_type != provider:
+            if revision is not None and request.url.path.endswith("/callback"):
+                raise HTTPException(
+                    status_code=303, headers={"Location": AUTH_FAILED_LOGIN_URL}
+                )
             raise BadRequestException(message=f"{provider.value} is not configured")
 
     return _dependency
@@ -800,11 +857,10 @@ def _check_saml_slo_message_size(query_params) -> None:
             continue
 
 
-async def init_saml_auth(request: Request):
+async def init_saml_auth(request: Request, config: Config):
     """
     Initialize SAML authentication configuration.
     """
-    config: Config = request.app.state.server_config
     form_data = await request.form()
     req = {
         "http_host": request.client.host,
@@ -815,20 +871,120 @@ async def init_saml_auth(request: Request):
     return OneLogin_Saml2_Auth(req, _saml_settings(config))
 
 
+_SAML_FLOW = "gpustack_saml_state"
+_CAS_FLOW = "gpustack_cas_state"
+
+
+def _session_marker(revision: Optional[int]) -> str:
+    return "true" if revision is None else f"settings.{revision}"
+
+
+def _sign_flow(
+    config: Config, revision: int, nonce: str, issued: Optional[int] = None
+) -> str:
+    # Shared signing key lets a different replica finish the same login.
+    payload = f"settings.{issued or int(time.time())}.{nonce}"
+    message = f"sso-flow:{config.external_auth_type}:{revision}:{payload}"
+    signature = hmac.digest(config.jwt_secret_key.encode(), message.encode(), "sha256")
+    return f"{payload}.{signature.hex()}"
+
+
+def _verify_flow(config: Config, revision: int, flow: Optional[str]) -> str:
+    parts = (flow or "").split(".")
+    if len(parts) == 4 and parts[1].isdigit() and parts[2]:
+        issued = int(parts[1])
+        expected = _sign_flow(config, revision, parts[2], issued)
+        # A different replica may be slightly behind the issuing Server.
+        if -30 <= time.time() - issued <= 600 and hmac.compare_digest(flow, expected):
+            return parts[2]
+    raise UnauthorizedException(message="Invalid or expired SSO state")
+
+
+def _sso_client(config: Config, revision: Optional[int], url: str):
+    if revision is not None:
+        return SSOClient()
+    verify = (
+        False if config.external_auth_insecure_skip_tls_verify else make_ssl_context()
+    )
+    return httpx.AsyncClient(
+        timeout=timeout, verify=verify, trust_env=use_proxy_env_for_url(url)
+    )
+
+
 # SAML login and callback endpoints
 
 
 @saml_router.get("/saml/login")
-async def saml_login(request: Request):
-    auth = await init_saml_auth(request)
-    return RedirectResponse(url=auth.login())
+async def saml_login(request: Request, snapshot: AuthDep):
+    revision, config = snapshot
+    auth = await init_saml_auth(request, config)
+    response = RedirectResponse(url=auth.login())
+    if revision is not None:
+        flow = _sign_flow(config, revision, auth.get_last_request_id())
+        response.set_cookie(
+            _SAML_FLOW, flow, httponly=True, secure=True, samesite="none", max_age=600
+        )
+    return response
 
 
-@saml_router.api_route("/saml/callback", methods=["GET", "POST"])
-@_sso_callback_errors_to_redirect
-async def saml_callback(request: Request, session: SessionDep):
-    logger.debug("Invoke saml callback.")
-    config: Config = request.app.state.server_config
+def _saml_request_bound(
+    auth: OneLogin_Saml2_Auth, request_id: str, response_signed: bool
+) -> bool:
+    if auth.get_last_response_in_response_to() != request_id:
+        return False
+    if response_signed:
+        return True
+
+    # Only the assertion is signed. Use the toolkit's validated, decrypted
+    # assertion and require the binding on every eligible bearer confirmation,
+    # since the toolkit does not expose which one passed its other checks.
+    root = OneLogin_Saml2_XML.to_etree(auth.get_last_response_xml())
+    ns = OneLogin_Saml2_Constants.NSMAP
+    assertion = root.find("saml:Assertion", ns)
+    if (
+        assertion is None
+        or not assertion.get("ID")
+        or assertion.get("ID") != auth.get_last_assertion_id()
+    ):
+        return False
+    confirmations = [
+        data
+        for node in assertion.findall("saml:Subject/saml:SubjectConfirmation", ns)
+        if not node.get("Method")
+        or node.get("Method") == OneLogin_Saml2_Constants.CM_BEARER
+        for data in node.findall("saml:SubjectConfirmationData", ns)
+    ]
+    return bool(confirmations) and all(
+        data.get("InResponseTo") == request_id for data in confirmations
+    )
+
+
+def _process_saml_response(
+    auth: OneLogin_Saml2_Auth, request_id: Optional[str], response_signed: bool
+) -> None:
+    auth.process_response(request_id=request_id)
+    errors = auth.get_errors()
+    if errors:
+        if request_id:
+            raise _SAMLCallbackError("SAML response validation failed")
+        raise UnauthorizedException(
+            message="SAML response validation failed: "
+            + (auth.get_last_error_reason() or ", ".join(errors))
+        )
+    if not auth.is_authenticated():
+        raise _SAMLCallbackError("SAML response is not authenticated")
+    if request_id and not _saml_request_bound(auth, request_id, response_signed):
+        raise _SAMLCallbackError("Invalid SAML response binding")
+
+
+async def _saml_response_attributes(
+    request: Request, config: Config, revision: Optional[int]
+) -> Dict:
+    request_id = None
+    if revision is not None:
+        request_id = _verify_flow(config, revision, request.cookies.get(_SAML_FLOW))
+    elif _SAML_FLOW in request.cookies:
+        raise UnauthorizedException(message="SSO configuration changed")
 
     # Normalise the SAMLResponse to plain base64 (HTTP-POST binding
     # shape) so the OneLogin toolkit can consume it via
@@ -881,23 +1037,11 @@ async def saml_callback(request: Request, session: SessionDep):
             "get_data": dict(request.query_params),
             "post_data": {"SAMLResponse": saml_response},
         }
-        saml_auth = OneLogin_Saml2_Auth(
-            req, _saml_settings(config, xml_bytes=xml_bytes)
+        settings = _saml_settings(config, xml_bytes=xml_bytes)
+        saml_auth = OneLogin_Saml2_Auth(req, settings)
+        _process_saml_response(
+            saml_auth, request_id, settings["security"].get("wantMessagesSigned", False)
         )
-        saml_auth.process_response()
-
-        errors = saml_auth.get_errors()
-        if errors:
-            # The descriptive reason goes to the server log via the
-            # decorator's ``logger.exception``; the browser only sees
-            # a generic ``auth_failed`` redirect. Prefer the reason
-            # string over the coarse code list when present.
-            raise UnauthorizedException(
-                message="SAML response validation failed: "
-                + (saml_auth.get_last_error_reason() or ", ".join(errors))
-            )
-        if not saml_auth.is_authenticated():
-            raise UnauthorizedException(message="SAML response is not authenticated")
 
         # Collapse ``dict[str, list[str]]`` (what the toolkit returns)
         # into "bare string for single-valued, list for multi-valued"
@@ -910,6 +1054,18 @@ async def saml_callback(request: Request, session: SessionDep):
         }
         attributes["name_id"] = saml_auth.get_nameid()
 
+    return attributes
+
+
+@saml_router.api_route("/saml/callback", methods=["GET", "POST"])
+@_sso_callback_errors_to_redirect
+async def saml_callback(
+    request: Request, session: SessionDep, snapshot: AuthDep = None
+):
+    logger.debug("Invoke saml callback.")
+    revision, config = snapshot or (None, request.app.state.server_config)
+
+    attributes = await _saml_response_attributes(request, config, revision)
     if config.external_auth_name:
         # If external_auth_name is set, use it as username.
         username = get_saml_attributes(config, attributes, config.external_auth_name)
@@ -944,10 +1100,9 @@ async def saml_callback(request: Request, session: SessionDep):
     elif config.external_auth_full_name:
         # external_auth_full_name is set with concat symbol '+'.
         full_name = ' '.join(
-            [
-                get_saml_attributes(config, attributes, v.strip())
-                for v in config.external_auth_full_name.split('+')
-            ]
+            part
+            for field in config.external_auth_full_name.split('+')
+            if (part := get_saml_attributes(config, attributes, field.strip()))
         )
     else:
         full_name = ""
@@ -970,6 +1125,7 @@ async def saml_callback(request: Request, session: SessionDep):
         display_name=full_name or username,
         avatar_url=avatar_url,
         is_active=not config.external_auth_default_inactive,
+        revision=revision,
     )
 
     await authorize_login(request, session, user)
@@ -981,6 +1137,8 @@ async def saml_callback(request: Request, session: SessionDep):
         user_id=user.id,
     )
     response = RedirectResponse(url='/', status_code=303)
+    if revision is not None:
+        response.delete_cookie(_SAML_FLOW)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=access_token,
@@ -992,7 +1150,7 @@ async def saml_callback(request: Request, session: SessionDep):
     )
     response.set_cookie(
         key=SSO_LOGIN_COOKIE_NAME,
-        value="true",
+        value=_session_marker(revision),
         httponly=True,
         max_age=jwt_manager.expires_in_seconds,
         expires=jwt_manager.expires_in_seconds,
@@ -1004,14 +1162,15 @@ async def saml_callback(request: Request, session: SessionDep):
 
 
 @saml_router.api_route("/saml/logout/callback", methods=["GET", "POST"])
-async def saml_logout_callback(request: Request):
+async def saml_logout_callback(request: Request, snapshot: AuthDep = None):
+    _, config = snapshot or (None, request.app.state.server_config)
     try:
         await _revoke_session_cookie(request)
     except Exception:
         logger.exception("Failed to revoke session during SAML logout callback")
     try:
         _check_saml_slo_message_size(request.query_params)
-        auth = await init_saml_auth(request)
+        auth = await init_saml_auth(request, config)
         auth.process_slo(False)
     except Exception:
         pass
@@ -1157,10 +1316,12 @@ def _oidc_code_verifier(config: Config, state: str) -> str:
 
 
 @oidc_router.get("/oidc/login")
-async def oidc_login(request: Request):
-    config: Config = request.app.state.server_config
+async def oidc_login(request: Request, snapshot: AuthDep = None):
+    revision, config = snapshot or (None, request.app.state.server_config)
     authorization_endpoint = config.openid_configuration["authorization_endpoint"]
     state = secrets.token_urlsafe(32)
+    if revision is not None:
+        state = _sign_flow(config, revision, state)
     params = {
         "response_type": "code",
         "client_id": config.oidc_client_id,
@@ -1289,15 +1450,9 @@ def _extract_oidc_username(
     return username
 
 
-@oidc_router.get("/oidc/callback")
-@_sso_callback_errors_to_redirect
-async def oidc_callback(request: Request, session: SessionDep):
-    logger.debug("Invoke oidc callback.")
-    config: Config = request.app.state.server_config
-    query = dict(request.query_params)
-
+def _oidc_state(request: Request, config: Config, revision: Optional[int]) -> str:
     expected_state = request.cookies.get(OIDC_STATE_COOKIE_NAME)
-    received_state = query.get("state")
+    received_state = request.query_params.get("state")
     if (
         not expected_state
         or not received_state
@@ -1305,6 +1460,24 @@ async def oidc_callback(request: Request, session: SessionDep):
     ):
         raise UnauthorizedException(message="Invalid OIDC state")
 
+    if revision is not None:
+        _verify_flow(config, revision, expected_state)
+    elif expected_state.startswith("settings."):
+        raise UnauthorizedException(message="SSO configuration changed")
+
+    return expected_state
+
+
+@oidc_router.get("/oidc/callback")
+@_sso_callback_errors_to_redirect
+async def oidc_callback(
+    request: Request, session: SessionDep, snapshot: AuthDep = None
+):
+    logger.debug("Invoke oidc callback.")
+    revision, config = snapshot or (None, request.app.state.server_config)
+    query = dict(request.query_params)
+
+    expected_state = _oidc_state(request, config, revision)
     code = query['code']
     data = {
         "grant_type": "authorization_code",
@@ -1316,13 +1489,7 @@ async def oidc_callback(request: Request, session: SessionDep):
     if config.oidc_pkce:
         data["code_verifier"] = _oidc_code_verifier(config, expected_state)
     token_endpoint = config.openid_configuration["token_endpoint"]
-    use_proxy_env = use_proxy_env_for_url(token_endpoint)
-    verify = (
-        False if config.external_auth_insecure_skip_tls_verify else make_ssl_context()
-    )
-    async with httpx.AsyncClient(
-        timeout=timeout, verify=verify, trust_env=use_proxy_env
-    ) as client:
+    async with _sso_client(config, revision, token_endpoint) as client:
         res_data = await _exchange_oidc_code(client, token_endpoint, data)
         try:
             # Get user data from token or userinfo endpoint
@@ -1350,10 +1517,10 @@ async def oidc_callback(request: Request, session: SessionDep):
                 avatar_url = user_data.get(config.external_auth_avatar_url)
             else:
                 avatar_url = user_data.get("picture", None)
-        except Exception as e:
-            detail = getattr(e, "message", None) or str(e)
-            logger.error(f"Get OIDC user info error: {detail}")
-            raise UnauthorizedException(message=detail)
+        except UnauthorizedException:
+            raise
+        except Exception:
+            raise UnauthorizedException(message="OIDC user lookup failed") from None
     user = await _resolve_or_provision_external_user(
         session,
         username,
@@ -1361,6 +1528,7 @@ async def oidc_callback(request: Request, session: SessionDep):
         display_name=full_name or username,
         avatar_url=avatar_url,
         is_active=not config.external_auth_default_inactive,
+        revision=revision,
     )
 
     await authorize_login(request, session, user)
@@ -1396,15 +1564,15 @@ async def oidc_callback(request: Request, session: SessionDep):
             )
             response.set_cookie(
                 key=SSO_LOGIN_COOKIE_NAME,
-                value="true",
+                value=_session_marker(revision),
                 httponly=True,
                 max_age=jwt_manager.expires_in_seconds,
                 expires=jwt_manager.expires_in_seconds,
                 samesite="lax",
                 secure=request.url.scheme == "https",
             )
-    except Exception as e:
-        logger.warning(f"Failed to set id_token cookie: {str(e)}")
+    except Exception:
+        logger.warning("Failed to set id_token cookie")
     return response
 
 
@@ -1442,6 +1610,19 @@ def _add_cas_attribute(
         existing.append(value)
     else:
         target[name] = [existing, value]
+
+
+def _cas_flow_service(service: str, flow: str) -> str:
+    # The ticket is bound to this exact service, including the login nonce.
+    from gpustack.utils.url_security import validate_http_url
+
+    try:
+        validate_http_url(
+            service, allowed_schemes=("https",), allow_query=False, allow_fragment=False
+        )
+    except ValueError:
+        raise BadRequestException(message="Invalid CAS callback URL") from None
+    return f"{service}?{_CAS_FLOW}={flow}"
 
 
 def _cas_service_url(request: Request, config: Config) -> str:
@@ -1595,31 +1776,39 @@ async def validate_cas_ticket(
 
 
 @cas_router.get("/cas/login")
-async def cas_login(request: Request):
-    config: Config = request.app.state.server_config
+async def cas_login(request: Request, snapshot: AuthDep = None):
+    revision, config = snapshot or (None, request.app.state.server_config)
     service = _cas_service_url(request, config)
     base = config.cas_server_url.rstrip("/")
-    return RedirectResponse(url=f"{base}/login?service={quote(service, safe='')}")
+    if revision is not None:
+        flow = _sign_flow(config, revision, secrets.token_urlsafe(32))
+        service = _cas_flow_service(service, flow)
+    response = RedirectResponse(url=f"{base}/login?service={quote(service, safe='')}")
+    if revision is not None:
+        response.set_cookie(_CAS_FLOW, flow, httponly=True, secure=True, max_age=600)
+    return response
 
 
 @cas_router.get("/cas/callback")
 @_sso_callback_errors_to_redirect
-async def cas_callback(request: Request, session: SessionDep):
+async def cas_callback(request: Request, session: SessionDep, snapshot: AuthDep = None):
     logger.debug("Invoke CAS callback.")
-    config: Config = request.app.state.server_config
+    revision, config = snapshot or (None, request.app.state.server_config)
 
     ticket = request.query_params.get("ticket")
     if not ticket:
         raise BadRequestException(message="Missing CAS ticket parameter")
 
     service = _cas_service_url(request, config)
-    use_proxy_env = use_proxy_env_for_url(config.cas_server_url)
-    verify = (
-        False if config.external_auth_insecure_skip_tls_verify else make_ssl_context()
-    )
-    async with httpx.AsyncClient(
-        timeout=timeout, verify=verify, trust_env=use_proxy_env
-    ) as client:
+    flow = request.query_params.get(_CAS_FLOW)
+    if revision is not None:
+        _verify_flow(config, revision, flow)
+        if not hmac.compare_digest(request.cookies.get(_CAS_FLOW, ""), flow):
+            raise UnauthorizedException(message="Invalid CAS state")
+        service = _cas_flow_service(service, flow)
+    elif flow:
+        raise UnauthorizedException(message="SSO configuration changed")
+    async with _sso_client(config, revision, config.cas_server_url) as client:
         user_data = await validate_cas_ticket(client, ticket, service, config)
 
     def _first(value):
@@ -1658,6 +1847,7 @@ async def cas_callback(request: Request, session: SessionDep):
         display_name=full_name or username,
         avatar_url=avatar_url,
         is_active=not config.external_auth_default_inactive,
+        revision=revision,
     )
 
     await authorize_login(request, session, user)
@@ -1667,6 +1857,8 @@ async def cas_callback(request: Request, session: SessionDep):
         user_id=user.id,
     )
     response = RedirectResponse(url="/")
+    if revision is not None:
+        response.delete_cookie(_CAS_FLOW)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=access_token,
@@ -1678,7 +1870,7 @@ async def cas_callback(request: Request, session: SessionDep):
     )
     response.set_cookie(
         key=SSO_LOGIN_COOKIE_NAME,
-        value="true",
+        value=_session_marker(revision),
         httponly=True,
         max_age=jwt_manager.expires_in_seconds,
         expires=jwt_manager.expires_in_seconds,
@@ -1773,7 +1965,7 @@ def _delete_session_cookies(
 
 
 @router.post("/logout")
-async def logout(request: Request):
+async def logout(request: Request, session: SessionDep):
     try:
         await _revoke_session_cookie(request)
     except Exception:
@@ -1788,7 +1980,24 @@ async def logout(request: Request):
         )
         _delete_session_cookies(resp, request, include_oidc=True)
         return resp
-    config: Config = request.app.state.server_config
+
+    sso_login = request.cookies.get(SSO_LOGIN_COOKIE_NAME)
+    external_logout_url = None
+    if sso_login:
+        try:
+            revision, config = await _auth_snapshot(request, session)
+            if sso_login == _session_marker(revision):
+                external_logout_url = await _external_logout(request, config)
+        except ServiceUnavailableException:
+            # Always clear local session cookies, even if the IdP is unavailable.
+            pass
+    content = json.dumps({"logout_url": external_logout_url}) if sso_login else ""
+    resp = Response(content=content, media_type="application/json")
+    _delete_session_cookies(resp, request, include_oidc=True)
+    return resp
+
+
+async def _external_logout(request: Request, config: Config) -> Optional[str]:
     external_logout_url = None
     if (
         config.external_auth_type == AuthProviderEnum.OIDC
@@ -1810,7 +2019,7 @@ async def logout(request: Request):
             )
     elif config.external_auth_type == AuthProviderEnum.SAML:
         try:
-            auth = await init_saml_auth(request)
+            auth = await init_saml_auth(request, config)
             redirect_uri = str(config.server_external_url or request.base_url)
             params = {}
             if config.external_auth_post_logout_redirect_key:
@@ -1819,18 +2028,14 @@ async def logout(request: Request):
             query = urlencode({k: v for k, v in params.items() if v})
             if query:
                 external_logout_url += f"&{query}"
-        except Exception as e:
-            logger.error(f"Failed to get SAML logout url: {str(e)}")
+        except Exception:
+            logger.error("Failed to get SAML logout url")
             external_logout_url = None
     elif config.external_auth_type == AuthProviderEnum.CAS and config.cas_server_url:
         # CAS Single Sign-Out: the browser hits ``{cas}/logout?service=…``
         # which terminates the CAS session and bounces back to ``service``.
         external_logout_url = _cas_logout_url(config)
-    sso_login = request.cookies.get(SSO_LOGIN_COOKIE_NAME)
-    content = json.dumps({"logout_url": external_logout_url}) if sso_login else ""
-    resp = Response(content=content, media_type="application/json")
-    _delete_session_cookies(resp, request, include_oidc=True)
-    return resp
+    return external_logout_url
 
 
 @router.post("/update-password")
@@ -1861,8 +2066,10 @@ _EXTERNAL_AUTH_PROVIDERS = (
 
 
 @router.get("/config")
-async def get_auth_config(request: Request, session: SessionDep):
-    config: Config = request.app.state.server_config
+async def get_auth_config(
+    request: Request, session: SessionDep, snapshot: AuthDep = None
+):
+    _, config = snapshot or (None, request.app.state.server_config)
 
     external_auth = None
     auth_type = config.external_auth_type

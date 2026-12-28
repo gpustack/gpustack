@@ -8,6 +8,10 @@ GPUStack 支持 OIDC、SAML 和 CAS 等单点登录（SSO）认证方式，让�
 
 同一时间只有一种 SSO 方式处于启用状态，登录页的 SSO 按钮会显示所用协议，例如 `Log in with OIDC`。如果希望显示身份提供商名称，例如 `Log in with Okta`，请设置 `--external-auth-provider-name`。
 
+平台管理员可在**设置 > 认证与 SSO**中选择 OIDC、SAML 或 CAS，配置身份提供商和属性映射。请使用在身份提供商处登记的 HTTPS 回调地址。通过 SSH 隧道访问时，请填写登记的域名，避免使用回环地址。使用 CAS 时，服务地址需允许动态参数 `gpustack_cas_state`。保存客户端密钥或私钥需要[系统设置加密密钥（自动生成或由 `GPUSTACK_SYSTEM_SETTINGS_KEY` 指定）](../environment-variables.md#authentication-security)。
+
+启用或切换 SSO 前，请在另一个浏览器会话中确认本地管理员可以登录。测试配置并保存后，再验证登录与登出。仅检查连接无法验证用户身份和权限。已有账号可能限制身份提供商或用户名映射的变更。部署时显式指定了 SSO 参数后，整个 SSO 分组只读。移除这些参数后，此前暂停的在线设置不会自动恢复。
+
 ## OIDC { #oidc }
 
 可以配置任何支持 OIDC 的认证提供商。如果可用，会使用 `email`、`name` 和 `picture` 声明。允许的重定向 URI 应包含 `<server-url>/auth/oidc/callback`。
@@ -198,6 +202,8 @@ sudo docker run -d --name gpustack \
     并非所有 IdP 都提供标准 SAML 单点注销（SLO）。Auth0 SAML 连接通常不暴露 `singleLogoutService`。如果不可用，GPUStack 在注销时仍会清除本地会话；要通过 Auth0 完整退出浏览器登录，可以考虑使用其 OIDC `v2/logout`，并允许 `client_id` 和 `returnTo`。
 
 ## CAS { #cas }
+
+通过设置页配置 CAS 时，请从接收回调的 HTTPS 域名发起登录。只有配置了有效的 HTTPS Server 外部访问地址，才能留空 CAS 回调地址。否则请核对并保存页面预填的 HTTPS 回调地址，或手动填写在 CAS 服务器登记的地址。
 
 !!! note
 

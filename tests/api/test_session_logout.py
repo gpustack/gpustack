@@ -29,6 +29,7 @@ from gpustack.config.config import Config
 from gpustack.routes import auth as auth_route
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.revoked_sessions import RevokedSession
+from gpustack.schemas.system_settings import SystemSetting
 from gpustack.security import JWTManager, session_revocation_key
 from gpustack.server import cache as cache_module
 from gpustack.server import db as db_module
@@ -49,7 +50,8 @@ async def revoked_session_db(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(
-            SQLModel.metadata.create_all, tables=[RevokedSession.__table__]
+            SQLModel.metadata.create_all,
+            tables=[RevokedSession.__table__, SystemSetting.__table__],
         )
 
     monkeypatch.setattr(db_module, "engine", engine)
@@ -455,6 +457,31 @@ async def test_logout_ignores_unusable_cookies_without_db_writes(
     async with AsyncSession(revoked_session_db) as session:
         rows = (await session.exec(select(RevokedSession))).all()
         assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_session_when_sso_settings_are_unavailable(
+    monkeypatch, tmp_path, revoked_session_db
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db)
+    token = app.state.jwt_manager.create_jwt_token("admin", user_id=1)
+    lookup = AsyncMock(side_effect=RuntimeError("settings unavailable"))
+    monkeypatch.setattr(auth_route, "resolve_authentication", lookup)
+
+    with TestClient(app, base_url="https://localhost") as client:
+        response = client.post(
+            "/auth/logout",
+            headers={
+                "Cookie": f"{SESSION_COOKIE_NAME}={token}; {SSO_LOGIN_COOKIE_NAME}=settings.1"
+            },
+        )
+        lookup.assert_awaited_once()
+        assert response.status_code == 200
+        assert response.json() == {"logout_url": None}
+        assert "Max-Age=0" in _session_set_cookies(response)[0]
+        assert (
+            client.get("/v2/users/me", headers=_cookie_header(token)).status_code == 401
+        )
 
 
 @pytest.mark.asyncio

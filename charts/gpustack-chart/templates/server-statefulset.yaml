@@ -8,6 +8,7 @@ the same first-login retrieval guide regardless of round-robin routing.
 */ -}}
 {{- $bootstrapPinned := and .Values.server.bootstrapPasswordSecret.enabled .Values.server.bootstrapPasswordSecret.password -}}
 {{- $bootstrapFile := and .Values.server.bootstrapPasswordSecret.enabled (not .Values.server.bootstrapPasswordSecret.password) -}}
+{{- $managed := or .Values.tracing.managedExport .Values.logging.managedExport -}}
 {{- $builtinTempo := include "gpustack.builtinTempoEnabled" . -}}
 {{- $builtinTempoQuery := and (include "gpustack.builtinTempoEnabled" .) (not .Values.tracing.queryURL) -}}
 {{- $tempoTLSDir := "/etc/gpustack/tempo-query-tls" -}}
@@ -28,11 +29,15 @@ spec:
     metadata:
       labels:
         app: {{ .Release.Name }}-server
-        {{- if .Values.logging.endpoint }}
+        {{- if or .Values.logging.endpoint .Values.logging.managedExport }}
         gpustack.ai/log-release: {{ .Release.Name | quote }}
         gpustack.ai/log-source: application
         {{- end }}
       annotations:
+        checksum/server-config: {{ include "server_config" . | sha256sum }}
+        {{- if $managed }}
+        checksum/managed-alloy: {{ include "gpustack.managedAlloyConfig" . | sha256sum }}
+        {{- end }}
         prometheus.io/scrape: "true"
         prometheus.io/port: "{{ .Values.server.metricsPort }}"
         prometheus.io/path: "/metrics"
@@ -49,8 +54,19 @@ spec:
       {{- with (include "image_pull_secrets" . | trim) }}
       {{- nindent 6 . }}
       {{- end }}
+      {{- if $managed }}
+      initContainers:
+        {{- include "gpustack.managedAlloyInit" . | nindent 8 }}
+      {{- end }}
       containers:
         - env:
+            {{- with .Values.server.settingsKeySecretName }}
+            - name: GPUSTACK_SYSTEM_SETTINGS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: GPUSTACK_SYSTEM_SETTINGS_KEY
+            {{- end }}
             - name: GPUSTACK_SERVER_ID
               valueFrom:
                 fieldRef:
@@ -104,9 +120,9 @@ spec:
             {{- end }}
             {{- if $builtinTempo }}
             - name: GPUSTACK_TRACE_INGEST_URL
-              value: {{ printf "https://%s:4318/v1/traces" (include "gpustack.tempoHost" .) | quote }}
+              value: {{ printf "https://%s:4318/v1/traces" (include "gpustack.traceReceiverHost" .) | quote }}
             - name: GPUSTACK_TRACE_OTLP_TLS_DIR
-              value: {{ $tempoTLSDir | quote }}
+              value: {{ ternary "/etc/gpustack/alloy-tls" $tempoTLSDir (.Values.tracing.managedExport | default false) | quote }}
             {{- end }}
             {{- if .Values.tracing.enabled }}
             {{- if .Values.tracing.queryURL }}
@@ -173,6 +189,17 @@ spec:
           volumeMounts:
             - mountPath: /var/lib/gpustack
               name: gpustack-data-dir
+            {{- if $managed }}
+            - name: managed-token
+              mountPath: {{ printf "%s/logging/managed-token" (trimSuffix "/" (default "/run/gpustack" (get (.Values.server.environmentConfig | default dict) "GPUSTACK_RUN_DIR"))) | quote }}
+              subPath: managed-token
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tracing.managedExport }}
+            - name: alloy-tls
+              mountPath: /etc/gpustack/alloy-tls
+              readOnly: true
+            {{- end }}
             {{- if $builtinTempo }}
             - name: tempo-query-tls
               mountPath: {{ $tempoTLSDir | quote }}
@@ -190,6 +217,9 @@ spec:
             {{- with .Values.server.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- if $managed }}
+        {{- include "gpustack.managedAlloySidecar" . | nindent 8 }}
+        {{- end }}
       dnsPolicy: ClusterFirst
       restartPolicy: Always
       schedulerName: default-scheduler
@@ -214,13 +244,16 @@ spec:
                   app: {{ .Release.Name }}-server
       {{- end }}
       {{- end }}
-      {{- if or $bootstrapFile $builtinTempo .Values.server.dataVolume.hostPath .Values.server.extraVolumes }}
+      {{- if or $bootstrapFile $builtinTempo $managed .Values.server.dataVolume.hostPath .Values.server.extraVolumes }}
       volumes:
+        {{- if $managed }}
+        {{- include "gpustack.managedAlloyVolumes" . | nindent 8 }}
+        {{- end }}
         {{- if $builtinTempo }}
         - name: tempo-query-tls
           secret:
             secretName: {{ include "gpustack.tempoQueryTLSSecretName" . | quote }}
-            defaultMode: 0400
+            defaultMode: {{ if .Values.tracing.managedExport }}0440{{ else }}0400{{ end }}
             items:
               - key: ca.crt
                 path: ca.crt
