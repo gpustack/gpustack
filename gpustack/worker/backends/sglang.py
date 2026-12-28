@@ -47,6 +47,7 @@ from gpustack.utils.command import (
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_sglang_priority_scheduling_arguments,
+    has_sglang_diffusion_parallelism,
     request_priority_injection_enabled,
     sglang_command_parallelism,
 )
@@ -918,7 +919,11 @@ class SGLangServer(InferenceServer):
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
-            self._model.backend_parameters, self._model_instance, False
+            self._model.backend_parameters,
+            self._model_instance,
+            False,
+            launch_args=[*(entrypoint or []), *arguments],
+            is_diffusion=True,
         )
         arguments.extend(auto_parallelism_arguments)
 
@@ -1217,10 +1222,17 @@ def get_auto_parallelism_arguments(
     *,
     launch_args: Optional[List[str]] = None,
     local_tp_template: bool = False,
+    is_diffusion: bool = False,
 ) -> List[str]:
     """
     Get auto parallelism arguments for SGLang based on GPU configuration.
     """
+    if is_diffusion:
+        if has_sglang_diffusion_parallelism(launch_args or (), backend_parameters):
+            return []
+        gpu_count = len(model_instance.gpu_indexes or [])
+        return ["--tp-size", str(gpu_count)] if gpu_count > 1 else []
+
     arguments = []
 
     parallelism = find_parameter(

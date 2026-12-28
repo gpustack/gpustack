@@ -63,6 +63,7 @@ from gpustack.utils.command import (
     find_int_parameter,
     find_last_int_parameter,
     find_last_parameter,
+    sglang_diffusion_width,
 )
 from gpustack.utils.context_length import placement_parallelism
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
@@ -298,7 +299,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
+        if is_image_or_video_model(model):
+            width, strategy = sglang_diffusion_width((), model.backend_parameters)
+            if width is not None and strategy is not None:
+                return width, [strategy]
+            tp = None
+        else:
+            tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
         pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
         dp = find_int_parameter(model.backend_parameters, _DP_OPTIONS)
         if any(value is not None and value <= 0 for value in (tp, pp)):
@@ -355,7 +362,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _validate_and_set_arguments(self):
         model = self._model
         self._tp_size = (
-            find_last_int_parameter(model.backend_parameters, _TP_OPTIONS) or 1
+            find_last_int_parameter(
+                model.backend_parameters,
+                ("tp-size",) if self._is_diffusion else _TP_OPTIONS,
+            )
+            or 1
         )
         if self._is_diffusion:
             validate_sglang_diffusion_version(model, self._validation)
@@ -1058,6 +1069,33 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     )
                 )
                 candidates.extend(worker_candidates)
+
+        if (
+            not candidates
+            and self._is_diffusion
+            and self._gpu_count
+            and self._gpu_count > 1
+        ):
+            max_worker_gpus = max(
+                (
+                    len(worker.status.gpu_devices or [])
+                    for workers_of_type in workers_by_gpu_type.values()
+                    for worker in workers_of_type
+                ),
+                default=0,
+            )
+            if max_worker_gpus < self._gpu_count:
+                self._event_collector.add(
+                    EventLevelEnum.INFO,
+                    EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU,
+                    str(
+                        ListMessageBuilder(
+                            f"SGLang Diffusion requires {self._gpu_count} GPUs on a "
+                            f"single worker, but the largest available worker has "
+                            f"{max_worker_gpus}."
+                        )
+                    ),
+                )
 
         return candidates
 

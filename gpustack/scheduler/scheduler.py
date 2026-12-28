@@ -196,6 +196,7 @@ from gpustack.utils.command import (
     find_last_parameter,
     find_parameter,
     sglang_command_parallelism,
+    sglang_diffusion_width,
 )
 from gpustack.utils.context_length import split_command_arguments
 from gpustack.utils.template import deployment_variables, render
@@ -2654,6 +2655,39 @@ def _sglang_local_tp_pool(
     return model.model_copy(update={"gpu_selector": sized})
 
 
+def _project_sglang_diffusion_placement(
+    model: Union[Model, ModelSpec],
+    argv: List[str],
+    backend_parameters: List[str],
+    *,
+    for_selection: bool,
+) -> Union[Model, ModelSpec]:
+    """Project SGLang diffusion launch width onto a scheduling view."""
+    width, strategy = sglang_diffusion_width(argv, backend_parameters)
+    if width is None or strategy is None:
+        return model
+    param_width, param_strategy = sglang_diffusion_width((), backend_parameters)
+    if (param_width, param_strategy) == (width, strategy):
+        projected = model
+    else:
+        projected = model.model_copy(
+            update={
+                "backend_parameters": [f"--{strategy}={width}", *backend_parameters]
+            }
+        )
+    selector = model.gpu_selector
+    if (
+        for_selection
+        and selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+        and width <= len(selector.gpu_ids)
+    ):
+        sized = selector.model_copy(update={"gpus_per_replica": width})
+        projected = projected.model_copy(update={"gpu_selector": sized})
+    return projected
+
+
 async def _sglang_placement_model(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
@@ -2665,7 +2699,7 @@ async def _sglang_placement_model(
     """Resolve static placement and Worker-local TP stages from one command."""
     if family != BackendEnum.SGLANG or role is not None:
         return model, None
-    if model.roles or is_image_or_video_model(model) or is_gguf_model(model):
+    if model.roles or is_gguf_model(model):
         return model, None
 
     from gpustack.scheduler.evaluator import _load_launch_template
@@ -2686,13 +2720,20 @@ async def _sglang_placement_model(
         variables[name] = "{{" + name + "}}"
     command = render(template.run_command, variables, context="run command")
     command_args = split_command_arguments(command)
+    argv = [*template.entrypoint_args, *command_args]
+    if is_image_or_video_model(model):
+        return (
+            _project_sglang_diffusion_placement(
+                model, argv, template.backend_parameters, for_selection=for_selection
+            ),
+            None,
+        )
     stages = get_local_tp_stages(
         model, command_args=command_args, entrypoint_args=template.entrypoint_args
     )
     if stages is not None:
         return _sglang_local_tp_pool(model, stages), stages
 
-    argv = [*template.entrypoint_args, *command_args]
     inherited = sglang_command_parallelism(argv, template.backend_parameters)
     if not inherited:
         return model, None
@@ -2779,6 +2820,8 @@ async def set_sglang_manual_width(
         # Diffusion launches use --num-gpus independently of text parallelism.
         return None
     width = model_gpus_per_replica(projected, backend_family=family)
+    if is_image_or_video_model(model) and width and width > len(selector.gpu_ids):
+        return False
     model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
     return True
 

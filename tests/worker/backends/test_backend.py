@@ -3474,6 +3474,91 @@ def test_sglang_short_alias_prevents_conflicting_auto_parallelism_arguments(alia
     )
 
 
+@pytest.mark.parametrize(
+    "launch_args,backend_parameters,expected",
+    [
+        (["sglang", "serve", "--num-gpus=2", "--ulysses-degree=2"], [], []),
+        (["--num-gpus=2"], [], []),
+        (["--ulysses-degree=2"], [], []),
+        (["--ring-degree=2"], [], []),
+        (["--tp-size=2"], [], []),
+        (["--enable-cfg-parallel"], [], []),
+        ([], ["--num-gpus=2", "--ulysses-degree=2"], []),
+        ([], ["--tp-size=2"], []),
+        (["sglang", "serve", "--model-path", "/models/flux"], [], ["--tp-size", "2"]),
+    ],
+)
+def test_sglang_diffusion_auto_parallelism_respects_declared_layout(
+    launch_args, backend_parameters, expected
+):
+    model_instance = types.SimpleNamespace(gpu_indexes=[0, 1])
+    assert (
+        get_sglang_auto_parallelism_arguments(
+            backend_parameters,
+            model_instance,
+            is_distributed=False,
+            launch_args=launch_args,
+            is_diffusion=True,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "entrypoint,run_command,backend_parameters,expect_tp",
+    [
+        (["sglang", "serve", "--num-gpus=2", "--ulysses-degree=2"], None, [], False),
+        (
+            ["sglang", "serve"],
+            "--model-path {{model_path}} --num-gpus=2 --ulysses-degree=2",
+            [],
+            False,
+        ),
+        (["sglang", "serve"], None, ["--num-gpus=2", "--ulysses-degree=2"], False),
+        (["sglang", "serve"], None, [], True),
+    ],
+)
+def test_sglang_build_command_args_for_diffusion_respects_declared_layout(
+    entrypoint, run_command, backend_parameters, expect_tp
+):
+    backend = SGLangServer.__new__(SGLangServer)
+    backend.inference_backend = types.SimpleNamespace(
+        replace_command_param=lambda **kw: kw["command"].replace(
+            "{{model_path}}", kw["model_path"]
+        )
+    )
+    backend._uses_backend_family = lambda: False
+    backend._family_backend_env = lambda: {}
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=0),
+        types.SimpleNamespace(index=1),
+    ]
+    backend._model_path = "/models/flux"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        gpu_indexes=[0, 1], model_name="flux", role=None, port=40000
+    )
+    backend._model = types.SimpleNamespace(
+        backend_parameters=backend_parameters,
+        backend_version=None,
+        run_command=run_command,
+        env={},
+    )
+    backend._get_attention_backend_for_diffusion = lambda: []
+    backend._get_injected_backend_parameters = lambda *_: []
+
+    arguments, _ = backend._build_command_args_for_diffusion(
+        port=40000, entrypoint=entrypoint
+    )
+    if run_command is not None:
+        assert "--num-gpus=2" in arguments
+        assert "--ulysses-degree=2" in arguments
+    if expect_tp:
+        assert "--tp-size" in arguments
+    else:
+        assert "--tp-size" not in arguments
+
+
 def test_vox_box_command_args_return_injected_parameters():
     backend = VoxBoxServer.__new__(VoxBoxServer)
     backend.inference_backend = None
