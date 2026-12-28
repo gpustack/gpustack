@@ -702,7 +702,7 @@ async def test_tempo_connection_pool_is_independent_and_closed_with_app(
     monkeypatch.setattr(context, "load_cert_chain", load_cert_chain)
     create_context = Mock(return_value=context)
     monkeypatch.setattr(
-        "gpustack.server.app.ssl.create_default_context", create_context
+        "gpustack.observability.tempo.ssl.create_default_context", create_context
     )
 
     app = create_app(cfg)

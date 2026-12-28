@@ -28,6 +28,8 @@
 
 ## 升级 GPUStack Server { #upgrade-the-server }
 
+同时使用内置网关和内置 Tempo 时，Server 会在回环地址上使用 TCP 端口 `30082` 接收 Worker 的追踪上报。若该端口已有其他进程监听，Server 将拒绝启动，以免将 Worker 凭证发给其他进程。此时可将 `GPUSTACK_TRACE_INGEST_PORT` 设为可用端口，或设置 `GPUSTACK_DISABLE_TRACING=true` 关闭 GPUStack 管理的追踪功能。无需将接收端口映射到外部网络。
+
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 

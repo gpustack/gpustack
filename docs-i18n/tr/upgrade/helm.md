@@ -22,6 +22,8 @@ Aşağıdaki yükseltme talimatları yalnızca Helm aracılığıyla dağıtıla
 
 ## Helm yükseltmelerinde iz depolama { #trace-storage-on-helm-upgrades }
 
+Yerleşik Tempo kullanıyorsanız her sunucu Pod'unda Worker izleri için `30082` numaralı TCP portunu ayırın. Port çakışması sunucunun başlatılmasını engeller. Dahili portu değiştirmek için yükseltmeden önce values dosyasında `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` değerini ayarlayın. İzlemeyi devre dışı bırakmak için `tracing.enabled=false` ayarını kullanın.
+
 Yerleşik Tempo ayrı bir iş yükü olarak çalışır. Daha önce Tempo'nun Sunucu Pod'u içinde çalıştığı bir sürümü yükselttiğinizde yeni Tempo iş yükü kendi birimini kullanır. Helm, eski `<data_dir>/tempo` dosyalarını Sunucu veri biriminde bırakır. Geçmiş izleri korumanız gerekiyorsa bu dosyaları ayrıca yedekleyin.
 
 Yeni Tempo Pod'u varsayılan olarak `emptyDir` kullanır ve her Pod değişiminde boş iz depolamasıyla başlar. Sonraki Pod değişimlerinde izleri korumak için yükseltmeden önce `tracing.tempo.existingClaim` değerini mevcut bir PVC'ye ayarlayın. Bkz. [Helm'i Yapılandırma](../user-guide/observability.md#configure-helm).

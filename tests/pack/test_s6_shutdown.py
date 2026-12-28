@@ -503,6 +503,30 @@ def test_http_readiness_check_times_out_with_error(tmp_path):
     assert "[ERROR] Timeout after 1s while waiting for usage-ingest" in result.stderr
 
 
+@_UNIX_ONLY
+@pytest.mark.parametrize("wanted,expected", [("true", 0), ("false", 125)])
+def test_trace_ingest_backoff_only_on_restart(tmp_path, wanted, expected):
+    finish = (S6_RC_DIR / "trace-ingest" / "finish").read_text()
+    script = finish.replace("/etc/s6-overlay/scripts", str(BASE_SH.parent))
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "s6-svstat() { echo " + wanted + "; }\n"
+            "sleep() { echo delay=$1; }\n" + script,
+            "finish",
+            "1",
+            "0",
+        ],
+        env={**os.environ, "GPUSTACK_RUN_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    assert result.returncode == expected
+    assert ("delay=" in result.stdout) == (wanted == "true")
+
+
 def _run_base_sh_handler(
     tmp_path: Path,
     *,

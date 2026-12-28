@@ -71,6 +71,7 @@ gpustack start [OPTIONS]
 | `--database-port` 値                          | `5432`                                           | 組み込みPostgresSQLデータベースのポート。 |
 | `--metrics-port` 値                           | `10161`                                          | サーバーメトリクスを公開するポート。 |
 | `--disable-metrics`                              | `False`                                          | サーバーメトリクスを無効にします。 |
+| `--trace-ingest-port` 値                          | `30082`                                          | 認証済みの Worker からトレースを受信する trace-ingest プロセスの内部 HTTP ポートです。 |
 | `--disable-worker`                               | （空）                                          | （非推奨）GPUStackサーバーの組み込みワーカーを無効にします。新規インストールでは、デフォルトで組み込みワーカーは存在しません。必要な場合は'--enable-worker'で有効にしてください。どちらのフラグも設定されていない場合、後方互換性のため、v2.0.1より前の既存インストールでは組み込みワーカーがデフォルトで有効になります。 |
 | `--enable-worker`                                | `False`                                          | GPUStackサーバーの組み込みワーカーを有効にします。 |
 | `--bootstrap-password` 値                     | 自動生成。                                  | デフォルトの管理者ユーザーの初期パスワード。 |

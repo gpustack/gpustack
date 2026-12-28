@@ -5,15 +5,18 @@ import re
 import time
 import zlib
 from collections import Counter
-from typing import Annotated, List, Optional
+from typing import Annotated, AsyncIterator, List, Optional
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.routing import APIRoute
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+from sqlalchemy.orm import load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -43,6 +46,7 @@ from gpustack.observability.request_traces import (
     RequestTraceRecord,
     TempoQueryClient,
     get_request_trace,
+    _run_trace_thread,
 )
 from gpustack.observability.trace_search import (
     DEFAULT_SAMPLE_SIZE,
@@ -59,6 +63,12 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.trace_db import (
+    MAX_TRACE_UPLOADS,
+    database_error,
+    read_trace_db,
+    upload_deadline,
+)
 
 
 async def _trace_model(
@@ -301,7 +311,8 @@ async def get_trace(
 
 
 _MAX_TRACE_INGEST_BYTES = 4 * 1024 * 1024
-_TRACE_INGEST_TIMEOUT = 5
+# Leave time to return a retryable error before the Worker proxy's 5s timeout.
+_TRACE_INGEST_TIMEOUT = 4
 
 
 def _trace_target(
@@ -397,15 +408,8 @@ def _filter_trace_batch(batch, assigned: set[tuple[int, int]]) -> tuple[bytes, i
 
 
 async def _trace_cpu_work(function, *args, limiter: Optional[asyncio.Semaphore] = None):
-    # Cancelling the await cannot stop a running decoder thread. Drain it before
-    # releasing its CPU slot so cancellations cannot evade the cap.
     async with limiter or asyncio.Semaphore(1):
-        task = asyncio.create_task(asyncio.to_thread(function, *args))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+        return await _run_trace_thread(function, *args)
 
 
 async def _authorize_trace_batch(
@@ -421,13 +425,25 @@ async def _authorize_trace_batch(
     claims = {}
     for model_id, instance_id in targets:
         claims.setdefault(instance_id, set()).add(model_id)
-    instance_ids = sorted(claims)
-    assigned = set()
-    if instance_ids:
+
+    async def fetch_assignments():
+        instance_ids = sorted(claims)
+        assigned = set()
         async with async_session() as session:
             for start in range(0, len(instance_ids), 1000):
                 instances = await ModelInstance.all_by_ids(
-                    session, instance_ids[start : start + 1000]
+                    session,
+                    instance_ids[start : start + 1000],
+                    options=[
+                        load_only(
+                            ModelInstance.id,
+                            ModelInstance.model_id,
+                            ModelInstance.cluster_id,
+                            ModelInstance.worker_id,
+                            ModelInstance.distributed_servers,
+                            ModelInstance.deleted_at,
+                        )
+                    ],
                 )
                 for instance in instances:
                     claimed = claims[instance.id]
@@ -442,6 +458,11 @@ async def _authorize_trace_batch(
                         instance
                     ):
                         assigned.add((instance.model_id, instance.id))
+        return assigned
+
+    assigned = (
+        await read_trace_db("instance_lookup", fetch_assignments) if claims else set()
+    )
     if targets <= assigned:
         return body, encoding, 0
     # A Worker batch can include final spans from deleted or reassigned instances.
@@ -451,6 +472,43 @@ async def _authorize_trace_batch(
     return body, "", rejected
 
 
+class TraceUploadRoute(APIRoute):
+    """Bound authentication, body reads, assignment checks and forwarding together."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def upload(request: Request) -> Response:
+            try:
+                async with upload_deadline(_TRACE_INGEST_TIMEOUT):
+                    return await handler(request)
+            except TimeoutError:
+                raise ServiceUnavailableException("Trace upload timed out") from None
+            except (DBAPIError, PoolTimeout, OSError) as exc:
+                raise database_error("upload", exc) from None
+
+        return upload
+
+
+async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
+    """Bound whole uploads before reading payloads, including slow Tempo writes."""
+    slots = getattr(request.app.state, "trace_upload_slots", None)
+    if slots is None:
+        slots = request.app.state.trace_upload_slots = asyncio.Semaphore(
+            MAX_TRACE_UPLOADS
+        )
+    if slots.locked():
+        raise ServiceUnavailableException("Trace ingest is busy")
+    async with slots:
+        yield
+
+
+worker_trace_router = APIRouter(route_class=TraceUploadRoute)
+
+
+@worker_trace_router.post(
+    "/traces/otlp", dependencies=[Depends(trace_upload_slot)], include_in_schema=False
+)
 async def ingest_worker_traces(
     request: Request,
     principal: Annotated[Principal, Depends(get_worker_principal)],

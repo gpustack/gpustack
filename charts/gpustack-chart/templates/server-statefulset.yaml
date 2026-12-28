@@ -142,6 +142,11 @@ spec:
             - containerPort: {{ .Values.server.metricsPort }}
               name: metrics
               protocol: TCP
+            {{- if $builtinTempo }}
+            - containerPort: {{ include "gpustack.traceIngestPort" . }}
+              name: trace-http
+              protocol: TCP
+            {{- end }}
           {{- with .Values.server.startupProbe }}
           startupProbe:
             {{- toYaml . | nindent 12 }}

@@ -115,6 +115,10 @@ spec:
         - env:
             - name: GPUSTACK_SERVER_URL
               value: {{ include "gpustack.workerServerURL" $ | quote }}
+            {{- if and (include "gpustack.builtinTempoEnabled" $) (not $.Values.worker.serverURL) }}
+            - name: GPUSTACK_WORKER_TRACE_INGEST_PORT
+              value: {{ include "gpustack.traceIngestPort" $ | quote }}
+            {{- end }}
             - name: GPUSTACK_WORKER_NAME
               valueFrom:
                 fieldRef:

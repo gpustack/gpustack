@@ -377,6 +377,7 @@ GPUStack 使用以下端口进行通信：
 | TCP 443 | 启用 TLS 时，GPUStack UI 和 API 端点的默认端口 |
 | TCP 10161 | GPUStack Server 指标端点的默认端口 |
 | TCP 30080 | GPUStack Server 内部 API 的默认端口 |
+| TCP 30082 | Worker 追踪上报的内部接收端口，请勿对外开放。 |
 | TCP 5432 | 内嵌 Postgres 数据库的默认端口 |
 
 #### Worker 端口 { #worker-ports }

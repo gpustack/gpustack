@@ -18,6 +18,8 @@ The following upgrade instructions apply only to GPUStack v2.2.0 and later, whic
 
 ## Trace Storage on Helm Upgrades
 
+With built-in Tempo, reserve TCP port `30082` in each Server Pod for Worker trace uploads. A conflict prevents Server startup. To use a different internal port, set `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` in your values file before upgrading. To disable tracing, set `tracing.enabled=false`.
+
 Built-in Tempo runs in a separate workload. When upgrading a release where Tempo ran in a Server Pod, the new Tempo workload uses its own volume. Helm leaves the old `<data_dir>/tempo` files in the Server data volume. Back up those files separately if you need to retain historical traces.
 
 By default, the new Tempo Pod uses an `emptyDir` and starts with empty trace storage on every Pod replacement. To keep traces across later Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC before upgrading. See [Configure Helm](../user-guide/observability.md#configure-helm).

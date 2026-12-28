@@ -4,7 +4,7 @@ import asyncio
 import gzip
 from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import aiohttp
 from fastapi import FastAPI
@@ -45,18 +45,18 @@ def trace_db_session(monkeypatch):
 
 
 def _make_ingest_app(monkeypatch, ingest_url, tempo_response):
+    from gpustack.routes.routes import worker_client_router
+
     monkeypatch.setattr(
         trace_routes,
         "get_global_config",
         lambda: SimpleNamespace(get_trace_ingest_url=lambda: ingest_url),
     )
     app = FastAPI()
-    app.add_api_route(
-        "/v2/traces/otlp", trace_routes.ingest_worker_traces, methods=["POST"]
-    )
+    app.include_router(worker_client_router, prefix="/v2")
     worker = SimpleNamespace(id=1, cluster_id=3)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        worker=worker, kind=PrincipalType.SYSTEM
+        id=123, worker=worker, kind=PrincipalType.SYSTEM
     )
     exceptions.register_handlers(app)
     session = MagicMock()
@@ -247,7 +247,7 @@ def test_ingest_authorizes_every_workload_before_forwarding(
         SimpleNamespace(id=12, worker_id=2, cluster_id=3, model_id=42, deleted_at=None),
     ]
     lookup = AsyncMock(
-        side_effect=lambda session, ids: [i for i in instances if i.id in ids]
+        side_effect=lambda session, ids, **kwargs: [i for i in instances if i.id in ids]
     )
     monkeypatch.setattr(trace_routes.ModelInstance, "all_by_ids", lookup)
     batch = ExportTraceServiceRequest()
@@ -288,7 +288,9 @@ def test_ingest_authorizes_every_workload_before_forwarding(
         tempo.post.assert_not_called()
         return
 
-    lookup.assert_awaited_once_with(trace_db_session, sorted({i for _, _, i in spans}))
+    lookup.assert_awaited_once_with(
+        trace_db_session, sorted({i for _, _, i in spans}), options=ANY
+    )
     assert response.headers["content-type"] == "application/x-protobuf"
     result = ExportTraceServiceResponse.FromString(response.content)
     assert result.partial_success.rejected_spans == rejected
@@ -320,6 +322,96 @@ def _engine_trace_batch(*instance_ids):
 
 
 @pytest.mark.asyncio
+async def test_main_api_rejects_uploads_when_all_slots_are_busy(monkeypatch):
+    app, tempo = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    path = "/v2/traces/otlp"
+    headers = {"Content-Type": "application/x-protobuf"}
+    started = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def waiting_body():
+        started.put_nowait(True)
+        await release.wait()
+        yield b""
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        uploads = [
+            asyncio.create_task(
+                client.post(path, headers=headers, content=waiting_body())
+            )
+            for _ in range(16)
+        ]
+        try:
+            for _ in uploads:
+                await asyncio.wait_for(started.get(), timeout=2)
+            response = await client.post(path, headers=headers, content=b"")
+            assert response.status_code == 503
+            assert response.json()["message"] == "Trace ingest is busy"
+            tempo.post.assert_not_called()
+        finally:
+            release.set()
+            results = await asyncio.gather(*uploads)
+        assert all(r.status_code == 200 for r in results)
+        assert (
+            await client.post(path, headers=headers, content=b"")
+        ).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["auth", "body", "assignment"])
+async def test_main_trace_upload_times_out_and_releases_slot(
+    monkeypatch, trace_db_session, stage
+):
+    app, tempo = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    app.state.trace_upload_slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(trace_routes, "_TRACE_INGEST_TIMEOUT", 0.1)
+    stall = asyncio.Event()
+    reached = asyncio.Event()
+    closed = asyncio.Event()
+    trace_db_session.__aexit__.side_effect = lambda *args: closed.set()
+
+    async def pause(*args, **kwargs):
+        reached.set()
+        await stall.wait()
+
+    async def body():
+        yield _engine_trace_batch(7)
+        if stage == "body":
+            await pause()
+
+    if stage == "auth":
+
+        async def authenticate():
+            await pause()
+
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, authenticate)
+    lookup = AsyncMock(side_effect=pause if stage == "assignment" else None)
+    monkeypatch.setattr(trace_routes.ModelInstance, "all_by_ids", lookup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await asyncio.wait_for(
+            client.post(
+                "/v2/traces/otlp",
+                headers={"Content-Type": "application/x-protobuf"},
+                content=body(),
+            ),
+            timeout=2,
+        )
+    assert reached.is_set()
+    assert response.status_code == 503
+    assert not app.state.trace_upload_slots.locked()
+    if stage == "assignment":
+        await asyncio.wait_for(closed.wait(), timeout=1)
+        trace_db_session.__aexit__.assert_awaited_once()
+    else:
+        lookup.assert_not_awaited()
+    tempo.post.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_ingest_keeps_session_open_only_for_assignment_lookup(
     monkeypatch, trace_db_session
 ):
@@ -343,7 +435,7 @@ async def test_ingest_keeps_session_open_only_for_assignment_lookup(
         await pause("tempo")
         return b""
 
-    async def lookup(session, ids):
+    async def lookup(session, ids, **kwargs):
         trace_db_session.__aenter__.assert_awaited_once()
         trace_db_session.__aexit__.assert_not_awaited()
         assert session is trace_db_session
@@ -643,7 +735,7 @@ def test_worker_reuses_trace_proxy_port_after_restart(monkeypatch, tmp_path):
             disable_tracing=False,
             trace_otlp_endpoint=None,
             use_builtin_tempo=lambda: False,
-            get_server_url=lambda: "http://testserver",
+            get_worker_trace_url=lambda: "http://testserver",
             get_trace_tls_dir=lambda: None,
             _local_trace_proxy_endpoint=None,
             worker_trace_proxy_port=configured,
@@ -826,7 +918,7 @@ def test_worker_retries_the_stable_proxy_endpoint_after_port_release(
         trace_otlp_endpoint=None,
         use_builtin_tempo=lambda: False,
         get_trace_tls_dir=lambda: None,
-        get_server_url=lambda: "http://server",
+        get_worker_trace_url=lambda: "http://server",
         worker_trace_proxy_port=45123 if explicit else None,
         _local_trace_proxy_endpoint=None,
     )
@@ -908,7 +1000,7 @@ async def test_worker_api_tracing_recovers_after_proxy_retry(
         worker_trace_proxy_port=None,
         use_builtin_tempo=lambda: False,
         get_trace_tls_dir=lambda: certificates,
-        get_server_url=lambda: "http://server",
+        get_worker_trace_url=lambda: "http://server",
         get_api_port=lambda _: 10150,
     )
     local_proxy = MagicMock()
@@ -981,16 +1073,21 @@ async def test_cancelled_ingest_drains_its_cpu_work():
         started.set()
         assert release.wait(timeout=5)
 
-    task = asyncio.create_task(trace_routes._trace_cpu_work(decode))
+    limit = asyncio.Semaphore(1)
+    task = asyncio.create_task(trace_routes._trace_cpu_work(decode, limiter=limit))
     try:
         assert await asyncio.to_thread(started.wait, 2)
         task.cancel()
         await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0.02)
         assert not task.done()
+        assert limit.locked()
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert not limit.locked()
 
 
 @pytest.mark.asyncio
@@ -1016,7 +1113,7 @@ async def test_slow_ingest_io_does_not_hold_cpu_slots(
         id=7, model_id=42, cluster_id=3, worker_id=1, deleted_at=None
     )
 
-    async def lookup(*args):
+    async def lookup(*args, **kwargs):
         if slow_stage == "database":
             await wait_for_peers()
         return [instance]
@@ -1135,7 +1232,7 @@ def test_trace_proxy_start_and_stop_are_serialized(monkeypatch, tmp_path):
         trace_otlp_endpoint=None,
         use_builtin_tempo=lambda: False,
         get_trace_tls_dir=lambda: None,
-        get_server_url=lambda: "http://server",
+        get_worker_trace_url=lambda: "http://server",
         worker_trace_proxy_port=None,
         _local_trace_proxy_endpoint=None,
     )
@@ -1179,3 +1276,709 @@ def test_ingest_does_not_fall_back_to_shared_http_client(monkeypatch, client_mis
     assert response.status_code == 503
     assert response.json()["message"] == "Trace ingest client is unavailable"
     shared.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dedicated_ingest_checks_worker_and_instance_before_forwarding(
+    monkeypatch, trace_db_session
+):
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.config.config import Config
+
+    cfg = MagicMock(spec=Config)
+    cfg.get_trace_ingest_url.return_value = "https://tempo:4318/v1/traces"
+    monkeypatch.setattr(trace_routes, "get_global_config", lambda: cfg)
+    connect = AsyncMock()
+    monkeypatch.setattr(trace_ingest, "connect_db", connect)
+    tempo = MagicMock()
+    tempo.__aenter__.return_value = tempo
+    tempo.post.return_value.__aenter__.return_value = _tempo_response()
+    monkeypatch.setattr(trace_ingest, "tempo_http_client", lambda *_: tempo)
+    worker = SimpleNamespace(id=1, cluster_id=3)
+    principal = SimpleNamespace(
+        worker=worker, kind=PrincipalType.SYSTEM, is_active=True, is_admin=False, id=123
+    )
+    key = SimpleNamespace(scope=[auth.PermissionScope.MANAGEMENT], expires_at=None)
+    identity = MagicMock()
+    identity.__aenter__.return_value = identity
+    identity.exec = AsyncMock(return_value=MagicMock())
+    identity.exec.return_value.first.return_value = (key, principal)
+    monkeypatch.setattr(trace_ingest, "async_session", lambda: identity)
+    verify = AsyncMock(return_value=True)
+    monkeypatch.setattr(auth, "_verify_secret_against_key", verify)
+    lookup = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                id=7,
+                model_id=42,
+                worker_id=1,
+                cluster_id=3,
+                deleted_at=None,
+                distributed_servers=None,
+            )
+        ]
+    )
+    monkeypatch.setattr(trace_routes.ModelInstance, "all_by_ids", lookup)
+    app = trace_ingest.create_trace_ingest_app(cfg)
+    path = "/v2/traces/otlp"
+    assert {r.path for r in app.routes} == {path, "/healthz"}
+    headers = {"Content-Type": "application/x-protobuf", **_WORKER_HEADERS}
+    body = _engine_trace_batch(7)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+        ) as client:
+            assert (await client.get("/healthz")).status_code == 200
+            assert (await client.post(path, content=body)).status_code == 401
+            app.state.trace_upload_slots = asyncio.Semaphore(1)
+            async with app.state.trace_upload_slots:
+                verify.return_value = False
+                assert (
+                    await client.post(path, headers=headers, content=body)
+                ).status_code == 401
+                verify.return_value = True
+                assert (
+                    await client.post(path, headers=headers, content=body)
+                ).status_code == 503
+                lookup.assert_not_awaited()
+                tempo.post.assert_not_called()
+            result = await client.post(path, headers=headers, content=body)
+            assert result.status_code == 200
+            statement = identity.exec.await_args.args[0]
+            where = str(statement.whereclause)
+            assert "api_keys.deleted_at IS NULL" in where
+            assert "principals.deleted_at IS NULL" in where
+            assert "workers.deleted_at IS NULL" in where
+            assert "workers.name" not in str(statement)
+            lookup.assert_awaited_once_with(trace_db_session, [7], options=ANY)
+            assert tempo.post.call_args.args[0] == cfg.get_trace_ingest_url()
+            assert tempo.post.call_args.kwargs["data"] == body
+            assert "Authorization" not in tempo.post.call_args.kwargs["headers"]
+            key.scope = []
+            assert (
+                await client.post(path, headers=headers, content=body)
+            ).status_code == 403
+            key.scope = [auth.PermissionScope.MANAGEMENT]
+            worker.cluster_id = 9
+            assert (
+                await client.post(path, headers=headers, content=body)
+            ).status_code == 403
+            principal.worker = None
+            assert (
+                await client.post(path, headers=headers, content=body)
+            ).status_code == 403
+            identity.exec.return_value.first.return_value = None
+            assert (
+                await client.post(path, headers=headers, content=body)
+            ).status_code == 401
+            assert tempo.post.call_count == 1
+    connect.assert_awaited_once_with(cfg.get_database_url(), pool_limit=4)
+    connect.return_value.dispose.assert_awaited_once()
+    tempo.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ingest_runs_authentication_policies_without_serving_plugin_routes(
+    monkeypatch,
+):
+    from contextlib import asynccontextmanager
+
+    from fastapi.dependencies.utils import get_dependant
+    from fastapi.routing import APIRoute
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin
+
+    events = []
+    api_events = []
+
+    async def api_dependency():
+        api_events.append("route dependency")
+
+    class Audit(Plugin):
+        @classmethod
+        def migrate(cls, ctx):
+            pytest.fail("Only the API runs migrations")
+
+        @classmethod
+        def setup(cls, ctx):
+            ctx.set("policy", "active")
+            ctx.app.get("/plugin-route")(lambda: "private")
+            for route in ctx.app.routes:
+                if isinstance(route, APIRoute):
+                    route.dependant.dependencies.append(
+                        get_dependant(path=route.path_format, call=api_dependency)
+                    )
+
+            lifespan = ctx.app.router.lifespan_context
+
+            @asynccontextmanager
+            async def plugin_lifespan(app):
+                async with lifespan(app):
+                    api_events.append("startup")
+                    yield
+
+            ctx.app.router.lifespan_context = plugin_lifespan
+
+            @ctx.app.middleware("http")
+            async def identify(request, call_next):
+                request.state.policy_app = ctx.app
+                return await call_next(request)
+
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            assert ctx.get("policy") == "active"
+            assert request.state.policy_app is request.app
+            events.append((getattr(request.state, "user", None), error))
+            if error:
+                raise exceptions.ForbiddenException("Preserve the credential failure")
+            assert request.state.user.worker.name == "worker-a"
+            if len(events) == 2:
+                raise exceptions.ForbiddenException("Denied by upload policy")
+
+    class Unrelated(Plugin):
+        @classmethod
+        def setup(cls, ctx):
+            pytest.fail("Unrelated setup should not run")
+
+    class Legacy(Plugin):
+        def __init__(self, app, cfg):
+            pytest.fail("The receiver does not install legacy API extensions")
+
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes",
+        lambda: [("unused", Unrelated), ("legacy", Legacy), ("audit", Audit)],
+    )
+    monkeypatch.setattr(auth, "async_session", MagicMock())
+    principal = SimpleNamespace(
+        worker=SimpleNamespace(id=1, name="worker-a"),
+        kind=PrincipalType.SYSTEM,
+        is_active=True,
+        is_admin=False,
+        id=7,
+    )
+    key = SimpleNamespace(scope=[auth.PermissionScope.MANAGEMENT], expires_at=None)
+    identity = MagicMock()
+    identity.__aenter__.return_value = identity
+    identity.exec = AsyncMock(return_value=MagicMock())
+    identity.exec.return_value.first.return_value = (key, principal)
+    monkeypatch.setattr(trace_ingest, "async_session", lambda: identity)
+    monkeypatch.setattr(
+        auth, "_verify_secret_against_key", AsyncMock(side_effect=[True, True, False])
+    )
+    monkeypatch.setattr(trace_ingest, "connect_db", AsyncMock())
+    monkeypatch.setattr(trace_ingest, "tempo_http_client", MagicMock())
+    upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
+    monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        ) as client,
+    ):
+        assert (await client.get("/plugin-route")).status_code == 404
+        assert (await client.get("/healthz")).status_code == 200
+        statuses = [
+            (await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)).status_code
+            for _ in range(3)
+        ]
+    assert statuses == [200, 403, 401]
+    assert api_events == []
+    assert "workers.name" in str(identity.exec.await_args.args[0])
+    assert events[:2] == [(principal, None), (principal, None)]
+    assert events[2][0] is None
+    assert isinstance(events[2][1], exceptions.UnauthorizedException)
+    upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_receiver_checks_live_policy_without_changing_api_cache(monkeypatch):
+    from aiocache import Cache
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin
+    from gpustack.server.cache import locked_cached
+
+    class Rules:
+        @locked_cached(cache=Cache(Cache.MEMORY))
+        async def allowed(self, key_id):
+            return await read_rule(key_id)
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            if not error and not await Rules().allowed(request.state.api_key.id):
+                raise exceptions.ForbiddenException("Blocked by IP policy")
+
+    read_rule = AsyncMock(return_value=True)
+    key = SimpleNamespace(
+        id=45, scope=[auth.PermissionScope.MANAGEMENT], expires_at=None
+    )
+    principal = SimpleNamespace(
+        id=7, worker=SimpleNamespace(id=1), is_active=True, kind=PrincipalType.SYSTEM
+    )
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+    )
+    monkeypatch.setattr(auth, "async_session", MagicMock())
+    monkeypatch.setattr(auth, "verify_api_key", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        trace_ingest, "_worker_binding", AsyncMock(return_value=(key, principal))
+    )
+    upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
+    monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        # The API has an invalidation subscriber. The receiver does not.
+        assert await Rules().allowed(key.id)
+        for allowed, expected in [(True, 200), (False, 403), (True, 200)]:
+            read_rule.return_value = allowed
+            response = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+            assert response.status_code == expected
+            assert await Rules().allowed(key.id)
+    assert read_rule.await_count == 4
+    assert upload.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_policy_and_identity_share_the_auth_deadline(monkeypatch):
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin
+
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            if not started.is_set():
+                started.set()
+                try:
+                    await session.exec("policy")
+                finally:
+                    finished.set()
+
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+    )
+    session = MagicMock()
+    session.__aenter__.return_value = session
+
+    async def hung(*args):
+        await asyncio.Event().wait()
+
+    session.exec = AsyncMock(side_effect=hung)
+    monkeypatch.setattr(auth, "async_session", lambda: session)
+    monkeypatch.setattr(trace_ingest, "_WORKER_LOOKUP_TIMEOUT", 0.05)
+    key = SimpleNamespace(expires_at=None, scope=[auth.PermissionScope.MANAGEMENT])
+    principal = SimpleNamespace(
+        id=7, worker=SimpleNamespace(id=1), is_active=True, kind=PrincipalType.SYSTEM
+    )
+    lookup = AsyncMock(side_effect=[(key, principal), (key, principal), None])
+    monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
+    monkeypatch.setattr(
+        auth, "_verify_secret_against_key", AsyncMock(return_value=True)
+    )
+    upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
+    monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+
+        async def post():
+            return await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+
+        assert (await asyncio.wait_for(post(), 1)).status_code == 503
+        await asyncio.wait_for(finished.wait(), 1)
+        assert (await post()).status_code == 200
+        assert (await post()).status_code == 401
+    upload.assert_awaited_once()
+    assert lookup.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_dedicated_ingest_rejects_expired_and_disabled_worker_credentials(
+    monkeypatch,
+):
+    from datetime import datetime, timezone
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    request = SimpleNamespace(app=app, state=SimpleNamespace())
+    bearer = SimpleNamespace(credentials="worker-secret")
+    key = SimpleNamespace(expires_at=datetime.now(timezone.utc))
+    principal = SimpleNamespace(is_active=True)
+    monkeypatch.setattr(
+        trace_ingest, "_worker_binding", AsyncMock(return_value=(key, principal))
+    )
+    verify = AsyncMock(return_value=True)
+    monkeypatch.setattr(auth, "_verify_secret_against_key", verify)
+    with pytest.raises(exceptions.UnauthorizedException):
+        await trace_ingest._authenticate_worker(request, bearer)
+    verify.assert_not_awaited()
+    key.expires_at = None
+    principal.is_active = False
+    with pytest.raises(exceptions.UnauthorizedException):
+        await trace_ingest._authenticate_worker(request, bearer)
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access", ["", "689f2fb6-98a5-4096-945f-c52711bf35be"])
+async def test_trace_ingest_rejects_unbound_worker_tokens(monkeypatch, access):
+    from gpustack import trace_ingest
+    from gpustack.security import API_KEY_PREFIX
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
+    bearer = SimpleNamespace(credentials=f"{API_KEY_PREFIX}_{access}_secret")
+    with pytest.raises(exceptions.UnauthorizedException):
+        await trace_ingest._authenticate_worker(MagicMock(), bearer)
+    lookup.assert_not_awaited()
+
+
+@pytest.fixture(scope="module")
+def trace_management_app():
+    from gpustack.routes.routes import management_router
+
+    app = FastAPI()
+    app.include_router(management_router)
+    exceptions.register_handlers(app)
+    app.state.server_config = MagicMock()
+    return app
+
+
+@pytest.mark.asyncio
+async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(
+    monkeypatch, trace_management_app
+):
+    from gpustack.api import auth
+
+    monkeypatch.setattr(trace_routes, "_TRACE_INGEST_TIMEOUT", 0.1)
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    async def lookup(session, token):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+            finished.set()
+
+    monkeypatch.setattr(auth, "get_user_from_api_token", lookup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=trace_management_app), base_url="http://local"
+    ) as client:
+        upload = asyncio.create_task(
+            client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+        )
+        try:
+            done, _ = await asyncio.wait([upload], timeout=0.5)
+            assert done and upload.result().status_code == 503
+            assert not hasattr(trace_management_app.state, "trace_upload_slots")
+        finally:
+            release.set()
+            await asyncio.gather(upload, return_exceptions=True)
+            await asyncio.wait_for(finished.wait(), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedicated", [True, False])
+async def test_upload_policy_database_errors_are_redacted_and_throttled(
+    monkeypatch, caplog, trace_management_app, dedicated
+):
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin, PluginContext
+    from gpustack.server import trace_db
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            raise OperationalError(
+                "private_sql",
+                ("private_bind",),
+                ConnectionRefusedError(111, "private_driver"),
+            )
+
+    monkeypatch.setattr(trace_db, "_logged", {})
+    monkeypatch.setattr(auth, "async_session", MagicMock())
+    key = SimpleNamespace(expires_at=None)
+    principal = SimpleNamespace(is_active=True)
+    if dedicated:
+        monkeypatch.setattr(
+            "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+        )
+        monkeypatch.setattr(auth, "verify_api_key", AsyncMock(return_value=True))
+        lookup = AsyncMock(return_value=(key, principal))
+        monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
+        app = trace_ingest.create_trace_ingest_app(MagicMock())
+    else:
+        app = trace_management_app
+        ctx = PluginContext(
+            name="policy", app=app, cfg=app.state.server_config, plugin_cls=Policy
+        )
+        monkeypatch.setattr(
+            app.state, "plugin_contexts", {"policy": ctx}, raising=False
+        )
+        lookup = AsyncMock(return_value=(principal, key))
+        monkeypatch.setattr(auth, "get_user_from_api_token", lookup)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        for expected in (503, 503, 401):
+            if expected == 401:
+                lookup.return_value = (None, None)
+            response = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+            assert response.status_code == expected
+            assert "private_" not in response.text
+    assert "private_" not in caplog.text
+    assert (
+        caplog.text.count("stage=worker_auth cause=ConnectionRefusedError errno=111")
+        == 1
+    )
+    assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_trace_upload_redacts_wrapped_api_credential_errors(
+    monkeypatch, caplog, trace_management_app
+):
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack.api import auth
+
+    failure = OperationalError(
+        "select sensitive_column",
+        ("sensitive_parameter",),
+        ConnectionRefusedError(111, "sensitive_text"),
+    )
+    monkeypatch.setattr(
+        auth, "_get_api_token_candidates", AsyncMock(side_effect=failure)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=trace_management_app), base_url="http://local"
+    ) as client:
+        result = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+    assert result.status_code == 503
+    assert "sensitive" not in result.text
+    assert "sensitive" not in caplog.text
+    assert "stage=worker_auth cause=ConnectionRefusedError errno=111" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["worker_auth", "instance_lookup"])
+@pytest.mark.parametrize("stall", ["cancel", "close"])
+async def test_trace_lookup_deadline_does_not_wait_for_database_cleanup(
+    monkeypatch, trace_db_session, caplog, stage, stall
+):
+    from gpustack import trace_ingest
+    from gpustack.server import trace_db
+
+    monkeypatch.setattr(trace_db, "_logged", {})
+    release = asyncio.Event()
+    cleaning = asyncio.Event()
+    finished = asyncio.Event()
+    session = trace_db_session
+
+    async def stuck(*args, **kwargs):
+        if stall == "close":
+            return [] if stage == "instance_lookup" else MagicMock()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    async def close(*args):
+        if stall == "close":
+            cleaning.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        finished.set()
+
+    session.__aexit__.side_effect = close
+    if stage == "worker_auth":
+        monkeypatch.setattr(trace_ingest, "async_session", lambda: session)
+        monkeypatch.setattr(trace_ingest, "_WORKER_LOOKUP_TIMEOUT", 0.1)
+        session.exec = AsyncMock(side_effect=stuck)
+        app = trace_ingest.create_trace_ingest_app(MagicMock())
+    else:
+        monkeypatch.setattr(trace_routes, "_TRACE_INGEST_TIMEOUT", 0.1)
+        monkeypatch.setattr(trace_routes.ModelInstance, "all_by_ids", stuck)
+        app, tempo = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    app.state.trace_upload_slots = asyncio.Semaphore(1)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        upload = asyncio.create_task(
+            client.post(
+                "/v2/traces/otlp",
+                headers={"Content-Type": "application/x-protobuf", **_WORKER_HEADERS},
+                content=_engine_trace_batch(7),
+            )
+        )
+        try:
+            await asyncio.wait_for(cleaning.wait(), 1)
+            done, _ = await asyncio.wait([upload], timeout=0.4)
+            assert done and upload.result().status_code == 503
+            assert f"stage={stage} cause=TimeoutError" in caplog.text
+            assert not app.state.trace_upload_slots.locked()
+        finally:
+            release.set()
+            await asyncio.gather(upload, return_exceptions=True)
+            await asyncio.wait_for(finished.wait(), 1)
+        if stage == "instance_lookup":
+            tempo.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_trace_database_log_is_actionable_redacted_and_throttled(
+    monkeypatch, trace_db_session, caplog
+):
+    from sqlalchemy.exc import OperationalError
+
+    class DatabaseFailure(Exception):
+        sqlstate = "42P01"
+
+    app, _ = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    failed = OperationalError(
+        "select sensitive_column",
+        ("sensitive_parameter",),
+        DatabaseFailure("sensitive_text"),
+    )
+    monkeypatch.setattr(
+        trace_routes.ModelInstance, "all_by_ids", AsyncMock(side_effect=failed)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        for _ in range(2):
+            response = await client.post(
+                "/v2/traces/otlp",
+                headers={"Content-Type": "application/x-protobuf"},
+                content=_engine_trace_batch(7),
+            )
+            assert response.status_code == 503
+            assert response.json()["message"] == "Trace ingest is unavailable"
+            assert "sensitive" not in response.text and "42P01" not in response.text
+    assert caplog.text.count("42P01") == 1
+    assert "instance_lookup" in caplog.text
+    assert "DatabaseFailure" in caplog.text
+    assert "sensitive" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stalled_worker_lookup_expires_and_can_be_retried(monkeypatch):
+    from gpustack import trace_ingest
+
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    session.exec = AsyncMock()
+    cancelled = asyncio.Event()
+
+    async def stalled(statement):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    session.exec.side_effect = stalled
+    monkeypatch.setattr(trace_ingest, "async_session", lambda: session)
+    monkeypatch.setattr(trace_ingest, "_WORKER_LOOKUP_TIMEOUT", 0.05)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    path = "/v2/traces/otlp"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        response = await asyncio.wait_for(
+            client.post(path, headers=_WORKER_HEADERS), timeout=2
+        )
+        assert response.status_code == 503
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        session.__aexit__.assert_awaited_once()
+        session.exec.side_effect = None
+        session.exec.return_value = MagicMock()
+        session.exec.return_value.first.return_value = None
+        assert (await client.post(path, headers=_WORKER_HEADERS)).status_code == 401
+        assert session.exec.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_auth_does_not_hold_upload_slot_and_database_errors_return_503(
+    monkeypatch,
+):
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack import trace_ingest
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lookup(access, *, with_policy):
+        entered.set()
+        await release.wait()
+        raise OperationalError("lookup", {}, Exception("offline"))
+
+    read = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(trace_ingest, "_worker_binding", read)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    app.state.trace_upload_slots = asyncio.Semaphore(1)
+    path = "/v2/traces/otlp"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        first = asyncio.create_task(client.post(path, headers=_WORKER_HEADERS))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        try:
+            assert not app.state.trace_upload_slots.locked()
+            response = await asyncio.wait_for(client.post(path), timeout=2)
+            assert response.status_code == 401
+            assert (await client.get("/healthz")).status_code == 200
+        finally:
+            release.set()
+        assert (await first).status_code == 503
+        read.assert_awaited_once()
+        assert (await client.post(path)).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,host", [("embedded", "127.0.0.1"), ("incluster", "0.0.0.0")]
+)
+async def test_serve_trace_ingest_listens_separately_and_reports_start_failure(
+    mode, host, monkeypatch
+):
+    from gpustack import trace_ingest
+
+    cfg = SimpleNamespace(
+        gateway_mode=mode,
+        trace_ingest_port=31082,
+        use_trace_ingest_service=lambda: True,
+    )
+    server = MagicMock(started=False, serve=AsyncMock())
+    factory = MagicMock(return_value=server)
+    monkeypatch.setattr(trace_ingest.uvicorn, "Server", factory)
+    with pytest.raises(SystemExit) as failure:
+        await trace_ingest.serve_trace_ingest(cfg)
+    assert failure.value.code == 1
+    config = factory.call_args.args[0]
+    assert (config.host, config.port) == (host, 31082)
+    cfg.use_trace_ingest_service = lambda: False
+    with pytest.raises(RuntimeError, match="not configured"):
+        await trace_ingest.serve_trace_ingest(cfg)
+    factory.assert_called_once()
