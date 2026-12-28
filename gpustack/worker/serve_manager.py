@@ -6635,6 +6635,20 @@ def is_ready(
             # Older versions do not support health check, consider it always ready.
             return True
     elif (
+        backend == BackendEnum.DYNAMO
+        and model is not None
+        and health_check_path in (None, "/health")
+    ):
+        # dynamo.frontend returns HTTP 200 on /health before dynamo.vllm
+        # finishes registering (observed ~53s false-ready window on 1.6.1).
+        # Probe per-model readiness when using the default health path.
+        from urllib.parse import quote
+
+        model_name = _dynamo_served_model_name(model)
+        if not model_name:
+            return False
+        health_check_path = f"/v1/models/{quote(model_name, safe='')}/ready"
+    elif (
         backend in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.DYNAMO)
         and not health_check_path
     ):

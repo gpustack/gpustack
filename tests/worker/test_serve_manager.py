@@ -6753,3 +6753,54 @@ def test_motor_process_ready_bypasses_proxy_env():
     assert len(created) == 1
     assert created[0].trust_env is False
     assert created[0].calls == [("http://10.0.0.9:8081/readiness", 3, False)]
+
+
+def test_dynamo_non_pd_is_ready_probes_model_ready_endpoint():
+    from gpustack.worker.serve_manager import is_ready
+
+    mi = new_model_instance(1, "dyn-standalone-1", 1, worker_id=1)
+    mi.worker_ip = "10.0.0.2"
+    mi.port = 18199
+    mi.role = None
+    model = new_model(
+        1,
+        "qwen3-dynamo",
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        backend=BackendEnum.DYNAMO,
+        backend_parameters=["--served-model-name", "Qwen/Qwen3-0.6B"],
+    )
+
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=404)
+        assert (
+            is_ready(
+                BackendEnum.DYNAMO.value,
+                mi,
+                health_check_path="/health",
+                model=model,
+            )
+            is False
+        )
+        assert (
+            get.call_args.args[0]
+            == "http://10.0.0.2:18199/v1/models/Qwen%2FQwen3-0.6B/ready"
+        )
+
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO.value, mi, model=model) is True
+        assert (
+            get.call_args.args[0]
+            == "http://10.0.0.2:18199/v1/models/Qwen%2FQwen3-0.6B/ready"
+        )
+
+        # Explicit custom health_check_path is still respected.
+        assert (
+            is_ready(
+                BackendEnum.DYNAMO.value,
+                mi,
+                health_check_path="/custom-health",
+                model=model,
+            )
+            is True
+        )
+        assert get.call_args.args[0] == "http://10.0.0.2:18199/custom-health"

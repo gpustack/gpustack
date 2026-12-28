@@ -407,6 +407,12 @@ class PDModeRole(BaseModel):
     connector: Dict[str, Any] = {}
     env: Dict[str, str] = {}
     args: List[str] = []
+    run_command: Optional[str] = None
+    """Optional role-specific launch command when the backend default is for
+    non-disaggregated single-node serving (e.g. Dynamo wraps vllm + frontend
+    for standalone chat, while PD workers run only dynamo.vllm)."""
+    entrypoint: Optional[List[str]] = None
+    """Optional role-specific container entrypoint overriding backend default."""
     files: Dict[str, str] = {}
     host_mounts: List[str] = []
     """Host directories mounted read-only at the same path inside the container."""

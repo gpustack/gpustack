@@ -508,9 +508,24 @@ def get_built_in_backend() -> List[InferenceBackend]:
                     )
                 }
             ),
+            default_entrypoint="bash",
             default_run_command=(
-                "python3 -m dynamo.vllm --model {{model_path}} "
-                "--served-model-name {{model_name}}"
+                "-c 'set -euo pipefail; "
+                'model_path="$1"; model_name="$2"; host="$3"; port="$4"; shift 4; '
+                'kv_dir="$(mktemp -d)"; export DYN_FILE_KV="$kv_dir"; '
+                'python3 -m dynamo.vllm --model "$model_path" '
+                '--served-model-name "$model_name" --discovery-backend file "$@" & '
+                "vllm_pid=$!; "
+                'python3 -m dynamo.frontend --http-host "$host" --http-port "$port" '
+                "--discovery-backend file & "
+                "frontend_pid=$!; "
+                'cleanup() { kill "$vllm_pid" "$frontend_pid" 2>/dev/null || true; '
+                'wait "$vllm_pid" "$frontend_pid" 2>/dev/null || true; '
+                'rm -rf "$kv_dir"; }; '
+                "trap cleanup EXIT INT TERM; "
+                'wait -n "$vllm_pid" "$frontend_pid"\' '
+                'dynamo-launch "{{model_path}}" "{{model_name}}" '
+                '"{{worker_ip}}" "{{port}}"'
             ),
             health_check_path="/health",
             description=(

@@ -1713,6 +1713,9 @@ modes:
     kv_lease: dynamo-nixl
     roles:
       prefill:
+        run_command: >-
+          python3 -m dynamo.vllm --model {{model_path}}
+          --served-model-name {{model_name}}
         args:
           - --disaggregation-mode
           - prefill
@@ -1738,6 +1741,9 @@ modes:
           DYN_SYSTEM_PORT: "{{ports.system}}"
           DYN_SYSTEM_ENABLED: "true"
       decode:
+        run_command: >-
+          python3 -m dynamo.vllm --model {{model_path}}
+          --served-model-name {{model_name}}
         args:
           - --disaggregation-mode
           - decode

@@ -338,6 +338,8 @@ def _command(
     role_command: Optional[str],
     config: VersionConfig,
     backend: Optional[InferenceBackend],
+    recipe_run_command: Optional[str] = None,
+    recipe_entrypoint: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], str, Optional[List[str]]]:
     if role_command and role_command.strip():
         return role_command, 'role', None
@@ -345,6 +347,8 @@ def _command(
     args = shlex.split(entrypoint) if entrypoint else None
     if config.run_command and config.run_command.strip():
         return config.run_command, 'backend_version', args
+    if recipe_run_command and recipe_run_command.strip():
+        return recipe_run_command, 'recipe', recipe_entrypoint
     if backend and backend.default_run_command and backend.default_run_command.strip():
         return backend.default_run_command, 'backend_default', args
     return None, 'image_entrypoint', args
@@ -511,12 +515,14 @@ def resolve_engine_role(
         artifact = _artifact(runner)
     else:
         artifact = None
+    settings = recipe.mode_spec.role(role.name)
     command, source, entrypoint = _command(
         role_backend_field(role, 'run_command', model.run_command),
         config,
         backend,
+        recipe_run_command=settings.run_command if settings else None,
+        recipe_entrypoint=settings.entrypoint if settings else None,
     )
-    settings = recipe.mode_spec.role(role.name)
     args = settings.args if settings else []
     required = {flag: 'recipe' for flag, _ in argument_groups(args) if flag}
     if settings and settings.connector:
@@ -1562,7 +1568,7 @@ def resolve_router_role(  # noqa: C901
             else (
                 None
                 if role_replaces_executable and router.adapter != "motor_v1"
-                else entrypoint or recipe_entrypoint
+                else entrypoint or (recipe_entrypoint if not command else None)
             )
         ),
         artifact=artifact,

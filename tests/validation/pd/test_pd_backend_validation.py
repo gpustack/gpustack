@@ -122,6 +122,20 @@ def test_dynamo_discovery_requires_shared_etcd_and_skips_other_modes():
     with rejects("same ETCD_ENDPOINTS"):
         _validate_dynamo_discovery(implicit_router_mismatch)
 
+    # Role-less dynamo-nixl also validates deployment-level DYN_SYSTEM_PORT.
+    roleless_bad_sys_port = _model_in(
+        BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL, roles=False
+    )
+    roleless_bad_sys_port.disaggregation = DisaggregationSpec(
+        mode=PDModeEnum.DYNAMO_NIXL
+    )
+    roleless_bad_sys_port.env = {
+        "ETCD_ENDPOINTS": "http://etcd:2379",
+        "DYN_SYSTEM_PORT": "70000",
+    }
+    with rejects("32767"):
+        _validate_dynamo_discovery(roleless_bad_sys_port)
+
     # Other PD modes must not be affected.
     vllm_mode = _model_in(BackendEnum.VLLM.value, mode=PDModeEnum.VLLM_NIXL)
     _validate_dynamo_discovery(vllm_mode)

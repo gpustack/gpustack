@@ -244,6 +244,8 @@ def _validate_dynamo_discovery(model: ModelSpecBase) -> None:
     discovery_by_role = {}
     missing = []
     if not roles:
+        _validate_dynamo_system_port_env("prefill", model.env or {})
+        _validate_dynamo_system_port_env("decode", model.env or {})
         _record_dynamo_discovery(
             "deployment",
             model.backend_parameters or [],
