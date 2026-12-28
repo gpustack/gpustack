@@ -45,18 +45,18 @@ def trace_db_session(monkeypatch):
 
 
 def _make_ingest_app(monkeypatch, ingest_url, tempo_response):
+    from gpustack.routes.routes import worker_client_router
+
     monkeypatch.setattr(
         trace_routes,
         "get_global_config",
         lambda: SimpleNamespace(get_trace_ingest_url=lambda: ingest_url),
     )
     app = FastAPI()
-    app.add_api_route(
-        "/v2/traces/otlp", trace_routes.ingest_worker_traces, methods=["POST"]
-    )
+    app.include_router(worker_client_router, prefix="/v2")
     worker = SimpleNamespace(id=1, cluster_id=3)
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        worker=worker, kind=PrincipalType.SYSTEM
+        id=123, worker=worker, kind=PrincipalType.SYSTEM
     )
     exceptions.register_handlers(app)
     session = MagicMock()
@@ -319,6 +319,93 @@ def _engine_trace_batch(*instance_ids):
         )
         group.scope_spans.add().spans.add()
     return batch.SerializeToString()
+
+
+@pytest.mark.asyncio
+async def test_main_api_rejects_uploads_when_all_slots_are_busy(monkeypatch):
+    app, tempo = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    path = "/v2/traces/otlp"
+    headers = {"Content-Type": "application/x-protobuf"}
+    started = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def waiting_body():
+        started.put_nowait(True)
+        await release.wait()
+        yield b""
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        uploads = [
+            asyncio.create_task(
+                client.post(path, headers=headers, content=waiting_body())
+            )
+            for _ in range(16)
+        ]
+        try:
+            for _ in uploads:
+                await asyncio.wait_for(started.get(), timeout=2)
+            response = await client.post(path, headers=headers, content=b"")
+            assert response.status_code == 503
+            assert response.json()["message"] == "Trace ingest is busy"
+            tempo.post.assert_not_called()
+        finally:
+            release.set()
+            results = await asyncio.gather(*uploads)
+        assert all(r.status_code == 200 for r in results)
+        assert (
+            await client.post(path, headers=headers, content=b"")
+        ).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["auth", "body", "assignment"])
+async def test_main_trace_upload_times_out_and_releases_slot(
+    monkeypatch, trace_db_session, stage
+):
+    app, tempo = _make_ingest_app(monkeypatch, "http://tempo", _tempo_response())
+    app.state.trace_upload_slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(trace_routes, "_TRACE_INGEST_TIMEOUT", 0.1)
+    stall = asyncio.Event()
+    reached = asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        reached.set()
+        await stall.wait()
+
+    async def body():
+        yield _engine_trace_batch(7)
+        if stage == "body":
+            await pause()
+
+    if stage == "auth":
+
+        async def authenticate():
+            await pause()
+
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, authenticate)
+    lookup = AsyncMock(side_effect=pause if stage == "assignment" else None)
+    monkeypatch.setattr(trace_routes.ModelInstance, "all_by_ids", lookup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await asyncio.wait_for(
+            client.post(
+                "/v2/traces/otlp",
+                headers={"Content-Type": "application/x-protobuf"},
+                content=body(),
+            ),
+            timeout=2,
+        )
+    assert reached.is_set()
+    assert response.status_code == 503
+    assert not app.state.trace_upload_slots.locked()
+    if stage == "assignment":
+        trace_db_session.__aexit__.assert_awaited_once()
+    else:
+        lookup.assert_not_awaited()
+    tempo.post.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -983,16 +1070,21 @@ async def test_cancelled_ingest_drains_its_cpu_work():
         started.set()
         assert release.wait(timeout=5)
 
-    task = asyncio.create_task(trace_routes._trace_cpu_work(decode))
+    limit = asyncio.Semaphore(1)
+    task = asyncio.create_task(trace_routes._trace_cpu_work(decode, limiter=limit))
     try:
         assert await asyncio.to_thread(started.wait, 2)
         task.cancel()
         await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0.02)
         assert not task.done()
+        assert limit.locked()
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert not limit.locked()
 
 
 @pytest.mark.asyncio
@@ -1250,6 +1342,12 @@ async def test_dedicated_ingest_checks_worker_and_instance_before_forwarding(
                 tempo.post.assert_not_called()
             result = await client.post(path, headers=headers, content=body)
             assert result.status_code == 200
+            statement = identity.exec.await_args.args[0]
+            where = str(statement.whereclause)
+            assert "api_keys.deleted_at IS NULL" in where
+            assert "principals.deleted_at IS NULL" in where
+            assert "workers.deleted_at IS NULL" in where
+            assert "workers.name" not in str(statement)
             lookup.assert_awaited_once_with(trace_db_session, [7], options=ANY)
             assert tempo.post.call_args.args[0] == cfg.get_trace_ingest_url()
             assert tempo.post.call_args.kwargs["data"] == body
@@ -1303,6 +1401,7 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
             events.append((getattr(request.state, "user", None), error))
             if error:
                 raise exceptions.ForbiddenException("Preserve the credential failure")
+            assert request.state.user.worker.name == "worker-a"
             if len(events) == 2:
                 raise exceptions.ForbiddenException("Denied by upload policy")
 
@@ -1321,16 +1420,18 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
     )
     monkeypatch.setattr(auth, "async_session", MagicMock())
     principal = SimpleNamespace(
-        worker=SimpleNamespace(id=1),
+        worker=SimpleNamespace(id=1, name="worker-a"),
         kind=PrincipalType.SYSTEM,
         is_active=True,
         is_admin=False,
         id=7,
     )
     key = SimpleNamespace(scope=[auth.PermissionScope.MANAGEMENT], expires_at=None)
-    monkeypatch.setattr(
-        trace_ingest, "_worker_binding", AsyncMock(return_value=(key, principal))
-    )
+    identity = MagicMock()
+    identity.__aenter__.return_value = identity
+    identity.exec = AsyncMock(return_value=MagicMock())
+    identity.exec.return_value.first.return_value = (key, principal)
+    monkeypatch.setattr(trace_ingest, "async_session", lambda: identity)
     monkeypatch.setattr(
         auth, "_verify_secret_against_key", AsyncMock(side_effect=[True, True, False])
     )
@@ -1346,6 +1447,7 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
             for _ in range(3)
         ]
     assert statuses == [200, 403, 401]
+    assert "workers.name" in str(identity.exec.await_args.args[0])
     assert events[:2] == [(principal, None), (principal, None)]
     assert events[2][0] is None
     assert isinstance(events[2][1], exceptions.UnauthorizedException)
@@ -1365,7 +1467,7 @@ async def test_simultaneous_worker_lookups_share_only_the_database_read(monkeypa
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def lookup(access):
+    async def lookup(access, *, with_policy):
         assert access == "worker"
         started.set()
         await release.wait()
@@ -1449,7 +1551,7 @@ async def test_cancelled_worker_auth_releases_pending_lookup_after_failure(monke
 
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def lookup(access):
+    async def lookup(access, *, with_policy):
         started.set()
         await release.wait()
         raise RuntimeError("database unavailable")
@@ -1477,6 +1579,43 @@ async def test_cancelled_worker_auth_releases_pending_lookup_after_failure(monke
 
 
 @pytest.mark.asyncio
+async def test_stalled_worker_lookup_expires_and_can_be_retried(monkeypatch):
+    from gpustack import trace_ingest
+
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    session.exec = AsyncMock()
+    cancelled = asyncio.Event()
+
+    async def stalled(statement):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    session.exec.side_effect = stalled
+    monkeypatch.setattr(trace_ingest, "async_session", lambda: session)
+    monkeypatch.setattr(trace_ingest, "_WORKER_LOOKUP_TIMEOUT", 0.05)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    path = "/v2/traces/otlp"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        response = await asyncio.wait_for(
+            client.post(path, headers=_WORKER_HEADERS), timeout=2
+        )
+        assert response.status_code == 503
+        assert cancelled.is_set()
+        assert not app.state.worker_lookups
+        session.__aexit__.assert_awaited_once()
+        session.exec.side_effect = None
+        session.exec.return_value = MagicMock()
+        session.exec.return_value.first.return_value = None
+        assert (await client.post(path, headers=_WORKER_HEADERS)).status_code == 401
+        assert session.exec.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_worker_auth_does_not_hold_upload_slot_and_database_errors_return_503(
     monkeypatch,
 ):
@@ -1487,7 +1626,7 @@ async def test_worker_auth_does_not_hold_upload_slot_and_database_errors_return_
     entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def lookup(access):
+    async def lookup(access, *, with_policy):
         entered.set()
         await release.wait()
         raise OperationalError("lookup", {}, Exception("offline"))

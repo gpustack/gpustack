@@ -399,6 +399,7 @@ worker_client_router.add_api_route(
 worker_client_router.add_api_route(
     path="/traces/otlp",
     endpoint=request_traces.ingest_worker_traces,
+    route_class_override=request_traces.TraceUploadRoute,
     methods=["POST"],
     dependencies=[Depends(request_traces.trace_upload_slot)],
     include_in_schema=False,

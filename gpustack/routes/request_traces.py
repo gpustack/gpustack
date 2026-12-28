@@ -8,11 +8,11 @@ import re
 import time
 import zlib
 from collections import Counter
-from contextlib import contextmanager
-from typing import Annotated, AsyncIterator, Iterator, List, Optional
+from typing import Annotated, AsyncIterator, List, Optional
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.routing import APIRoute
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
@@ -326,7 +326,8 @@ async def get_trace(
 
 
 _MAX_TRACE_INGEST_BYTES = 4 * 1024 * 1024
-_TRACE_INGEST_TIMEOUT = 5
+# Leave time to return a retryable error before the Worker proxy's 5s timeout.
+_TRACE_INGEST_TIMEOUT = 4
 
 
 def _trace_target(
@@ -429,7 +430,12 @@ async def _trace_cpu_work(function, *args, limiter: Optional[asyncio.Semaphore] 
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
+            drain = asyncio.gather(task, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
             raise
 
 
@@ -487,13 +493,24 @@ async def _authorize_trace_batch(
     return body, "", rejected
 
 
-@contextmanager
-def trace_ingest_db_errors() -> Iterator[None]:
-    """Report transient failures during Worker and instance lookups consistently."""
-    try:
-        yield
-    except (DBAPIError, PoolTimeout, OSError):
-        raise ServiceUnavailableException("Trace ingest is unavailable") from None
+class TraceUploadRoute(APIRoute):
+    """Bound authentication, body reads, assignment checks and forwarding together."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def upload(request: Request) -> Response:
+            try:
+                async with asyncio.timeout(_TRACE_INGEST_TIMEOUT):
+                    return await handler(request)
+            except TimeoutError:
+                raise ServiceUnavailableException("Trace upload timed out") from None
+            except (DBAPIError, PoolTimeout, OSError):
+                raise ServiceUnavailableException(
+                    "Trace ingest is unavailable"
+                ) from None
+
+        return upload
 
 
 async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
@@ -504,8 +521,7 @@ async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
     if slots.locked():
         raise ServiceUnavailableException("Trace ingest is busy")
     async with slots:
-        with trace_ingest_db_errors():
-            yield
+        yield
 
 
 async def ingest_worker_traces(
