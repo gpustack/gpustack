@@ -34,9 +34,11 @@ async def test_version_placement_matches_worker_arguments(
     model.run_command = command
     model.backend_parameters = parameters
     backend = server.inference_backend
-    selected = backend.version_configs.root[model.backend_version]
+    selected = backend.version_configs.root[model.backend_version].model_copy()
     selected.run_command = "serve {{model_path}} " + options
     selected.env = {"TP": "2"}
+    model.backend_version = "requested"
+    backend.version_configs.root[model.backend_version] = selected
     backend.default_version = "stable"
     backend.version_configs.root["stable"] = selected.model_copy(
         update={"env": {"TP": "1"}, "image_name": "vendor/vllm:stable"}
