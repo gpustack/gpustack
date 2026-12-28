@@ -169,25 +169,23 @@ async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
             raise InvalidException(
                 message="Metrics config could not be loaded"
             ) from exc
-        if isinstance(local_config, dict):
-            try:
-                _validate_metrics_config(local_config)
-            except InvalidException as exc:
-                logger.error(
-                    "Invalid legacy metrics config at %s: %s",
-                    custom_metrics_config_path,
-                    exc.message,
-                )
-                raise
-            try:
-                return await _promote_metrics_config(
-                    session, local_config, custom_metrics_config_path
-                )
-            except _DATABASE_ERRORS as exc:
-                raise ServiceUnavailableException(
-                    message="Failed to save metrics config"
-                ) from exc
-        return local_config
+        try:
+            _validate_metrics_config(local_config)
+        except InvalidException as exc:
+            logger.error(
+                "Invalid legacy metrics config at %s: %s",
+                custom_metrics_config_path,
+                exc.message,
+            )
+            raise
+        try:
+            return await _promote_metrics_config(
+                session, local_config, custom_metrics_config_path
+            )
+        except _DATABASE_ERRORS as exc:
+            raise ServiceUnavailableException(
+                message="Failed to save metrics config"
+            ) from exc
 
     builtin_metrics_config_path = get_builtin_metrics_config_file_path()
     return await _load_metrics_yaml(builtin_metrics_config_path)
