@@ -434,6 +434,94 @@ def test_tls_collector_guard_preserves_explicit_engine_trace_settings(tmp_path, 
     assert not any("--otlp-traces-endpoint" in item for item in injected)
 
 
+@pytest.mark.parametrize(
+    ("rust_frontend", "expect_injected"),
+    [
+        ("1", False),
+        (" 1 ", False),
+        ("0", True),
+        ("true", True),
+        ("false", True),
+        ("auto", True),
+        (None, True),
+    ],
+)
+def test_vllm_rust_frontend_skips_auto_engine_tracing(
+    tmp_path, caplog, rust_frontend, expect_injected
+):
+    model_env = (
+        {"VLLM_USE_RUST_FRONTEND": rust_frontend} if rust_frontend is not None else {}
+    )
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path, "vllm", logs=True, traces=True, model_env=model_env
+        )
+    arguments = launch["command_args"]
+    assert _NATIVE_LOG_FLAGS["vllm"][0] in arguments
+    assert ("--otlp-traces-endpoint" in arguments) is expect_injected
+    assert any("--otlp-traces-endpoint" in item for item in injected) is expect_injected
+    if expect_injected:
+        assert (
+            arguments[arguments.index("--otlp-traces-endpoint") + 1] == _TRACE_COLLECTOR
+        )
+        assert not any(
+            "Skipping automatic engine tracing" in msg for msg in caplog.messages
+        )
+    else:
+        assert "OTEL_SERVICE_NAME" not in launch["env"]
+        assert "OTEL_RESOURCE_ATTRIBUTES" not in launch["env"]
+        assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in launch["env"]
+        assert any(
+            "Skipping automatic engine tracing" in msg
+            and "VLLM_USE_RUST_FRONTEND" in msg
+            for msg in caplog.messages
+        )
+
+
+def test_vllm_rust_frontend_preserves_explicit_otlp_traces_endpoint(tmp_path, caplog):
+    parameters = ["--otlp-traces-endpoint=custom:4317"]
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path,
+            "vllm",
+            logs=True,
+            traces=True,
+            parameters=parameters,
+            model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+        )
+    assert "--otlp-traces-endpoint=custom:4317" in launch["command_args"]
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+    assert not any(
+        "Skipping automatic engine tracing" in msg for msg in caplog.messages
+    )
+
+
+def test_vllm_rust_frontend_injects_tracing_when_version_supports_it(
+    tmp_path, monkeypatch
+):
+    seen_versions = []
+
+    def _supports(engine_version):
+        seen_versions.append(engine_version)
+        return True
+
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm._rust_frontend_supports_tracing",
+        _supports,
+    )
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        logs=True,
+        traces=True,
+        model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+    )
+    assert len(seen_versions) == 1
+    assert "--otlp-traces-endpoint" in launch["command_args"]
+    assert any("--otlp-traces-endpoint" in item for item in injected)
+    assert "OTEL_SERVICE_NAME" in launch["env"]
+
+
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)
 @pytest.mark.parametrize(
     ("model_env", "expected"),
