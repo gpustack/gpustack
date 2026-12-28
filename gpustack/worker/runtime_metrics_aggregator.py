@@ -59,6 +59,11 @@ logger = logging.getLogger(__name__)
 
 METRICS_CONFIG_FETCH_TIMEOUT_SECONDS = 2
 
+_METRICS_CONFIG_CACHE_TTL_SECONDS = 300
+_METRICS_CONFIG_RETRY_BACKOFF_SECONDS = 30
+_METRICS_CONFIG_NOT_FOUND = object()
+_METRICS_CONFIG_FETCH_FAILED = object()
+
 # unified registry
 unified_registry = CollectorRegistry()
 
@@ -188,7 +193,11 @@ class RuntimeMetricsAggregator:
         self._pd_families = LRUCache(maxsize=1024)
 
         # Cache for metrics config (refresh every 300 seconds)
-        self._metrics_config_cache = TTLCache(maxsize=1, ttl=300)
+        self._metrics_config_cache = TTLCache(
+            maxsize=1, ttl=_METRICS_CONFIG_CACHE_TTL_SECONDS
+        )
+        self._last_metrics_config = None
+        self._metrics_config_retry_at = None
 
         # Failures already reported, so a persistent one is not logged every
         # pass. Bounded and expiring, since endpoints and families come and go
@@ -920,24 +929,27 @@ class RuntimeMetricsAggregator:
                 timeout=METRICS_CONFIG_FETCH_TIMEOUT_SECONDS,
             )
             if resp.status_code == 404:
-                return None
+                return _METRICS_CONFIG_NOT_FOUND
             elif resp.status_code != 200:
                 logger.warning(
                     f"Failed to fetch online metrics config, status: {resp.status_code}"
                 )
-                return None
+                return _METRICS_CONFIG_FETCH_FAILED
 
             data = resp.json()
             if not isinstance(data, dict):
+                logger.warning("Online metrics config response is not a dict.")
+                return _METRICS_CONFIG_FETCH_FAILED
+            if not data:
                 logger.warning(
-                    "Online metrics config is not a dict, fallback to builtin config."
+                    "Online metrics config is empty; using the builtin metrics config."
                 )
-                return None
+                return _METRICS_CONFIG_NOT_FOUND
 
             return data
         except Exception as e:
             logger.error(f"Error fetching online metrics config: {e}")
-            return None
+            return _METRICS_CONFIG_FETCH_FAILED
 
     def _get_metrics_config(self):
         """Get metrics config with automatic caching (300 seconds TTL)."""
@@ -947,17 +959,37 @@ class RuntimeMetricsAggregator:
             # Cache miss, fetch fresh config
             pass
 
+        now = monotonic()
+        if (
+            self._metrics_config_retry_at is not None
+            and now < self._metrics_config_retry_at
+        ):
+            return self._fallback_metrics_config()
+
         online_config = self._get_online_metrics_config()
-        if online_config:
-            logger.debug("Updated online metrics config cache")
-            self._metrics_config_cache["config"] = online_config
-            return online_config
-        else:
+        if online_config is _METRICS_CONFIG_NOT_FOUND:
             builtin_config = get_builtin_metrics_config()
             logger.debug("Using builtin metrics config")
-            # Cache for 300 seconds
-            self._metrics_config_cache["config"] = builtin_config
+            self._cache_metrics_config(builtin_config)
             return builtin_config
+
+        if online_config is _METRICS_CONFIG_FETCH_FAILED:
+            self._metrics_config_retry_at = now + _METRICS_CONFIG_RETRY_BACKOFF_SECONDS
+            return self._fallback_metrics_config()
+
+        logger.debug("Updated online metrics config cache")
+        self._cache_metrics_config(online_config)
+        return online_config
+
+    def _fallback_metrics_config(self):
+        if self._last_metrics_config is not None:
+            return self._last_metrics_config
+        return get_builtin_metrics_config()
+
+    def _cache_metrics_config(self, config):
+        self._metrics_config_cache["config"] = config
+        self._last_metrics_config = config
+        self._metrics_config_retry_at = None
 
 
 _METRIC_FAMILY_CLASS = {
