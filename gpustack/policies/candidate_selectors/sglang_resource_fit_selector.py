@@ -303,9 +303,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             width, strategy = sglang_diffusion_width((), model.backend_parameters)
             if width is not None and strategy is not None:
                 return width, [strategy]
-            tp = None
-        else:
-            tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
+        tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
         pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
         dp = find_int_parameter(model.backend_parameters, _DP_OPTIONS)
         if any(value is not None and value <= 0 for value in (tp, pp)):
@@ -1078,7 +1076,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         ):
             max_worker_gpus = max(
                 (
-                    len(worker.status.gpu_devices or [])
+                    len(worker.status.gpu_devices or []) if worker.status else 0
                     for workers_of_type in workers_by_gpu_type.values()
                     for worker in workers_of_type
                 ),
@@ -1188,7 +1186,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self, worker: Worker, gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
         """Find single worker multi GPU candidates for a specific worker."""
-        if not worker.status.gpu_devices or len(worker.status.gpu_devices) < 2:
+        if (
+            not worker.status
+            or not worker.status.gpu_devices
+            or len(worker.status.gpu_devices) < 2
+        ):
             return []
         if not self._worker_ram_fits(worker, {}, gpu_type):
             return []

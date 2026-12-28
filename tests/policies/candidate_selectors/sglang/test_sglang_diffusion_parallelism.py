@@ -266,6 +266,34 @@ async def test_diffusion_ignores_short_tp_alias(config, monkeypatch):
     assert len(candidate.gpu_indexes) == 1
 
 
+@pytest.mark.asyncio
+async def test_diffusion_auto_refusal_handles_missing_worker_status(
+    config, monkeypatch
+):
+    _stub_catalog(monkeypatch)
+    worker = linux_nvidia_1_4090_24gx1()
+    model = _diffusion_model(CategoryEnum.IMAGE, backend_parameters=["--num-gpus=2"])
+    from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+        SGLangResourceFitSelector,
+    )
+
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    statusless = worker.model_copy(update={"status": None})
+    monkeypatch.setattr(
+        "gpustack.policies.candidate_selectors.sglang_resource_fit_selector."
+        "group_workers_by_gpu_type",
+        lambda _workers: {"cuda": [statusless]},
+    )
+    assert (
+        selector.find_single_worker_multi_gpu_full_offloading_candidates([statusless])
+        == []
+    )
+    selector._set_messages()
+    assert "requires 2 GPUs on a single worker" in " ".join(selector.get_messages())
+
+
 @pytest.mark.parametrize(
     "argv,params,expected",
     [
