@@ -216,7 +216,11 @@ def create_app(cfg: Config) -> FastAPI:
             worker_websocket_connect_callback,
             proxy_address=cfg.get_proxy_url(),
         ),
-        callback_on_disconnect=worker_websocket_connect_callback,
+        callback_on_disconnect=partial(
+            worker_websocket_connect_callback,
+            proxy_address=None,
+            expected_proxy_address=cfg.get_proxy_url(),
+        ),
         registration_guard=worker_is_registered,
     )
 

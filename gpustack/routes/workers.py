@@ -65,7 +65,8 @@ from gpustack.schemas.workers import (
 )
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
-from gpustack.server.bus import Event, EventType, event_field
+from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_field
+from gpustack.server.cache import is_distributed_cache_enabled
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
@@ -325,6 +326,8 @@ async def get_workers(
                 fuzzy_fields=fuzzy_fields,
                 filter_func=watch_filter,
                 event_transform=event_transform,
+                extra_topics=(WORKER_STATUS_TOPIC,),
+                use_cache=not is_distributed_cache_enabled(),
             ),
             media_type="text/event-stream",
         )

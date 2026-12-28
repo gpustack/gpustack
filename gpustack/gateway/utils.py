@@ -25,6 +25,7 @@ from typing import (
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlmodel import col, select
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -3847,26 +3848,42 @@ async def worker_websocket_connect_callback(
     _server: Optional[ServerInfo],
     client: Optional[RegisteredClientInfo],
     proxy_address: Optional[str] = None,
+    expected_proxy_address: Optional[str] = None,
 ) -> None:
     """Update ``worker.proxy_address`` in the database when a tunnel connects or disconnects.
 
     Called by ``MessageServerHandler`` as the ``callback_on_connect`` /
     ``callback_on_disconnect`` hook. On connect, ``proxy_address`` is the
     server-side HTTP proxy URL the gateway should route to; on disconnect it is
-    ``None``, clearing the field so the worker is no longer reachable via tunnel.
+    ``None``, clearing the field only when the stored address still matches
+    ``expected_proxy_address`` so a delayed disconnect on one process or
+    replica cannot erase a newer tunnel registered on another.
 
-    The worker is looked up by matching ``client.client_id`` against
-    ``Worker.worker_uuid``. If no matching worker is found the callback logs an
-    error and returns without modifying the database.
+    The live worker row is looked up by matching ``client.client_id`` against
+    ``Worker.worker_uuid`` with ``deleted_at IS NULL`` under a row lock. If no
+    matching live worker is found the callback logs an error and returns
+    without modifying the database.
     """
     if client is None:
         return
     async with async_session() as session:
-        worker = await Worker.one_by_field(
-            session=session, field="worker_uuid", value=str(client.client_id)
+        stmt = (
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(client.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+            .with_for_update()
         )
+        worker = (await session.exec(stmt)).first()
         if worker is None:
             logger.error(f"Worker with UUID {client.client_id} not found.")
+            return
+        if (
+            expected_proxy_address is not None
+            and worker.proxy_address != expected_proxy_address
+        ):
             return
         if worker.proxy_address == proxy_address:
             return
