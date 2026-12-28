@@ -1291,6 +1291,10 @@ class ModelSpecBase(SQLModel, ModelSource):
     )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
+    # Only the placement copy can inherit backend values for command rendering.
+    # Keep them out of model.env, which also controls resource overrides.
+    _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
+
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
     # untouched instead of translating it to /v1/chat/completions. False, the

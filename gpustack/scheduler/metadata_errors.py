@@ -10,6 +10,10 @@ import requests
 from gpustack.server.worker_selector import WorkerPathCheckError
 
 
+class VLLMBackendUnavailable(ConnectionError):
+    """The version command could not be checked against the backend catalog."""
+
+
 class _GGUFMetadataUnavailable(ConnectionError):
     """A sanitized diagnostic constructed by the parser adapter."""
 
@@ -87,7 +91,10 @@ def transient_metadata_error(error: Exception) -> Optional[Exception]:
     current: Optional[BaseException] = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, (WorkerPathCheckError, _GGUFMetadataUnavailable)):
+        if isinstance(
+            current,
+            (WorkerPathCheckError, _GGUFMetadataUnavailable, VLLMBackendUnavailable),
+        ):
             return current
         if _retryable_modelscope_error(current):
             return ConnectionError("Unable to fetch ModelScope metadata. Please retry.")
