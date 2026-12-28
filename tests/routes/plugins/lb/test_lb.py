@@ -881,17 +881,72 @@ def _status_predicate(body):
     return matcher["predicate"]["and_matcher"]["predicate"][0]
 
 
+class _InMemoryIstioApi:
+    """In-memory Istio EnvoyFilter store backing multi-pass reconcile tests."""
+
+    def __init__(self):
+        self.filters = {}
+
+    async def create_envoyfilter(self, namespace, body):
+        from kubernetes_asyncio.client import ApiException
+
+        name = body.metadata["name"]
+        if name in self.filters:
+            raise ApiException(status=409, reason="exists")
+        self.filters[name] = body.model_dump(by_alias=True, exclude_none=True)
+
+    async def get_envoyfilter(self, namespace, name):
+        from kubernetes_asyncio.client import ApiException
+
+        if name not in self.filters:
+            raise ApiException(status=404, reason="not found")
+        return self.filters[name]
+
+    async def edit_envoyfilter(self, name, namespace, body):
+        self.filters[name] = body.model_dump(by_alias=True, exclude_none=True)
+
+
+def _simulate_gateway_dispatch(envoy_filter_obj, active_rule, first_cluster):
+    """Simulate Envoy + gpustack-lb routing a request whose first dispatch
+    targets ``first_cluster`` (inst-b returns 503, inst-a returns 200)."""
+    from gpustack.routes.plugins.lb import reconciler as rec
+
+    live_filter = rec._probe_live_filter(envoy_filter_obj)
+    cands = [c["cluster"] for c in active_rule["candidates"]]
+    max_reselections = active_rule["maxReselections"]
+    tried = []
+    attempts = []
+    cluster = first_cluster
+    for _ in range(max(live_filter.valve, 1) + 1):
+        status = 503 if cluster.endswith("inst-b.static") else 200
+        attempts.append((cluster, status))
+        if status == 200 or live_filter.trigger != rec.LIVE_503:
+            return status, attempts
+        tried.append(cluster)
+        # Mirrors gpustack-lb's reselectionBudgetFor: tried clusters no
+        # longer in the active pool are not charged against the budget.
+        main_attempts = sum(1 for t in tried if t in cands)
+        if main_attempts > 0 and main_attempts - 1 >= max_reselections:
+            return 503, attempts
+        remaining = [c for c in cands if c not in tried]
+        if not remaining:
+            return 503, attempts
+        cluster = remaining[0]
+    return 503, attempts
+
+
 class _LiveFilterApi:
     """istio networking API answering the staging probe with a filter in
     the given shape: absent (404), plain, or a redirect typed by its
     predicate input, carrying the published valve and pool annotation."""
 
-    def __init__(self, state, valve=0, provider=None):
+    def __init__(self, state, valve=0, provider=None, withdraw_after=None):
         self.state = state
         self.valve = valve
         # provider=None leaves the pool annotation off entirely: the
         # pre-annotation reading of an upgraded cluster.
         self.provider = provider
+        self.withdraw_after = withdraw_after
 
     async def get_envoyfilter(self, namespace, name):
         from kubernetes_asyncio.client import ApiException
@@ -899,10 +954,17 @@ class _LiveFilterApi:
         if self.state == "absent":
             raise ApiException(status=404, reason="gone")
         metadata = {}
+        annotations = {}
         if self.provider is not None:
-            metadata["annotations"] = {
-                "gpustack.ai/lb-pool": "provider" if self.provider else "instances"
-            }
+            annotations["gpustack.ai/lb-pool"] = (
+                "provider" if self.provider else "instances"
+            )
+        if self.withdraw_after is not None:
+            annotations["gpustack.ai/lb-redirect-withdraw-after"] = str(
+                self.withdraw_after
+            )
+        if annotations:
+            metadata["annotations"] = annotations
         if self.state == "plain":
             # cluster_header patch only: no custom_response yet.
             return {
@@ -974,9 +1036,12 @@ class TestSyncModelRouteLb:
         filter_state="absent",
         filter_valve=0,
         filter_provider=None,
+        filter_withdraw_after=None,
         api=None,
         namespace="ns",
         gateway_namespace="ns",
+        now=None,
+        with_scheduler=True,
     ) -> None:
         import asyncio
 
@@ -1068,9 +1133,11 @@ class TestSyncModelRouteLb:
             reselect=True,
             reentry_status_codes=None,
             pool_has_provider=False,
+            redirect_withdraw_after=None,
         ):
             write_order.append("filter")
             filter_names.append((ingress_name, route_name))
+            filter_withdraw_after_written.append(redirect_withdraw_after)
             envoy_filter_present.append(
                 (
                     present,
@@ -1092,6 +1159,7 @@ class TestSyncModelRouteLb:
                     reselect=reselect,
                     reentry_status_codes=reentry_status_codes,
                     pool_has_provider=pool_has_provider,
+                    redirect_withdraw_after=redirect_withdraw_after,
                 )
                 if present
                 else None
@@ -1103,6 +1171,8 @@ class TestSyncModelRouteLb:
         )
         monkeypatch.setattr(rec, "render_route", fake_render)
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
+        if now is not None:
+            monkeypatch.setattr(rec.time, "time", lambda: now)
 
         collector = RouteArtifactCollector()
         # Shared with the fakes so an aborting pass (a raised probe)
@@ -1111,10 +1181,14 @@ class TestSyncModelRouteLb:
         self.filter_names = []
         self.flush_crs = []
         self.filter_bodies = []
+        self.filter_withdraw_after = []
+        self.scheduled = []
         write_order = self.write_order
         filter_names = self.filter_names
         flush_crs = self.flush_crs
         filter_bodies = self.filter_bodies
+        filter_withdraw_after_written = self.filter_withdraw_after
+        scheduled = self.scheduled
 
         # The restricted flush inside sync_model_route_lb runs for a
         # local collector too (the ordering guarantee); these tests
@@ -1131,10 +1205,20 @@ class TestSyncModelRouteLb:
                 session=None,
                 collector=collector,
                 istio_networking_api=api
-                or _LiveFilterApi(filter_state, filter_valve, filter_provider),
+                or _LiveFilterApi(
+                    filter_state,
+                    filter_valve,
+                    filter_provider,
+                    filter_withdraw_after,
+                ),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
+                schedule_reconcile=(
+                    (lambda rid, delay: scheduled.append((rid, delay)))
+                    if with_scheduler
+                    else None
+                ),
             )
         )
         self.write_order = list(write_order)
@@ -1476,6 +1560,377 @@ class TestSyncModelRouteLb:
             filter_valve=3,
         )
         assert self.write_order == ["filter", "flush"]
+
+    def test_contraction_defers_503_redirect_withdrawal_until_deadline(
+        self, monkeypatch
+    ):
+        # Contracting a managed-instance route from two clusters to one
+        # flushes the contracted candidate rule first, keeps the narrow
+        # 503 redirect armed with a deadline annotation so RDS cannot
+        # outpace ECDS, preserves the same deadline on repeat passes
+        # inside the window, and removes the redirect once the deadline
+        # elapses.
+        one = [{"cluster": "a", "targetId": "1"}]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert self._updates(collector)[0].rules[0].config["candidates"] == one
+        assert self._updates(collector)[0].rules[0].config["maxReselections"] == 0
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(10.0))]
+
+        # A repeat reconcile inside the window keeps the original deadline
+        # instead of pushing it out.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1002.5,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(7.5))]
+
+        # Once the settle window elapses, the redirect and its deadline
+        # annotation are removed.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1010.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_contraction_clamps_future_withdraw_deadline(self, monkeypatch):
+        # A recorded deadline further ahead than now + delay (e.g. after a
+        # backward wall-clock step) is clamped so withdrawal still completes
+        # within one settle window.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="2000.000",
+            now=1000.0,
+        )
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+        assert self.scheduled == [(1, pytest.approx(10.0))]
+
+    def test_explicit_zero_reselection_withdraws_without_deferral(self, monkeypatch):
+        # An explicit max_reselections: 0 opts out of re-selection
+        # immediately after the rule flush without scheduling a deferral.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            meta={"lb": {"max_reselections": 0}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_without_scheduler_contraction_does_not_defer(self, monkeypatch):
+        # Deferring withdrawal requires a follow-up scheduler; without one,
+        # contraction withdraws after the rule flush instead of stranding
+        # an unscheduled deadline annotation on the EnvoyFilter.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+            with_scheduler=False,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+
+    @pytest.mark.parametrize(
+        "live_valve,expected_valve",
+        [
+            (4, 4),
+            (0, 3),
+        ],
+    )
+    def test_deferred_withdrawal_preserves_live_valve_and_floors_zero(
+        self, monkeypatch, live_valve, expected_valve
+    ):
+        # Contracting 3 -> 1 keeps the live valve (4) intact so multi-hop
+        # drain chains stay valid; a valveless legacy filter defaults to 3.
+        one = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirect503",
+            filter_valve=live_valve,
+            now=1000.0,
+        )
+        assert filters == [(True, expected_valve, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+
+    def test_explicit_nonzero_budget_defers_for_instances_not_providers(
+        self, monkeypatch
+    ):
+        # An explicit non-zero max_reselections contracting to a single
+        # managed instance still defers withdrawal; contracting to a
+        # provider withdraws the 503 trigger ahead of the rule instead.
+        one_instance = [{"cluster": "a", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one_instance,
+            meta={"lb": {"max_reselections": 1}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == ["1010.000"]
+
+        one_provider = [{"cluster": "p", "targetId": "2", "kind": "provider"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one_provider,
+            meta={"lb": {"max_reselections": 1}},
+            filter_state="redirect503",
+            filter_valve=3,
+            now=1000.0,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+
+    @pytest.mark.parametrize("raw", [None, "not-a-number", "nan", "inf", "-inf"])
+    def test_parse_withdraw_after_ignores_invalid_values(self, raw):
+        from gpustack.routes.plugins.lb.reconciler import (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION,
+            _parse_withdraw_after,
+        )
+
+        annotations = (
+            {LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION: raw} if raw is not None else {}
+        )
+        assert _parse_withdraw_after(annotations) is None
+
+    def test_provider_or_scale_up_clears_deferred_withdrawal(self, monkeypatch):
+        # Joining a provider withdraws the 503 trigger ahead of the rule
+        # and drops the deadline; scaling back to two managed clusters
+        # keeps the 503 trigger active and clears the deadline.
+        with_provider = [
+            {"cluster": "a", "targetId": "1"},
+            {"cluster": "p", "targetId": "2", "kind": "provider"},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_provider,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1001.0,
+        )
+        assert self.write_order == ["filter", "flush"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+        two = [
+            {"cluster": "a", "targetId": "1"},
+            {"cluster": "b", "targetId": "1"},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirect503",
+            filter_valve=3,
+            filter_withdraw_after="1010.000",
+            now=1001.0,
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, 3, True, ["503"])]
+        assert self.filter_withdraw_after == [None]
+        assert self.scheduled == []
+
+    def test_two_to_one_contraction_preserves_reselection_across_stale_wasm_window(
+        self, monkeypatch
+    ):
+        # End-to-end 2 -> 1 contraction under continuous traffic where the
+        # EnvoyFilter RDS update reaches Envoy ahead of the WasmPlugin ECDS
+        # candidate update. While Envoy still runs the two-cluster Wasm
+        # rule (and for any in-flight dispatch to the withdrawn worker B),
+        # the retained 503 redirect re-enters the route and reaches healthy
+        # replica A; once the settle window elapses, the follow-up pass
+        # withdraws the redirect cleanly.
+        import asyncio
+        from types import SimpleNamespace
+
+        from gpustack.gateway import utils as gateway_utils
+        from gpustack.routes.plugins.artifacts import RouteArtifactCollector
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        clock = {"now": 1000.0}
+        monkeypatch.setattr(rec.time, "time", lambda: clock["now"])
+
+        wasm_spec = WasmPluginSpec(matchRules=[])
+        istio_api = _InMemoryIstioApi()
+
+        async def fake_ensure_wasm_plugin(api, name, namespace, spec_diff, **kw):
+            nonlocal wasm_spec
+            wasm_spec = spec_diff(wasm_spec)
+
+        monkeypatch.setattr(
+            gateway_utils, "ensure_wasm_plugin", fake_ensure_wasm_plugin
+        )
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        pool = [
+            {"cluster": "outbound|80||inst-a.static", "targetId": "1"},
+            {"cluster": "outbound|80||inst-b.static", "targetId": "1"},
+        ]
+        scheduled = []
+
+        async def fake_one_by_id(cls, session, id, **kw):
+            return route
+
+        async def fake_render(session, r):
+            return rec.RenderedRoute(list(pool), {"1": {"*": "qwen"}}, [])
+
+        async def fake_targets(cls, session, field, value, **kw):
+            return [
+                SimpleNamespace(
+                    id=1, deleted_at=None, groups=[], fallback_status_codes=None
+                )
+            ]
+
+        monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
+        monkeypatch.setattr(
+            rec.ModelRouteTarget, "all_by_field", classmethod(fake_targets)
+        )
+        monkeypatch.setattr(rec, "render_route", fake_render)
+
+        cfg = SimpleNamespace(
+            gateway_plugin={},
+            gateway_plugin_server_url=None,
+            gateway_mode="external",
+            gateway_namespace="ns",
+            get_namespace=lambda: "ns",
+        )
+        filter_key = envoy_filter_name("ai-route-route-1.internal")
+
+        async def reconcile_once():
+            await sync_model_route_lb(
+                cfg=cfg,
+                session=None,
+                collector=RouteArtifactCollector(),
+                istio_networking_api=istio_api,
+                model_route=route,
+                ingress_name="ai-route-route-1.internal",
+                event_is_delete=False,
+                schedule_reconcile=lambda rid, delay: scheduled.append((rid, delay)),
+            )
+
+        # 1. Steady two-cluster route.
+        asyncio.run(reconcile_once())
+        stale_wasm_rule = dict(wasm_spec.matchRules[0].config)
+        assert [c["cluster"] for c in stale_wasm_rule["candidates"]] == [
+            "outbound|80||inst-a.static",
+            "outbound|80||inst-b.static",
+        ]
+        assert (
+            rec._probe_live_filter(istio_api.filters[filter_key]).trigger
+            == rec.LIVE_503
+        )
+
+        # 2. Worker B is marked unreachable; pool contracts to [A].
+        pool = [pool[0]]
+        asyncio.run(reconcile_once())
+        fresh_wasm_rule = dict(wasm_spec.matchRules[0].config)
+        assert [c["cluster"] for c in fresh_wasm_rule["candidates"]] == [
+            "outbound|80||inst-a.static"
+        ]
+        assert scheduled == [(1, pytest.approx(10.0))]
+
+        # 3. RDS has applied the EnvoyFilter update, while Envoy still
+        # runs the stale [A, B] Wasm rule: a dispatch to B recovers on A.
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            stale_wasm_rule,
+            "outbound|80||inst-b.static",
+        )
+        assert status == 200
+        assert attempts == [
+            ("outbound|80||inst-b.static", 503),
+            ("outbound|80||inst-a.static", 200),
+        ]
+
+        # 4. Envoy loads the contracted [A] Wasm rule; an in-flight call
+        # that started on B still re-enters onto A, and new calls hit A.
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-b.static",
+        )
+        assert status == 200
+        assert attempts == [
+            ("outbound|80||inst-b.static", 503),
+            ("outbound|80||inst-a.static", 200),
+        ]
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-a.static",
+        )
+        assert status == 200
+        assert attempts == [("outbound|80||inst-a.static", 200)]
+
+        # 5. Settle window elapses; the scheduled follow-up removes the
+        # 503 redirect and its deadline annotation.
+        clock["now"] = 1010.0
+        scheduled.clear()
+        asyncio.run(reconcile_once())
+        final_live = rec._probe_live_filter(istio_api.filters[filter_key])
+        assert final_live.trigger == rec.LIVE_PLAIN
+        assert final_live.withdraw_after is None
+        assert scheduled == []
+        status, attempts = _simulate_gateway_dispatch(
+            istio_api.filters[filter_key],
+            fresh_wasm_rule,
+            "outbound|80||inst-a.static",
+        )
+        assert status == 200
+        assert attempts == [("outbound|80||inst-a.static", 200)]
 
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a
@@ -2274,23 +2729,130 @@ class TestFilterUpdate:
             edited["body"].model_dump(by_alias=True, mode="json")
         )
 
+    def test_withdraw_after_annotation_added_and_cleared_without_spec_change(self):
+        # Recording or clearing the deferred withdrawal deadline must
+        # reconcile even when the filter spec is unchanged, while leaving
+        # unrelated metadata annotations intact.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION,
+            _ensure_envoy_filter,
+        )
+
+        stored = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+        ).model_dump(by_alias=True, exclude_none=True)
+        stored["metadata"]["annotations"]["custom.example/keep"] = "yes"
+        edits = []
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return stored
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                nonlocal stored
+                stored = body.model_dump(by_alias=True, exclude_none=True)
+                edits.append(stored)
+
+        api = _Api()
+        # Stamp the deadline: metadata updates, unrelated key survives.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after="1010.000",
+            )
+        )
+        assert len(edits) == 1
+        assert (
+            stored["metadata"]["annotations"][LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION]
+            == "1010.000"
+        )
+        assert stored["metadata"]["annotations"]["custom.example/keep"] == "yes"
+
+        # Repeating the same deadline is a no-op.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after="1010.000",
+            )
+        )
+        assert len(edits) == 1
+
+        # Clearing the deadline (e.g. scaling back up) removes only the
+        # withdrawal annotation.
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=api,
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                redirect_withdraw_after=None,
+            )
+        )
+        assert len(edits) == 2
+        assert (
+            LB_REDIRECT_WITHDRAW_AFTER_ANNOTATION
+            not in stored["metadata"]["annotations"]
+        )
+        assert stored["metadata"]["annotations"]["custom.example/keep"] == "yes"
+
 
 class TestStagingDecisionMatrix:
     """The ordering matrix as a pure function: the live filter's trigger,
     published valve and published pool composition against the new
     state's trigger, valve and composition. Outcomes: none (rule-first),
     target (this filter first), ceiling (valve prewrite under the live
-    narrow predicate, target after the flush)."""
+    narrow predicate, target after the flush), defer (rule-first, keep
+    live 503 redirect armed until the settle deadline elapses)."""
 
     def _live(self, trigger, valve=0, provider=False):
         from gpustack.routes.plugins.lb.reconciler import _LiveFilter
 
         return _LiveFilter(trigger, valve, provider)
 
-    def _decision(self, live, new_trigger, new_valve=0, new_has_provider=False):
+    def _decision(
+        self,
+        live,
+        new_trigger,
+        new_valve=0,
+        new_has_provider=False,
+        defer_withdrawal=False,
+    ):
         from gpustack.routes.plugins.lb.reconciler import _staging_decision
 
-        return _staging_decision(live, new_trigger, new_valve, new_has_provider)
+        return _staging_decision(
+            live,
+            new_trigger,
+            new_valve,
+            new_has_provider,
+            defer_withdrawal=defer_withdrawal,
+        )
 
     def test_absent_never_stages(self):
         # The initial switch: candidates must precede cluster_header.
@@ -2334,20 +2896,35 @@ class TestStagingDecisionMatrix:
             self._decision(self._live("redirectclass"), "none", new_has_provider=True)
             == "target"
         )
-        # Narrow coverage stays up while the pool contracts -- unless the
-        # new rule is provider-bearing, where the trigger goes down and
-        # the provider annotation goes up conservatively first (a failed
-        # flush can only over-announce from there, never under-report).
+        # Narrow coverage stays up while the pool contracts -- deferred
+        # when the settle window is active, withdrawn once it elapses --
+        # unless the new rule is provider-bearing, where the trigger goes
+        # down and the provider annotation goes up conservatively first.
         assert self._decision(self._live("redirect503"), "none") == "none"
         assert (
-            self._decision(self._live("redirect503"), "none", new_has_provider=True)
+            self._decision(self._live("redirect503"), "none", defer_withdrawal=True)
+            == "defer"
+        )
+        assert (
+            self._decision(
+                self._live("redirect503"),
+                "none",
+                new_has_provider=True,
+                defer_withdrawal=True,
+            )
+            == "target"
+        )
+        assert (
+            self._decision(self._live("redirectclass"), "none", defer_withdrawal=True)
             == "target"
         )
         assert (
             self._decision(self._live("plain"), "none", new_has_provider=True)
             == "target"
         )
-        assert self._decision(self._live("plain"), "none") == "none"
+        assert (
+            self._decision(self._live("plain"), "none", defer_withdrawal=True) == "none"
+        )
 
 
 class TestGatewayEntriesDegrade:
