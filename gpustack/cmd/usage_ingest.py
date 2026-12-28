@@ -28,7 +28,7 @@ def setup_usage_ingest_cmd(subparsers: argparse._SubParsersAction):
 
 
 def run(args: argparse.Namespace):
-    cfg = parse_args(args, for_usage_ingest=True)
+    cfg = parse_args(args, for_ingest=True)
     setup_application_logging(cfg, "usage-ingest")
     logger.info(f"Serving GPUStack usage ingest on port {cfg.usage_ingest_port}.")
     try:

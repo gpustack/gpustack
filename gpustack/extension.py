@@ -361,14 +361,21 @@ class Plugin:
         exception the request will fail with; exceptions from the hook are
         only logged, never masking the real auth error.
 
+        The dedicated trace receiver invokes this hook for Worker uploads.
+        It runs ``setup`` in its own process, with a separate context store
+        and no coordinator, ``async_tasks`` or ``leader_async_tasks``. Policies
+        that can change at runtime must refresh or validate their rules in
+        this hook (for example, through the supplied session). A background
+        task on the API server cannot invalidate the receiver's cache.
+
         The hook may only reject: it has no return value, because letting
         it rewrite ``user`` / ``api_key`` would be an
         identity-escalation surface. It sees the auth lookup's
         short-lived ``session`` (query your own tables through it, but
         do not keep it), runs on every request that presents credentials
-        or carries a gateway-asserted identity, and must stay cheap —
-        cache parsed rules in the context store instead of querying per
-        call. Static shape only: a legacy instance's same-named method is
+        or carries a gateway-asserted identity, and must stay cheap.
+        Cache parsed rules only while their freshness is guaranteed.
+        Static shape only: a legacy instance's same-named method is
         not dispatched to. WebSocket-scope authenticators hold no
         ``Request`` and stay hook-free by design. Default: no policy.
         """
