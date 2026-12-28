@@ -59,7 +59,12 @@ from gpustack.security import (
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.passwords import verify_password
 from gpustack.server.services import APIKeyService, RevokedSessionService, UserService
-from gpustack.server.trace_db import in_trace_upload, read_trace_db
+from gpustack.server.trace_db import (
+    DB_ERRORS,
+    database_error,
+    in_trace_upload,
+    read_trace_db,
+)
 from gpustack.extension import Plugin, PluginContext, plugin_needs_instantiation
 from gpustack.websocket_proxy.authenticator import (
     Authenticator as WebsocketAuthenticator,
@@ -547,17 +552,26 @@ async def _run_authenticated_hooks(
                 _mark_policy_rejection(e)
                 raise
             logger.warning(
-                "on_authenticated hook of plugin %s raised %r on an "
+                "on_authenticated hook of plugin %s raised HTTP %s on an "
                 "already-failed auth; keeping the original error",
                 name,
-                e,
+                e.status_code,
             )
-        except Exception:
-            logger.exception("on_authenticated hook of plugin %s crashed", name)
-            if error is None:
-                raise InternalServerErrorException(
+        except Exception as exc:
+            # Plugin exceptions may contain SQL parameters or credentials.
+            if in_trace_upload() and isinstance(exc, DB_ERRORS):
+                failure = database_error("worker_auth", exc)
+            else:
+                logger.error(
+                    "on_authenticated hook of plugin %s crashed (%s)",
+                    name,
+                    type(exc).__name__,
+                )
+                failure = InternalServerErrorException(
                     message="Authentication policy hook failed"
                 )
+            if error is None:
+                raise failure from None
 
 
 async def get_admin_user(

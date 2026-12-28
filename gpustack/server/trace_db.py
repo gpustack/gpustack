@@ -23,7 +23,7 @@ from gpustack.server import db
 logger = logging.getLogger(__name__)
 MAX_TRACE_UPLOADS = 16
 _CHECKOUT_CANCEL_INTERVAL = 0.05
-_DB_ERRORS = (
+DB_ERRORS = (
     DBAPIError,
     PoolTimeout,
     OSError,
@@ -200,12 +200,12 @@ async def read_trace_db(
         if deadline is not None and deadline.expired():
             raise database_error(stage, TimeoutError()) from None
         raise
-    except _DB_ERRORS as exc:
+    except DB_ERRORS as exc:
         raise database_error(stage, exc) from None
     except InternalServerErrorException as exc:
         # The main API's credential resolver wraps driver errors in HTTP 500.
         # Never pass a formatted SQL exception to the HTTP error handler.
-        if isinstance(exc.__context__, _DB_ERRORS):
+        if isinstance(exc.__context__, DB_ERRORS):
             raise database_error(stage, exc.__context__) from None
         raise
     finally:

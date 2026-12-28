@@ -363,10 +363,10 @@ class Plugin:
 
         The dedicated trace receiver invokes this hook for Worker uploads.
         It runs ``setup`` in its own process, with a separate context store
-        and no coordinator, ``async_tasks`` or ``leader_async_tasks``. Policies
-        that can change at runtime must refresh or validate their rules in
-        this hook (for example, through the supplied session). A background
-        task on the API server cannot invalidate the receiver's cache.
+        and no coordinator, ``async_tasks`` or ``leader_async_tasks``. The
+        receiver bypasses core's ``locked_cached`` for this hook because it
+        cannot receive policy invalidations. Plugins with their own caches
+        must also check for changes through the supplied session.
 
         The hook may only reject: it has no return value, because letting
         it rewrite ``user`` / ``api_key`` would be an

@@ -28,6 +28,7 @@ from gpustack.security import (
     parse_hyphen_uuid,
 )
 from gpustack.server.app import load_authentication_plugins
+from gpustack.server.cache import bypass_locked_cache
 from gpustack.server.db import async_session
 from gpustack.server.init_db import connect_db
 from gpustack.server.trace_db import read_trace_db
@@ -82,8 +83,9 @@ async def _authenticate_worker(
         key, principal = row or (None, None)
         if key is not None and not await auth.verify_api_key(key, [secret]):
             key, principal = None, None
-        # A hook may query its own tables. Include it in the same auth budget.
-        await auth._settle_authentication(request, None, principal, key, None)
+        # This process has no subscriber for policy updates such as IP ACL changes.
+        with bypass_locked_cache():
+            await auth._settle_authentication(request, None, principal, key, None)
 
     await read_trace_db("worker_auth", authenticate, timeout=_WORKER_LOOKUP_TIMEOUT)
 

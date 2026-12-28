@@ -1464,6 +1464,58 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
 
 
 @pytest.mark.asyncio
+async def test_receiver_checks_live_policy_without_changing_api_cache(monkeypatch):
+    from aiocache import Cache
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin
+    from gpustack.server.cache import locked_cached
+
+    class Rules:
+        @locked_cached(cache=Cache(Cache.MEMORY))
+        async def allowed(self, key_id):
+            return await read_rule(key_id)
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            if not error and not await Rules().allowed(request.state.api_key.id):
+                raise exceptions.ForbiddenException("Blocked by IP policy")
+
+    read_rule = AsyncMock(return_value=True)
+    key = SimpleNamespace(
+        id=45, scope=[auth.PermissionScope.MANAGEMENT], expires_at=None
+    )
+    principal = SimpleNamespace(
+        id=7, worker=SimpleNamespace(id=1), is_active=True, kind=PrincipalType.SYSTEM
+    )
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+    )
+    monkeypatch.setattr(auth, "async_session", MagicMock())
+    monkeypatch.setattr(auth, "verify_api_key", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        trace_ingest, "_worker_binding", AsyncMock(return_value=(key, principal))
+    )
+    upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
+    monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        # The API has an invalidation subscriber. The receiver does not.
+        assert await Rules().allowed(key.id)
+        for allowed, expected in [(True, 200), (False, 403), (True, 200)]:
+            read_rule.return_value = allowed
+            response = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+            assert response.status_code == expected
+            assert await Rules().allowed(key.id)
+    assert read_rule.await_count == 4
+    assert upload.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_worker_policy_and_identity_share_the_auth_deadline(monkeypatch):
     from gpustack import trace_ingest
     from gpustack.api import auth
@@ -1606,6 +1658,67 @@ async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(
             release.set()
             await asyncio.gather(upload, return_exceptions=True)
             await asyncio.wait_for(finished.wait(), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedicated", [True, False])
+async def test_upload_policy_database_errors_are_redacted_and_throttled(
+    monkeypatch, caplog, trace_management_app, dedicated
+):
+    from sqlalchemy.exc import OperationalError
+
+    from gpustack import trace_ingest
+    from gpustack.api import auth
+    from gpustack.extension import Plugin, PluginContext
+    from gpustack.server import trace_db
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            raise OperationalError(
+                "private_sql",
+                ("private_bind",),
+                ConnectionRefusedError(111, "private_driver"),
+            )
+
+    monkeypatch.setattr(trace_db, "_logged", {})
+    monkeypatch.setattr(auth, "async_session", MagicMock())
+    key = SimpleNamespace(expires_at=None)
+    principal = SimpleNamespace(is_active=True)
+    if dedicated:
+        monkeypatch.setattr(
+            "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+        )
+        monkeypatch.setattr(auth, "verify_api_key", AsyncMock(return_value=True))
+        lookup = AsyncMock(return_value=(key, principal))
+        monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
+        app = trace_ingest.create_trace_ingest_app(MagicMock())
+    else:
+        app = trace_management_app
+        ctx = PluginContext(
+            name="policy", app=app, cfg=app.state.server_config, plugin_cls=Policy
+        )
+        monkeypatch.setattr(
+            app.state, "plugin_contexts", {"policy": ctx}, raising=False
+        )
+        lookup = AsyncMock(return_value=(principal, key))
+        monkeypatch.setattr(auth, "get_user_from_api_token", lookup)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        for expected in (503, 503, 401):
+            if expected == 401:
+                lookup.return_value = (None, None)
+            response = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+            assert response.status_code == expected
+            assert "private_" not in response.text
+    assert "private_" not in caplog.text
+    assert (
+        caplog.text.count("stage=worker_auth cause=ConnectionRefusedError errno=111")
+        == 1
+    )
+    assert not any(record.exc_info for record in caplog.records)
 
 
 @pytest.mark.asyncio
