@@ -265,10 +265,13 @@ async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api, 
 @pytest.mark.parametrize(
     "content",
     [
+        "",
+        "[]\n",
+        "42\n",
         "runtime_mapping:\n  vllm: 2026-01-01\n",
         "runtime_mapping:\n  vllm: .nan\n",
     ],
-    ids=["date", "nan"],
+    ids=["empty", "list", "scalar", "date", "nan"],
 )
 async def test_invalid_legacy_metrics_config_is_rejected(metrics_api, caplog, content):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
