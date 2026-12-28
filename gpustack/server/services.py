@@ -866,9 +866,12 @@ class WorkerService:
                     ),
                 )
             )
-        updated = await Worker.batch_update(
-            self.session, workers, publish_event_ids=publish_event_ids
-        )
+        if publish_event_ids is None:
+            updated = await Worker.batch_update(self.session, workers)
+        else:
+            updated = await Worker.batch_update(
+                self.session, workers, publish_event_ids=publish_event_ids
+            )
 
         for w, old_key in zip(workers, old_keys):
             row_sync = sync_coordinator or (

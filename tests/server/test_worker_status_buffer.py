@@ -741,6 +741,7 @@ async def test_distributed_worker_status_topic_lazy_subscribe_and_metrics(
         "heartbeat_time": received,
     }
     await buffer.flush_worker_status()
+    await asyncio.sleep(0.05)
     assert any(ch == WORKER_STATUS_TOPIC for ch, _ in coord.published)
 
     # Drain local event then test remote ID-only enrichment.
@@ -768,3 +769,132 @@ async def test_distributed_worker_status_topic_lazy_subscribe_and_metrics(
     bus.detach_topic(WORKER_STATUS_TOPIC, ui_sub)
     assert WORKER_STATUS_TOPIC not in coord._subscribers
     bus.unsubscribe("worker", ui_sub)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unreachable", "maintenance"])
+async def test_non_ready_or_maintenance_worker_keeps_emitting_control_plane_events(
+    monkeypatch, engine, case
+):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.schemas.workers import Maintenance
+    from gpustack.server.bus import EventBus, EventType
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(buffer, "event_bus", bus)
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    async with AsyncSession(engine) as session:
+        worker = await session.get(Worker, 1)
+        if case == "unreachable":
+            worker.unreachable = True
+            worker.state = WorkerStateEnum.UNREACHABLE
+        else:
+            worker.maintenance = Maintenance(enabled=True, message="planned")
+            worker.state = WorkerStateEnum.MAINTENANCE
+        session.add(worker)
+        await session.commit()
+
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    ctrl_sub = bus.subscribe("worker", source="worker_controller")
+    buffer.worker_status_flush_buffer[1] = {
+        "status": WorkerStatus(),
+        "heartbeat_time": received,
+    }
+    await buffer.flush_worker_status()
+    await asyncio.sleep(0.05)
+
+    ctrl_event = await asyncio.wait_for(ctrl_sub.receive(), timeout=1.0)
+    assert ctrl_event.type == EventType.UPDATED
+    assert ctrl_event.id == 1
+    bus.unsubscribe("worker", ctrl_sub)
+
+
+@pytest.mark.asyncio
+async def test_slow_distributed_coordinator_does_not_block_status_flush(
+    monkeypatch, engine
+):
+    import asyncio
+    from gpustack.server.bus import WORKER_STATUS_TOPIC, EventBus
+    from gpustack.server.coordinator.base import Coordinator
+
+    class _HangingCoordinator(Coordinator):
+        def __init__(self):
+            super().__init__(config=None)
+            self.started = asyncio.Event()
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def acquire_leadership(self, ttl: int) -> bool:
+            return True
+
+        async def renew_leadership(self, ttl: int) -> bool:
+            return True
+
+        async def release_leadership(self):
+            pass
+
+        async def publish(self, channel: str, event):
+            if channel == WORKER_STATUS_TOPIC:
+                self.started.set()
+                await asyncio.sleep(30)
+
+    coord = _HangingCoordinator()
+    bus = EventBus()
+    bus.set_coordinator(coord)
+    monkeypatch.setattr(buffer, "event_bus", bus)
+    monkeypatch.setattr(buffer, "_HA_TELEMETRY_PUBLISH_TIMEOUT_SECONDS", 0.05)
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    buffer.worker_status_flush_buffer[1] = {
+        "status": WorkerStatus(),
+        "heartbeat_time": received,
+    }
+    # Flush must return promptly without waiting on the hanging coordinator.
+    await asyncio.wait_for(buffer.flush_worker_status(), timeout=1.0)
+    await asyncio.wait_for(coord.started.wait(), timeout=1.0)
+    await asyncio.sleep(0.1)
+    assert not buffer._telemetry_publish_tasks
+
+
+@pytest.mark.asyncio
+async def test_subscribe_use_cache_false_bypasses_cached_all(monkeypatch):
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import EventBus
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+
+    cached_mock = AsyncMock(return_value=[])
+    fresh_worker = Worker(
+        id=9,
+        name="fresh",
+        hostname="fresh",
+        ip="10.0.0.9",
+        status=WorkerStatus(),
+        state=WorkerStateEnum.READY,
+    )
+    direct_mock = AsyncMock(return_value=[fresh_worker])
+    monkeypatch.setattr(Worker, "cached_all", cached_mock)
+    monkeypatch.setattr(Worker, "_do_cached_all_query", direct_mock)
+
+    stream = Worker.subscribe(source="streaming", use_cache=False)
+    event = await stream.__anext__()
+    await stream.aclose()
+
+    assert event.data.id == 9
+    cached_mock.assert_not_awaited()
+    direct_mock.assert_awaited_once()

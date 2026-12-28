@@ -9,7 +9,7 @@ from sqlalchemy.orm import defer
 from sqlmodel import select
 
 from gpustack.schemas.common import UTCDateTime
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_bus
 from gpustack.server.cache import (
     is_distributed_cache_enabled,
@@ -34,6 +34,10 @@ _WORKER_UTC_DATETIME_COLUMNS = tuple(
 # to these fields are routed only to local UI subscribers (when present) rather
 # than emitting control-plane Worker events or cross-replica coordinator noise.
 _TELEMETRY_ONLY_STATUS_FIELDS = frozenset({"status", "heartbeat_time"})
+_HA_TELEMETRY_PUBLISH_CONCURRENCY = 32
+_HA_TELEMETRY_PUBLISH_TIMEOUT_SECONDS = 5.0
+_MAX_PENDING_TELEMETRY_PUBLISH_TASKS = 2
+_telemetry_publish_tasks: Set[asyncio.Task] = set()
 
 # Buffer to store worker IDs that need heartbeat update
 heartbeat_flush_buffer: Set[int] = set()
@@ -177,6 +181,58 @@ def _write_through_flushed_workers(
     return telemetry_workers
 
 
+def _needs_control_plane_reconcile(worker: Worker) -> bool:
+    """Keep publishing control-plane Worker events while a worker is not READY,
+    unreachable, or in maintenance so transient WorkerController failures retry
+    on subsequent status reports."""
+    return (
+        worker.state != WorkerStateEnum.READY
+        or bool(worker.unreachable)
+        or bool(worker.maintenance and worker.maintenance.enabled)
+    )
+
+
+async def _publish_distributed_telemetry(telemetry_workers: List[Worker]) -> None:
+    """Publish telemetry-only worker updates to the distributed coordinator
+    with bounded concurrency and timeout so coordinator slowness never stalls
+    DB status or heartbeat flushes."""
+    sem = asyncio.Semaphore(_HA_TELEMETRY_PUBLISH_CONCURRENCY)
+
+    async def _publish_one(worker: Worker) -> None:
+        async with sem:
+            await event_bus.publish(
+                WORKER_STATUS_TOPIC,
+                Event(type=EventType.UPDATED, data=worker, id=worker.id),
+            )
+
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(_publish_one(worker) for worker in telemetry_workers),
+                return_exceptions=True,
+            ),
+            timeout=_HA_TELEMETRY_PUBLISH_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Timed out publishing %d worker telemetry update(s) to coordinator",
+            len(telemetry_workers),
+        )
+
+
+def _spawn_distributed_telemetry_publish(telemetry_workers: List[Worker]) -> None:
+    if len(_telemetry_publish_tasks) >= _MAX_PENDING_TELEMETRY_PUBLISH_TASKS:
+        logger.warning(
+            "Skipping distributed publish of %d worker telemetry update(s): "
+            "previous coordinator publish tasks are still in flight",
+            len(telemetry_workers),
+        )
+        return
+    task = asyncio.create_task(_publish_distributed_telemetry(telemetry_workers))
+    _telemetry_publish_tasks.add(task)
+    task.add_done_callback(_telemetry_publish_tasks.discard)
+
+
 async def _write_worker_status(reports: Dict[int, dict]) -> None:
     """Write status reports to their workers in one transaction.
 
@@ -223,7 +279,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
                         continue
                     setattr(worker, key, value)
                 worker.compute_state()
-                if any(
+                if _needs_control_plane_reconcile(worker) or any(
                     getattr(worker, field, None) != prev
                     for field, prev in before.items()
                 ):
@@ -251,15 +307,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
         )
     if telemetry_workers:
         if event_bus.has_distributed_coordinator():
-            await asyncio.gather(
-                *(
-                    event_bus.publish(
-                        WORKER_STATUS_TOPIC,
-                        Event(type=EventType.UPDATED, data=worker, id=worker.id),
-                    )
-                    for worker in telemetry_workers
-                )
-            )
+            _spawn_distributed_telemetry_publish(telemetry_workers)
         elif event_bus.has_subscribers(WORKER_STATUS_TOPIC):
             for worker in telemetry_workers:
                 event_bus.publish_local(

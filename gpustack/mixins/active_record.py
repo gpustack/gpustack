@@ -1433,6 +1433,28 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
 
     @classmethod
+    async def _load_replay_items(
+        cls,
+        options: Optional[List],
+        route_key: Optional[Tuple[str, Any]],
+        use_cache: bool,
+    ) -> list:
+        if use_cache:
+            initial_items = await cls.cached_all(options=options)
+            if route_key is not None:
+                return _replay_items_for_route_key(cls, initial_items, route_key)
+            return initial_items
+        initial_items = await cls._do_cached_all_query(options=options)
+        if route_key is not None:
+            field_name, expected = route_key
+            return [
+                item
+                for item in initial_items
+                if getattr(item, field_name, None) == expected
+            ]
+        return initial_items
+
+    @classmethod
     async def subscribe(
         cls,
         source: str,
@@ -1442,6 +1464,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         event_filter: Optional[Callable[[Event], bool]] = None,
         route_key: Optional[Tuple[str, Any]] = None,
         extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
@@ -1479,11 +1502,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     event_types is None or EventType.CREATED in event_types
                 )
                 if include_created:
-                    initial_items = await cls.cached_all(options=options)
-                    replay_items = (
-                        _replay_items_for_route_key(cls, initial_items, route_key)
-                        if route_key is not None
-                        else initial_items
+                    replay_items = await cls._load_replay_items(
+                        options, route_key, use_cache
                     )
                     for item in replay_items:
                         yield Event(type=EventType.CREATED, data=item)
@@ -1530,6 +1550,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         send_delete_on_unmatch: bool = False,
         route_key: Optional[Tuple[str, Any]] = None,
         extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1567,6 +1588,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             subscribe_kwargs["route_key"] = effective_route_key
         if extra_topics:
             subscribe_kwargs["extra_topics"] = extra_topics
+        if not use_cache:
+            subscribe_kwargs["use_cache"] = False
         events = cls.subscribe(**subscribe_kwargs)
 
         # Share public projection and JSON encoding across concurrent
