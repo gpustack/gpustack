@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.exceptions import InternalServerErrorException
+from gpustack.routes import auth as auth_route
 from gpustack.routes.auth import _coerce_group_claim
 from gpustack.schemas.principals import (
     Principal,
@@ -364,3 +365,75 @@ async def test_sync_dedupes_input_names():
         if isinstance(c.args[0], PrincipalMembership)
     ]
     assert len(inserted) == 1
+
+
+# ---- login-time sync wrappers ----------------------------------------------
+
+
+def _sync_config(*, enabled: bool = True):
+    config = MagicMock()
+    config.external_auth_group_sync = enabled
+    config.external_auth_groups = "groups"
+    config.saml_sp_attribute_prefix = None
+    return config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sync_groups, provider",
+    [
+        (auth_route._sync_oidc_groups_if_enabled, AuthProviderEnum.OIDC),
+        (auth_route._sync_saml_groups_if_enabled, AuthProviderEnum.SAML),
+    ],
+)
+async def test_login_group_sync_invalidates_access_cache_after_commit(
+    monkeypatch, sync_groups, provider
+):
+    """A group passes on every route shared with it, so once a login has
+    reconciled the user's groups with the IdP, their cached
+    ``get_user_accessible_model_names`` set must be dropped. That happens
+    only after the commit: an earlier flush could be refilled from the
+    memberships as they were before the sync.
+    """
+    user = MagicMock()
+    user.id = 7
+    session = MagicMock()
+    session.commit = AsyncMock()
+    synced = AsyncMock()
+    monkeypatch.setattr(auth_route, "sync_user_group_memberships", synced)
+
+    async def after_commit(*user_ids):
+        session.commit.assert_awaited_once()
+
+    invalidated = AsyncMock(side_effect=after_commit)
+    monkeypatch.setattr(auth_route, "delete_accessible_model_cache", invalidated)
+
+    await sync_groups(session, user, {"groups": ["team-a"]}, _sync_config())
+
+    synced.assert_awaited_once_with(session, 7, provider, ["team-a"])
+    invalidated.assert_awaited_once_with(7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sync_groups",
+    [
+        auth_route._sync_oidc_groups_if_enabled,
+        auth_route._sync_saml_groups_if_enabled,
+    ],
+)
+async def test_login_without_group_sync_keeps_access_cache(monkeypatch, sync_groups):
+    """With group sync off a login changes no membership, so the cached
+    accessible-model set still holds and is left alone.
+    """
+    session = MagicMock()
+    session.commit = AsyncMock()
+    invalidated = AsyncMock()
+    monkeypatch.setattr(auth_route, "delete_accessible_model_cache", invalidated)
+
+    await sync_groups(
+        session, MagicMock(), {"groups": ["team-a"]}, _sync_config(enabled=False)
+    )
+
+    session.commit.assert_not_awaited()
+    invalidated.assert_not_awaited()

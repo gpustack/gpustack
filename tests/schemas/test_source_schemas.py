@@ -558,10 +558,10 @@ def test_packaged_community_backends_normalize(caplog):
     # drops on purpose. Recognized ≠ materialized.
     assert not caplog.text
     normalize_backend_yaml(raw.read_text(), strict=True)
+    names = [config["backend_name"] for config in configs]
+    assert len(names) == len(set(names))
     assert any("is_built_in" in config for config in configs)
     icons = [config["icon"] for config in configs if config.get("icon")]
-    # `make install` rebuilds this file from the community-inference-backends
-    # repo, so how many entries it carries is not ours to pin.
     assert icons
     assert all(icon.startswith("data:image/png;base64,") for icon in icons)
 

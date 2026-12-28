@@ -368,3 +368,9 @@ Etkinleştirmek için çalışanın `proxy_mode`'ını `tunnel` olarak ayarlayı
 ```yaml
 proxy_mode: tunnel
 ```
+
+Çalışanın bir HTTP ileri vekil sunucusuna ihtiyacı varsa `--server-url` değerini GPUStack sunucusunun adresi (örneğin `https://gpustack.example.com`) olarak bırakın ve çalışanın ortamında `HTTPS_PROXY=http://proxy.example.com:3128` ayarını yapın. Vekil sunucusu, sunucunun HTTPS portuna `CONNECT` isteklerine izin vermelidir.
+
+Hem `wss://` hem de `ws://` tünelleri çalışanın ortam değişkenlerinde tanımlanan HTTP veya HTTPS vekil sunucularını destekler. Çalışan, `wss://` için sırasıyla `WSS_PROXY` ve `HTTPS_PROXY` değişkenlerini, `ws://` içinse `WS_PROXY`, `HTTPS_PROXY` ve `HTTP_PROXY` değişkenlerini kontrol eder. Sistemin vekil sunucu ayarlarını, `SOCKS_PROXY` değişkenini ve SOCKS URL’lerini yok sayar.
+
+Vekil sunucusunu yalnızca indirmeler için kullanıyorsanız tünelin doğrudan bağlanmaya devam etmesi için **yükseltmeden önce** sunucunun ana makine adını veya IP adresini `NO_PROXY` listesine ekleyin. `10.0.0.0/8` gibi IPv4 CIDR aralıkları yalnızca `--server-url` içinde açıkça bir IP adresi belirtildiğinde geçerlidir.

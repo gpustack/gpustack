@@ -128,7 +128,12 @@ _MOCK_PRETRAINED_BY_REPO_ID = {
 
 
 async def _mock_or_real_get_pretrained_config_with_workers(
-    model, workers=None, trust_remote_code=False, *, backend_family=None
+    model,
+    workers=None,
+    trust_remote_code=False,
+    *,
+    backend_family=None,
+    allow_missing_worker_config=False,
 ):
     repo_id = model.huggingface_repo_id or model.model_scope_model_id
     mocked = _MOCK_PRETRAINED_BY_REPO_ID.get(repo_id)
@@ -139,6 +144,7 @@ async def _mock_or_real_get_pretrained_config_with_workers(
         workers,
         trust_remote_code=trust_remote_code,
         backend_family=backend_family,
+        allow_missing_worker_config=allow_missing_worker_config,
     )
 
 

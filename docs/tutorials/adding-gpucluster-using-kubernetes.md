@@ -16,7 +16,7 @@ When creating a Kubernetes cluster, you can configure the following options:
 
 Click `Save` to create the cluster.
 
-Once the `Kubernetes` provider cluster is created, select the `GPU Vendors` you need. You can select multiple vendors, or none at all.
+After creating the `Kubernetes` cluster, select one or more hardware types under `Select Hardware Type`. For CPU-only clusters, select `CPU Node`.
 
 ![nvidia-gpu-vendor](../assets/tutorials/adding-gpucluster-using-kubernetes/nvidia-gpu-vendor.png)
 

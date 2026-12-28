@@ -168,6 +168,34 @@ async def test_serve_exits_nonzero_when_the_server_never_started(config, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_serve_configures_graceful_shutdown_timeout(config, monkeypatch):
+    """Uvicorn request draining must be bounded so request draining plus
+    lifespan flush draining stay within usage-ingest's s6 timeout-kill."""
+    import gpustack.usage_ingest as usage_ingest
+
+    captured = {}
+
+    class _Server:
+        started = True
+
+        def __init__(self, uvicorn_config):
+            captured["config"] = uvicorn_config
+
+        async def serve(self):
+            pass
+
+    monkeypatch.setattr(usage_ingest.uvicorn, "Server", _Server)
+
+    await usage_ingest.serve_usage_ingest(config)
+
+    assert (
+        captured["config"].timeout_graceful_shutdown
+        == usage_ingest._GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+    )
+    assert isinstance(captured["config"].timeout_graceful_shutdown, int)
+
+
+@pytest.mark.asyncio
 async def test_usage_ingest_app_rejects_reports_without_the_gateway_token(ingest):
     async with ingest.client() as client:
         response = await client.post("/v2/usage/gateway-metrics", json=[_REPORT])

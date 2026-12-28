@@ -1614,6 +1614,37 @@ def test_admission_plan_matches_worker_allocation(
         assert mi.port == 40005
 
 
+@pytest.mark.parametrize(
+    'parameters,width',
+    [(['--dp-size=2'], 1), (['--tp-size=2', '--attn-dp-size=2'], 14)],
+)
+def test_native_sglang_router_shares_its_api_without_reducing_engine_ports(
+    parameters, width
+):
+    from gpustack.worker.port_reservations import model_instance_ports
+
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version='1.0.0',
+        backend_parameters=parameters,
+    )
+    mi = _instance(role=None, cards=2)
+    mi.distributed_servers = DistributedServers(workloads=[])
+    _manager()._select_ports(
+        mi, model, BackendEnum.SGLANG, set(), f'40000-{40001 + width}'
+    )
+    assert set(mi.named_ports) == {
+        '_sglang_engine_api',
+        '_sglang_connecting',
+        '_sglang_smg_api',
+    }
+    assert mi.named_ports['_sglang_connecting'].count == width
+    assert model_instance_ports(mi, 1) == set(range(40000, 40002 + width))
+
+
 def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
     manager = _manager(port_range='40000-40002')
     model = new_model(

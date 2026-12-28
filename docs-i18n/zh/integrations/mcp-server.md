@@ -172,7 +172,7 @@ curl -sS https://gpustack.example.com/mcp \
 | `get_model_instance_logs` | 组织所有者 / 平台管理员 | 读取模型实例的有界日志摘录，支持按关键词或重启轮次过滤。 |
 | `get_resource_metrics` | 任意已认证用户 | 汇总 Worker 或 GPU 设备的历史硬件指标。 |
 | `get_model_metrics` | 组织所有者 / 平台管理员 | 汇总模型的历史推理运行时指标（TTFT、TPOT、延迟分位数、队列深度、KV 缓存、抢占与前缀缓存命中）。 |
-| `lookup_request_traces` | 组织所有者 / 平台管理员 | 按精确的 `request_id`/`trace_id` 查找模型请求追踪，或按结果状态/`instance_id` 查看一页有界近期追踪（最多 10 条）。 |
+| `lookup_request_traces` | 组织所有者 / 平台管理员 | 按完整的平台请求 ID、时间范围（默认 `24h`）、入口实例 `instance_id`、`http_status` 或 `min_duration_ms` 查找最多 10 条平台请求样本。最终执行结果请查看详情。 |
 | `inspect_request_trace` | 组织所有者 / 平台管理员 | 通过 `trace_id`、`request_id` 或 Request Tracing URL 查看单条请求链路，拆解网关、代理、PD 路由器、排队、预填充与解码各阶段耗时。 |
 
 三个读取实例日志的工具均支持 `log_round`，可选值为 `auto`（默认）、`current` 或 `previous`。

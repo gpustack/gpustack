@@ -2,8 +2,13 @@ from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 from sqlalchemy.dialects.postgresql import base as pg_base
 
+from gpustack.cmd import db_migration
+from gpustack.server import init_db
 from gpustack.utils import db as db_utils
 from gpustack.utils.db import patch_pg_version_info
 
@@ -263,3 +268,81 @@ def test_connect_with_opengauss_auth_hint_returns_connection_and_preserves_other
     connectable.connect.side_effect = ConnectionRefusedError("connection refused")
     with pytest.raises(ConnectionRefusedError, match="connection refused"):
         db_utils.connect_with_opengauss_auth_hint(connectable)
+
+
+class _OceanBaseConnection:
+    """DBAPI connection whose session starts with autocommit on, as OceanBase's
+    does, while the driver believes it is off and sends nothing."""
+
+    def __init__(self):
+        self.autocommit = True
+        self.open_cursors = 0
+
+    def cursor(self):
+        self.open_cursors += 1
+        return self
+
+    def execute(self, statement):
+        assert statement == "SET SESSION autocommit=0"
+        self.autocommit = False
+
+    def close(self):
+        self.open_cursors -= 1
+
+    def rollback(self):
+        pass
+
+
+def test_disable_mysql_autocommit_covers_every_physical_connection():
+    opened = []
+
+    def creator():
+        opened.append(_OceanBaseConnection())
+        return opened[-1]
+
+    # _initialize=False skips the server version queries of the first connect.
+    engine = sa.create_engine("mysql+pymysql://", creator=creator, _initialize=False)
+    db_utils.disable_mysql_autocommit(engine)
+
+    first = engine.raw_connection()
+    first.invalidate()
+    second = engine.raw_connection()
+
+    assert len(opened) == 2
+    assert [c.autocommit for c in opened] == [False, False]
+    assert opened[1].open_cursors == 0
+    second.close()
+
+
+def test_disable_mysql_autocommit_leaves_other_dialects_alone():
+    engine = sa.create_engine("sqlite://")
+    db_utils.disable_mysql_autocommit(engine)
+    assert not sa.event.contains(engine, "connect", db_utils._set_autocommit_off)
+    with engine.connect() as connection:
+        assert connection.execute(sa.text("SELECT 1")).scalar() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module", [init_db, db_migration])
+async def test_mysql_engines_disable_autocommit(module):
+    engine = await module.init_db_engine("mysql://user:pw@db.example.com:3306/gpustack")
+    try:
+        assert sa.event.contains(
+            engine.sync_engine, "connect", db_utils._set_autocommit_off
+        )
+    finally:
+        await engine.dispose()
+
+
+def test_alembic_engine_disables_autocommit(monkeypatch, tmp_path):
+    """The migration environment builds its own engine from the URL."""
+    engines = []
+    monkeypatch.setattr(db_utils, "disable_mysql_autocommit", engines.append)
+    url = f"sqlite:///{tmp_path / 'gpustack.db'}"
+    config = Config()
+    config.set_main_option("script_location", "gpustack:migrations")
+    config.set_main_option("sqlalchemy.url", url)
+
+    command.current(config)
+
+    assert [str(engine.url) for engine in engines] == [url]

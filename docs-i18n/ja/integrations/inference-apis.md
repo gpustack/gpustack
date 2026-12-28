@@ -52,6 +52,45 @@ curl http://your_gpustack_server_url/v1/chat/completions \
   }'
 ```
 
+### マルチモーダル埋め込み { #multimodal-embeddings }
+
+テキストのみのリクエストでは、`POST /v1/embeddings` は標準の `input` フィールドを使用します。いずれかのエントリーに画像が含まれる場合、クライアントおよび埋め込み Playground は、各エントリーを `text` や `image_url` コンテンツパートを含む単一ターンの会話とした 2 次元 `messages` バッチを送信します。
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "qwen3-vl-embedding-2b",
+    "encoding_format": "float",
+    "messages": [
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            { "type": "text", "text": "A cat on a sofa" }
+          ]
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "Plain text document" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
+| バックエンド | 要件とゲートウェイの動作 |
+| --- | --- |
+| **vLLM** | 2 次元バッチ `messages` ペイロードには vLLM `>= 0.24.0` が必要です。それより前のバージョンは単一の会話のみを受け付けます。 |
+| **SGLang** | GPUStack ゲートウェイがバッチ `messages`（各エントリーにつき最大 1 枚の画像）を SGLang の `input` オブジェクト配列（`[{ "text": "...", "image": "..." }]`）へ自動的に変換します。 |
+
 ### 動画生成 { #video-generation }
 
 SGLang Diffusion や vLLM-Omni など、OpenAI 動画プロトコルを実装した推論エンジンでは非同期の動画タスクを利用できます。
@@ -163,6 +202,44 @@ curl http://your_gpustack_server_url/v1/rerank \
   }
 }
 ```
+
+### マルチモーダルリランキング { #multimodal-rerank }
+
+テキストのみのリクエストでは、`POST /v1/rerank` は文字列の `query` と文字列配列の `documents` を受け取ります。画像を含む場合、`query` は文字列または `{ "content": [...] }` を使用でき、いずれかのドキュメントに画像が含まれる場合、`documents` は `{ "content": [...] }` オブジェクトの配列を使用します。
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/rerank \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "jina-reranker-m0",
+    "top_n": 2,
+    "query": {
+      "content": [
+        { "type": "image_url", "image_url": { "url": "https://example.com/query.png" } },
+        { "type": "text", "text": "Find the matching chart" }
+      ]
+    },
+    "documents": [
+      {
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/doc-1.png" } }
+        ]
+      },
+      {
+        "content": [
+          { "type": "text", "text": "Quarterly revenue summary" }
+        ]
+      }
+    ]
+  }'
+```
+
+| バックエンド | 要件とゲートウェイの動作 |
+| --- | --- |
+| **vLLM** | マルチモーダル `documents` 配列には vLLM `>= 0.16.0` が必要です。`0.13.0` などの旧バージョンは単一の `documents` オブジェクトまたは文字列配列のみを受け付けます。 |
+| **SGLang** | GPUStack ゲートウェイが各 `content` 配列を自動的に展開し、省略時は `return_documents: false` を設定します。 |
 
 ## System One 判定 API { #system-one-decision-api }
 

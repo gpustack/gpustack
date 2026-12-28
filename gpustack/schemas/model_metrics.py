@@ -82,6 +82,9 @@ class MetricDimensions(BaseModel):
     device_id: Optional[str] = None
     mount_point: Optional[str] = None
     upstream_instance_id: Optional[int] = None
+    adapter: Optional[str] = None
+    port: Optional[str] = None
+    link_layer: Optional[str] = None
 
     @model_serializer(mode='wrap')
     def serialize_dimensions(self, handler):

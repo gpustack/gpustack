@@ -52,6 +52,45 @@ curl http://your_gpustack_server_url/v1/chat/completions \
   }'
 ```
 
+### 多模态向量嵌入 { #multimodal-embeddings }
+
+纯文本请求下，`POST /v1/embeddings` 使用标准的 `input` 字段。当任一条目包含图片时，客户端和 Embedding Playground 会发送二维 `messages` 批量数组，每个条目为包含 `text` 和/或 `image_url` 内容块的单轮对话：
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "qwen3-vl-embedding-2b",
+    "encoding_format": "float",
+    "messages": [
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            { "type": "text", "text": "A cat on a sofa" }
+          ]
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "Plain text document" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
+| 后端 | 版本要求与网关行为 |
+| --- | --- |
+| **vLLM** | 批量二维 `messages` 请求体要求 vLLM `>= 0.24.0`；更早版本仅支持单条对话。 |
+| **SGLang** | GPUStack 网关会自动将批量 `messages`（每条最多一张图）转换为 SGLang 的 `input` 对象数组（`[{ "text": "...", "image": "..." }]`）。 |
+
 ### 视频生成 { #video-generation }
 
 支持 OpenAI 视频协议的推理引擎可以使用异步视频任务，例如 SGLang Diffusion 和 vLLM-Omni。
@@ -163,6 +202,44 @@ curl http://your_gpustack_server_url/v1/rerank \
   }
 }
 ```
+
+### 多模态重排序 { #multimodal-rerank }
+
+纯文本请求下，`POST /v1/rerank` 接受字符串类型的 `query` 和字符串数组类型的 `documents`。包含图片时，`query` 可为字符串或 `{ "content": [...] }`；当任一文档包含图片时，`documents` 使用 `{ "content": [...] }` 对象数组：
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/rerank \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "jina-reranker-m0",
+    "top_n": 2,
+    "query": {
+      "content": [
+        { "type": "image_url", "image_url": { "url": "https://example.com/query.png" } },
+        { "type": "text", "text": "Find the matching chart" }
+      ]
+    },
+    "documents": [
+      {
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/doc-1.png" } }
+        ]
+      },
+      {
+        "content": [
+          { "type": "text", "text": "Quarterly revenue summary" }
+        ]
+      }
+    ]
+  }'
+```
+
+| 后端 | 版本要求与网关行为 |
+| --- | --- |
+| **vLLM** | 多模态 `documents` 对象数组要求 vLLM `>= 0.16.0`；如 `0.13.0` 等更早版本仅接受单个 `documents` 对象或纯文本字符串数组。 |
+| **SGLang** | GPUStack 网关会自动解包外层 `content` 数组，并在未显式指定时默认补充 `return_documents: false`。 |
 
 ## System One 决策 API { #system-one-decision-api }
 

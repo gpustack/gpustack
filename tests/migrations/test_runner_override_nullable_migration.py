@@ -14,7 +14,7 @@ import sqlalchemy as sa
 
 REVISION = '4c8a91e2f30b'
 PARENT_REVISION = 'e7b3c9a14f20'
-CHILD_REVISION = 'f8c4a291bd65'
+CHILD_REVISION = 'd2f7b81c4e60'
 TABLE = 'runner_override_entries'
 COLUMNS = ('backend_version', 'original_backend_version', 'backend_variant')
 

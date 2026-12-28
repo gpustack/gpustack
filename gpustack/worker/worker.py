@@ -3,7 +3,9 @@ from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import logging
 from threading import Lock
-from typing import Optional, Tuple
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, Optional, Tuple
 import json
 import os
 import uuid
@@ -52,7 +54,10 @@ from gpustack.observability.trace_proxy import (
     trace_token,
 )
 from gpustack.observability.tracing import inference_tracing
-from gpustack.utils.process import add_signal_handlers_in_loop
+from gpustack.utils.process import (
+    add_signal_handlers_in_loop,
+    create_managed_uvicorn_server,
+)
 from gpustack.utils.system_check import check_glibc_version
 from gpustack.utils.task import run_asyncio, run_periodically_in_thread
 from gpustack.worker.benchmark_manager import BenchmarkManager
@@ -153,10 +158,14 @@ class Worker:
             worker_uuid_getter=self.worker_uuid,
         )
 
+        self._worker_identity_lock = Lock()
+        self._shared_worker_identity: Optional[Tuple[SimpleNamespace, float]] = None
+
         self._worker_manager = WorkerManager(
             cfg=cfg,
             is_embedded=self._is_embedded,
             collector=self._status_collector,
+            on_identity_update=self._on_worker_identity_update,
         )
 
         self._exporter = MetricExporter(
@@ -227,6 +236,41 @@ class Worker:
         self._worker_name = worker_list.items[0].name
         self._worker_uuid = worker_list.items[0].worker_uuid
         set_worker_log_identity(self._worker_id, self._cluster_id, self._worker_name)
+
+    def _on_worker_identity_update(
+        self, worker_payload: Optional[Dict[str, Any]]
+    ) -> None:
+        """Share the server-verified identity piggybacked on status sync."""
+        if worker_payload is None:
+            with self._worker_identity_lock:
+                self._shared_worker_identity = None
+            if self._exporter_enabled:
+                self._exporter.refresh_worker_identity()
+            return
+        if self._exporter_enabled and not self._exporter.update_worker_identity(
+            worker_payload
+        ):
+            with self._worker_identity_lock:
+                self._shared_worker_identity = None
+            self._exporter.refresh_worker_identity()
+            return
+        snapshot = SimpleNamespace(
+            id=worker_payload.get("id"),
+            name=worker_payload.get("name"),
+            ip=worker_payload.get("ip"),
+            cluster_id=worker_payload.get("cluster_id"),
+            owner_principal_id=worker_payload.get("owner_principal_id"),
+            system_principal_id=worker_payload.get("system_principal_id"),
+            me=worker_payload.get("me"),
+        )
+        with self._worker_identity_lock:
+            self._shared_worker_identity = (snapshot, time.monotonic())
+
+    def _shared_worker_identity_snapshot(
+        self,
+    ) -> Optional[Tuple[SimpleNamespace, float]]:
+        with self._worker_identity_lock:
+            return self._shared_worker_identity
 
     def _start_trace_proxy_if_needed(self) -> None:
         with self._trace_proxy_lock:
@@ -352,9 +396,12 @@ class Worker:
                     worker_id_getter=self.worker_id,
                     clientset=self._clientset,
                     inference_backend_manager=inference_backend_manager,
+                    worker_identity_getter=self._shared_worker_identity_snapshot,
                 )
                 run_periodically_in_thread(_runtime_metrics_aggregator.aggregate, 3, 30)
-                run_periodically_in_thread(self._exporter.refresh_worker_identity, 15)
+                run_periodically_in_thread(
+                    self._exporter.refresh_worker_identity_if_needed, 15
+                )
 
                 # Start the metric exporter with retry.
                 run_periodically_in_thread(self._exporter.start, 15)
@@ -585,7 +632,7 @@ class Worker:
                 logger.info(f"Serving worker on {self._config.get_gateway_port()}.")
         else:
             logger.info(worker_api_message)
-        server = uvicorn.Server(config)
+        server = create_managed_uvicorn_server(config)
 
         await server.serve()
 
@@ -762,6 +809,18 @@ class Worker:
         if self._worker_id is None:
             logger.debug("Worker ID is not set, skipping heartbeat.")
             return
+        if envs.WORKER_STATUS_SYNC_INTERVAL <= envs.WORKER_HEARTBEAT_INTERVAL:
+            last_status = getattr(
+                getattr(self, "_worker_manager", None),
+                "last_status_sync_monotonic",
+                None,
+            )
+            if isinstance(last_status, (int, float)):
+                skip_window = envs.WORKER_HEARTBEAT_INTERVAL + min(
+                    5.0, envs.WORKER_HEARTBEAT_INTERVAL * 0.25
+                )
+                if (time.monotonic() - last_status) < skip_window:
+                    return
         try:
             resp = self._clientset.http_client.get_httpx_client().post(
                 "/worker-heartbeat", json={}

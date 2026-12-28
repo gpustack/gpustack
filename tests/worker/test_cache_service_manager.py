@@ -3227,3 +3227,21 @@ def test_start_instance_resolves_provider_default_rdma_transport():
 
     container = create.call_args[0][0].containers[0]
     assert getattr(container, "rdma", False) is True
+
+
+@pytest.mark.asyncio
+async def test_watch_cache_service_instances_scopes_to_worker_id():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    manager, clientset = _build_manager(worker_id=42)
+    clientset.cache_service_instances.awatch = AsyncMock(
+        side_effect=asyncio.CancelledError
+    )
+
+    await manager.watch_cache_service_instances_event()
+
+    clientset.cache_service_instances.awatch.assert_awaited_once_with(
+        callback=manager._handle_cache_service_instance_event,
+        params={"worker_id": 42},
+    )

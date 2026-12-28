@@ -14,6 +14,7 @@ import pytest
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import group_capacity, port_budget
 from gpustack.scheduler.group_capacity import GroupCapacity
+from gpustack.scheduler.offer_slot import OfferSlot
 from gpustack.schemas.models import BackendEnum
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.utils.model_ports import port_accelerator_counts
@@ -137,8 +138,8 @@ async def test_every_spanning_combination_on_one_primary_is_kept(monkeypatch):
         group_capacity,
         "count_offer_slots",
         AsyncMock(
-            return_value=SimpleNamespace(
-                slots=2, placements=candidates, notes=[], claim=None
+            return_value=OfferSlot(
+                worker_id=candidates[0].worker.id, slots=2, placements=candidates
             )
         ),
     )
@@ -193,8 +194,8 @@ async def test_spanning_primary_capacity_is_order_independent(
         group_capacity,
         "count_offer_slots",
         AsyncMock(
-            return_value=SimpleNamespace(
-                slots=2, placements=candidates, notes=[], claim=None
+            return_value=OfferSlot(
+                worker_id=candidates[0].worker.id, slots=2, placements=candidates
             )
         ),
     )
@@ -241,8 +242,8 @@ async def test_spanning_accumulates_primary_ports_to_prevent_overcommit(
         group_capacity,
         "count_offer_slots",
         AsyncMock(
-            return_value=SimpleNamespace(
-                slots=2, placements=candidates, notes=[], claim=None
+            return_value=OfferSlot(
+                worker_id=candidates[0].worker.id, slots=2, placements=candidates
             )
         ),
     )
@@ -280,8 +281,8 @@ async def test_spanning_accumulates_primary_port_layout_across_offers(
         group_capacity,
         "count_offer_slots",
         AsyncMock(
-            return_value=SimpleNamespace(
-                slots=2, placements=candidates, notes=[], claim=None
+            return_value=OfferSlot(
+                worker_id=candidates[0].worker.id, slots=2, placements=candidates
             )
         ),
     )
@@ -320,8 +321,8 @@ async def test_spanning_accumulates_shared_subordinate_ports_across_different_pr
         group_capacity,
         "count_offer_slots",
         AsyncMock(
-            return_value=SimpleNamespace(
-                slots=2, placements=candidates, notes=[], claim=None
+            return_value=OfferSlot(
+                worker_id=candidates[0].worker.id, slots=2, placements=candidates
             )
         ),
     )

@@ -122,14 +122,17 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
 
 
 def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
-    """Read deployment flags in launch order without changing the stored command."""
+    """Read launch flags after the caller has selected the vLLM family."""
     command = getattr(model, "run_command", None)
-    if not command or (model.backend and model.backend != BackendEnum.VLLM):
+    if not command:
         return combine_vllm_argv(model.backend_parameters)
 
+    # SQLAlchemy can hydrate a Model without initializing Pydantic private state.
+    private = getattr(model, "__pydantic_private__", None) or {}
+    command_env = private.get("_vllm_command_env")
+    variables = dict(model.env or {}) if command_env is None else dict(command_env)
     # The worker owns these values. Neither a placeholder nor an env entry
     # named gpu_count tells us how many cards will be assigned.
-    variables = dict(model.env or {})
     for name in deployment_variables():
         variables[name] = "{{" + name + "}}"
     rendered = render(command, variables, context="run command")
@@ -422,7 +425,7 @@ def placement_parallelism(
         model.backend_version,
         model.image_name,
         strict=True,
-        user=vllm_placement_parallelism(model),
+        user=vllm_placement_parallelism(model) if family == BackendEnum.VLLM else None,
     )
 
 
@@ -649,6 +652,9 @@ def estimate_available_kv_bytes_per_gpu(
 
     model_parallel_size = max(1, weight_mp_size)
     limiting_gpu_vram = min(per_gpu_reserved)
+    usable_vram = getattr(candidate, "usable_vram_per_gpu", None)
+    if usable_vram is not None:
+        limiting_gpu_vram = min(limiting_gpu_vram, usable_vram)
     if getattr(candidate, "gpu_indexes", None) is None:
         # vGPU / GPU Instance Type claims record raw slice or card VRAM rather
         # than utilization-adjusted VRAM, so apply the engine's fraction here.

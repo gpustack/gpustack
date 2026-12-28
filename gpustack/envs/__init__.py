@@ -12,6 +12,7 @@ DEBUG_ENABLE_TRACEMALLOC = (
 
 # Only the server parses this setting. Workers keep their interpreter thresholds.
 SERVER_GC_THRESHOLD2 = os.getenv("GPUSTACK_SERVER_GC_THRESHOLD2")
+SERVER_UVICORN_BACKLOG = int(os.getenv("GPUSTACK_SERVER_UVICORN_BACKLOG", 2048))
 
 # Database configuration
 DB_ECHO = os.getenv("GPUSTACK_DB_ECHO", "false").lower() == "true"

@@ -126,3 +126,79 @@ async def test_flush_keeps_registered_version_instead_of_late_packet(
     assert persist.await_args.args[0] == [fresh]
     assert fresh.worker_version == '2.3.0'
     assert fresh.state == WorkerStateEnum.READY
+
+
+@pytest.mark.asyncio
+async def test_status_report_include_identity_returns_public_identity(monkeypatch):
+    import json
+    from unittest.mock import AsyncMock
+    from gpustack.server.services import WorkerService
+
+    worker_row = SimpleNamespace(
+        id=7,
+        name="worker-7",
+        ip="10.0.0.7",
+        cluster_id=3,
+        owner_principal_id=11,
+        system_principal_id=22,
+        worker_uuid="secret-worker-uuid",
+        deleted_at=None,
+    )
+    monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker_row))
+
+    default_resp = await workers_route.create_worker_status(
+        _user(worker_id=7), _status()
+    )
+    assert default_resp.status_code == 204
+
+    resp = await workers_route.create_worker_status(
+        _user(worker_id=7), _status(), include_identity=True
+    )
+    async with worker_status_flush_buffer_lock:
+        worker_status_flush_buffer.pop(7, None)
+
+    assert resp.status_code == 200
+    payload = json.loads(resp.body)
+    assert payload == {
+        "id": 7,
+        "name": "worker-7",
+        "ip": "10.0.0.7",
+        "cluster_id": 3,
+        "owner_principal_id": 11,
+        "system_principal_id": 22,
+        "me": True,
+    }
+    assert "worker_uuid" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_row",
+    [
+        None,
+        SimpleNamespace(
+            id=7,
+            name="worker-7",
+            ip="10.0.0.7",
+            cluster_id=3,
+            owner_principal_id=11,
+            system_principal_id=22,
+            deleted_at="2026-01-01T00:00:00Z",
+        ),
+    ],
+)
+async def test_status_report_include_identity_returns_204_when_unavailable(
+    worker_row, monkeypatch
+):
+    from unittest.mock import AsyncMock
+    from gpustack.server.services import WorkerService
+
+    monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker_row))
+
+    resp = await workers_route.create_worker_status(
+        _user(worker_id=7), _status(), include_identity=True
+    )
+    async with worker_status_flush_buffer_lock:
+        worker_status_flush_buffer.pop(7, None)
+
+    assert resp.status_code == 204

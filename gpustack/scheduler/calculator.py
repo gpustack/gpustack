@@ -818,6 +818,7 @@ async def get_pretrained_config_with_workers(
     trust_remote_code: bool = False,
     *,
     backend_family: Optional[str] = None,
+    allow_missing_worker_config: bool = False,
 ) -> Optional[Any]:
     """
     Unified async entry point for getting pretrained config.
@@ -830,6 +831,7 @@ async def get_pretrained_config_with_workers(
         model: Model to get config for
         workers: Available workers (for LOCAL_PATH)
         trust_remote_code: Legacy option, ignored. Metadata never executes repository code.
+        allow_missing_worker_config: Accept a confirmed absence on every matching worker.
 
     Returns:
         PretrainedConfig object or None
@@ -863,6 +865,7 @@ async def get_pretrained_config_with_workers(
                 model,
                 workers,
                 backend_family=backend_family,
+                missing_ok=allow_missing_worker_config,
             )
         else:
             logger.info(f"Trying to get pretrained config from {model.source}")
@@ -1160,6 +1163,7 @@ async def get_pretrained_config_from_workers(
     workers: List[Worker],
     *,
     backend_family: Optional[str] = None,
+    missing_ok: bool = False,
 ) -> Optional[Any]:
     """
     Get pretrained config from remote workers for LOCAL_PATH models.
@@ -1167,6 +1171,7 @@ async def get_pretrained_config_from_workers(
     Args:
         model: Model with source LOCAL_PATH
         workers: List of workers to query
+        missing_ok: Return None if every matching worker reports a missing config.
 
     Returns:
         PretrainedConfig object if successful
@@ -1175,8 +1180,14 @@ async def get_pretrained_config_from_workers(
         ValueError: If config.json cannot be read from any worker.
     """
     config_dict = await read_local_path_file_from_workers(
-        model, "config.json", workers, backend_family=backend_family
+        model,
+        "config.json",
+        workers,
+        backend_family=backend_family,
+        missing_ok=missing_ok,
     )
+    if missing_ok and config_dict is None:
+        return None
 
     return safe_pretrained_config_from_dict(config_dict)
 

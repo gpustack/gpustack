@@ -115,6 +115,7 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 - `--tp-size`：张量并行大小。未显式提供时，GPUStack 根据所选 GPU 推导并设置此参数。
 - `--pp-size`：流水线并行大小。多节点部署中，GPUStack 根据模型和集群配置确定 `--tp-size` 与 `--pp-size` 的组合。
 - 多节点参数：`--nnodes`、`--node-rank`、`--dist-init-addr`。启用分布式推理时，GPUStack 注入这些参数以初始化多节点通信。
+- GPU 显存均衡：使用张量并行时，只要任意一张 GPU 的空闲显存低于其他 GPU 的 90%，SGLang 就会拒绝启动，跨 Worker 时也是如此。只有关闭该检查后，自动调度才会组合这样的 Worker。如需关闭，请设置模型环境变量 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`。
 
 更多详情参见 [SGLang 文档](https://docs.sglang.ai/index.html)。
 
@@ -125,6 +126,16 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括 Qwen-Image、Flux 1 Dev。视频生成部署使用 `video` 类别，视频理解模型仍使用 `llm` 类别。异步任务流程参见[视频生成](../integrations/inference-apis.md#video-generation)。参考图片和参考视频的支持情况取决于所选模型及推理引擎版本。
 
 ### 支持的功能 { #supported-features_1 }
+
+#### 数据并行路由 { #data-parallel-routing }
+
+非 PD 语言模型的 Engine 有多个 DP rank 时，GPUStack 会在主 Worker 上启动一个使用 CPU 的 Router。所有 rank 共用一个 Engine API。
+
+- 使用 SGLang 1.0+ Runner 时，单个 Worker 可设置 `--dp-size=2`，两个各有一张 GPU 的 Worker 可设置 `--tp-size=2 --attn-dp-size=2`。两种 DP 参数只能选一种。旧版 `--dp-size=N --enable-dp-attention` 应替换为 `--attn-dp-size=N`。
+- 原生 `sgl-router` 默认使用 `least_in_flight`。设置 `--policy=round_robin` 或 `--dp-rank-policy=round_robin` 可在 rank 之间轮询。Router 的 `/metrics` 与 API 共用端口。
+- 如需 `cache_aware`、`random`、`power_of_two` 或 `manual`，请选择包含 `sglang-router` `0.3.2` 的 SGLang `0.5.23`。该版本默认为 `cache_aware`。GPUStack 会拒绝显式指定的不兼容策略。
+
+部署原生 Router 前，请升级服务端和所有参与部署的 Worker。
 
 #### 跨 Worker 分布式推理（实验性） { #distributed-inference-across-workers-experimental_1 }
 

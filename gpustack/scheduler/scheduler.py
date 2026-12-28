@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import json
 import logging
 import os
@@ -70,6 +71,7 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 )
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
+    omni_placement_model,
     parse_explicit_omni_parallelism,
     should_skip_auto_omni_tp,
 )
@@ -94,7 +96,10 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
-from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.metadata_errors import (
+    VLLMBackendUnavailable,
+    transient_metadata_error,
+)
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -419,6 +424,10 @@ class Scheduler:
                         )
                 except (PDPairingError, EngineCompatibilityError):
                     raise
+                except VLLMBackendUnavailable as exc:
+                    # Leave the pool unpinned for the periodic evaluation retry.
+                    logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
+                    return
                 except Exception as e:
                     # Even if the evaluation failed, we still want to proceed to deployment.
                     # Cases can be:
@@ -2802,6 +2811,10 @@ async def find_candidate(
     if len(workers) == 0:
         return None, messages
 
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    model = await vllm_version_placement_model(session, model, backend_family, role)
+
     # Initialize candidate selector.
     try:
         candidates_selector = build_candidate_selector(
@@ -2905,17 +2918,21 @@ async def find_candidate(
     # Pick the highest score candidate.
     candidate = pick_highest_score_candidate(candidates)
 
-    # Collect messages.
-    if candidate is None and len(workers) > 0:
-        resource_fit_messages = candidates_selector.get_messages() or [
-            "No workers meet the resource requirements."
-        ]
-        messages.extend(resource_fit_messages)
-    elif candidate and (candidate.overcommit or cpu_only):
-        messages.extend(candidates_selector.get_messages())
-
-    # Return the candidate and messages.
+    messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
+
+
+def _placement_messages(
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    selector: ScheduleCandidatesSelector,
+    cpu_only: bool,
+) -> List[str]:
+    """Report placement failures and warnings after the worker filters pass."""
+    if candidate is None:
+        return selector.get_messages() or ["No workers meet the resource requirements."]
+    if candidate.overcommit or cpu_only:
+        return selector.get_messages()
+    return []
 
 
 def pick_highest_score_candidate(candidates: List[ModelInstanceScheduleCandidate]):
@@ -3134,8 +3151,12 @@ async def evaluate_pretrained_config(
         for_enqueue=for_enqueue,
     )
     family = get_backend_family(model, backend_families)
+    version_width = await set_vllm_version_width(None, model, family)
+    modified = version_width is VLLMVersionWidth.UPDATED or modified
     try:
-        width_changed = set_model_gpus_per_replica(model, backend_family=family)
+        width_changed = await set_placement_gpus_per_replica(
+            model, backend_family=family
+        )
     except EngineCompatibilityError:
         # MindIE parses engine rules while inferring a manual pool's width.
         # Let its selector report the same retryable refusal as for automatic sizing.
@@ -3502,6 +3523,45 @@ def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:
     return True
 
 
+class VLLMVersionWidth(Enum):
+    UNCHANGED = "unchanged"
+    DEFERRED = "deferred"
+    UPDATED = "updated"
+
+
+async def set_vllm_version_width(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    *,
+    before_metadata: bool = False,
+) -> VLLMVersionWidth:
+    """Size an unpinned manual pool once the command layout is known."""
+    selector = model.gpu_selector
+    if (
+        family != BackendEnum.VLLM
+        or not selector
+        or not selector.gpu_ids
+        or selector.gpus_per_replica
+    ):
+        return VLLMVersionWidth.UNCHANGED
+
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    # Enqueue and metadata evaluation size the pool without a database session.
+    placement = await vllm_version_placement_model(
+        session, model, family, cached_catalog=session is None
+    )
+    if placement is model:
+        return VLLMVersionWidth.UNCHANGED
+    if before_metadata and not model.categories:
+        # Metadata may still identify an Omni model with a different stage layout.
+        return VLLMVersionWidth.DEFERRED
+    width = model_gpus_per_replica(placement, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+    return VLLMVersionWidth.UPDATED
+
+
 def _backend_world_size(model, backend_family):
     family = require_backend_family(get_backend(model), backend_family)
     selector = {
@@ -3519,7 +3579,10 @@ def _backend_world_size(model, backend_family):
 
 
 def model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Return the requested width, or None for capacity-based automatic sizing."""
     family = require_backend_family(get_backend(model), backend_family)
@@ -3531,7 +3594,9 @@ def model_gpus_per_replica(
     is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
         model, backend_family=family
     )
-    if is_vllm_omni and should_skip_auto_omni_tp(model, declared_omni_arguments(model)):
+    if omni_args is None:
+        omni_args = declared_omni_arguments(model) if is_vllm_omni else []
+    if is_vllm_omni and should_skip_auto_omni_tp(model, omni_args):
         # Explicit stage topologies and unmodeled advanced omni configs own
         # their GPU layout and must not be clamped by a flat per-stage TP flag.
         if selector and selector.gpu_ids:
@@ -3540,9 +3605,7 @@ def model_gpus_per_replica(
         return None
     if not should_skip_gpu_count_check(model, backend_family=family):
         if is_vllm_omni:
-            width, _, _ = parse_explicit_omni_parallelism(
-                declared_omni_arguments(model)
-            )
+            width, _, _ = parse_explicit_omni_parallelism(omni_args)
             if (
                 width
                 and width > 0
@@ -3569,8 +3632,33 @@ def model_gpus_per_replica(
     return None
 
 
+async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
+    """Use the same backend defaults as candidate selection for manual pools."""
+    selector = model.gpu_selector
+    if (
+        selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+        and backend_family == BackendEnum.VLLM
+        and is_omni_model(model, backend_family=backend_family)
+    ):
+        placement = await omni_placement_model(model)
+        if placement is not model:
+            # Backend defaults render the command. Only the deployment can
+            # opt out of GPU count checks for a manually selected pool.
+            return set_model_gpus_per_replica(
+                model,
+                backend_family=backend_family,
+                omni_args=declared_omni_arguments(placement),
+            )
+    return set_model_gpus_per_replica(model, backend_family=backend_family)
+
+
 def set_model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
@@ -3579,7 +3667,9 @@ def set_model_gpus_per_replica(
     if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
         return False
 
-    gpus_per_replica = model_gpus_per_replica(model, backend_family=backend_family)
+    gpus_per_replica = model_gpus_per_replica(
+        model, backend_family=backend_family, omni_args=omni_args
+    )
     model.gpu_selector.gpus_per_replica = gpus_per_replica
     try:
         flag_modified(model, "gpu_selector")

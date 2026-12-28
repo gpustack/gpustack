@@ -1947,3 +1947,22 @@ async def test_cluster_controller_sync_cluster_state_skips_docker_and_counts_clo
         )
     assert cloud_cluster.state == ClusterStateEnum.PENDING
     update_mock.assert_awaited_once_with(session=session, auto_commit=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_controller_reconcile_skips_session_on_healthy_status_update():
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.cluster_id = 1
+    worker.state = WorkerStateEnum.READY
+    worker.unreachable = False
+    worker.heartbeat_time = datetime.now(timezone.utc)
+
+    controller = WorkerController.__new__(WorkerController)
+    event = Event(
+        type=EventType.UPDATED,
+        data=worker,
+        changed_fields={"status": ([], [worker.status])},
+    )
+    with patch("gpustack.server.controllers.async_session") as mock_session:
+        await controller._reconcile(event)
+        mock_session.assert_not_called()

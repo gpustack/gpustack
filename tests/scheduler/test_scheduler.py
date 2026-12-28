@@ -156,6 +156,9 @@ async def test_diffusion_detection_precedes_text_architecture_check(config, back
 async def test_unselected_backend_sizes_manual_pool_after_classification(
     config, monkeypatch, repo_id, pool_size, tp, category
 ):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     worker = linux_nvidia_4_4080_16gx4()
     worker.cluster_id = 1
     model = ModelSpec(
@@ -602,6 +605,30 @@ def test_set_model_gpus_per_replica_skip_gpu_count_check(case_name, env, expecte
     assert model.gpu_selector.gpus_per_replica == expected, f"case '{case_name}' failed"
 
 
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, "vllm", "vendor-engine"])
+def test_vllm_placement_reads_command_for_resolved_family(backend):
+    from gpustack.utils.context_length import placement_parallelism
+
+    model = make_model(
+        backend=backend,
+        run_command="vllm serve {{model_path}} --tensor-parallel-size 2",
+    )
+    assert scheduler.model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) == 2
+    assert placement_parallelism(model, BackendEnum.VLLM, [4]).tp == 2
+
+
+@pytest.mark.parametrize("family", [BackendEnum.SGLANG, BackendEnum.CUSTOM])
+def test_non_vllm_family_ignores_vllm_placement_flags_in_command(family):
+    from gpustack.utils.context_length import placement_parallelism
+
+    model = make_model(
+        backend="vendor-engine",
+        run_command="serve {{model_path}} --tensor-parallel-size 2",
+    )
+    assert scheduler.model_gpus_per_replica(model, backend_family=family) is None
+    assert placement_parallelism(model, family, [4]).tp == 4
+
+
 def test_pd_default_width_accounts_for_every_engine_sharing_the_pool():
     from gpustack.schemas.models import RoleSpec
 
@@ -757,6 +784,10 @@ async def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(
 async def test_unselected_backend_sizes_pool_when_architecture_check_is_skipped(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        "gpustack.scheduler.evaluator.load_backend_definition",
+        AsyncMock(return_value=None),
+    )
     model = make_model(
         gpu_ids=_MANUAL_8_GPU_IDS[:4],
         gpus_per_replica=None,

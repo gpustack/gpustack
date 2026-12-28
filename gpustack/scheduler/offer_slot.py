@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Sequence
 
+from gpustack.policies.blocked_gpus import BlockedGPUs
 from gpustack.policies.base import MemberResourceClaim
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,9 @@ class OfferSlot:
     # in its way. Same source, so the two paths cannot describe one cluster
     # differently.
     notes: List[str] = field(default_factory=list)
+    # GPUs that existing allocations rule out. Kept apart from `notes` because
+    # it differs on every worker, and the caller reports it once for them all.
+    blocked_gpus: Optional[BlockedGPUs] = None
     # What the selector priced ONE member of this role at, whether or not any
     # fit. A group that does not fit has no placement to read a claim off, so
     # without this the refusal can say how many members are missing but never
@@ -164,6 +168,7 @@ async def count_offer_slots(
             # rather than reconstructed, because the sentences it produces are
             # the same ones the single-instance refusal shows.
             result.notes = list(_notes_of(selector))
+            result.blocked_gpus = _blocked_gpus_of(selector)
             return result
 
         result.slots += 1
@@ -186,7 +191,9 @@ def _notes_of(selector) -> List[str]:
     tests hand in stubs: a counting pass must not fail over a diagnostic, and
     a missing explanation is a worse message rather than a broken schedule.
     """
-    getter = getattr(selector, "get_messages", None)
+    getter = getattr(selector, "get_notes", None) or getattr(
+        selector, "get_messages", None
+    )
     if getter is None:
         return []
     try:
@@ -194,6 +201,12 @@ def _notes_of(selector) -> List[str]:
     except Exception as e:  # pragma: no cover - diagnostics only
         logger.debug("Selector could not explain itself: %s", e)
         return []
+
+
+def _blocked_gpus_of(selector) -> Optional[BlockedGPUs]:
+    """The GPUs the selector found blocked, if it tracks them."""
+    getter = getattr(selector, "get_blocked_gpus", None)
+    return getter() if getter is not None else None
 
 
 def _claim_of(selector) -> Optional[MemberResourceClaim]:

@@ -42,6 +42,7 @@ from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
 from gpustack.scheduler.calculator import reuse_pretrained_configs
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
+from gpustack.policies.blocked_gpus import BlockedGPUs
 from gpustack.policies.event_recorder.recorder import quiet_selector_info_logs
 from gpustack.policies.lookup_table import reuse_lookup_tensors
 from gpustack.policies.utils import (
@@ -168,6 +169,9 @@ class GroupCapacity:
         # what stood in its way, and without them the two refusal paths
         # describe the same cluster in incomparable units.
         self._notes: Dict[str, List[str]] = {}
+        # Merged by GPU across workers, so it takes one line of a refusal
+        # however many workers are full and none of the `_MAX_NOTES` budget.
+        self._blocked_gpus: Dict[str, BlockedGPUs] = {}
         # role -> what the FILTER CHAIN said while narrowing the fleet, kept in
         # a list of its own rather than pushed through `_remember_notes`.
         # The separation is the point: `_MAX_NOTES` caps the capacity notes
@@ -342,6 +346,7 @@ class GroupCapacity:
                 # is what made every later member invisible to the next role.
                 self._offers[(role, worker_id)] = list(offer.placements)
             self._remember_notes(role, offer.notes)
+            self._remember_blocked_gpus(role, offer.blocked_gpus)
             self._remember_claim(role, offer.claim)
             if offer.unavailable and offer.slots == 0:
                 # Nothing was proven about this worker. Leaving it out is the
@@ -577,6 +582,7 @@ class GroupCapacity:
             self._projected[role], usable, instances, limit
         )
         self._remember_notes(role, offer.notes)
+        self._remember_blocked_gpus(role, offer.blocked_gpus)
         self._remember_claim(role, offer.claim)
         if not offer.placements:
             return measured
@@ -673,6 +679,13 @@ class GroupCapacity:
             if text and text not in kept and len(kept) < self._MAX_NOTES:
                 kept.append(text)
 
+    def _remember_blocked_gpus(
+        self, role: str, blocked_gpus: Optional[BlockedGPUs]
+    ) -> None:
+        """Merge the GPUs that existing allocations rule out for this role."""
+        if blocked_gpus is not None:
+            self._blocked_gpus.setdefault(role, BlockedGPUs()).merge(blocked_gpus)
+
     def _remember_claim(self, role: str, claim: Optional[MemberResourceClaim]) -> None:
         """Keep what a member of this role costs, once it has been priced.
 
@@ -742,6 +755,9 @@ class GroupCapacity:
         ):
             if note not in out:
                 out.append(note)
+        blocked_gpus = self._blocked_gpus.get(role)
+        if blocked_gpus and (line := blocked_gpus.message()):
+            out.append(f"- {line}")
         return out
 
     def _committed_port_demand(
@@ -1252,6 +1268,7 @@ class GroupCapacity:
                     placements=[],
                     unavailable=cached_offer.unavailable,
                     notes=list(cached_offer.notes),
+                    blocked_gpus=cached_offer.blocked_gpus,
                     claim=cached_offer.claim,
                 )
             if cached_offer.slots >= limit:
@@ -1261,6 +1278,7 @@ class GroupCapacity:
                     placements=list(cached_offer.placements[:limit]),
                     unavailable=None,
                     notes=list(cached_offer.notes),
+                    blocked_gpus=cached_offer.blocked_gpus,
                     claim=cached_offer.claim,
                 )
             if cached_offer.slots < cached_limit and cached_offer.unavailable is None:

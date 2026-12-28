@@ -1,3 +1,5 @@
+from typing import Any, Dict, Optional
+
 from gpustack.api.exceptions import raise_if_response_error
 from gpustack.schemas.workers import (
     WorkerStatusPublic,
@@ -12,22 +14,42 @@ class WorkerStatusClient:
         self._client = client
         self._url = "/worker-status"
 
-    def create(self, model_create: WorkerStatusPublic):
-        response = self._client.get_httpx_client().post(
-            self._url,
-            content=model_create.model_dump_json(),
-            headers={"Content-Type": "application/json"},
-        )
+    def create(
+        self,
+        model_create: WorkerStatusPublic,
+        *,
+        include_identity: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        kwargs: Dict[str, Any] = {
+            "content": model_create.model_dump_json(),
+            "headers": {"Content-Type": "application/json"},
+        }
+        if include_identity:
+            kwargs["params"] = {"include_identity": "true"}
+        response = self._client.get_httpx_client().post(self._url, **kwargs)
         raise_if_response_error(response)
+        if include_identity and getattr(response, "status_code", 204) == 200:
+            payload = response.json()
+            return payload if isinstance(payload, dict) else None
         return None
 
-    async def create_async(self, model_create: WorkerStatusPublic):
-        response = await self._client.get_async_httpx_client().post(
-            self._url,
-            content=model_create.model_dump_json(),
-            headers={"Content-Type": "application/json"},
-        )
+    async def create_async(
+        self,
+        model_create: WorkerStatusPublic,
+        *,
+        include_identity: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        kwargs: Dict[str, Any] = {
+            "content": model_create.model_dump_json(),
+            "headers": {"Content-Type": "application/json"},
+        }
+        if include_identity:
+            kwargs["params"] = {"include_identity": "true"}
+        response = await self._client.get_async_httpx_client().post(self._url, **kwargs)
         raise_if_response_error(response)
+        if include_identity and getattr(response, "status_code", 204) == 200:
+            payload = response.json()
+            return payload if isinstance(payload, dict) else None
         return None
 
 

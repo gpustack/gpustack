@@ -1428,3 +1428,83 @@ def test_hybrid_mapping_rejects_unmatched_launch_snapshot(change):
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_exporter_scalar_worker_projection_queries_real_session(monkeypatch):
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+    from gpustack.schemas.workers import Worker, WorkerStatus
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="default",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(
+                Worker(
+                    id=10,
+                    name="worker-10",
+                    hostname="worker-10",
+                    ip="10.0.0.10",
+                    advertise_address="10.0.0.10",
+                    ifname="eth0",
+                    port=10150,
+                    metrics_port=10151,
+                    worker_uuid="uuid-10",
+                    cluster_id=1,
+                    state=WorkerStateEnum.READY,
+                    labels={"env": "bench"},
+                    status=WorkerStatus(),
+                )
+            )
+            await session.commit()
+
+        async with AsyncSession(engine) as session:
+            monkeypatch.setattr(
+                "gpustack.exporter.exporter.CacheService.all_by_fields",
+                AsyncMock(return_value=[]),
+            )
+            monkeypatch.setattr(
+                "gpustack.exporter.exporter.Cluster.all",
+                AsyncMock(
+                    return_value=[
+                        SimpleNamespace(
+                            id=1,
+                            name="default",
+                            provider=ClusterProvider.Docker,
+                            state=ClusterStateEnum.READY,
+                            cluster_models=[],
+                        )
+                    ]
+                ),
+            )
+            exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+            metrics = await exporter._collect_metrics(session)
+            assert _sample_labels(metrics, "gpustack:worker_status") == {
+                "cluster_id": "1",
+                "cluster_name": "default",
+                "worker_id": "10",
+                "worker_name": "worker-10",
+                "state": WorkerStateEnum.READY,
+            }
+            targets = await _metrics_targets(session, is_proxy=False)
+            assert targets == [
+                {
+                    "labels": {"cluster_id": "1", "cluster_name": "default"},
+                    "targets": ["10.0.0.10:10151"],
+                }
+            ]
+    finally:
+        await engine.dispose()

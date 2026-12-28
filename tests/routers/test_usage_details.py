@@ -352,8 +352,9 @@ def test_text_filters_match_by_glob_or_exactly_and_tags_by_key():
     exact = sql_for(request_path="/v1/chat/completions")
     assert "model_usage_details.request_path = '/v1/chat/completions'" in exact
 
-    # The outcome class is a range on the two-valued code, taken from the
-    # union's projected column, which is the derived one.
+    # The outcome class is a range on the stored status code (200 for a 2xx,
+    # the reported 4xx / 5xx for a failure), taken from the union's projected
+    # column, which is the derived one.
     derived = DERIVED_STATUS_CODE.format(table="model_usage_details")
     assert f"{derived} < 400" in sql_for(status="success")
     assert f"{derived} >= 400" in sql_for(status="failure")
@@ -443,11 +444,25 @@ def test_meta_takes_only_the_range_and_scope():
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"status_code": 404}, {"perPage": 2000}, {"page": 0}, {"request_id": "  "}],
+    [{"status_code": 999}, {"perPage": 2000}, {"page": 0}, {"request_id": "  "}],
 )
 def test_list_params_reject_what_the_page_cannot_honour(overrides):
     with pytest.raises(ValidationError):
         UsageDetailsListParams(**{**RANGE, **overrides})
+
+
+@pytest.mark.parametrize("status_code", [200, 404, 429, 500, 502, 503])
+def test_list_params_accept_http_status_codes(status_code):
+    params = UsageDetailsListParams(**{**RANGE, "status_code": status_code})
+    assert params.status_code == status_code
+
+
+@pytest.mark.parametrize("status_code", [99, 100, 201, 302, 399, 600, 999])
+def test_list_params_reject_status_codes_the_row_cannot_hold(status_code):
+    # Rows store 200 or a reported 4xx/5xx failure; anything else is
+    # normalized at ingest and could never match the filter.
+    with pytest.raises(ValidationError):
+        UsageDetailsListParams(**{**RANGE, "status_code": status_code})
 
 
 def _row(**overrides):

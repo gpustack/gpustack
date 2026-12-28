@@ -1,6 +1,7 @@
 import asyncio
 from functools import partial
 import logging
+import random
 import threading
 import time
 from typing import Any, Awaitable, Callable, Coroutine, Optional, TypeVar
@@ -137,6 +138,14 @@ async def run_in_thread(sync_func, timeout: Optional[float] = None, *args, **kwa
         return await task
 
     return await asyncio.wait_for(task, timeout=timeout)
+
+
+def watch_reconnect_delay(
+    min_seconds: float = 2.0,
+    max_seconds: float = 10.0,
+) -> float:
+    """Return a jittered delay before reconnecting a dropped watch stream."""
+    return random.uniform(min_seconds, max_seconds)
 
 
 def run_asyncio(coro: Coroutine[Any, Any, T]) -> T:

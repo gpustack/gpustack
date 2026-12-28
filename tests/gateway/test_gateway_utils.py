@@ -10,6 +10,7 @@ from gpustack import envs
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     RoutePrefix,
+    ai_proxy_model_deny_sentinel,
     async_video_regexes,
     cleanup_generic_proxy_router,
     cleanup_generic_proxy_router_spec_diff,
@@ -45,6 +46,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderTypeEnum,
     OpenAIConfig,
     OllamaConfig,
+    ProviderModel,
 )
 from gpustack.gateway.client.networking_higress_io_v1_api import (
     McpBridgeProxy,
@@ -1915,3 +1917,100 @@ def test_unmanaged_instance_uses_api_port_before_reserved_ports(api_port, expect
     (endpoint,) = model_instance_endpoints(instance)
 
     assert endpoint.port == expected
+
+
+# --- provider entry modelMapping ------------------------------------------
+
+
+def _model_provider(*model_names: str, provider_id: int = 7, **config_kwargs):
+    return ModelProvider(
+        id=provider_id,
+        name=f"openai-{provider_id}",
+        api_tokens=["sk-test"],
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI, **config_kwargs),
+        models=[ProviderModel(name=name, category="llm") for name in model_names],
+    )
+
+
+def test_the_provider_entry_maps_every_declared_model_to_itself():
+    sentinel = ai_proxy_model_deny_sentinel(7)
+    (config,) = provider_proxy_plugin_spec(_model_provider("gpt-4o", "gpt-4o-mini"))[0]
+
+    assert config["modelMapping"] == {
+        "gpt-4o": "gpt-4o",
+        "gpt-4o-mini": "gpt-4o-mini",
+        "*": sentinel,
+    }
+    # The plugin answers a local 404 naming the model the client asked for
+    # when the mapped name is this one.
+    assert config["modelDenySentinel"] == sentinel
+
+
+def test_the_provider_entry_follows_the_declared_models():
+    # The entry is re-rendered on every provider event, so adding or removing
+    # a declared model moves the gate with it.
+    before = provider_proxy_plugin_spec(_model_provider("gpt-4o"))[0][0]
+    after = provider_proxy_plugin_spec(_model_provider("gpt-4o", "gpt-4.1"))[0][0]
+
+    assert "gpt-4.1" not in before["modelMapping"]
+    assert after["modelMapping"]["gpt-4.1"] == "gpt-4.1"
+
+
+def test_a_declared_name_the_plugin_would_read_as_a_rule_is_still_gated():
+    # Dropping such a name would hand a model the administrator declared to
+    # the wildcard, i.e. a local 404 for a model that exists.
+    (config,) = provider_proxy_plugin_spec(_model_provider("gpt-4o", "weird*", "~odd"))[
+        0
+    ]
+
+    mapping = config["modelMapping"]
+    assert mapping["~^weird\\*$"] == "weird*"
+    assert mapping["~^\\~odd$"] == "~odd"
+    assert mapping["*"] == ai_proxy_model_deny_sentinel(7)
+
+
+def test_a_provider_config_cannot_override_the_gating():
+    # ``BaseProviderConfig`` allows extra fields, so a config could carry the
+    # plugin's own keys; the server owns them, and a provider that declares no
+    # model at all still gets the generated backstop.
+    provider = _model_provider()
+    provider.config = OpenAIConfig(
+        type=ModelProviderTypeEnum.OPENAI,
+        modelMapping={"*": "gpt-4o"},
+        modelDenySentinel="anything",
+    )
+
+    (config,) = provider_proxy_plugin_spec(provider)[0]
+
+    assert config["modelMapping"] == {"*": ai_proxy_model_deny_sentinel(7)}
+    assert config["modelDenySentinel"] == ai_proxy_model_deny_sentinel(7)
+
+
+def test_a_passthrough_provider_entry_is_left_alone():
+    # The plugin skips the whole body transform on a ``protocol: original``
+    # entry, so neither a mapping nor a deny could fire there; whatever the
+    # config carries for those keys stays as the operator wrote it.
+    (config,) = provider_proxy_plugin_spec(
+        _model_provider("gpt-4o", protocol="original", modelMapping={"a": "b"})
+    )[0]
+
+    assert config["modelMapping"] == {"a": "b"}
+    assert "modelDenySentinel" not in config
+
+
+def test_one_providers_refusal_does_not_cost_the_others_their_gate():
+    # The entries of every provider are rendered in one pass, so a declared
+    # model that resolves to one provider's own sentinel must not abort the
+    # whole catalogue: that provider loses its gate, the rest keep theirs.
+    offending = _model_provider(ai_proxy_model_deny_sentinel(8), provider_id=8)
+    healthy = _model_provider("gpt-4o", provider_id=7)
+
+    configs, _rules = provider_proxy_plugin_spec(offending, healthy)
+
+    by_id = {config["id"]: config for config in configs}
+    assert "modelMapping" not in by_id["provider-8"]
+    assert "modelDenySentinel" not in by_id["provider-8"]
+    assert by_id["provider-7"]["modelMapping"] == {
+        "gpt-4o": "gpt-4o",
+        "*": ai_proxy_model_deny_sentinel(7),
+    }

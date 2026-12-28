@@ -349,17 +349,24 @@ async def _stream_response_chunks(
 ) -> AsyncGenerator[str, None]:
     """Stream the response content in chunks, processing each line for SSE format."""
     chunk_size = 4096  # 4KB
-    chunk_buffer = b""
+    pending = bytearray()
     async for data in resp.content.iter_chunked(chunk_size):
-        lines = (chunk_buffer + data).split(b'\n')
-        chunk_buffer = lines.pop(-1)
-
+        # Split only the new bytes so long SSE lines are not rescanned per chunk.
+        lines = data.split(b'\n')
+        tail = lines.pop()
+        if lines and pending:
+            pending.extend(lines[0])
+            lines[0] = bytes(pending)
+            pending.clear()
+        pending.extend(tail)
         for line_bytes in lines:
             if line_bytes:
                 yield _process_stream_line(line_bytes)
 
-    if chunk_buffer:
-        yield _process_stream_line(chunk_buffer)
+    if pending:
+        line_bytes = bytes(pending)
+        pending.clear()
+        yield _process_stream_line(line_bytes)
 
 
 async def stream_to_worker(

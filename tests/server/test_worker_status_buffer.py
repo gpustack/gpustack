@@ -384,3 +384,210 @@ async def test_status_flush_never_moves_the_heartbeat_back(
 
     assert worker.heartbeat_time == max(flushed, reported)
     assert worker.state == WorkerStateEnum.READY
+
+
+@pytest.mark.asyncio
+async def test_status_flush_defers_existing_status_column_when_overwritten(
+    monkeypatch, engine
+):
+    from gpustack.schemas.workers import CPUInfo
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1, 2)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    select_sqls: List[str] = []
+
+    def _capture_select(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, Select):
+            select_sqls.append(str(clauseelement.compile(dialect=postgresql.dialect())))
+
+    event.listen(engine.sync_engine, "before_execute", _capture_select)
+    try:
+        new_status = WorkerStatus(cpu=CPUInfo(total=16, utilization_rate=25.0))
+        buffer.worker_status_flush_buffer.update(
+            {
+                1: {"status": new_status, "heartbeat_time": received},
+                2: {"status": new_status, "heartbeat_time": received},
+            }
+        )
+        await buffer.flush_worker_status()
+    finally:
+        event.remove(engine.sync_engine, "before_execute", _capture_select)
+
+    assert len(select_sqls) == 1
+    assert "workers.status" not in select_sqls[0]
+
+    async with AsyncSession(engine) as session:
+        rows = await Worker.all_by_ids(session, [1, 2])
+    assert [w.status.cpu.total for w in rows] == [16, 16]
+
+
+@pytest.mark.asyncio
+async def test_status_flush_keeps_status_column_when_batch_lacks_status(
+    monkeypatch, engine
+):
+    """A batch containing any report without ``status`` must load the existing
+    ``workers.status`` column rather than deferring it."""
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1, 2)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    select_sqls: List[str] = []
+
+    def _capture_select(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, Select):
+            select_sqls.append(str(clauseelement.compile(dialect=postgresql.dialect())))
+
+    event.listen(engine.sync_engine, "before_execute", _capture_select)
+    try:
+        buffer.worker_status_flush_buffer.update(
+            {
+                1: {"ip": "10.0.1.1", "heartbeat_time": received},
+                2: {"status": WorkerStatus(), "heartbeat_time": received},
+            }
+        )
+        await buffer.flush_worker_status()
+    finally:
+        event.remove(engine.sync_engine, "before_execute", _capture_select)
+
+    assert len(select_sqls) == 1
+    assert "workers.status" in select_sqls[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "distributed,expected_ttl",
+    [(False, 35), (True, 15)],
+)
+async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
+    monkeypatch, engine, distributed, expected_ttl
+):
+    import json
+    from gpustack.schemas.workers import WorkerPublic
+    from gpustack.server import cache as cache_module
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    monkeypatch.setattr(buffer, "is_distributed_cache_enabled", lambda: distributed)
+    _flush_to(monkeypatch, engine)
+
+    recorded_ttls = []
+    real_set_sync = cache_module.set_cache_by_key_sync
+
+    def spy_set_sync(*args, **kwargs):
+        recorded_ttls.append(kwargs.get("ttl"))
+        return real_set_sync(*args, **kwargs)
+
+    monkeypatch.setattr(buffer, "set_cache_by_key_sync", spy_set_sync)
+    await cache_module.cache.clear()
+    try:
+        buffer.worker_status_flush_buffer[1] = {
+            "status": WorkerStatus(),
+            "heartbeat_time": received,
+        }
+        await buffer.flush_worker_status()
+
+        assert recorded_ttls == [expected_ttl]
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 1)
+        cached = await cache_module.cache.get(key)
+        assert isinstance(cached, Worker)
+        from sqlalchemy import inspect as sa_inspect
+
+        assert sa_inspect(cached).detached is True
+        assert cached.created_at.tzinfo == datetime.timezone.utc
+        assert cached.updated_at.tzinfo == datetime.timezone.utc
+        assert cached.heartbeat_time.tzinfo == datetime.timezone.utc
+
+        wire = json.loads(
+            WorkerPublic.model_validate(cached, from_attributes=True).model_dump_json(
+                by_alias=True
+            )
+        )
+        assert wire["updated_at"].endswith("Z")
+        assert wire["created_at"].endswith("Z")
+        assert wire["heartbeat_time"].endswith("Z")
+    finally:
+        await cache_module.cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_status_flush_write_through_detaches_without_deepcopying_status(
+    monkeypatch, engine
+):
+    from gpustack.server import cache as cache_module
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    status_payload = WorkerStatus()
+    deepcopy_calls = 0
+    orig_deepcopy = WorkerStatus.__deepcopy__
+
+    def counting_deepcopy(self, memo=None):
+        nonlocal deepcopy_calls
+        deepcopy_calls += 1
+        return orig_deepcopy(self, memo)
+
+    monkeypatch.setattr(WorkerStatus, "__deepcopy__", counting_deepcopy)
+    await cache_module.cache.clear()
+    try:
+        buffer.worker_status_flush_buffer[1] = {
+            "status": status_payload,
+            "heartbeat_time": received,
+        }
+        await buffer.flush_worker_status()
+
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 1)
+        cached = await cache_module.cache.get(key)
+        assert cached is not None
+        assert cached.status is status_payload
+        # CommitEvent.snapshot() deep-copies once for the EventBus payload; the
+        # cache write-through detaches the committed row without a second copy.
+        assert deepcopy_calls == 1
+    finally:
+        await cache_module.cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_status_flush_skips_write_through_on_concurrent_commit(
+    monkeypatch, engine
+):
+    from gpustack.server import cache as cache_module
+    from gpustack.server import services as services_module
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    real_batch_update = WorkerService.batch_update
+
+    async def batch_update_with_concurrent_commit(self, workers, **kwargs):
+        updated = await real_batch_update(self, workers, **kwargs)
+        # Simulate another transaction committing on worker 1 before we write through.
+        services_module._worker_commit_gen[1] = (
+            services_module.get_worker_commit_gen(1) + 1
+        )
+        return updated
+
+    monkeypatch.setattr(
+        WorkerService, "batch_update", batch_update_with_concurrent_commit
+    )
+    await cache_module.cache.clear()
+    try:
+        buffer.worker_status_flush_buffer[1] = {
+            "status": WorkerStatus(),
+            "heartbeat_time": received,
+        }
+        await buffer.flush_worker_status()
+
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 1)
+        assert await cache_module.cache.get(key) is None
+    finally:
+        await cache_module.cache.clear()

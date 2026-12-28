@@ -130,10 +130,12 @@ class ModelUsageMetrics(BaseModel):
     # report to estimate them from.
     image_count: int = 0
     image_pixel_count: int = 0
-    # ``completed`` is True iff the canonical usage chunk was observed before
-    # the stream ended. When False, token fields may be 0 (OpenAI/vLLM) or
-    # partial (Anthropic message_start carries input_token early), so the
-    # server falls back to estimation from the byte/chunk fields below.
+    # ``completed`` is True iff the gateway saw a 2xx response reach its normal
+    # terminus. When False, token fields may be 0 (OpenAI/vLLM) or partial
+    # (Anthropic message_start carries input_token early). An interrupted
+    # report — including one with no reported status — is estimated from the
+    # byte/chunk fields below; a report carrying an explicit non-2xx status is
+    # a finished failure and is left unestimated.
     completed: bool = False
     output_chunk_count: int = 0
     request_content_bytes: int = 0
@@ -148,9 +150,10 @@ class ModelUsageMetrics(BaseModel):
     # chunks -- so ``None`` is the ordinary case, not a degraded one. No
     # duration field beside it: the duration is the two stamps above.
     ttft_ms: Optional[int] = None
-    # Request outcome as the gateway saw it: ``200`` or ``500``. ``None`` when
-    # the report doesn't carry one, in which case the row is classified from
-    # ``completed`` (see ``_resolve_status_code``).
+    # Request outcome as the gateway saw it: the client-visible HTTP status.
+    # A 2xx is stored as ``200``, a 4xx / 5xx is kept as reported. ``None``
+    # when the report doesn't carry one, in which case the row is classified
+    # from ``completed`` (see ``_resolve_status_code``).
     status_code: Optional[int] = None
     # Envoy's ``x-request-id``, echoed to the caller by the gateway plugin so
     # there is an id to quote. Not unique per row: a fallback pass is an
@@ -348,21 +351,26 @@ def _bounded_ttft_ms(value: Optional[int]) -> Optional[int]:
 
 
 def _resolve_status_code(metric: ModelUsageMetrics) -> int:
-    """The two-valued outcome stored on the audit row.
+    """The outcome status stored on the audit row.
 
-    The gateway plugin reports the upstream's own HTTP status (``200``,
-    ``429``, ``503``, …) and treats any 2xx as a normally completed request,
-    so a 2xx is kept as ``200`` and every other reported value collapses to
-    ``500``: the column distinguishes "succeeded" from "did not", and a 4xx,
-    a 5xx or a proxy-remapped 502 all mean the request did not succeed. A
-    report without a code — the upstream never answered, or an older plugin
-    — is classified by whether the canonical usage chunk arrived, so rows
-    written before the plugin reported the field and the migration's
-    backfill agree on every old row.
+    The gateway plugin reports the HTTP status the response carried (``200``,
+    ``404``, ``429``, ``503``, …). Any 2xx is normalized to ``200``: the
+    column distinguishes "succeeded" from "did not", not the 2xx vocabulary.
+    A reported 4xx or 5xx is kept as is, so a missing worker's ``404`` and a
+    worker-offline ``503`` stay distinguishable in the audit trail. Any other
+    reported code (1xx, 3xx, or outside HTTP's range) cannot be a success and
+    is recorded as ``USAGE_STATUS_ERROR`` rather than silently becoming
+    ``200``. Only a report without a code is classified by ``completed``, the
+    same signal the migration's backfill uses for rows written before the
+    plugin reported the field.
     """
     reported = metric.status_code
     if reported is not None:
-        return USAGE_STATUS_OK if 200 <= reported < 300 else USAGE_STATUS_ERROR
+        if 200 <= reported < 300:
+            return USAGE_STATUS_OK
+        if 400 <= reported <= 599:
+            return reported
+        return USAGE_STATUS_ERROR
     return USAGE_STATUS_OK if metric.completed else USAGE_STATUS_ERROR
 
 
@@ -463,11 +471,18 @@ def _estimate_partial_usage(metric: ModelUsageMetrics) -> None:
     """Backfill input_token / output_token for incomplete reports in place.
 
     Only fills slots that are still empty so that legitimate partial values
-    (e.g. Anthropic's early ``input_token``) survive untouched. Estimation
-    is intentionally a server-side concern — the proxy never applies these
-    ratios itself.
+    (e.g. Anthropic's early ``input_token``) survive untouched. A report with
+    a reported non-2xx status is a finished failure, not an interrupted
+    stream, so it is left unestimated: estimating it would bill tokens for a
+    request the upstream refused. A report with no reported status and
+    ``completed=False`` is treated as interrupted — the connection may have
+    dropped before any response headers arrived — and is estimated.
+    Estimation is intentionally a server-side concern — the proxy never
+    applies these ratios itself.
     """
     if metric.completed:
+        return
+    if metric.status_code is not None and not (200 <= metric.status_code < 300):
         return
     if metric.input_token <= 0 and metric.request_content_bytes > 0:
         metric.input_token = max(
@@ -903,9 +918,19 @@ async def flush_gateway_metrics():
                 del _writing_by_id[request_id]
 
 
-async def flush_gateway_metrics_to_db():
+GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.5
+
+
+async def flush_gateway_metrics_to_db(stop: Optional[asyncio.Event] = None):
     while True:
-        await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        if stop is None:
+            await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        else:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=FLUSH_INTERVAL_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                pass
         try:
             await flush_gateway_metrics()
         except asyncio.CancelledError:
@@ -915,6 +940,61 @@ async def flush_gateway_metrics_to_db():
             # exception propagates through the server's asyncio.gather and
             # crashes the whole process. Log and retry on the next tick.
             logger.exception("Error in gateway metrics flush loop")
+
+
+async def drain_gateway_metrics_flusher(
+    stop: Optional[asyncio.Event],
+    flusher: Optional[asyncio.Task],
+    budget_seconds: float = GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS,
+) -> None:
+    """Stop the periodic flusher cleanly and run a bounded final flush.
+
+    Waiting on ``stop`` rather than cancelling lets an in-flight DB write
+    finish instead of aborting mid-commit, and the final flush persists any
+    reports buffered since the last tick within the shared timeout budget.
+    """
+    if stop is not None:
+        stop.set()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(budget_seconds, 0.0)
+    if flusher is not None and not flusher.done():
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(flusher),
+                timeout=max(deadline - loop.time(), 0.0),
+            )
+        except asyncio.TimeoutError:
+            flusher.cancel()
+            await asyncio.gather(flusher, return_exceptions=True)
+            logger.error(
+                "Gateway metrics flush did not finish within the shutdown "
+                "budget; abandoning it."
+            )
+        except Exception:
+            logger.exception("Gateway metrics flush loop failed on shutdown")
+
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        logger.error("No shutdown budget left for the final gateway metrics flush.")
+    else:
+        try:
+            await asyncio.wait_for(flush_gateway_metrics(), timeout=remaining)
+        except asyncio.TimeoutError:
+            logger.error(
+                "Final gateway metrics flush did not finish within the "
+                "shutdown budget; abandoning it."
+            )
+        except Exception:
+            logger.exception("Error flushing gateway metrics on shutdown")
+
+    async with gateway_buffers_lock:
+        unflushed = len(gateway_details_buffer)
+    if unflushed:
+        logger.error(
+            "Exiting with %d detail usage reports that could not be "
+            "written to the database.",
+            unflushed,
+        )
 
 
 # Named lock that serializes rollup writes across processes for the duration

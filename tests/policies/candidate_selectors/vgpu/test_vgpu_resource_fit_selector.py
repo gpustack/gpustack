@@ -1156,7 +1156,19 @@ async def test_gguf_local_extended_kv_cache_adds_to_parsed_ram(config):
 
 
 @pytest.mark.asyncio
-async def test_gguf_explicit_partial_gpu_layers_uses_matching_estimate(config):
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--gpu-layers", "4"],
+        ["--gpu_layers=4"],
+        ["-ngl 8", "--n_gpu_layers 4"],
+        ["--n_gpu-layers=4"],
+        ["--n-gpu_layers=4"],
+    ],
+)
+async def test_gguf_explicit_partial_gpu_layers_uses_matching_estimate(
+    config, parameters
+):
     """An explicit --gpu-layers count selects the corresponding partial-offload
     VRAM and host RAM estimate instead of full offload."""
     from gpustack.scheduler.calculator import (
@@ -1175,7 +1187,7 @@ async def test_gguf_explicit_partial_gpu_layers_uses_matching_estimate(config):
     model = _make_gguf_vgpu_model(
         selector_spec,
         cpu_offloading=True,
-        backend_parameters=["--gpu-layers", "4"],
+        backend_parameters=parameters,
     )
     instance_type = make_instance_type(
         name="pool-rtx4080",
@@ -1309,7 +1321,8 @@ async def test_gguf_explicit_partial_gpu_layers_rejected_without_cpu_offloading(
 
 
 @pytest.mark.asyncio
-async def test_gguf_gpu_layers_zero_with_cpu_offloading_uses_disable(config):
+@pytest.mark.parametrize("flag", ["--gpu-layers", "--gpu_layers"])
+async def test_gguf_gpu_layers_zero_with_cpu_offloading_uses_disable(config, flag):
     """Explicit --gpu-layers 0 with cpu_offloading enabled queries
     GPUOffloadEnum.Disable and accepts a zero VRAM estimate."""
     from gpustack.scheduler.calculator import (
@@ -1328,7 +1341,7 @@ async def test_gguf_gpu_layers_zero_with_cpu_offloading_uses_disable(config):
     model = _make_gguf_vgpu_model(
         selector_spec,
         cpu_offloading=True,
-        backend_parameters=["--gpu-layers", "0"],
+        backend_parameters=[flag, "0"],
     )
     workers = [linux_nvidia_5_a100_80gx2()]
     cpu_ram = 4 * _GIB

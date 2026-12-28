@@ -823,14 +823,17 @@ class TestSyncModelRouteLb:
         # leaves the partial order visible to the test, not the prior one.
         self.write_order = []
         self.filter_names = []
+        self.flush_crs = []
         write_order = self.write_order
         filter_names = self.filter_names
+        flush_crs = self.flush_crs
 
-        # The restricted flush inside sync_model_route_lb now runs for a
-        # local collector too (the create-direction ordering); these
-        # tests assert the declarations, so the k8s write is stubbed.
+        # The restricted flush inside sync_model_route_lb runs for a
+        # local collector too (the ordering guarantee); these tests
+        # assert the declarations, so the k8s write is stubbed.
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
             write_order.append("flush")
+            flush_crs.append(only_cr)
             return None
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
@@ -1363,6 +1366,28 @@ class TestSyncModelRouteLb:
             monkeypatch, rendered=True, meta={"lb": {"enabled": False}}
         )
         assert self._updates(collector)[0].rules == []
+
+    def test_strip_flushes_the_rule_before_the_filter_delete(self, monkeypatch):
+        # The rewrite coverage comes down while the cluster_header patch
+        # is still in force: a route still serving while the teardown
+        # propagates answers the candidate-less window with the plugin's
+        # no-header 503 (retryable), never with the finisher's rewrite
+        # paired against Envoy's independent weighted roll (a wrong-model
+        # 404). Every strip shape takes the same order, restricted to the
+        # LB CR so other plugins' pending declarations stay untouched.
+        cases = [
+            dict(rendered=False),
+            dict(rendered=True, delete=True),
+            dict(rendered=True, fresh="missing"),
+            dict(rendered=True, fresh="deleted"),
+            dict(rendered=True, meta={"lb": {"enabled": False}}),
+        ]
+        for kwargs in cases:
+            collector, filters = self._run(monkeypatch, **kwargs)
+            assert self._updates(collector)[0].rules == [], kwargs
+            assert filters == [(False, None, False, None)], kwargs
+            assert self.write_order == ["flush", "filter"], kwargs
+            assert self.flush_crs == [CONTEXT_CR_NAME], kwargs
 
     def test_declaration_preserves_mapper_rules(self, monkeypatch):
         # The mapper sync writes dual-attached fallback modelMapping

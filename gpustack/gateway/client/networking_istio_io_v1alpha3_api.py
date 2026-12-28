@@ -248,8 +248,20 @@ DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 # does carry such pins -- its self-routing id resolves through the route's
 # alias and its ingress name matches videoIdRewriteOnRouteNamePrefix.
 # Re-entering would only miss the pin again.
+#
+# "model_denied" is not gpustack-lb's but ai-proxy's: the model the request
+# named is not one the delivered entry declares, and re-entering the route
+# would only re-select and be denied again. Listed here before the plugin
+# that emits it ships, so the predicate already excludes it when that plugin
+# is pinned; with the plugin this server ships against the reason never
+# appears and the entry is inert.
 LB_REJECTION_HEADER = "x-gpustack-lb-reject"
-LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
+LB_REJECTION_REASONS = (
+    "no_candidate",
+    "max_inflight",
+    "pin_miss",
+    "model_denied",
+)
 
 # Response predicates take a status class ("4xx") or an exact code ("503").
 # Exact codes exist because the LB re-selection trigger is one connectivity
@@ -543,6 +555,11 @@ def get_ingress_tracing_envoyfilter(
             "type.googleapis.com/envoy.extensions.filters.network."
             "http_connection_manager.v3.HttpConnectionManager"
         ),
+        # Treat this public listener as an edge even for private client IPs so
+        # Envoy always assigns a fresh X-Request-Id (avoiding duplicate client
+        # IDs collapsing usage records) and strips internal-only headers before
+        # extracting trace context.
+        "internal_address_config": {"cidr_ranges": []},
         # Local replies can leave the filter chain before the gateway plugin runs.
         "local_reply_config": {
             "mappers": [
@@ -594,9 +611,6 @@ def get_ingress_tracing_envoyfilter(
             }
         )
         hcm["tracing"] = tracing
-        # Treat this public listener as an edge even for private client IPs.
-        # HCM removes internal-only headers before the tracer extracts context.
-        hcm["internal_address_config"] = {"cidr_ranges": []}
 
     patches.append(
         _merge_http_filter(

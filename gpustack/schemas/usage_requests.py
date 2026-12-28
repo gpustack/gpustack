@@ -108,7 +108,8 @@ class UsageRequestItem(BaseModel):
     # ``completed_at - started_at`` in milliseconds; ``None`` when either
     # stamp is missing.
     duration_ms: Optional[int] = None
-    # ``200`` succeeded, ``500`` did not.
+    # ``200`` succeeded (any 2xx is normalized to it). A failure keeps its
+    # reported HTTP status (4xx / 5xx), with ``500`` as the fallback.
     status_code: int
     completed: bool
     operation: Optional[OperationEnum] = None

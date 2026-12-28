@@ -88,6 +88,22 @@ class AIProxyDefaultConfig(CustomConfig):
     # caller's request priority: ``vllm`` or ``sglang``. Omitted for anything
     # else, which tells ai-proxy to do nothing with it.
     requestPriorityTarget: Optional[str] = None
+    # The upstream name each inbound model name is rewritten to, applied by
+    # ai-proxy at the body phase -- after the gateway has already picked the
+    # cluster the request is delivered to, and on the entry selected by that
+    # cluster. The entry is therefore the one the request actually reaches, so
+    # the rewrite follows delivery instead of racing it (see
+    # gpustack/gpustack#6847). Keys are matched exact first, then ``k*``
+    # prefixes and ``~`` regexes, and only then the ``*`` wildcard, so an exact
+    # entry always beats the wildcard.
+    modelMapping: Optional[Dict[str, str]] = None
+    # The mapped name that means "refused": when the plugin's mapping produced
+    # exactly this value, it answers a local 404 naming the model the client
+    # asked for instead of forwarding the request upstream. Only meaningful
+    # together with a ``modelMapping`` whose wildcard maps to it; unset leaves
+    # the deny off (self-hosted entries fall back to the deployment's own
+    # name instead).
+    modelDenySentinel: Optional[str] = None
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     retryOnFailure: EnableState = Field(default_factory=EnableState)
     type: ModelProviderTypeEnum

@@ -426,3 +426,23 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+def test_vram_holders_lists_every_instance_on_a_gpu():
+    main = _instance(1, vram=20)
+    subordinate = _instance(2, vram=90)
+    subordinate.worker_id = 2
+    subordinate.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=1,
+                gpu_type="cuda",
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10}),
+            )
+        ]
+    )
+    view = ResourceView([main, subordinate])
+
+    assert view.vram_holders(1, "cuda") == {0: [(main, 20), (subordinate, 10)]}
+    assert view.vram_holders(1, "rocm") == {}
+    assert view.vram_holders(3) == {}

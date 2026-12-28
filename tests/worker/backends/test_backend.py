@@ -434,6 +434,94 @@ def test_tls_collector_guard_preserves_explicit_engine_trace_settings(tmp_path, 
     assert not any("--otlp-traces-endpoint" in item for item in injected)
 
 
+@pytest.mark.parametrize(
+    ("rust_frontend", "expect_injected"),
+    [
+        ("1", False),
+        (" 1 ", False),
+        ("0", True),
+        ("true", True),
+        ("false", True),
+        ("auto", True),
+        (None, True),
+    ],
+)
+def test_vllm_rust_frontend_skips_auto_engine_tracing(
+    tmp_path, caplog, rust_frontend, expect_injected
+):
+    model_env = (
+        {"VLLM_USE_RUST_FRONTEND": rust_frontend} if rust_frontend is not None else {}
+    )
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path, "vllm", logs=True, traces=True, model_env=model_env
+        )
+    arguments = launch["command_args"]
+    assert _NATIVE_LOG_FLAGS["vllm"][0] in arguments
+    assert ("--otlp-traces-endpoint" in arguments) is expect_injected
+    assert any("--otlp-traces-endpoint" in item for item in injected) is expect_injected
+    if expect_injected:
+        assert (
+            arguments[arguments.index("--otlp-traces-endpoint") + 1] == _TRACE_COLLECTOR
+        )
+        assert not any(
+            "Skipping automatic engine tracing" in msg for msg in caplog.messages
+        )
+    else:
+        assert "OTEL_SERVICE_NAME" not in launch["env"]
+        assert "OTEL_RESOURCE_ATTRIBUTES" not in launch["env"]
+        assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in launch["env"]
+        assert any(
+            "Skipping automatic engine tracing" in msg
+            and "VLLM_USE_RUST_FRONTEND" in msg
+            for msg in caplog.messages
+        )
+
+
+def test_vllm_rust_frontend_preserves_explicit_otlp_traces_endpoint(tmp_path, caplog):
+    parameters = ["--otlp-traces-endpoint=custom:4317"]
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path,
+            "vllm",
+            logs=True,
+            traces=True,
+            parameters=parameters,
+            model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+        )
+    assert "--otlp-traces-endpoint=custom:4317" in launch["command_args"]
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+    assert not any(
+        "Skipping automatic engine tracing" in msg for msg in caplog.messages
+    )
+
+
+def test_vllm_rust_frontend_injects_tracing_when_version_supports_it(
+    tmp_path, monkeypatch
+):
+    seen_versions = []
+
+    def _supports(engine_version):
+        seen_versions.append(engine_version)
+        return True
+
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm._rust_frontend_supports_tracing",
+        _supports,
+    )
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        logs=True,
+        traces=True,
+        model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+    )
+    assert len(seen_versions) == 1
+    assert "--otlp-traces-endpoint" in launch["command_args"]
+    assert any("--otlp-traces-endpoint" in item for item in injected)
+    assert "OTEL_SERVICE_NAME" in launch["env"]
+
+
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)
 @pytest.mark.parametrize(
     ("model_env", "expected"),
@@ -742,16 +830,23 @@ def _run_device_task_environment(task, env):
 
 
 @pytest.mark.parametrize('mode', ['external', 'hybrid', 'multi_port_external'])
-def test_managed_launch_removes_overridden_negative_lb_flags(mode):
+@pytest.mark.parametrize(
+    'hybrid,dp,tp',
+    [
+        ('--data-parallel-hybrid-lb', '-dp=2', '-tp=2'),
+        ('--dph', '--dp=2', '--tp=2'),
+    ],
+)
+def test_managed_launch_removes_overridden_negative_lb_flags(mode, hybrid, dp, tp):
     backend, plan = _external_backend()
     parameters = [
         '--data-parallel-external-lb',
-        '--data-parallel-hybrid-lb',
+        hybrid,
         '--no-data-parallel-external-lb',
         '--no-data-parallel-hybrid-lb',
         f'--data-parallel-{mode.replace("_", "-")}-lb',
-        '-dp=2',
-        '-tp=2',
+        dp,
+        tp,
     ]
     backend._model.backend_parameters = parameters
     backend._model_instance.gpu_indexes = [1, 3, 5, 7]
@@ -767,7 +862,12 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
         'hybrid': backend._configure_hybrid_workload,
         'multi_port_external': backend._configure_multi_port_external_workload,
     }[mode]
-    configure(plan, ['vllm', 'serve'], ['/models/moe', *parameters])
+    template = 'User says "--dph --tp=8"'
+    configure(
+        plan,
+        ['vllm', 'serve'],
+        ['/models/moe', *parameters, '--chat-template', template],
+    )
     if mode == 'external':
         tasks = json.loads(
             next(
@@ -780,10 +880,68 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
     else:
         execution = plan.containers[0].execution
         commands = [(execution.command or []) + (execution.args or [])]
+    ranks = []
     for argv in commands:
+        assert dp not in argv
+        assert tp not in argv
+        assert '--dph' not in argv
         assert '--no-data-parallel-external-lb' not in argv
         assert '--no-data-parallel-hybrid-lb' not in argv
         assert vllm_lb_mode(argv, tokenized=True) == mode
+        ranks.append(_assert_managed_serve_args(argv, mode, template))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
+
+
+def _assert_managed_serve_args(argv, mode, template):
+    # Parse just this fixture's CLI independently of GPUStack's permissive aliases.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('model')
+    parser.add_argument('--chat-template', action='append')
+    parser.add_argument(
+        f'--data-parallel-{mode.replace("_", "-")}-lb', dest='lb', action='count'
+    )
+    rank_option = (
+        '--data-parallel-rank' if mode == 'external' else '--data-parallel-start-rank'
+    )
+    parser.add_argument(rank_option, dest='rank', type=int, action='append')
+    for option in (
+        '--data-parallel-size',
+        '--data-parallel-size-local',
+        '--tensor-parallel-size',
+        '--pipeline-parallel-size',
+    ):
+        parser.add_argument(option, type=int, action='append')
+    required_options = [
+        '--data-parallel-address',
+        '--data-parallel-rpc-port',
+        '--host',
+        '--port',
+    ]
+    if mode != 'hybrid':
+        required_options.append('--api-server-count')
+    if mode == 'multi_port_external':
+        required_options.append('--data-parallel-supervisor-port')
+    for option in required_options:
+        parser.add_argument(option, action='append', required=True)
+
+    args = parser.parse_args(argv[argv.index('serve') + 1 :])
+    assert args.model == '/models/moe'
+    assert args.chat_template == [template]
+    assert args.lb == 1
+    assert args.rank is not None and len(args.rank) == 1
+    assert args.data_parallel_size == [2]
+    assert args.data_parallel_size_local == ([1] if mode == 'external' else [2])
+    assert args.tensor_parallel_size == [2]
+    assert args.pipeline_parallel_size == [1]
+    assert args.data_parallel_address == ['10.0.0.7']
+    assert args.data_parallel_rpc_port == ['40010']
+    assert args.host == ['10.0.0.7']
+    assert args.port == [str(40000 + args.rank[0])]
+    if mode != 'hybrid':
+        assert args.api_server_count == ['1']
+    if mode == 'multi_port_external':
+        assert args.data_parallel_supervisor_port == ['40030']
+    return args.rank[0]
 
 
 @pytest.mark.parametrize("dp", [1, 2, 4])
@@ -990,15 +1148,43 @@ def test_external_ambiguous_command_is_rejected(argv):
 
 
 @pytest.mark.parametrize(
+    'option,expected',
+    [
+        (['--pcp=2'], ['--prefill-context-parallel-size=2']),
+        (['--pcp', '2'], ['--prefill-context-parallel-size', '2']),
+        (['-pcp=2'], ['-pcp=2']),
+    ],
+)
+def test_managed_command_preserves_prefill_context_parallelism(option, expected):
+    template = '--chat-template=text --pcp=4'
+    argv = VLLMServer._external_command(
+        ['vllm', 'serve'],
+        ['/models/moe', '-dp=2', '-pcp=1', *option, template, '--pcp-extra=3'],
+    )
+    assert argv == [
+        'vllm',
+        'serve',
+        '/models/moe',
+        '-pcp=1',
+        *expected,
+        template,
+        '--pcp-extra=3',
+    ]
+
+
+@pytest.mark.parametrize(
     'flag',
     [
         '--headless',
         '--data-parallel-external-lb',
         '-dpe',
+        '--dpe',
         '--data-parallel-multi-port-external-lb',
         '-dpm',
+        '--dpm',
         '--data-parallel-hybrid-lb',
         '-dph',
+        '--dph',
     ],
 )
 @pytest.mark.parametrize('value', ['false', 'true', '0', 'YES'])
@@ -1008,7 +1194,44 @@ def test_managed_command_consumes_explicit_boolean_values(flag, value):
     ) == ['vllm', 'serve', '/models/moe', '--dtype', 'float16']
 
 
-@pytest.mark.parametrize('flag', ['--headless', '--data-parallel-external-lb', '-dph'])
+@pytest.mark.parametrize(
+    'alias', ['dpn', 'dpr', 'dps', 'dp', 'dpl', 'tp', 'pp', 'dprl']
+)
+@pytest.mark.parametrize('prefix', ['-', '--'])
+@pytest.mark.parametrize('equal', [False, True])
+def test_managed_command_consumes_short_parallel_options(alias, prefix, equal):
+    flag = prefix + alias
+    option = [f'{flag}=2'] if equal else [flag, '2']
+    template = f'--chat-template=text {flag}=2'
+    assert VLLMServer._external_command(
+        ['vllm', 'serve'], ['/models/moe', *option, template, '--dp-sync-interval=8']
+    ) == ['vllm', 'serve', '/models/moe', template, '--dp-sync-interval=8']
+
+
+@pytest.mark.parametrize(
+    'flag',
+    ['-tp', '--tp', '--tensor-parallel-size', '--port', '--data-parallel-address'],
+)
+@pytest.mark.parametrize(
+    'suffix,following',
+    [
+        ('', []),
+        ('=', []),
+        ('', ['--max-model-len=4096']),
+        ('', ['--dtype', 'float16']),
+    ],
+)
+def test_managed_command_rejects_missing_option_value(flag, suffix, following):
+    with pytest.raises(ValueError, match=f'{flag} requires a value'):
+        VLLMServer._external_command(
+            ['vllm', 'serve'], ['/models/moe', flag + suffix, *following]
+        )
+
+
+@pytest.mark.parametrize(
+    'flag',
+    ['--headless', '--data-parallel-external-lb', '-dph', '--dph', '--dpe', '--dpm'],
+)
 def test_managed_command_bare_boolean_preserves_following_model_path(flag):
     assert VLLMServer._external_command(
         ['vllm', 'serve'], [flag, '/models/moe', '--dtype', 'float16']
@@ -2410,7 +2633,10 @@ def test_ascend_cache_uses_rendered_command_arguments(
     ]
 
     args, _ = backend._build_command_args(port=4000, is_distributed=False)
-    assert parameters[0].replace("{{gpu_count}}", "3") in " ".join(args)
+    if parameters[0] == "--pp={{gpu_count}}":
+        assert "--pipeline-parallel-size=3" in args
+    else:
+        assert parameters[0].replace("{{gpu_count}}", "3") in " ".join(args)
     if expected_connector is None:
         assert "--kv-transfer-config" not in args
         return
@@ -3488,6 +3714,51 @@ def test_replace_command_param_substitutes_all_placeholders_together():
     )
 
 
+def test_run_command_env_resolves_only_deployment_placeholders():
+    backend = InferenceBackend(backend_name="example")
+    env = {
+        "TARGET": "{{model_path}}:{{port}}:{{gpu_ids}}",
+        "port": "9999",
+        "OTHER": "{{SECRET}}",
+        "SECRET": "private",
+        "CYCLE": "{{CYCLE}}",
+        "EMPTY": "",
+    }
+    command = backend.replace_command_param(
+        version=None,
+        model_path="/models/{{port}}",
+        port=4000,
+        gpu_ids=[0, 2],
+        command="{{TARGET}} {{port}} {{OTHER}} {{CYCLE}} {{UNKNOWN}} [{{EMPTY}}]",
+        env=env,
+    )
+    assert command == (
+        "/models/{{port}}:4000:0,2 4000 {{SECRET}} {{CYCLE}} {{UNKNOWN}} []"
+    )
+    assert env["TARGET"] == "{{model_path}}:{{port}}:{{gpu_ids}}"
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+def test_sglang_run_command_uses_local_gpu_count_from_env(version_template):
+    backend = _sglang_command_contract_backend(
+        "--tp-size {{TP_SIZE}}", version_template=version_template
+    )
+    backend._model.disaggregation = None
+    backend._model.backend_parameters = []
+    backend._model.env = {"TP_SIZE": "{{gpu_count}}", "gpu_count": "9"}
+    mi = backend._model_instance
+    mi.role, mi.distributed_servers, mi.gpu_indexes = None, None, [0, 1]
+    mi.named_ports, mi.ports = None, [40000]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in mi.gpu_indexes
+    ]
+
+    argv, _ = backend._build_command_args(40000, False, True)
+
+    assert argv[argv.index("--tp-size") + 1] == "2"
+    assert backend._model.env["TP_SIZE"] == "{{gpu_count}}"
+
+
 @pytest.mark.parametrize(
     "command, command_args, command_script, expected_command, expected_args",
     [
@@ -4214,6 +4485,26 @@ def _make_versioned_args_server(run_command=None, backend_version=None):
     return server
 
 
+def test_family_command_uses_defaults_for_legacy_version_map(
+    read_backend_version_configs,
+):
+    server = _make_versioned_args_server(backend_version="nightly")
+    server._model.backend = "vendor-vllm"
+    server.inference_backend = InferenceBackend(
+        backend_name="vendor-vllm",
+        backend_family=BackendEnum.VLLM,
+        default_run_command="serve {{model_path}} --tp={{TP}}",
+        default_env={"TP": "2"},
+    )
+    server.inference_backend.version_configs = read_backend_version_configs("null")
+
+    args, uses_default = server.build_versioned_command_args(
+        ["--model", "/models/qwen"]
+    )
+    assert not uses_default
+    assert args == ["serve", "/models/qwen", "--tp=2"]
+
+
 def test_a_run_command_on_the_model_replaces_the_initial_arguments():
     """The model's own run_command wins over both the backend's default
     arguments and a version config's command, and its placeholders resolve.
@@ -4890,6 +5181,7 @@ def test_external_cross_worker_rank_commands_and_device_slices(worker_index, ven
         assert value('--node-rank') == str(rank * 2 + worker_index)
         assert value('--master-port') == '40100'
         assert value('--master-addr') == '10.0.0.7'
+        assert value('--data-parallel-address') == '10.0.0.7'
         assert value('--data-parallel-rpc-port') == '40010'
         assert value('--data-parallel-size-local') == '1'
         assert ('--headless' in argv) == bool(worker_index)
@@ -5057,6 +5349,7 @@ def test_multi_port_external_cross_worker_apis_have_real_global_ranks(worker_ind
     )
     argv = plan.containers[0].execution.command
     assert argv[argv.index('--port') + 1] == str(40000 + 2 * worker_index)
+    assert argv[argv.index('--data-parallel-address') + 1] == '10.0.0.7'
     assert argv[argv.index('--data-parallel-start-rank') + 1] == str(2 * worker_index)
     assert '--headless' not in argv
     assert [p.dp_rank for p in manifest.dp_rank_placements] == [
@@ -5142,10 +5435,13 @@ def test_managed_launch_preserves_template_argv(mode, form, value):
         commands = [task['argv'] for task in tasks]
     else:
         commands = [container.execution.command + (container.execution.args or [])]
+    ranks = []
     for argv in commands:
         assert template[0] in argv
         if form == 'space':
             assert argv[argv.index('--chat-template') + 1] == value
+        ranks.append(_assert_managed_serve_args(argv, mode, value))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
 
 
 @pytest.mark.parametrize('parameter', ['-dpm', '--data-parallel-start-rank=0'])
@@ -5618,12 +5914,17 @@ def test_sglang_smg_policy_rejects_invalid_policy_or_router_version(
         ({'sglang-router': '0.3.2'}, '0.3.2', None),
         ({'sglang-router': '0.3.2+v0.1.0.ppu2.2.0'}, '0.3.2', None),
         ({}, None, 'does not include sglang-router'),
+        ({'sglang': '0.5.23'}, None, 'does not include sglang-router'),
+        ({'sglang': '1.0.0', 'torch': '2.14.1+cu130'}, '0.1.0', None),
+        ({'sglang': '1.0.0+cu130', 'sglang-router': '0.3.2'}, '0.1.0', None),
+        ({'sglang': '1.0.0', 'sgl-router': '0.1.0'}, '0.1.0', None),
         (
-            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            {'sglang': '1.0.0', 'sgl-router': '0.2.0'},
             None,
-            'does not include sglang-router',
+            "declares '0.2.0'",
         ),
         ({'sglang-router': None}, None, 'does not include sglang-router'),
+        ({'sglang-router': '0.1.0'}, None, "declares '0.1.0'"),
         ({'sglang-router': '0.5.0'}, None, "declares '0.5.0'"),
         ({'sglang-router': '0.3.2rc1'}, None, "declares '0.3.2rc1'"),
     ],
@@ -5666,14 +5967,25 @@ def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatc
     assert server._resolved_image_dependencies is None
 
 
-def test_ordinary_sglang_legacy_launcher_does_not_forward_smg_policy():
+@pytest.mark.parametrize(
+    'version,parameters',
+    [
+        (None, ['--dp=4', '--policy=random']),
+        ('1.0.0', ['--dp-rank-policy=round_robin']),
+        (None, ['--dp-rank-policy=least_in_flight']),
+    ],
+)
+def test_ordinary_sglang_legacy_launcher_does_not_forward_smg_policy(
+    version, parameters
+):
     server = SGLangServer.__new__(SGLangServer)
     server._model = new_model(
         1,
         'sg',
         huggingface_repo_id='org/sg',
         backend='SGLang',
-        backend_parameters=['--dp=4', '--policy=random'],
+        backend_version=version,
+        backend_parameters=parameters,
     )
     server._model_instance = new_model_instance(1, 'sg', model_id=1, worker_id=1)
     with pytest.raises(ValueError, match='paired SMG'):
@@ -5856,6 +6168,93 @@ def test_managed_sglang_starts_dpa_with_custom_image_without_metadata(
     assert '--dp-aware' in router_plan.containers[0].execution.args
 
 
+def _sglang_launch_backend(config, monkeypatch):
+    backend = _managed_sglang_backend()
+    backend._model.image_name = None
+    backend._model_spec = backend._model
+    backend._model_path = '/models/sg'
+    backend._config = config
+    backend._fallback_registry = None
+    backend.inference_backend = None
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_serving_command_script = lambda env: None
+    backend._derive_max_model_len = lambda: None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._update_model_instance = lambda *args, **kwargs: None
+
+    monkeypatch.setattr(
+        'gpustack.worker.backends.sglang.create_workload',
+        lambda *args: pytest.fail('preparer created runtime'),
+    )
+    return backend
+
+
+def _probed_sglang_backend(config, monkeypatch, image, dependencies):
+    backend = _sglang_launch_backend(config, monkeypatch)
+
+    def _resolve_image(*_args, **_kwargs):
+        backend._resolved_image_dependencies = dict(dependencies)
+        return image, None
+
+    backend._resolve_image = _resolve_image
+    return backend
+
+
+@pytest.mark.parametrize('source', ['override', 'backend', 'auto'])
+def test_unprobed_sglang_runner_uses_resolved_version_for_router(
+    config, monkeypatch, caplog, source
+):
+    from unittest.mock import MagicMock
+    from gpustack.schemas.runner_source import RunnerOverrideEntryPublic
+    from gpustack.utils.model_ports import model_port_requests
+    from gpustack.utils import platform
+
+    image = 'registry.example/sglang:release'
+    backend = _sglang_launch_backend(config, monkeypatch)
+    backend._model.backend_version = None if source == 'auto' else '1.0.0'
+    policy = (
+        '--dp-rank-policy=round_robin' if source == 'auto' else '--policy=round_robin'
+    )
+    backend._model.backend_parameters = ['--dp-size=2', policy]
+    backend._clientset = MagicMock()
+    if source == 'backend':
+        backend.inference_backend = InferenceBackend(
+            backend_name='SGLang',
+            version_configs=VersionConfigDict(
+                root={'1.0.0': VersionConfig(image_name=image)}
+            ),
+        )
+    else:
+        row = RunnerOverrideEntryPublic(
+            id=1,
+            created_at=None,
+            updated_at=None,
+            backend='cuda',
+            backend_version='13.0',
+            service='sglang',
+            service_version='1.0.0',
+            docker_image=image,
+            platform=platform.system_arch(),
+        )
+        backend._get_device_info = lambda: ('cuda', '13.0', None)
+        backend._fetch_runner_overrides = lambda: [row]
+
+    mi = backend._model_instance
+    requests = model_port_requests(backend._model, None, [2])
+    mi.named_ports = {name: mi.named_ports[name] for name, _, _ in requests}
+    mi.ports = [band.base for band in mi.named_ports.values()]
+    assert ('_sglang_smg_metrics' in mi.named_ports) == (source == 'auto')
+    backend._start()
+    assert backend._resolved_image_dependencies is None
+    (engine, smg), (_, router) = backend._workload_plan_callback.call_args.args
+    assert engine.component.router_version == '0.1.0'
+    assert smg.component.metrics_port is None
+    assert router.containers[0].image == image
+    assert router.containers[0].execution.command == ['sgl-router']
+    assert 'sgl-router' in caplog.text
+
+
 @pytest.mark.parametrize(
     'image,dependencies,expected_router_version,error',
     [
@@ -5869,8 +6268,8 @@ def test_managed_sglang_starts_dpa_with_custom_image_without_metadata(
             None,
         ),
         (
-            'gpustack/runner:cuda13.0-sglang1.0.0',
-            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            'gpustack/runner:cuda13.0-sglang0.5.23',
+            {'sglang': '0.5.23'},
             None,
             'does not include sglang-router',
         ),
@@ -5879,14 +6278,8 @@ def test_managed_sglang_starts_dpa_with_custom_image_without_metadata(
 def test_managed_sglang_start_validates_probed_runner_router_metadata(
     config, monkeypatch, image, dependencies, expected_router_version, error
 ):
-    backend = _managed_sglang_backend()
-    backend._model.image_name = None
+    backend = _probed_sglang_backend(config, monkeypatch, image, dependencies)
     backend._model.backend_parameters = ['--enable-dp-attention', '--dp-size=8']
-    backend._model_spec = backend._model
-    backend._model_path = '/models/sg'
-    backend._config = config
-    backend._fallback_registry = None
-    backend.inference_backend = None
     mi = backend._model_instance
     mi.named_ports.update(
         _sglang_connecting=PortBand(base=40001, count=14),
@@ -5894,22 +6287,6 @@ def test_managed_sglang_start_validates_probed_runner_router_metadata(
         _sglang_smg_metrics=PortBand(base=40016),
     )
     mi.ports = list(range(40000, 40017))
-    backend._get_configured_env = lambda **kwargs: {}
-    backend._get_serving_command_script = lambda env: None
-    backend._derive_max_model_len = lambda: None
-    backend._get_model_architecture = lambda: []
-    backend._get_selected_gpu_devices = lambda: []
-    backend._update_model_instance = lambda *args, **kwargs: None
-
-    def _resolve_image(*_args, **_kwargs):
-        backend._resolved_image_dependencies = dict(dependencies)
-        return image, None
-
-    backend._resolve_image = _resolve_image
-    monkeypatch.setattr(
-        'gpustack.worker.backends.sglang.create_workload',
-        lambda *args: pytest.fail('preparer created runtime'),
-    )
 
     if error is not None:
         with pytest.raises(ValueError, match=error):
@@ -5922,6 +6299,100 @@ def test_managed_sglang_start_validates_probed_runner_router_metadata(
     assert engine.component.image == image
     assert engine.component.router_version == expected_router_version
     assert router_plan.containers[0].image == image
+
+
+@pytest.mark.parametrize(
+    'version,parameters,policy',
+    [
+        ('1.0.0', ['--dp-size=2', '--policy=round_robin'], 'round_robin'),
+        ('1.0.0', ['--dp-size=2', '--dp-rank-policy round_robin'], 'round_robin'),
+        (None, ['--tp-size=2', '--attn-dp-size=2'], 'least_in_flight'),
+    ],
+)
+@pytest.mark.parametrize('model_name', ['sg', '--host'])
+def test_managed_sglang_starts_native_router_for_probed_runner(
+    config, monkeypatch, version, parameters, policy, model_name
+):
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    backend = _probed_sglang_backend(config, monkeypatch, image, {'sglang': '1.0.0'})
+    backend._model.backend_version = version
+    backend._model.backend_parameters = parameters
+    mi = backend._model_instance
+    mi.model_name = backend._model.name = model_name
+    if version is None:
+        # An unpinned deployment may have reserved a separate metrics port.
+        mi.named_ports.update(
+            _sglang_connecting=PortBand(base=40001, count=14),
+            _sglang_smg_api=PortBand(base=40015),
+            _sglang_smg_metrics=PortBand(base=40016),
+        )
+        mi.ports = [40000, 40001, 40015, 40016]
+    else:
+        del mi.named_ports['_sglang_smg_metrics']
+        mi.ports.remove(40003)
+    backend._start()
+    (engine, smg), (engine_plan, router_plan) = (
+        backend._workload_plan_callback.call_args.args
+    )
+    assert engine.component.dp_size == 2
+    assert engine.component.router_version == '0.1.0'
+    assert smg.component.metrics_port is None
+    engine_args = engine_plan.containers[0].execution.command
+    assert not any(
+        arg.partition('=')[0] in ('--policy', '--dp-rank-policy') for arg in engine_args
+    )
+    router = router_plan.containers[0]
+    assert router.image == engine.component.image == image
+    assert not router.mounts and set(router.resources) == {'cpu', 'memory'}
+    assert [port.internal for port in router.ports] == [smg.component.api_port]
+    assert router.execution.command == ['sgl-router']
+    argv = router.execution.args
+    assert f'--model-id={model_name}' in argv
+    assert argv.count('--host') == 1
+    if model_name.startswith('-'):
+        assert f'--served-model-name={model_name}' in engine_args
+        assert engine_args.count('--host') == 1
+    assert argv[argv.index('--worker-urls') + 1] == 'http://10.0.0.1:40000'
+    assert argv[argv.index('--port') + 1] == str(smg.component.api_port)
+    assert argv[argv.index('--dp-rank-policy') + 1] == policy
+    assert '--dp-aware' in argv and '--no-tokenizer' in argv
+    assert not {'--prometheus-port', '--prometheus-host', '--policy'} & set(argv)
+
+
+@pytest.mark.parametrize(
+    'dependencies,policy,error',
+    [
+        ({'sglang': '1.0.0'}, '--policy=cache_aware', 'cache_aware'),
+        ({'sglang-router': '0.3.2'}, '--dp-rank-policy=round_robin', 'dp-rank-policy'),
+        ({'sglang-router': '0.3.2'}, '--policy=least_in_flight', 'least_in_flight'),
+    ],
+)
+def test_managed_sglang_auto_rechecks_selected_router_policy(
+    config, monkeypatch, dependencies, policy, error
+):
+    backend = _probed_sglang_backend(config, monkeypatch, 'runner:sglang', dependencies)
+    backend._model.backend_parameters = ['--dp-size=2', policy]
+    with pytest.raises(ValueError, match=error):
+        backend._start()
+    backend._workload_plan_callback.assert_not_called()
+
+
+def test_managed_sglang_rechecks_auto_dp_after_resolving_runner(config, monkeypatch):
+    from unittest.mock import MagicMock
+
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    backend = _probed_sglang_backend(config, monkeypatch, image, {'sglang': '1.0.0'})
+    backend._model.backend_parameters = ['--tp-size=2', '--dp-size=2']
+    backend._model_instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(
+            worker_id=2, worker_ip='10.0.0.2', gpu_indexes=[0, 1]
+        )
+    ]
+    backend._resolve_image = lambda *args, **kwargs: (image, '1.0.0')
+    backend._clientset = MagicMock()
+    with pytest.raises(ValueError, match='--attn-dp-size'):
+        backend._start()
+    backend._workload_plan_callback.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -6828,6 +7299,7 @@ def test_hybrid_cross_worker_single_fragment_has_true_api_owner(worker_index, ve
     assert argv[argv.index('--nnodes') + 1] == '4'
     assert argv[argv.index('--node-rank') + 1] == str(worker_index)
     assert argv[argv.index('--master-addr') + 1] == '10.0.0.7'
+    assert argv[argv.index('--data-parallel-address') + 1] == '10.0.0.7'
     assert argv[argv.index('--master-port') + 1] == '40100'
     assert argv[argv.index('--data-parallel-start-rank') + 1] == str(worker_index // 2)
 
@@ -7318,19 +7790,24 @@ async def test_new_pd_multi_port_members_start_with_managed_workloads(
 def test_legacy_vllm_arguments_preserve_user_dp_group(manual_dp, parameters):
     backend = _vllm_backend_for_composition(None, [], [])
     backend._model.env = {'GPUSTACK_MANUAL_DP': manual_dp}
-    backend._model.backend_parameters = [
-        *parameters,
-        '--tp=8',
-        '--dp=2',
-        '--dpl=1',
+    endpoints = [
         '--data-parallel-address=10.0.0.9',
         '--data-parallel-rpc-port=13345',
         '--master-addr=10.0.0.9',
         '--master-port=29500',
     ]
+    aliases = ['--tp=8', '--dp=2', '--dpl=1']
+    backend._model.backend_parameters = [*parameters, *aliases, *endpoints]
     backend._flatten_backend_param = lambda: list(backend._model.backend_parameters)
     arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
-    for parameter in backend._model.backend_parameters:
+    assert not set(aliases).intersection(arguments)
+    for parameter in [
+        *parameters,
+        '--tensor-parallel-size=8',
+        '--data-parallel-size=2',
+        '--data-parallel-size-local=1',
+        *endpoints,
+    ]:
         assert arguments.count(parameter) == 1
         assert parameter not in injected
     assert '--data-parallel-rank' not in injected

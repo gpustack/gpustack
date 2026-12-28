@@ -2,8 +2,8 @@
 
 Fixed native listeners are reserved by GPUStack. Dynamic DP scheduler sockets
 and PD KV sockets remain engine-owned and are not counted as reserved bands.
-The selected version is retained for diagnostics; the known Python/Rust native
-contracts are selected by runtime options, not guessed from custom image tags.
+Engine TCP listeners follow runtime options. Only a known native Router can
+omit the standalone SMG metrics reservation during admission.
 """
 
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     sglang_parallelism,
     sglang_smg_mode,
+    uses_native_sglang_router,
 )
 
 SGLANG_CONNECTING_BAND = '_sglang_connecting'
@@ -112,6 +113,7 @@ class SGLangPortLayout:
     engine_version: Optional[str]
     rendezvous_override: Optional[str]
     cp_model_is_mla: Optional[bool] = None
+    native_router: bool = False
 
     @property
     def api_band(self) -> str:
@@ -187,11 +189,10 @@ class SGLangPortLayout:
             else []
         )
         if self.components:
-            return (
-                [(self.api_band, 1, None)]
-                + internal
-                + [(SGLANG_SMG_API_BAND, 1, None), (SGLANG_SMG_METRICS_BAND, 1, None)]
-            )
+            router = [(SGLANG_SMG_API_BAND, 1, None)]
+            if not self.native_router:
+                router.append((SGLANG_SMG_METRICS_BAND, 1, None))
+            return [(self.api_band, 1, None)] + internal + router
         return internal + [(self.api_band, 1, None)]
 
     def validate_runtime_port_demand(
@@ -370,6 +371,12 @@ def sglang_port_layout(
         sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
     )
     env = getattr(model, 'env', None) or {}
+    components = (
+        engine
+        and managed
+        and role is None
+        and sglang_smg_mode(model, backend_family=backend_family)
+    )
     return SGLangPortLayout(
         role=role,
         nnodes=max(1, len(gpu_per_node)),
@@ -379,10 +386,8 @@ def sglang_port_layout(
         rust=str(env.get('SGLANG_RUST_SERVER', '')).lower()
         in ('1', 'true', 'yes', 'y'),
         managed=managed,
-        components=engine
-        and managed
-        and role is None
-        and sglang_smg_mode(model, backend_family=backend_family),
+        components=components,
+        native_router=components and uses_native_sglang_router(model),
         engine=engine,
         engine_version=model.backend_version,
         rendezvous_override=env.get('SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE'),

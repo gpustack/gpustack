@@ -1,9 +1,11 @@
-"""The two-valued ``status_code`` on the usage-detail audit row.
+"""The ``status_code`` on the usage-detail audit row.
 
-Ingest classifies every report as ``200`` (succeeded) or ``500`` (did not).
-A report that carries a code is believed unless it is outside the pair; one
-that carries none is classified from ``completed``, which is what the
-migration's backfill does for pre-existing rows — so old and new rows agree.
+Ingest normalizes any 2xx the gateway saw to ``200`` (succeeded) and keeps a
+reported 4xx / 5xx as that HTTP status (failed). A reported code that is
+neither 2xx nor 4xx/5xx (1xx, 3xx, or outside HTTP's range) cannot be a
+success and is recorded as ``500``. Only a report carrying no code is
+classified from ``completed``, which is what the migration's backfill does
+for pre-existing rows, so old and new rows agree.
 """
 
 from contextlib import asynccontextmanager
@@ -49,13 +51,22 @@ def _metric(**overrides):
         (None, False, USAGE_STATUS_ERROR),
         (200, False, USAGE_STATUS_OK),
         (204, False, USAGE_STATUS_OK),
-        (429, True, USAGE_STATUS_ERROR),
-        (500, True, USAGE_STATUS_ERROR),
-        (404, True, USAGE_STATUS_ERROR),
-        (502, False, USAGE_STATUS_ERROR),
+        (429, True, 429),
+        (500, True, 500),
+        (404, True, 404),
+        (502, False, 502),
+        (503, False, 503),
+        (400, False, 400),
+        (599, True, 599),
+        (302, True, USAGE_STATUS_ERROR),
+        (302, False, USAGE_STATUS_ERROR),
+        (399, False, USAGE_STATUS_ERROR),
+        (99, True, USAGE_STATUS_ERROR),
+        (100, True, USAGE_STATUS_ERROR),
+        (600, False, USAGE_STATUS_ERROR),
     ],
 )
-def test_status_code_is_two_valued(reported, completed, expected):
+def test_status_code_keeps_a_reported_failure(reported, completed, expected):
     assert _resolve_status_code(_metric(status_code=reported, completed=completed)) == (
         expected
     )
@@ -117,7 +128,8 @@ async def session(monkeypatch):
         (None, True, USAGE_STATUS_OK),
         (None, False, USAGE_STATUS_ERROR),
         (200, False, USAGE_STATUS_OK),
-        (404, True, USAGE_STATUS_ERROR),
+        (404, True, 404),
+        (503, False, 503),
     ],
 )
 async def test_status_code_lands_on_the_audit_row(

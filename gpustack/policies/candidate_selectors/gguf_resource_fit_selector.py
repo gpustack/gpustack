@@ -41,7 +41,7 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import GGUF_GPU_LAYER_ALIASES, find_last_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id, group_gpu_ids_by_worker
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -212,16 +212,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                     self._param_tensor_split_weights = weights
 
             _param_gpu_layers = find_last_parameter(
-                model.backend_parameters,
-                [
-                    "ngl",
-                    "gpu-layers",
-                    "gpu_layers",
-                    "n-gpu-layers",
-                    "n_gpu_layers",
-                    "n-gpu_layers",
-                    "n_gpu-layers",
-                ],
+                model.backend_parameters, GGUF_GPU_LAYER_ALIASES
             )
             if _param_gpu_layers:
                 gpu_layers = safe_int(_param_gpu_layers, default=None)

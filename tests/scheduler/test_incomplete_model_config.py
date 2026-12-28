@@ -22,7 +22,7 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import calculator, scheduler
 from gpustack.scheduler.metadata_errors import transient_metadata_error
-from gpustack.schemas.models import BackendEnum, Model, SourceEnum
+from gpustack.schemas.models import BackendEnum, GPUSelector, Model, SourceEnum
 from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
@@ -131,6 +131,133 @@ async def test_legacy_vllm_pooling_models_honor_explicit_vram_without_config(
     assert candidate.computed_resource_claim.vram == {
         worker.status.gpu_devices[0].index: 4 * 1024**3
     }
+
+
+@pytest.mark.parametrize("category", ["speech_to_text", "decision"])
+@pytest.mark.parametrize("error", [FileNotFoundError, requests.ConnectionError])
+@pytest.mark.asyncio
+async def test_legacy_multicategory_hub_config(config, monkeypatch, category, error):
+    claim = 4 * 1024**3
+    model = Model(
+        name="legacy-multicategory",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="example/legacy-multicategory",
+        categories=["llm", category],
+        backend=None,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(claim)},
+    )
+
+    def read_config(*args, **kwargs):
+        raise error("https://hub.example/model/config.json")
+
+    monkeypatch.setattr(calculator, "get_pretrained_config", read_config)
+    monkeypatch.setattr(calculator, "read_repo_file_content", read_config)
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    workers = [linux_nvidia_1_4090_24gx1()]
+    if error is requests.ConnectionError:
+        with pytest.raises(ValueError, match="Please retry") as exc:
+            await selector.select_candidates(workers)
+        assert transient_metadata_error(exc.value) is not None
+        assert "hub.example" not in str(exc.value)
+    else:
+        (candidate,) = await selector.select_candidates(workers)
+        assert candidate.estimated_vram_claim == claim
+
+
+@pytest.fixture
+def worker_only_model(legacy_vllm_model, monkeypatch, tmp_path):
+    model = legacy_vllm_model
+    model.local_path = str(tmp_path / "worker-only")
+    del model.env["GPUSTACK_SKIP_MODEL_EVALUATION"]
+
+    async def read(self, worker, path, *, missing_ok=False):
+        if worker.name == "unavailable":
+            raise TimeoutError("worker unavailable")
+        if missing_ok:
+            return None
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(calculator.WorkerFilesystemClient, "read_model_config", read)
+    return model
+
+
+@pytest.mark.parametrize("category", ["speech_to_text", "decision"])
+@pytest.mark.parametrize("backend", [None, ""])
+@pytest.mark.parametrize("manual_gpu", [False, True])
+@pytest.mark.asyncio
+async def test_legacy_worker_missing_config_reserves_vram(
+    config, worker_only_model, monkeypatch, category, backend, manual_gpu
+):
+    model = worker_only_model
+    model.backend = backend
+    model.categories = [category]
+    worker = linux_nvidia_1_4090_24gx1()
+    gpu = worker.status.gpu_devices[0]
+    gpu.memory.total = 24 * 1024**3
+    if manual_gpu:
+        model.gpu_selector = GPUSelector(gpu_ids=[f"{worker.name}:cuda:{gpu.index}"])
+        path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+        monkeypatch.setattr(
+            calculator.WorkerFilesystemClient, "path_exists", path_exists
+        )
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    (candidate,) = await selector.select_candidates([worker])
+    if manual_gpu:
+        path_exists.assert_awaited_once_with(worker, model.local_path)
+    claim = 4 * 1024**3
+    reserved = int(0.9 * gpu.memory.total) if category == "speech_to_text" else claim
+    assert candidate.estimated_vram_claim == claim
+    assert candidate.computed_resource_claim.vram == {gpu.index: reserved}
+
+
+@pytest.mark.parametrize("category", ["speech_to_text", "decision"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "explicit",
+        "strict",
+        "server",
+        "mixed",
+        "no-claim",
+        "zero",
+        "negative",
+        "invalid",
+    ],
+)
+@pytest.mark.asyncio
+async def test_worker_missing_config_requires_eligible_legacy_model(
+    config, worker_only_model, monkeypatch, category, case
+):
+    model = worker_only_model
+    model.categories = [category]
+    workers = [linux_nvidia_1_4090_24gx1()]
+    if case == "explicit":
+        model.backend = BackendEnum.VLLM
+    elif case == "strict":
+        model.scheduler_validation = "strict"
+    elif case == "server":
+        monkeypatch.setattr(
+            base_candidate_selector, "server_validation", lambda: "strict"
+        )
+    elif case == "mixed":
+        workers.append(workers[0].model_copy(update={"id": 2, "name": "unavailable"}))
+    elif case == "no-claim":
+        model.env = {}
+    else:
+        model.env["GPUSTACK_MODEL_VRAM_CLAIM"] = {
+            "zero": "0",
+            "negative": "-1",
+            "invalid": "invalid",
+        }[case]
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match="Failed to read 'config.json'"):
+        await selector.select_candidates(workers)
 
 
 @pytest.mark.parametrize("claim", [None, "0", "-1", "invalid"])

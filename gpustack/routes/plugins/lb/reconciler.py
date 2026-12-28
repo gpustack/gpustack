@@ -739,10 +739,11 @@ async def sync_model_route_lb(
 
     The matchRule is declared on the collector (one flush per CR across
     the mapper sync and every plugin) and the EnvoyFilter — a
-    single-owner, per-route resource — is written directly. On the
-    create direction, the rule is flushed BEFORE the EnvoyFilter lands
-    (see the ordering note at the bottom) — whatever collector was
-    passed in, shared or local to one plugin.
+    single-owner, per-route resource — is written directly. The rule
+    flush and the EnvoyFilter write are ordered so the route never
+    serves weighted_clusters while the finisher rewrites (see the
+    ordering note at the bottom) — whatever collector was passed in,
+    shared or local to one plugin.
     """
     ingress_prefix = f"{cfg.get_namespace()}/"
     if cfg.get_namespace() == cfg.gateway_namespace:
@@ -879,18 +880,25 @@ async def sync_model_route_lb(
             else []
         ),
     )
-    # Order by direction: on create the matchRule must land BEFORE the
-    # EnvoyFilter switches the route to cluster_header — writing the
-    # filter first opens a window (and, if the rule flush fails after
-    # its retries, a permanent state) where the route has no candidates.
-    # The early flush is restricted to this CR (only_cr), so it never
-    # touches another plugin's pending declarations and stays correct
-    # whatever the registration order. On delete the filter goes first,
-    # restoring the static weighted_clusters destination before the
-    # rule is stripped. The flush runs for a local collector too: the
-    # alternative flush site in ``reconcile_route`` (the bare-context
-    # fallback) is after the EnvoyFilter write, which reopens the very
-    # window this ordering closes.
+    # Order by direction, so the route never serves weighted_clusters
+    # while the finisher rewrites the body: on create the matchRule must
+    # land BEFORE the EnvoyFilter switches the route to cluster_header —
+    # writing the filter first opens a window (and, if the rule flush
+    # fails after its retries, a permanent state) where the route has no
+    # candidates. On strip the rule goes BEFORE the filter delete: a
+    # route still serving while the delete propagates answers the
+    # candidate-less window with the plugin's no-header 503 (retryable),
+    # never with the finisher's rewrite paired against Envoy's
+    # independent weighted roll (a wrong-model 404). The caller removes
+    # the ingress ahead of this pass whenever the route is going away
+    # entirely (see sync_gateway), so the strip normally runs over a
+    # route that no longer serves at all. The early flush is restricted
+    # to this CR (only_cr), so it never touches another plugin's pending
+    # declarations and stays correct whatever the registration order.
+    # The flush runs for a local collector too: the alternative flush
+    # site in ``reconcile_route`` (the bare-context fallback) is after
+    # the EnvoyFilter write, which reopens the very window this ordering
+    # closes.
     #
     # Once the route is live, the ordering follows what the LIVE filter
     # and PUBLISHED pool can wrongly answer while the two resources
@@ -934,11 +942,9 @@ async def sync_model_route_lb(
         if rule_config is not None
         else _LiveFilter(LIVE_ABSENT, 0, False)
     )
-    # The delete path (no rule at all) keeps its own fixed order: the
-    # filter goes first, restoring the static weighted_clusters
-    # destination before the collector strips the rule (the strip flush
-    # happens outside this function, so "staged first" and "written
-    # before the skipped flush" coincide here).
+    # The strip path (no rule at all) never stages: the flush below
+    # strips the rule before the filter delete, so the rewrite coverage
+    # comes down while the cluster_header patch is still in force.
     staging = (
         _staging_decision(live, new_trigger, new_valve, has_provider)
         if rule_config is not None
@@ -980,7 +986,9 @@ async def sync_model_route_lb(
         if staging == STAGE_CEILING:
             prewrite["reentry_status_codes"] = ["503"]
         await _ensure_envoy_filter(**prewrite)
-    if rule_config is not None:
-        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    # Both directions flush here: create publishes the candidates before
+    # the filter installs cluster_header; strip withdraws them before the
+    # filter delete restores weighted_clusters.
+    await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
     if staging != STAGE_TARGET:
         await _ensure_envoy_filter(**filter_kwargs)

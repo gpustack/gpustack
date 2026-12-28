@@ -60,7 +60,10 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM, gpu_pool_width
 from gpustack.scheduler import port_budget, scheduler
-from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.metadata_errors import (
+    VLLMBackendUnavailable,
+    transient_metadata_error,
+)
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
     hold_read_transaction,
@@ -155,6 +158,7 @@ from gpustack.utils.context_length import (
     split_command_arguments,
 )
 from gpustack.utils.template import (
+    command_variables,
     deployment_variables,
     placeholders as template_placeholders,
     render as render_template,
@@ -518,8 +522,12 @@ def _model_allocations_key(
     worker_ids = [w.id for w in workers]
     allocated = compute_workers_allocated(model_instances, worker_ids)
     vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in worker_ids}
+    # Refusal messages name the instances that hold VRAM.
+    holders_by_worker: Dict[int, Dict[str, List[Any]]] = {wid: {} for wid in worker_ids}
 
-    def _record_vram(wid: Optional[int], gpu_type: Optional[str], claim: Any) -> None:
+    def _record_vram(
+        mi: ModelInstance, wid: Optional[int], gpu_type: Optional[str], claim: Any
+    ) -> None:
         if wid not in vram_by_worker or claim is None or not claim.vram:
             return
         bucket = vram_by_worker[wid]
@@ -528,15 +536,21 @@ def _model_allocations_key(
             if used:
                 slot = f"{prefix}:{idx}"
                 bucket[slot] = bucket.get(slot, 0) + int(used)
+                holders_by_worker[wid][f"{slot}:{getattr(mi, 'id', None)}"] = [
+                    getattr(mi, "name", None),
+                    getattr(mi, "owner_principal_id", None),
+                    int(used),
+                ]
 
     for mi in model_instances:
         mi_gpu_type = getattr(mi, "gpu_type", None)
         _record_vram(
-            mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
+            mi, mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
         )
         dist = getattr(mi, "distributed_servers", None)
         for sw in getattr(dist, "subordinate_workers", None) or []:
             _record_vram(
+                mi,
                 sw.worker_id,
                 getattr(sw, "gpu_type", None) or mi_gpu_type,
                 getattr(sw, "computed_resource_claim", None),
@@ -548,6 +562,7 @@ def _model_allocations_key(
         fields: Dict[str, Any] = {"ram": claim.ram}
         if vram_by_worker[worker.id]:
             fields["vram"] = vram_by_worker[worker.id]
+            fields["vram_holders"] = holders_by_worker[worker.id]
         memory = getattr(getattr(worker, "status", None), "memory", None)
         if getattr(memory, "is_unified_memory", False):
             fields["unified_vram"] = sum(claim.vram.values())
@@ -2443,7 +2458,7 @@ def _ignore_metadata_error(model, error: Exception) -> bool:
     # The compatibility checks themselves have already applied the server
     # policy. Keep the legacy metadata fallback for unrelated read failures.
     return should_skip_model_evaluation(model.env) and not isinstance(
-        error, (EngineCompatibilityError, PDPairingError)
+        error, (EngineCompatibilityError, PDPairingError, VLLMBackendUnavailable)
     )
 
 
@@ -2629,6 +2644,13 @@ async def set_default_spec(
             family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
         )
     modified = modified or before != model.distributed_inference_across_workers
+    version_width = await scheduler.set_vllm_version_width(
+        session, model, family, before_metadata=True
+    )
+    if version_width is scheduler.VLLMVersionWidth.DEFERRED:
+        return modified
+    if version_width is scheduler.VLLMVersionWidth.UPDATED:
+        return True
     # Metadata can still select Omni, whose manual GPU pool may be smaller
     # than the declared parallelism. Do not pin a text-model width before then.
     if (
@@ -2639,7 +2661,7 @@ async def set_default_spec(
         and not is_omni_model(model, backend_family=family)
     ):
         return modified
-    gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
+    gpus_per_replica_modified = await scheduler.set_placement_gpus_per_replica(
         model, backend_family=family
     )
     return modified or gpus_per_replica_modified
@@ -3057,12 +3079,59 @@ def _extract_definition_launch_config(
     return entrypoint_args, run_command, backend_env, resolved_custom_version
 
 
+async def vllm_version_placement_model(
+    session: Optional[AsyncSession],
+    model: ModelSpecBase,
+    family: str,
+    role: Optional[str] = None,
+    *,
+    cached_catalog: bool = False,
+) -> ModelSpecBase:
+    """Expose the selected version's command only to ordinary vLLM placement."""
+    from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
+
+    if (
+        family != BackendEnum.VLLM
+        or role is not None
+        or (
+            (model.run_command or (model.image_name and not model.backend_version))
+            and is_built_in_backend(get_backend(model))
+        )
+        or model.roles
+        or model.disaggregation
+        or getattr(model, "_frozen_pd_mode", None)
+        or is_omni_model(model, backend_family=BackendEnum.VLLM)
+        or (
+            not manual_dp_enabled(model.env)
+            and vllm_lb_mode(model.backend_parameters) != "internal"
+        )
+    ):
+        return model
+
+    spec = model
+    # Only image resolution replaces an empty version with the catalog default.
+    if model.backend_version == "" and not model.image_name:
+        spec = model.model_copy(update={"backend_version": None})
+    template = await _load_launch_template(session, spec, cached_catalog=cached_catalog)
+    if not template.resolvable:
+        raise VLLMBackendUnavailable(
+            "Could not resolve the vLLM backend version command. Please retry."
+        )
+    if not template.run_command:
+        return model
+
+    placement = model.model_copy(update={"run_command": template.run_command})
+    placement._vllm_command_env = template.render_env
+    return placement
+
+
 async def _load_launch_template(
     session: Optional[AsyncSession],
     spec: ModelSpecBase,
     *,
     role_name: Optional[str] = None,
     owner_principal_id: Any = _UNSET,
+    cached_catalog: bool = False,
 ) -> _ResolvedLaunchTemplate:
     """Load backend entrypoint, command template, and merged env for ``spec``."""
     backend_name = get_backend(spec)
@@ -3081,8 +3150,9 @@ async def _load_launch_template(
 
     # Real AsyncSession objects expose `exec`; stub sessions in unit tests still
     # load definitions when a version or independent family backend is targeted.
-    should_load_def = session is not None and (
-        hasattr(session, "exec") or family_backend or bool(version)
+    should_load_def = cached_catalog or (
+        session is not None
+        and (hasattr(session, "exec") or family_backend or bool(version))
     )
     if should_load_def:
         try:
@@ -3155,24 +3225,21 @@ def _render_launch_command(
         gpu_count = 1
         gpu_ids = [0]
 
-    variables: Dict[str, Any] = {
-        **template.render_env,
-        **deployment_variables(
-            model_path=getattr(spec, "local_path", None) or "/model",
-            port=8000,
-            worker_ip="127.0.0.1",
-            model_name=getattr(spec, "name", None) or "model",
-            gpu_count=gpu_count,
-            gpu_ids=gpu_ids,
-            role=template.role_name,
-            group_id="eval" if template.role_name else None,
-        ),
-    }
-    variables.update(
-        _runtime_placeholder_passthrough(
-            (*template.entrypoint_args, template.run_command), variables
-        )
+    deployment = deployment_variables(
+        model_path=getattr(spec, "local_path", None) or "/model",
+        port=8000,
+        worker_ip="127.0.0.1",
+        model_name=getattr(spec, "name", None) or "model",
+        gpu_count=gpu_count,
+        gpu_ids=gpu_ids,
+        role=template.role_name,
+        group_id="eval" if template.role_name else None,
     )
+    variables = {**template.render_env, **deployment}
+    passthrough = _runtime_placeholder_passthrough(
+        (*template.entrypoint_args, template.run_command), variables
+    )
+    variables.update(passthrough)
 
     resolvable = template.resolvable
     rendered_entrypoint: List[str] = []
@@ -3185,8 +3252,12 @@ def _render_launch_command(
 
     command_args: List[str] = []
     if template.run_command:
+        command_vars = command_variables(
+            template.run_command, template.render_env, deployment
+        )
+        command_vars.update(passthrough)
         rendered_cmd = render_template(
-            template.run_command, variables, context="run command"
+            template.run_command, command_vars, context="run command"
         )
         if _has_unresolved_command_placeholders(rendered_cmd):
             resolvable = False

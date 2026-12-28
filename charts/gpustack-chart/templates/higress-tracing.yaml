@@ -1,5 +1,5 @@
 {{- $endpoint := include "gpustack.tracingEndpoint" . }}
-{{- if and .Values.server.enabled (index .Values "higress-core" "enabled") (index .Values "higress-core" "global" "enableIstioAPI") (or $endpoint .Values.logging.endpoint) }}
+{{- if and .Values.server.enabled (index .Values "higress-core" "enabled") (index .Values "higress-core" "global" "enableIstioAPI") }}
 {{- $gateway := index .Subcharts "higress-core" }}
 {{- $selector := include "gateway.selectorLabels" $gateway | fromYaml }}
 {{- if not $selector }}
@@ -86,10 +86,12 @@ spec:
           name: envoy.filters.network.http_connection_manager
           typed_config:
             '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-            {{- if $endpoint }}
-            # HCM strips internal-only headers before extracting trace context.
+            # Treat this public listener as an edge even for private client IPs so
+            # Envoy assigns a fresh X-Request-Id per request and strips internal-only
+            # headers before extracting trace context.
             internal_address_config:
               cidr_ranges: []
+            {{- if $endpoint }}
             tracing:
               random_sampling:
                 value: 100

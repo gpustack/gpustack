@@ -126,15 +126,13 @@ class FallbackPlugin(RoutePlugin):
             registries.append(registry.get_service_name())
 
         main_model_name_to_registries: Dict[str, List[str]] = {}
-        from gpustack.routes.plugins.lb.gateway import lb_module_available
-
-        if not lb_module_available(ctx.cfg):
-            # Degraded mode: no LB rule lands, so the legacy main-path
-            # modelMapping rule is the only rewrite — without it the
-            # upstream sees the route name instead of the model name.
-            for _, model_name, registry in ctx.destinations or []:
-                registries = main_model_name_to_registries.setdefault(model_name, [])
-                registries.append(registry.get_service_name())
+        # No LB rule is active for this route (either the LB module is
+        # unavailable or the route opted out), so the legacy main-path
+        # modelMapping rule is the only rewrite — without it the upstream
+        # sees the route name instead of the model name.
+        for _, model_name, registry in ctx.destinations or []:
+            registries = main_model_name_to_registries.setdefault(model_name, [])
+            registries.append(registry.get_service_name())
 
         expected_rules = mcp_handler.get_expected_match_list(
             route_name=ctx.effective_name or ctx.model_route.name,

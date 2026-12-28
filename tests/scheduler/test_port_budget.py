@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack.scheduler import port_budget
+from gpustack.scheduler.offer_slot import OfferSlot
 from gpustack.schemas.cache_services import CacheServiceInstanceBase
 from gpustack.schemas.models import BackendEnum, RoleNameEnum
 
@@ -538,8 +539,8 @@ class TestPortsCommittedDuringOneSolve:
             group_capacity,
             "count_offer_slots",
             AsyncMock(
-                return_value=SimpleNamespace(
-                    slots=2, placements=candidates, notes=[], claim=None
+                return_value=OfferSlot(
+                    worker_id=candidates[0].worker.id, slots=2, placements=candidates
                 )
             ),
         )
@@ -979,28 +980,38 @@ async def test_spanning_hybrid_candidate_requires_common_contiguous_bands(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('backend', [BackendEnum.SGLANG, 'vendor-sglang'])
 @pytest.mark.parametrize(
-    'parameters,demand',
+    'backend,version,metrics_ports',
     [
-        (['--dp=4', '--tp=1'], 4),
-        (['--dp=4', '--tp=4', '--enable-dp-attention'], 17),
-        (['--attn-dp-size=4', '--tp-size=4'], 17),
+        (BackendEnum.SGLANG, None, 1),
+        (BackendEnum.SGLANG, '0.5.23', 1),
+        (BackendEnum.SGLANG, '1.0.0', 0),
+        ('vendor-sglang', '1.0.0', 1),
+    ],
+)
+@pytest.mark.parametrize(
+    'parameters,internal',
+    [
+        (['--dp=4', '--tp=1'], 1),
+        (['--dp=4', '--tp=4', '--enable-dp-attention'], 14),
+        (['--attn-dp-size=4', '--tp-size=4'], 14),
     ],
 )
 async def test_sglang_admission_selects_worker_with_complete_component_ports(
-    monkeypatch, parameters, demand, backend
+    monkeypatch, parameters, internal, backend, version, metrics_ports
 ):
     from unittest.mock import AsyncMock
     from gpustack.policies.base import ModelInstanceScheduleCandidate
 
     model = _model(backend_parameters=parameters)
     model.backend = backend
+    model.backend_version = version
+    demand = 2 + internal + metrics_ports
     workers = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
     candidates = [
         ModelInstanceScheduleCandidate(w, list(range(4)), None) for w in workers
     ]
-    insufficient = 2 if demand == 4 else 16
+    insufficient = demand - 1
     monkeypatch.setattr(
         port_budget,
         'worker_port_snapshots',

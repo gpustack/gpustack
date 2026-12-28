@@ -109,9 +109,9 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
 
 ## 推理日志和追踪 { #inference-logs-and-traces }
 
-通过响应头 `X-GPUStack-Request-Id` 可以查询推理日志和 Trace。配置日志或追踪后，内置网关会添加此响应头。Docker Server 默认将 Trace 上报到内置 Tempo。Helm Server release 默认部署独立的 Tempo 工作负载。日志上报独立配置，需要指定日志端点。
+通过响应头 `X-GPUStack-Request-Id` 可以查询推理日志、Trace 和用量记录。内置网关始终会添加此响应头。Docker Server 默认将 Trace 上报到内置 Tempo。Helm Server release 默认部署独立的 Tempo 工作负载。日志上报独立配置，需要指定日志端点。
 
-在原生模式（禁用网关）下，启用 trace 或日志导出后，GPUStack 会为每个推理请求生成平台 UUID，覆盖转发给下游的请求中的客户端 `X-Request-Id`，并通过响应头 `X-GPUStack-Request-Id` 返回同一个 UUID。这个 ID 用于关联 Worker 和引擎日志、trace 以及用量记录。客户端应将返回的平台 ID 与自己的业务请求 ID 建立对应关系。两种导出均关闭时，GPUStack 保留客户端传入的 `X-Request-Id`，不生成这个平台响应头。
+在原生模式（禁用网关）下，GPUStack 始终会为每个推理请求生成平台 UUID，通过响应头 `X-GPUStack-Request-Id` 返回，并记录到用量明细中。启用 trace 或日志导出后，还会覆盖转发给下游的请求中的客户端 `X-Request-Id`，使 Worker 和引擎日志、trace 以及用量记录共享同一个 ID。客户端应将返回的平台 ID 与自己的业务请求 ID 建立对应关系。两种导出均关闭时，GPUStack 保留向下游转发的客户端 `X-Request-Id`，但仍会返回 `X-GPUStack-Request-Id` 响应头。
 
 | 追踪目标或配置 | Docker | Helm |
 | --- | --- | --- |
@@ -124,9 +124,11 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 估算保留块的空间时，用每秒写入的 Trace 数乘以每条 Trace 对应的平均磁盘块字节数，再乘以保留秒数。以演算为例，假设每秒 10 个请求、100% 采样、每个采样请求产生一条 Trace，且每条 Trace 对应的磁盘块平均占 1,000 字节。每天约产生 864 MB 的块，七天约 6.05 GB。若假设再预留 50%，总量约为 9.1 GB。请在有代表性的负载下测量每条 Trace 对应的块字节数，以及 WAL、压缩合并和待删除块的峰值占用，据此确定所需容量和余量。
 
-部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。每个目标均指向同一模型的路由所返回的 503 响应会在此处显示为错误，且不包含引擎指标。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+部署详情的 `Request Tracing` 标签页默认查近 24 小时，首批最多显示 20 条匹配的平台请求。组织所有者和平台管理员可以查看其有权访问的模型的链路。可指定时间范围，按实例、HTTP 状态或最小请求耗时筛选。要定位某次请求，请粘贴完整的 `X-GPUStack-Request-Id`。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
 
-默认的**平台请求**范围按模型入口展示记录。发生 fallback 时，两个模型下可能各有一条记录。选择 **Router 调用**或**引擎调用**可查看各次下游调用，包括独立的 Prefill 和 Decode 执行。平台请求和 Router 调用支持按 HTTP 状态筛选。流式请求收到 HTTP 200 后断开，可同时命中 **2xx** 和**已断开**。打开详情可查看最终结果、重试和引擎耗时。
+点击**加载更多**可按相同条件追加查询。每次点击只搜索一次。结果为样本，请求密集时可能无法展示全部记录。发生 fallback 时，两个模型下可能各有一条记录。收到 HTTP 200 后断开的流式请求可以同时匹配 **2xx** 和**已断开**。打开请求详情可查看最终结果、重试过程和已采集的 Router、Prefill 及 Decode 阶段。直接访问实例的调用不会出现在列表中。
+
+接口 `GET /v2/models/{id}/request-traces` 支持 `q`（精确匹配平台请求 ID）、`window` 或 `start` 和 `end`（Unix 秒）、`instance_id`（平台入口实例）、`http_status`、`min_duration_ms` 和 `page_size`（1–200）。如返回 `next_query`，保留筛选条件，用其中的参数替换 `window` 继续查询。相邻批次可能重叠，按 `trace_id` 和 `entry_span_id` 组合去重。`truncated` 为真表示结果不完整，可能是跳过了请求密集的时段，或 Tempo 未完成全部查询任务。如果 Tempo 报告查询未完成且没有匹配结果，接口会返回 HTTP 503，调用方可重试。
 
 使用外部 Tempo 时，每套 GPUStack 必须使用独立的 Tempo 实例或租户。若多套 GPUStack 共用一个 Tempo 集群，请将每套 GPUStack 的写入端点和查询端点都路由到各自的专属租户。模型 ID 仅在本套 GPUStack 内唯一，共享租户可能导致用户看到另一套 GPUStack 中相同模型 ID 的请求。
 
@@ -149,6 +151,8 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 3. 将 `<collector-host>` 替换为这些容器可访问的名称或地址。用 `docker run -e` 传入环境变量，或在 Compose 文件的 `environment` 中设置，再重新创建容器。
 
 Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和块存放在 `<data_dir>/tempo` 下，查询和 OTLP 写入默认均仅监听回环地址（`127.0.0.1`）。独立的 Docker Worker 会自动通过 Server 已认证的追踪写入 API 转发本机 Worker 和引擎的 Span，无需对外暴露 `4317` 端口。Trace 文件的生命周期随 Server 数据卷。若要调整块保留时间，请在 Server 上设置 `GPUSTACK_BUILTIN_TEMPO_RETENTION`，然后重新创建容器。
+
+如果同一套 GPUStack 部署中的多个 Docker Server 副本通过负载均衡对外提供服务，请在各副本上配置 `GPUSTACK_TRACE_OTLP_ENDPOINT` 和 `GPUSTACK_TRACE_QUERY_URL`，让所有副本共用同一个外部 Tempo 实例或租户。若各副本使用独立的内置 Tempo，不同副本返回的列表可能不一致，列表中的部分 Trace 也可能无法打开详情。
 
 修改 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` 不会关闭双向 TLS。Worker 使用 Server API，不接收 Tempo 客户端证书。若 Tempo 配置准备失败，容器启动会报错退出。
 
@@ -395,3 +399,100 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:bus_events_total | Counter | 对共享 `topic`+`source` 的订阅者求和的累计事件数。附加标签：`kind`、`event_type`。 |
 
 > **说明**：所有指标均带有相关标识符标签（集群、Worker、模型、实例、用户），便于细粒度监控和筛选。
+
+## 高速网络（InfiniBand / RoCE）链路健康 { #high-speed-network-infiniband-roce-link-health }
+
+Linux GPUStack Worker 通过端口 `10151` 上的内置 Worker `MetricExporter` 采集每网卡、每端口的 InfiniBand 与 RoCE 链路健康遥测指标。内置 Prometheus 监控栈与外部 Prometheus 采集器（包括处于 `tunnel` 代理模式的 Worker）均可自动采集这些指标，无需部署外部 `node_exporter`。
+
+### RDMA 链路健康指标 { #rdma-link-health-metrics }
+
+#### 端口元数据与运行状态 { #port-metadata-and-operational-state }
+
+| 指标名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | 每个物理 RDMA 端口的元数据序列。包含不可变标签（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）与可变元数据标签（`netdev`、`pci_bdf`、`rate_gbps`、`worker_name`）。 |
+| `gpustack:worker_rdma_port_state` | Gauge | 每个物理 RDMA 端口的运行状态码：`0=UNKNOWN`、`1=DOWN`、`2=INIT`、`3=ARMED`、`4=ACTIVE`、`5=ACTIVE_DEFER`。严格以不可变标签（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）作为键值。 |
+
+累计 RDMA 计数器与 `gpustack:worker_rdma_port_state` 仅携带六个不可变端口身份标签（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）。可变字段（`netdev`、`pci_bdf`、`rate_gbps`、`worker_name`）仅存在于 `gpustack:worker_rdma_port_info`。将可变属性与计数器序列分离，可确保网卡重命名、链路速率重协商或 Worker 重命名不会导致累计 `_total` 时间序列断裂。
+
+#### 累计链路健康与吞吐计数器 { #cumulative-link-health-and-throughput-counters }
+
+以下每个计数器均严格以 `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)` 作为键值：
+
+| 指标名称 | 类型 | 单位 | 说明 |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | 累计 RDMA 端口链路断开（link-down）次数。 |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | 累计 RDMA 端口 PCS 符号错误数。 |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | 累计 RDMA 端口 FEC 纠正比特数。 |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | 累计 RDMA 端口 FEC 纠正块数。 |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | 累计 RDMA 端口 FEC 不可纠正块数。 |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | 累计 RDMA 端口接收错误数。 |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | 累计 RDMA 端口发送丢弃包数。 |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | 累计 RDMA 端口严重缓冲区溢出错误数。 |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | 累计 RoCE 通知点发送的 CNP 包数。 |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | 累计 RoCE 响应点处理的 CNP 包数。 |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | 累计 RDMA 端口缓冲区耗尽事件数。 |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes`（速率查询中为 `bytes_per_second`） | 累计 RDMA 端口接收字节数。 |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes`（速率查询中为 `bytes_per_second`） | 累计 RDMA 端口发送字节数。 |
+
+计数器采集遵循以下规则：
+
+- **64 位计数器优先**：GPUStack 优先采集 64 位厂商 `hw_counters/`、扩展计数器（`counters_ext/`）、netdev 计数器以及 Linux Generic Netlink `ethtool` 统计信息，而非位宽较窄的 InfiniBand PMA `counters/`（例如会在 `255` 或 `65535` 饱和的 8 位 `link_downed` 或 16 位 `symbol_error`）。
+- **独立的 FEC 序列**：`gpustack:worker_rdma_fec_corrected_bits_total`、`gpustack:worker_rdma_fec_corrected_blocks_total` 与 `gpustack:worker_rdma_fec_uncorrectable_blocks_total` 保持为独立指标，GPUStack 绝不会将纠正比特数累加到纠正块数中。
+- **字节换算**：InfiniBand 与 RoCE 的 `port_rcv_data` 和 `port_xmit_data` 计数器以 4 字节字为单位上报，导出时会乘以 4 换算为字节；以太网 `netdev` 回退计数器（`statistics/rx_bytes`、`statistics/tx_bytes`）直接以字节导出。
+- **`Unavailable` 与 `0` 的语义区分**：当驱动、网卡或内核未暴露某个计数器，或返回 `UINT64_MAX` 哨兵值时，GPUStack 会在 `/metrics` 中省略该样本而非输出 `0`，并在 UI 中将其标记为 `Unavailable`。
+
+### 采集要求、容器注意事项与范围边界 { #collection-requirements-container-notes-and-scope-boundaries }
+
+- **Worker 自动暴露**：Worker `MetricExporter`（`:10151`）直接向内置 Prometheus 和外部 Prometheus（包括通过 `tunnel` 正向代理抓取的 Worker）暴露所有 RDMA 端口指标。无需部署 `node_exporter` 或配置宿主机到 Worker 的重标记规则。
+- **仅限物理 PCIe 网卡**：GPUStack 检查 `/sys/class/infiniband` 并保留处于任意运行状态（`DOWN`、`INIT`、`ARMED`、`ACTIVE`、`ACTIVE_DEFER`、`UNKNOWN`）的宿主机物理 PCIe InfiniBand 与 RoCE 端口，使故障或抖动端口始终可见。SR-IOV 虚拟功能（`device/physfn`）与软件虚拟 RDMA 设备（缺少 PCI `device` 符号链接的 `rxe`、`siw`）会被排除。
+- **容器化 Worker**：使用宿主机网络模式（Docker 中的 `--network=host` 或 Kubernetes 中的 `hostNetwork: true`）运行的 Linux Worker 会在当前网络命名空间中校验匹配的 `ifindex` 身份后，进程内直接读取 sysfs 计数器并查询 Linux `>= 5.13` Generic Netlink `ethtool`（`ETHTOOL_MSG_FEC_GET`、`ETHTOOL_MSG_STATS_GET`），既不需要 `ethtool` 命令行二进制文件，也不需要 `CAP_NET_ADMIN` 权限。当 Worker 运行在隔离网络命名空间或无法访问 Generic Netlink 统计信息的较旧内核上时，GPUStack 会省略不支持的计数器，并在 UI 中显示 `Unavailable` 而非 `0`。
+
+!!! note "范围边界"
+
+    Ascend NPU 板载固件 RoCE 端口（不在 Linux `/sys/class/infiniband` 下管理）以及 Windows 或 macOS 宿主机不在 Linux 宿主机 HCA 链路健康采集范围内。
+
+### Prometheus 告警规则 { #prometheus-alerting-rules }
+
+将以下可直接复制使用的 `groups:` 规则文件添加到您的 Prometheus 配置中，以在出现重复 RDMA 断链或新增不可纠正 FEC 块时触发告警。
+
+两个表达式均通过 `group_left(worker_name, netdev)` 按全部六个不可变端口身份标签（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）关联 `gpustack:worker_rdma_port_info`。按完整 6 标签端口键关联可确保每个物理端口严格 1 对 1 匹配，避免多端口或多网卡 Worker 上出现 Prometheus 多对多关联错误。
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

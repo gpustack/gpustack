@@ -3,17 +3,32 @@ import datetime
 import logging
 from typing import Dict, List, Optional, Set
 
-from sqlalchemy import or_, update
+from sqlalchemy import inspect, or_, update
 from sqlalchemy.exc import StatementError
+from sqlalchemy.orm import defer
 from sqlmodel import select
 
+from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.workers import Worker
+from gpustack.server.cache import (
+    is_distributed_cache_enabled,
+    set_cache_by_key_sync,
+)
 from gpustack.server.db import async_session
-from gpustack.server.services import WorkerService
+from gpustack.server.services import WorkerService, get_worker_commit_gen
 
 logger = logging.getLogger(__name__)
 
 FLUSH_INTERVAL_SECONDS = 5
+# On single-node servers, a 35s write-through TTL exceeds the 30s status sync
+# interval so steady-state GET /v2/workers/{id} polls stay hot in memory.
+# In HA mode, keep the 15s TTL to bound cross-replica staleness.
+_SINGLE_NODE_STATUS_CACHE_TTL_SECONDS = 35
+_HA_STATUS_CACHE_TTL_SECONDS = 15
+_WORKER_COLUMN_KEYS = frozenset(col.key for col in Worker.__mapper__.column_attrs)
+_WORKER_UTC_DATETIME_COLUMNS = tuple(
+    col.name for col in Worker.__table__.columns if isinstance(col.type, UTCDateTime)
+)
 
 # Buffer to store worker IDs that need heartbeat update
 heartbeat_flush_buffer: Set[int] = set()
@@ -108,6 +123,43 @@ class _ReportsRejected(Exception):
     """
 
 
+def _detach_worker_for_cache(session, worker: Worker) -> Optional[Worker]:
+    """Detach a committed full-column ``Worker`` from ``session`` and normalize
+    naive ``UTCDateTime`` attributes to UTC without deep-copying its JSON status."""
+    if worker.deleted_at is not None or not _WORKER_COLUMN_KEYS.issubset(
+        worker.__dict__
+    ):
+        return None
+    state = inspect(worker, raiseerr=False)
+    if state is not None and state.session is not None and hasattr(session, "expunge"):
+        session.expunge(worker)
+    for col_name in _WORKER_UTC_DATETIME_COLUMNS:
+        value = worker.__dict__.get(col_name)
+        if isinstance(value, datetime.datetime) and value.tzinfo is None:
+            worker.__dict__[col_name] = value.replace(tzinfo=datetime.timezone.utc)
+    return worker
+
+
+def _write_through_flushed_workers(
+    session, workers: List[Worker], commit_gens_before: Dict[int, int]
+) -> None:
+    """Populate ``WorkerService.get_by_id`` cache for rows just committed by the
+    locked status flush, skipping any row touched by another local commit."""
+    ttl = (
+        _HA_STATUS_CACHE_TTL_SECONDS
+        if is_distributed_cache_enabled()
+        else _SINGLE_NODE_STATUS_CACHE_TTL_SECONDS
+    )
+    for worker in workers:
+        if get_worker_commit_gen(worker.id) != commit_gens_before.get(worker.id, 0) + 1:
+            continue
+        cached = _detach_worker_for_cache(session, worker)
+        if cached is not None:
+            set_cache_by_key_sync(
+                WorkerService.get_by_id, worker.id, value=cached, ttl=ttl
+            )
+
+
 async def _write_worker_status(reports: Dict[int, dict]) -> None:
     """Write status reports to their workers in one transaction.
 
@@ -118,9 +170,20 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
         _ReportsRejected: Applying or writing the reports failed after the
             worker rows were locked.
     """
+    # When every report in the batch supplies a fresh status payload, skip
+    # fetching and Pydantic-deserializing the overwritten status JSON column.
+    load_options = (
+        [defer(Worker.status)]
+        if all("status" in report for report in reports.values())
+        else None
+    )
     async with async_session() as session:
         workers = await Worker.all_by_ids(
-            session, list(reports), for_update=True, refresh=True
+            session,
+            list(reports),
+            for_update=True,
+            refresh=True,
+            options=load_options,
         )
         try:
             workers = [worker for worker in workers if worker.deleted_at is None]
@@ -137,6 +200,9 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
 
             # Status flushes run every 5s across the fleet; skip cross-replica
             # broadcast and rely on WorkerService.get_by_id's 15s TTL in HA.
+            commit_gens_before = {
+                worker.id: get_worker_commit_gen(worker.id) for worker in workers
+            }
             await WorkerService(session).batch_update(workers, sync_coordinator=False)
         except Exception as e:
             if isinstance(e, StatementError):
@@ -144,6 +210,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
                 # out of the logs.
                 e.hide_parameters = True
             raise _ReportsRejected(str(e)) from e
+        _write_through_flushed_workers(session, workers, commit_gens_before)
 
 
 async def _retry_heartbeats(reports: Dict[int, dict]) -> None:

@@ -24,7 +24,7 @@ from gpustack.api.tenant import (
 )
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId
-from gpustack.schemas.models import ModelSource
+from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
@@ -45,6 +45,29 @@ _TOKENIZER_FILE_IDENTITY_FIELDS = frozenset(ModelSource.model_fields) | {
     "is_lora",
     "base_model",
 }
+_WORKER_MANAGED_FIELDS = frozenset(
+    {
+        "size",
+        "download_progress",
+        "resolved_paths",
+        "state",
+        "state_message",
+    }
+)
+_EXTERNAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE = (
+    "Disk cleanup on delete is not supported for local_path or custom local_dir "
+    "model files."
+)
+
+
+def _is_system_principal(ctx: TenantContext) -> bool:
+    return getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
+
+
+def _has_external_disk_location(
+    source: Optional[SourceEnum], local_dir: Optional[str]
+) -> bool:
+    return source == SourceEnum.LOCAL_PATH or bool((local_dir or "").strip())
 
 
 async def _authorize_model_file_worker(
@@ -191,6 +214,11 @@ async def create_model_file(
     session: SessionDep, ctx: TenantContextDep, model_file_in: ModelFileCreate
 ):
     cluster = await _authorize_model_file_worker(session, ctx, model_file_in.worker_id)
+    if (
+        _has_external_disk_location(model_file_in.source, model_file_in.local_dir)
+        and model_file_in.cleanup_on_delete
+    ):
+        raise InvalidException(message=_EXTERNAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
     fields = {
         "worker_id": model_file_in.worker_id,
         "source_index": model_file_in.model_source_index,
@@ -223,8 +251,10 @@ async def create_model_file(
                         message=f"The local directory {model_file_in.local_dir} is already occupied by {file.readable_source} on this worker."
                     )
     try:
+        create_data = model_file_in.model_dump(exclude=_WORKER_MANAGED_FIELDS)
         model_file = ModelFile(
-            **model_file_in.model_dump(),
+            **create_data,
+            resolved_paths=[],
             source_index=model_file_in.model_source_index,
             cluster_id=cluster.id,
             owner_principal_id=cluster.owner_principal_id,
@@ -262,9 +292,57 @@ async def update_model_file(
         for name in _TOKENIZER_FILE_IDENTITY_FIELDS & model_file_in.model_fields_set
     ):
         raise InvalidException(message="Tokenizer file identity cannot be changed")
+    existing_source = getattr(model_file, "source", None)
+    existing_local_dir = getattr(model_file, "local_dir", None)
+    existing_cleanup = getattr(model_file, "cleanup_on_delete", None)
+    is_system = _is_system_principal(ctx)
+    if not is_system:
+        if (
+            "source" in model_file_in.model_fields_set
+            and existing_source is not None
+            and model_file_in.source != existing_source
+        ):
+            raise InvalidException(message="Model file source cannot be changed")
+        if (
+            "local_dir" in model_file_in.model_fields_set
+            and model_file_in.local_dir != existing_local_dir
+        ):
+            raise InvalidException(
+                message="Model file local directory cannot be changed"
+            )
+    effective_source = (
+        model_file_in.source
+        if "source" in model_file_in.model_fields_set
+        else existing_source
+    )
+    effective_local_dir = (
+        model_file_in.local_dir
+        if "local_dir" in model_file_in.model_fields_set
+        else existing_local_dir
+    )
+    effective_cleanup = (
+        model_file_in.cleanup_on_delete
+        if "cleanup_on_delete" in model_file_in.model_fields_set
+        else existing_cleanup
+    )
+    if (
+        _has_external_disk_location(effective_source, effective_local_dir)
+        and effective_cleanup
+        and effective_cleanup != existing_cleanup
+    ):
+        raise InvalidException(message=_EXTERNAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
+
+    update_source = (
+        model_file_in
+        if is_system
+        else {
+            key: getattr(model_file_in, key, None)
+            for key in model_file_in.model_fields_set - _WORKER_MANAGED_FIELDS
+        }
+    )
 
     try:
-        await model_file.update(session, model_file_in)
+        await model_file.update(session, update_source)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update model file: {e}")
 
@@ -296,9 +374,20 @@ async def delete_model_file(
             message=f"Cannot delete the model file. It's being used by model instances: {model_instance_names}.",
         )
 
+    is_external = _has_external_disk_location(
+        getattr(model_file, "source", None),
+        getattr(model_file, "local_dir", None),
+    )
+    if is_external and cleanup is True:
+        raise InvalidException(message=_EXTERNAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
+
     try:
-        if cleanup is not None and model_file.cleanup_on_delete != cleanup:
-            model_file.cleanup_on_delete = cleanup
+        effective_cleanup = False if is_external else cleanup
+        if (
+            effective_cleanup is not None
+            and model_file.cleanup_on_delete != effective_cleanup
+        ):
+            model_file.cleanup_on_delete = effective_cleanup
             await model_file.update(session)
 
         await model_file.delete(session)

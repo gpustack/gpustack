@@ -6,7 +6,12 @@ import pytest
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
-from gpustack.schemas.models import ModelInstanceStateEnum, RoleNameEnum, RoleSpec
+from gpustack.schemas.models import (
+    LoraListEntry,
+    ModelInstanceStateEnum,
+    RoleNameEnum,
+    RoleSpec,
+)
 from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import (
@@ -125,10 +130,10 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
 
 @pytest.mark.asyncio
 async def test_lora_names_never_enter_the_rule(monkeypatch):
-    """Model names a deployment serves — LoRA aliases, overrides — are
-    expressed on the mapper/lb CR (candidate.modelName, modelMappers),
-    never as service names: the rule carries the deployment's own
-    registries, identical whatever the targets alias."""
+    """Model names a deployment serves — LoRA aliases, overrides — never
+    become service names: the rule carries the deployment's own registries,
+    identical whatever the targets alias. They ride the provider entry's
+    modelMapping instead (see the mapping tests below)."""
     model = _model()
     targets = [
         _target(1),
@@ -146,6 +151,52 @@ async def test_lora_names_never_enter_the_rule(monkeypatch):
     assert captured["kwargs"]["owned_provider_ids"] == {"gpustack-model-5"}
     (provider,) = captured["kwargs"]["expected_providers"]
     assert provider["apiTokens"] == ["cluster-token"]
+
+
+@pytest.mark.asyncio
+async def test_the_entry_maps_every_name_the_deployment_serves(monkeypatch):
+    """The entry is selected by the cluster a request was delivered to, so
+    the names the gateway writes for the candidate it picked have to survive,
+    and anything else has to become a name this deployment serves. The LoRA
+    names are the ``<base>:<lora>`` form a LoRA child route's target carries,
+    which is what the gateway's own rewrite writes into the body."""
+    model = _model()
+    model.lora_list = [
+        LoraListEntry(lora_name="adapter-a"),
+        LoraListEntry(lora_name="base:adapter-b"),
+    ]
+
+    captured = await _run_sync(monkeypatch, model, [_target(1)])
+
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["modelMapping"] == {
+        "base": "base",
+        "base:adapter-a": "base:adapter-a",
+        "base:adapter-b": "base:adapter-b",
+        "*": "base",
+    }
+    # A deployment serves its base name whatever the caller asked for, so
+    # there is nothing to deny on a self-hosted entry.
+    assert "modelDenySentinel" not in provider
+
+
+@pytest.mark.asyncio
+async def test_an_adapter_edit_moves_the_mapping(monkeypatch):
+    """A deployment edit that changes the names it serves arrives as a model
+    event, and the entry is rebuilt from the row, so an adapter added or
+    removed moves the mapping with it."""
+    model = _model()
+    model.lora_list = [LoraListEntry(lora_name="adapter-a")]
+    before = await _run_sync(monkeypatch, model, [_target(1)])
+    model.lora_list = [LoraListEntry(lora_name="adapter-b")]
+    after = await _run_sync(monkeypatch, model, [_target(1)])
+
+    assert "base:adapter-a" in before["kwargs"]["expected_providers"][0]["modelMapping"]
+    assert after["kwargs"]["expected_providers"][0]["modelMapping"] == {
+        "base": "base",
+        "base:adapter-b": "base:adapter-b",
+        "*": "base",
+    }
 
 
 @pytest.mark.asyncio

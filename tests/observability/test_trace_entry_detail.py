@@ -1,7 +1,6 @@
 import pytest
 
-from gpustack.observability.request_traces import TracePagePosition, get_request_trace
-from gpustack.observability.trace_search import search_trace_entries
+from gpustack.observability.request_traces import _detail_spans, get_request_trace
 from tests.observability.test_tempo_request_traces import (
     _REQUEST,
     _TRACE,
@@ -9,7 +8,6 @@ from tests.observability.test_tempo_request_traces import (
     _client,
     _native_request,
     _span,
-    _tempo_client,
 )
 
 _GATEWAY_SPAN_NAME = "model-2-8.static:80/(v1)(-openai)?(/chat/completions.*).*"
@@ -202,7 +200,7 @@ async def test_native_details_choose_exact_entry_under_platform():
         ("gpustack.server", "vllm.engine", 42, None, None, None),
     ],
 )
-async def test_engine_search_and_detail_share_vllm_service_and_path(
+async def test_engine_detail_checks_vllm_service_and_path(
     service, module, model_id, path, observed_by, expected_path
 ):
     batch = _native_request("vllm", 2, model_id=model_id)
@@ -214,39 +212,16 @@ async def test_engine_search_and_detail_share_vllm_service_and_path(
     span = batch["scopeSpans"][0]["spans"][0]
     if path is not None:
         span["attributes"].extend(_attributes(**{"http.route": path}))
-    search_span = {
-        "spanID": span["spanId"],
-        "name": span["name"],
-        "startTimeUnixNano": span["startTimeUnixNano"],
-        "durationNanos": "2000000000",
-        "attributes": [*resource, *span["attributes"]],
-    }
-    traces = [{"traceID": _TRACE, "spanSets": [{"spans": [search_span], "matched": 1}]}]
-    client = _tempo_client(traces, {_TRACE: [batch]})
-
-    page = await search_trace_entries(
-        client,
-        "http://tempo",
-        42,
-        position=TracePagePosition(start=90, end=110, before=110),
-        page_size=10,
-        scope="engine",
-        instance_id=None,
-        identifier=None,
-        http_status=None,
-    )
+    client = _client({"batches": [batch]})
+    (entry,) = _detail_spans({"batches": [batch]})
     detail = await _detail(client, 42, 2, "engine")
 
     if observed_by is None:
-        assert page.items == []
         assert detail is None
     else:
-        (row,) = page.items
-        assert row.entry_span_id == detail.request.entry_span_id
-        assert row.observed_by == detail.request.observed_by == observed_by
-        assert row.path == detail.request.path == expected_path
-    query = client.http.get.call_args_list[0].kwargs["params"]["q"]
-    assert "resource.vllm.instrumenting_module_name" in query
+        assert entry.id == detail.request.entry_span_id
+        assert detail.request.observed_by == observed_by
+        assert detail.request.path == expected_path
 
 
 @pytest.mark.asyncio

@@ -19,7 +19,11 @@ from sqlalchemy import inspect as sa_inspect
 
 from gpustack import envs
 from gpustack.server import db
-from gpustack.utils.db import is_opengauss, patch_pg_version_info
+from gpustack.utils.db import (
+    disable_mysql_autocommit,
+    is_opengauss,
+    patch_pg_version_info,
+)
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_usage import ModelUsage
@@ -389,6 +393,7 @@ async def init_db_engine(db_url: str):
         pool_pre_ping=True,
         connect_args=connect_args,
     )
+    disable_mysql_autocommit(engine.sync_engine)
     return engine
 
 

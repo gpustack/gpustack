@@ -500,6 +500,38 @@ worker:
   nodeSelector: {}
   port: 10150
   metricsPort: 10151
+  # Worker pod probes. Each is rendered verbatim when non-empty; set to null/{}
+  # to disable a probe. A worker checks the server version and registers before
+  # it starts serving HTTP, so the startupProbe (up to ~300s here) guards the
+  # slow-start window before readiness and liveness take over — increase its
+  # `failureThreshold` for workers that are slow to register. The readiness and
+  # liveness timeouts leave headroom for a worker whose API is busy under load.
+  # Ports refer to the container's named `api` port.
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: api
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
   environmentConfig: {}
   # Host path for worker data directory.
   dataDir: /var/lib/gpustack

@@ -151,9 +151,10 @@ async def get_cache_service_instances(
                 ctx,
                 fields=fields,
                 visibility_filter=filter_func,
-                # The instance's cluster and parent service are bound at
+                # The instance's cluster, worker, and parent service are bound at
                 # creation, and the parent service keeps its owning principal.
                 send_delete_for_previously_delivered=True,
+                route_key=("worker_id", worker_id) if worker_id else None,
                 event_transform=(
                     None
                     if ctx.user is not None and ctx.user.kind == PrincipalType.SYSTEM

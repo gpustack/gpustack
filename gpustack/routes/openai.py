@@ -339,18 +339,14 @@ async def proxy_request_by_model(
     await _capture_image_request_params(request, endpoint, body_json)
 
     async with async_session() as session:
-        # The per-user access list is a USER question, and one caller is not a
-        # user: the benchmark proxy is entered with a worker token, by a load
-        # generator this server told a worker to start. Its own prefix carries
-        # the exemption (see `internal_inference` in routes.py) rather than the
-        # check learning about principal kinds -- so nothing about `/v1`'s gate
-        # changes, and the exemption cannot be reached from `/v1`.
-        if not getattr(request.state, "internal_inference", False) and not (
-            await UserService(session).model_allowed_for_user(
-                model_name=model_name,
-                user_id=user.id,
-                api_key=getattr(request.state, "api_key", None),
-            )
+        # Every caller is checked, including the benchmark proxy's worker
+        # principal: `model_allowed_for_user` grants a worker only the routes
+        # its own live route-mode benchmarks drive, so the proxy cannot reach
+        # any other Org's models.
+        if not await UserService(session).model_allowed_for_user(
+            model_name=model_name,
+            user_id=user.id,
+            api_key=getattr(request.state, "api_key", None),
         ):
             raise NotFoundException(
                 message="Model not found",

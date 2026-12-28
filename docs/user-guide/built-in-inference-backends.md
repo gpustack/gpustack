@@ -112,6 +112,7 @@ When needed, GPUStack also sets several parameters automatically for large-conte
 - `--tp-size`: Tensor parallel size. When not explicitly provided, GPUStack infers and sets this parameter based on the selected GPUs.
 - `--pp-size`: Pipeline parallel size. In multi-node deployments, GPUStack determines a combination of `--tp-size` and `--pp-size` according to the model and cluster configuration.
 - Multi-node arguments: `--nnodes`, `--node-rank`, `--dist-init-addr`. When distributed inference is enabled, GPUStack injects these arguments to initialize multi-node communication.
+- GPU memory balance: With tensor parallelism, SGLang refuses to start when the free VRAM of any GPU is below 90% of that of another, including across workers. Automatic scheduling only combines such workers when the check is off, which you can do by setting the model environment variable `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`.
 
 For more details, please refer to [SGLang documentation](https://docs.sglang.ai/index.html).
 
@@ -122,6 +123,16 @@ Please refer to the SGLang [documentation](https://docs.sglang.ai/supported_mode
 SGLang Diffusion also supports image and video generation. Verified image models include Qwen-Image and Flux 1 Dev. Video-generation deployments use the `video` category; video understanding models remain in the `llm` category. See [Video generation](../integrations/inference-apis.md#video-generation) for the asynchronous job workflow. Reference-image and reference-video support depends on the selected model and engine version.
 
 ### Supported Features
+
+#### Data-parallel routing
+
+For non-PD language models, GPUStack starts a CPU Router on the primary worker when the Engine has multiple DP ranks. All ranks share one Engine API.
+
+- With a SGLang 1.0+ Runner, use `--dp-size=2` on one worker or `--tp-size=2 --attn-dp-size=2` across two workers with one GPU each. Use only one of the two DP options. Replace the legacy `--dp-size=N --enable-dp-attention` with `--attn-dp-size=N`.
+- The native `sgl-router` defaults to `least_in_flight`. Set `--policy=round_robin` or `--dp-rank-policy=round_robin` to alternate ranks. The Router serves `/metrics` on its API port.
+- For `cache_aware`, `random`, `power_of_two`, or `manual`, select SGLang `0.5.23` with `sglang-router` `0.3.2`. Its default is `cache_aware`. GPUStack rejects unsupported explicit policies.
+
+Upgrade the server and participating workers before deploying a native Router.
 
 #### Distributed Inference Across Workers (Experimental)
 

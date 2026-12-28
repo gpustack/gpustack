@@ -59,7 +59,10 @@ class WorkerFilesystemClient:
             missing_ok: Return None for a confirmed missing file (HTTP 404).
 
         Returns:
-            Parsed config as dict
+            Parsed config, or None for an optional file that was not found.
+
+        Raises:
+            ValueError: The response is invalid JSON or a top-level JSON null.
         """
         response, body = await request_to_worker(
             worker=worker,
@@ -75,7 +78,10 @@ class WorkerFilesystemClient:
             if response.status == 404:
                 return None
             response.raise_for_status()
-        return json.loads(body)
+        config = json.loads(body)
+        if config is None:
+            raise ValueError("Worker returned JSON null for a model config file")
+        return config
 
     async def path_exists(
         self,

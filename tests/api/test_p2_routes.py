@@ -641,6 +641,97 @@ async def test_remove_group_member_locks_group_before_soft_deleting_membership(
     membership.delete.assert_awaited_once_with(session, soft=True)
 
 
+@pytest.mark.asyncio
+async def test_add_group_members_invalidates_access_cache_after_commit(monkeypatch):
+    """A group passes on every route shared with it, so each added user's
+    ``get_user_accessible_model_names`` cache must be dropped. That happens
+    only once the memberships are committed: an earlier flush could be
+    refilled from the rows as they were before the change.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    users = [
+        _principal(id=98, kind=PrincipalType.USER, name="user-98"),
+        _principal(id=99, kind=PrincipalType.USER, name="user-99"),
+    ]
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    # Bulk user resolve, then the existing-membership lookup (none yet).
+    session = _session_returning(users, [])
+
+    async def after_commit(*user_ids):
+        session.commit.assert_awaited_once()
+
+    invalidated = AsyncMock(side_effect=after_commit)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.add_group_members(
+        session,
+        group.id,
+        user_groups_route.GroupMembershipCreate(user_ids=[98, 99, 98]),
+    )
+
+    invalidated.assert_awaited_once_with(98, 99)
+
+
+@pytest.mark.asyncio
+async def test_remove_group_member_invalidates_access_cache_after_delete(monkeypatch):
+    """Leaving a group revokes the routes shared with it. Token auth
+    authorizes from the cached accessible-model set, so the removed user's
+    entry must be dropped once the membership is deleted; otherwise those
+    routes stay usable until TTL expiry.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    monkeypatch.setattr(
+        user_groups_route, "_resolve_user", AsyncMock(return_value=user)
+    )
+    membership = MagicMock(spec=PrincipalMembership, delete=AsyncMock())
+    session = _session_returning(membership)
+
+    async def after_delete(*user_ids):
+        membership.delete.assert_awaited_once_with(session, soft=True)
+
+    invalidated = AsyncMock(side_effect=after_delete)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.remove_group_member(session, group.id, user.id)
+
+    invalidated.assert_awaited_once_with(99)
+
+
+@pytest.mark.asyncio
+async def test_delete_group_invalidates_access_cache_of_its_members(monkeypatch):
+    """Deleting a group revokes the routes shared with it for every member.
+    The members are only known while the group exists, so they are read
+    before the delete and their cache entries are dropped after it.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    # The only query is the member lookup.
+    session = _session_returning([98, 99])
+
+    async def delete_after_reading_members(*args, **kwargs):
+        session.exec.assert_awaited_once()
+
+    group.delete = AsyncMock(side_effect=delete_after_reading_members)
+
+    async def after_delete(*user_ids):
+        group.delete.assert_awaited_once_with(session)
+
+    invalidated = AsyncMock(side_effect=after_delete)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.delete_group(session, group.id)
+
+    invalidated.assert_awaited_once_with(98, 99)
+
+
 # ---- _resolve_dashboard_scope ----------------------------------------------
 
 

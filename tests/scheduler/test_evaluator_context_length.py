@@ -1,10 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.scheduler import evaluator
+from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
 from gpustack.schemas.model_evaluations import ModelEvaluationResult, RoleResourceClaim
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
@@ -558,6 +559,61 @@ async def test_apply_context_length_evaluation_honors_explicit_run_command(
     )
 
     assert result.default_spec is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "nightly"])
+@pytest.mark.parametrize(
+    "raw", ["{}", "null", None], ids=["empty", "json-null", "sql-null"]
+)
+async def test_missing_version_map_preserves_explicit_context_limit(
+    monkeypatch, read_backend_version_configs, version, raw
+):
+    backend = InferenceBackend(
+        backend_name="vendor",
+        backend_family=BackendEnum.VLLM,
+        default_entrypoint="vllm",
+        default_run_command="serve {{model_path}} --max-model-len={{LIMIT}}",
+        default_env={"LIMIT": "8192"},
+    )
+    backend.version_configs = read_backend_version_configs(raw)
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+    model = ModelSpec(
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vendor",
+        backend_version=version,
+        categories=[CategoryEnum.LLM],
+    )
+    param, entries, explicit = await evaluator._collect_context_length_entries(
+        model, None, None, {"vendor": BackendEnum.VLLM}, session=object()
+    )
+    assert param == "max-model-len"
+    assert explicit
+    assert entries[0][-1] == ["vllm", "serve", "/model", "--max-model-len=8192"]
+    assert backend.version_configs.root == {}
+
+
+@pytest.mark.parametrize(
+    "version,expected",
+    [("pinned", "serve --max-model-len=4096"), ("missing", "serve")],
+)
+def test_launch_config_fallback_uses_only_the_requested_version(version, expected):
+    definition = SimpleNamespace(
+        get_version_config=Mock(side_effect=KeyError(version)),
+        version_configs=VersionConfigDict(
+            root={"pinned": {"run_command": "serve --max-model-len=4096"}}
+        ),
+        default_run_command="serve",
+        get_container_entrypoint=lambda version: ["vllm"],
+    )
+    entrypoint, command, _, _ = evaluator._extract_definition_launch_config(
+        definition, "vendor", version, family_backend=True
+    )
+    assert entrypoint == ["vllm"]
+    assert command == expected
 
 
 @pytest.mark.asyncio
@@ -1625,7 +1681,8 @@ async def test_idle_homogeneous_full_node_cluster_guards_partial_and_reservation
     assert candidates == [cand_80g, cand_24g]
 
 
-def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
+@pytest.mark.parametrize("tp", ["{{gpu_count}}", "{{TP_SIZE}}"])
+def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card(tp):
     from gpustack.schemas.models import ModelInstanceSubordinateWorker
 
     model = ModelSpec(
@@ -1633,7 +1690,8 @@ def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
         huggingface_repo_id="org/qwen-72b",
         backend=BackendEnum.VLLM,
         categories=[CategoryEnum.LLM],
-        run_command="vllm serve {{model_path}} --tensor-parallel-size {{gpu_count}}",
+        run_command="vllm serve {{model_path}} --tensor-parallel-size " + tp,
+        env={"TP_SIZE": "{{gpu_count}}"},
     )
     cand = ModelInstanceScheduleCandidate(
         worker=SimpleNamespace(id=1, name="w1", cluster_id=1),
@@ -1654,8 +1712,8 @@ def test_render_launch_args_uses_local_gpu_count_for_multinode_and_whole_card():
     template = evaluator._ResolvedLaunchTemplate(
         entrypoint_args=[],
         run_command=model.run_command,
-        render_env={},
-        effective_env={},
+        render_env=model.env,
+        effective_env=model.env,
         backend_parameters=[],
     )
     args, resolvable = evaluator._render_launch_args(template, model, cand)
@@ -2114,8 +2172,10 @@ async def test_pd_runtime_placeholders_quiet_and_preserves_none_owner(
                 replicas=1,
                 run_command=(
                     "vllm serve {{model_path}} --host {{net_device}} "
-                    "--port {{ports.kv}} --peer {{roles.decode.host}}"
+                    "--port {{ports.kv}} --peer {{roles.decode.host}} "
+                    "--endpoint {{ENDPOINT}}"
                 ),
+                env={"ENDPOINT": "{{roles.decode.host}}:{{ports.kv}}"},
             ),
             RoleSpec(name="decode", replicas=1),
             RoleSpec(name="router", replicas=1),
@@ -2240,6 +2300,35 @@ def test_model_allocations_key_tracks_per_gpu_vram_occupancy():
     assert key_idle != key_gpu0
     assert key_gpu0 != key_gpu1
     assert key_gpu0[1]["vram"] == {"cuda:0": 72 * GIB}
+
+
+@pytest.mark.parametrize(
+    "change", [{"id": 2}, {"name": "renamed"}, {"owner_principal_id": 8}]
+)
+def test_model_allocations_key_tracks_who_holds_vram(change):
+    # Refusal messages name the holders, so an equal claim by another instance
+    # must not reuse the cached message.
+    worker = SimpleNamespace(
+        id=1,
+        status=SimpleNamespace(memory=SimpleNamespace(is_unified_memory=False)),
+    )
+    holder = dict(
+        id=1,
+        name="holder",
+        owner_principal_id=7,
+        worker_id=1,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 8 * GIB}, ram=0),
+        distributed_servers=None,
+    )
+
+    def key(**fields):
+        instance = SimpleNamespace(**{**holder, **fields})
+        return evaluator._model_allocations_key([worker], [instance], include_cpu=False)
+
+    assert key() == key()
+    assert key() != key(**change)
 
 
 @pytest.mark.asyncio

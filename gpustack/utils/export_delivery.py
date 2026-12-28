@@ -19,7 +19,10 @@ from fastapi import Response
 from fastapi.responses import StreamingResponse
 
 from gpustack import envs
-from gpustack.schemas.usage import USAGE_EXPORT_FORMAT_XLSX
+from gpustack.schemas.usage import (
+    USAGE_EXPORT_FORMAT_CSV,
+    USAGE_EXPORT_FORMAT_XLSX,
+)
 from gpustack.utils.export_limits import (
     attachment_headers,
     export_split_plan,
@@ -124,6 +127,7 @@ def split_export_response(
     prefix: str,
     context: str,
     limit: int,
+    export_format: str = USAGE_EXPORT_FORMAT_CSV,
 ) -> StreamingResponse:
     """Deliver an over-large export as one archive of row-sliced files.
 
@@ -137,11 +141,15 @@ def split_export_response(
     why one cursor can feed them all (a row inserted mid-export cannot land in
     two files or none).
 
-    Always CSV, whatever format was requested. Not a format constraint — every
-    part fits a worksheet — but a throughput one: xlsx must be assembled in
-    full before any of it is valid, and a split multiplies that by the part
-    count. The estimate reports ``effective_format``, so this is announced
-    rather than sprung.
+    Parts keep the requested format. An xlsx part must be assembled in full
+    before any of it is valid, so parts are built one at a time, in row
+    order, and handed to the archive before the next part starts: at most
+    one part is held in memory, bounded by ``limit`` — the same ceiling a
+    single-file xlsx export already buffers under — and the archive streams
+    between parts instead of waiting for every part to be built. The one
+    fallback is a ``limit`` at or past the worksheet row ceiling, where a
+    part cannot be a worksheet at all; those parts stay CSV, which the
+    estimate reports as ``effective_format``.
     """
     parts_by_sheet = export_split_plan({plan.key: plan.total for plan in plans}, limit)
     planned_members = sum(parts_by_sheet.values())
@@ -149,6 +157,15 @@ def split_export_response(
         raise split_too_many_parts(planned_members)
 
     many = len(plans) > 1
+    use_xlsx = (
+        export_format == USAGE_EXPORT_FORMAT_XLSX
+        and limit < envs.XLSX_MAX_ROWS_PER_SHEET
+    )
+    extension = USAGE_EXPORT_FORMAT_XLSX if use_xlsx else USAGE_EXPORT_FORMAT_CSV
+
+    async def xlsx_part(plan, rows):
+        payload = await build_xlsx([(plan.name or plan.key, plan.columns, rows)])
+        yield payload
 
     async def members():
         for plan in plans:
@@ -163,17 +180,28 @@ def split_export_response(
                 for index in range(1, parts + 1):
                     first = (index - 1) * limit + 1
                     last = min(index * limit, plan.total)
-                    yield (
-                        split_member_name(plan.key, index, parts, many, prefix=prefix),
-                        stream_csv(
-                            plan.columns,
-                            take_rows(rows, limit),
-                            trailer=(
-                                f"rows={last - first + 1} part={index}/{parts} "
-                                f"range={first}-{last} of {plan.total} {context}"
-                            ),
-                        ),
+                    name = split_member_name(
+                        plan.key,
+                        index,
+                        parts,
+                        many,
+                        prefix=prefix,
+                        extension=extension,
                     )
+                    if use_xlsx:
+                        yield (name, xlsx_part(plan, take_rows(rows, limit)))
+                    else:
+                        yield (
+                            name,
+                            stream_csv(
+                                plan.columns,
+                                take_rows(rows, limit),
+                                trailer=(
+                                    f"rows={last - first + 1} part={index}/{parts} "
+                                    f"range={first}-{last} of {plan.total} {context}"
+                                ),
+                            ),
+                        )
 
     stamp = f"{request.start_date}_{request.end_date}"
     return StreamingResponse(

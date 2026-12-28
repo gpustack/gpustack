@@ -116,6 +116,7 @@ Gerektiğinde GPUStack, geniş bağlamlı modeller için çeşitli parametreleri
 - `--tp-size`: Tensör paralel boyutu. Açıkça sağlanmadığında, GPUStack bu parametreyi seçilen GPU'lara göre çıkarır ve ayarlar.
 - `--pp-size`: Boru hattı paralel boyutu. Çok düğümlü dağıtımlarda GPUStack, modele ve küme yapılandırmasına göre `--tp-size` ve `--pp-size` kombinasyonunu belirler.
 - Çok düğümlü bağımsız değişkenler: `--nnodes`, `--node-rank`, `--dist-init-addr`. Dağıtılmış çıkarım etkinleştirildiğinde GPUStack, çok düğümlü iletişimi başlatmak için bu bağımsız değişkenleri enjekte eder.
+- GPU bellek dengesi: Tensör paralelliğinde, herhangi bir GPU'nun boş VRAM'i bir diğerininkinin %90'ının altındaysa SGLang başlamayı reddeder; bu, farklı Worker'lar için de geçerlidir. Otomatik zamanlama bu tür Worker'ları yalnızca bu denetim kapalıyken birleştirir. Kapatmak için modelin `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` ortam değişkenini ayarlayın.
 
 Daha fazla ayrıntı için lütfen [SGLang belgelerine](https://docs.sglang.ai/index.html) bakın.
 
@@ -126,6 +127,16 @@ Desteklenen modeller için lütfen SGLang [belgelerine](https://docs.sglang.ai/s
 SGLang Diffusion ayrıca görüntü ve video üretimini destekler. Doğrulanmış görüntü modelleri arasında Qwen-Image ve Flux 1 Dev bulunur. Video üretim dağıtımları `video` kategorisini kullanır; video anlama modelleri `llm` kategorisinde kalır. Asenkron görev akışı için [Video üretimi](../integrations/inference-apis.md#video-generation) bölümüne bakın. Referans görseli ve video desteği seçilen modele ve motor sürümüne bağlıdır.
 
 ### Desteklenen Özellikler { #supported-features_1 }
+
+#### Veri paralelliğinde yönlendirme { #data-parallel-routing }
+
+PD ayrımı kullanmayan dil modellerinde motor birden fazla DP rank değerine sahipse GPUStack, birincil çalışanın CPU'sunda bir yönlendirici başlatır. Tüm rank'ler aynı motor API'sini paylaşır.
+
+- SGLang 1.0 ve üzeri Runner sürümlerinde tek çalışanda `--dp-size=2`, her birinde bir GPU bulunan iki çalışanda `--tp-size=2 --attn-dp-size=2` kullanın. İki DP seçeneğinden yalnızca birini kullanın. Eski `--dp-size=N --enable-dp-attention` yerine `--attn-dp-size=N` belirtin.
+- Yerel `sgl-router` varsayılan olarak `least_in_flight` kullanır. Rank'leri sırayla seçmek için `--policy=round_robin` veya `--dp-rank-policy=round_robin` ayarlayın. Yönlendirici `/metrics` için API bağlantı noktasını kullanır.
+- `cache_aware`, `random`, `power_of_two` veya `manual` için `sglang-router` `0.3.2` içeren SGLang `0.5.23` sürümünü seçin. Bu sürümde varsayılan ilke `cache_aware` olur. GPUStack açıkça belirtilen uyumsuz ilkeleri reddeder.
+
+Yerel yönlendiriciyi dağıtmadan önce sunucuyu ve dağıtıma katılan tüm çalışanları yükseltin.
 
 #### Çalışanlar Arasında Dağıtılmış Çıkarım (Deneysel) { #distributed-inference-across-workers-experimental_1 }
 

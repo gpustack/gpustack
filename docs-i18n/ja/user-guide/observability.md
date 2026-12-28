@@ -105,9 +105,9 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
 
 ## 推論ログとトレース { #inference-logs-and-traces }
 
-レスポンスヘッダーの `X-GPUStack-Request-Id` を使って、推論ログとトレースを検索できます。ログまたはトレースを構成すると、組み込みゲートウェイがこのヘッダーを追加します。Docker のサーバーは、デフォルトで組み込み Tempo にトレースをエクスポートします。Helm のサーバーリリースでは、デフォルトで専用の Tempo ワークロードがデプロイされます。ログは別途設定し、ログ用エンドポイントを指定します。
+レスポンスヘッダーの `X-GPUStack-Request-Id` を使って、推論ログ、トレース、使用量レコードを検索できます。組み込みゲートウェイは常にこのヘッダーを追加します。Docker のサーバーは、デフォルトで組み込み Tempo にトレースをエクスポートします。Helm のサーバーリリースでは、デフォルトで専用の Tempo ワークロードがデプロイされます。ログは別途設定し、ログ用エンドポイントを指定します。
 
-ネイティブモード（ゲートウェイ無効）でトレースまたはログのエクスポートを有効にすると、GPUStack は各推論リクエストにプラットフォーム UUID を生成します。下流へ転送するリクエストのクライアント指定 `X-Request-Id` を置き換え、同じ UUID をレスポンスヘッダー `X-GPUStack-Request-Id` で返します。この ID で Worker とエンジンのログ、トレース、使用量レコードを関連付けます。クライアント側では、返されたプラットフォーム ID と独自の業務リクエスト ID を対応付けてください。両方のエクスポートが無効の場合、GPUStack はクライアントの `X-Request-Id` を保持し、このプラットフォームレスポンスヘッダーを生成しません。
+ネイティブモード（ゲートウェイ無効）では、GPUStack は常に各推論リクエストにプラットフォーム UUID を生成し、レスポンスヘッダー `X-GPUStack-Request-Id` で返して使用量レコードに記録します。トレースまたはログのエクスポートが有効な場合は、下流へ転送するリクエストのクライアント指定 `X-Request-Id` も置き換え、Worker とエンジンのログ、トレース、使用量レコードで同じ ID を共有します。クライアント側では、返されたプラットフォーム ID と独自の業務リクエスト ID を対応付けてください。両方のエクスポートが無効の場合、GPUStack は下流へ転送するクライアントの `X-Request-Id` を保持しつつ、`X-GPUStack-Request-Id` レスポンスヘッダーを引き続き返します。
 
 | トレースの送信先・設定 | Docker | Helm |
 | --- | --- | --- |
@@ -120,9 +120,11 @@ Tempo は定期クリーンアップで保持期間を過ぎたブロックを�
 
 保持ブロックの必要容量は、1 秒あたりに取り込むトレース件数に、トレース 1 件あたりのディスク上の平均ブロックサイズ（バイト単位）と保持秒数を掛けて見積もります。計算例として、毎秒 10 リクエスト、サンプリング率 100%、サンプリングしたリクエストあたりトレース 1 件、トレース 1 件あたりのブロックサイズを 1,000 バイトと仮定します。ブロックの容量は 1 日あたり約 864 MB、7 日間で約 6.05 GB です。仮に 50% の余裕を加えると約 9.1 GB です。実際の利用を代表するワークロードで、トレース 1 件あたりのブロックサイズと WAL、コンパクション、削除待ちのブロックのピーク使用量を計測し、必要容量と余裕を決めてください。
 
-デプロイの詳細画面にある `Request Tracing` タブでは、最初に直近 24 時間を検索します。トレースの表示には、組織のオーナーロールまたはプラットフォーム管理者権限が必要です。GPUStack はデプロイのメトリクスと同じモデルの参照範囲のルールを適用します。結果をページ単位で確認するか、GPUStack や Tempo に表示される Request ID または Trace ID をそのまま貼り付けて検索できます。すべてのターゲットが同じモデルを指すルートからの 503 レスポンスは、エンジンメトリクスのないエラーとしてここに表示されます。ログのエクスポートを設定している場合は、リクエスト詳細から Request ID をコピーし、ログ基盤で検索してください。外部 Tempo を使う場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリーエンドポイントを設定します。
+デプロイの詳細画面の `Request Tracing` タブには、初回は既定で直近 24 時間に条件に一致したプラットフォームリクエストが最大 20 件表示されます。組織のオーナーとプラットフォーム管理者は、アクセス権のあるモデルのトレースを表示できます。時間範囲を指定し、インスタンス、HTTP ステータス、最小所要時間で絞り込めます。特定のリクエストを探すには、`X-GPUStack-Request-Id` の値をそのまま貼り付けます。外部 Tempo の場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリエンドポイントを設定します。
 
-既定の**プラットフォームリクエスト**では、モデルの入口ごとに 1 行を表示します。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。**ルーター呼び出し**または**エンジン呼び出し**を選ぶと、Prefill と Decode の個別の実行を含む下流の呼び出しを確認できます。プラットフォームとルーターでは HTTP ステータスで絞り込めます。HTTP 200 の受信後に切断されたストリームは、2xx と切断の両方に該当します。行を開くと、最終結果、再試行、エンジンの処理時間を確認できます。
+**さらに読み込む**を押すと、同じ条件で 1 回検索して結果を追加します。結果はサンプルのため、リクエストが集中した時間帯は一部が表示されないことがあります。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。HTTP 200 を受信した後に切断されたストリームは、**2xx** と **切断** の両方に一致します。リクエストの詳細を開くと、最終結果、再試行、および記録された Router、Prefill、Decode の各スパンを確認できます。インスタンスへの直接呼び出しは一覧に表示されません。
+
+API `GET /v2/models/{id}/request-traces` では、`q`（プラットフォームリクエスト ID の完全一致）、`window` または `start` と `end`（Unix 秒）、`instance_id`（プラットフォームの入口インスタンス）、`http_status`、`min_duration_ms`、`page_size`（1～200）を指定できます。続きはフィルターを保ち、`window` の代わりに `next_query` の各項目を指定します。`trace_id` と `entry_span_id` の組み合わせで重複を除きます。`truncated` が真の場合、混雑した時間帯の一部が省略されたか、Tempo の検索ジョブの一部が未完了です。Tempo が検索未完了を報告し、一致する結果がない場合、API は再試行できるように HTTP 503 を返します。
 
 外部 Tempo を使用する場合、各 GPUStack 環境には専用の Tempo テナントまたは専用の Tempo インスタンスが必要です。その環境のトレースの書き込みとクエリはすべて同じテナントに転送してください。モデル ID は各 GPUStack 環境内で採番されるため、テナントを共有すると、別の環境で同じモデル ID を持つリクエストが表示されるおそれがあります。
 
@@ -145,6 +147,8 @@ Worker が登録時に新しい API キーを受け取った場合は、その W
 3. `<collector-host>` をコンテナーから到達できる名前またはアドレスに置き換えます。`docker run -e` または Compose ファイルの `environment` で変数を渡し、コンテナーを再作成します。
 
 Docker は GPUStack コンテナー内で Tempo と Alloy を実行します。Tempo は WAL とブロックを `<data_dir>/tempo` 配下に保存し、クエリーと OTLP 取り込みの両方をデフォルトでループバック（`127.0.0.1`）のみで待ち受けます。個別に実行する Docker ワーカーは、ポート `4317` を公開せずに、認証済みのサーバーのトレース取り込み API を経由してワーカーとエンジンのスパンを自動転送します。トレースファイルは、サーバーのデータボリュームのライフサイクルに従います。ブロックの保持期間を変更するには、サーバーに `GPUSTACK_BUILTIN_TEMPO_RETENTION` を設定し、コンテナーを再作成します。
+
+単一の GPUStack 環境で Docker の複数のサーバーレプリカに負荷を分散する場合は、各レプリカの `GPUSTACK_TRACE_OTLP_ENDPOINT` と `GPUSTACK_TRACE_QUERY_URL` に同じ外部 Tempo インスタンスまたはテナントのエンドポイントを設定してください。各レプリカが個別の組み込み Tempo を使うと、レプリカによってトレース一覧が異なったり、一覧に表示されたトレースの詳細を取得できなかったりする場合があります。
 
 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` を変更しても相互 TLS は無効になりません。Worker は Server API を使用し、Tempo のクライアント証明書は受け取りません。Tempo の設定準備に失敗した場合、コンテナーの起動はエラーで停止します。
 
@@ -391,3 +395,100 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:bus_events_total | Counter | `topic`+`source` を共有する購読者全体の累積イベント数の合計。追加ラベルは `kind`、`event_type`。 |
 
 > **注意**：すべてのメトリクスには、詳細な監視と絞り込みのために、クラスター、Worker、モデル、インスタンス、ユーザーなどの関連識別子のラベルが付いています。
+
+## 高速ネットワーク（InfiniBand / RoCE）リンクヘルス { #high-speed-network-infiniband-roce-link-health }
+
+Linux の GPUStack Worker は、ポート `10151` の組み込み Worker `MetricExporter` を通じて、アダプターごと・ポートごとの InfiniBand および RoCE リンクヘルステレメトリを収集します。組み込みの Prometheus スタックと外部の Prometheus スクレイパー（`tunnel` プロキシモードの Worker を含む）の双方が、外部の `node_exporter` なしでこれらのメトリクスを自動収集します。
+
+### RDMA リンクヘルスメトリクス { #rdma-link-health-metrics }
+
+#### ポートメタデータと動作状態 { #port-metadata-and-operational-state }
+
+| メトリクス名 | 種別 | 説明 |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | 物理 RDMA ポートごとのメタデータ系列。不変ラベル（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）と可変メタデータラベル（`netdev`、`pci_bdf`、`rate_gbps`、`worker_name`）を持ちます。 |
+| `gpustack:worker_rdma_port_state` | Gauge | 各物理 RDMA ポートの動作状態コード：`0=UNKNOWN`、`1=DOWN`、`2=INIT`、`3=ARMED`、`4=ACTIVE`、`5=ACTIVE_DEFER`。不変ラベル（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）のみでキー付けされます。 |
+
+累積 RDMA カウンターと `gpustack:worker_rdma_port_state` には、6 つの不変ポート識別ラベル（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）のみを付与します。可変フィールド（`netdev`、`pci_bdf`、`rate_gbps`、`worker_name`）は `gpustack:worker_rdma_port_info` にのみ保持します。カウンター系列から可変属性を分離することで、ネットワークインターフェース名の変更、リンク速度の再ネゴシエーション、Worker 名の変更によって累積 `_total` 時系列が分断されるのを防ぎます。
+
+#### 累積リンクヘルスおよびスループットカウンター { #cumulative-link-health-and-throughput-counters }
+
+以下のすべてのカウンターは `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)` のみでキー付けされます。
+
+| メトリクス名 | 種別 | 単位 | 説明 |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | RDMA ポートのリンクダウン遷移回数の累積値。 |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | RDMA ポートの PCS シンボルエラー数の累積値。 |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | RDMA ポートの FEC 訂正ビット数の累積値。 |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | RDMA ポートの FEC 訂正ブロック数の累積値。 |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | RDMA ポートの FEC 訂正不能ブロック数の累積値。 |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | RDMA ポートの受信エラー数の累積値。 |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | RDMA ポートの送信破棄パケット数の累積値。 |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | RDMA ポートの過度なバッファオーバーランエラー数の累積値。 |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | RoCE 通知ポイントで送信された CNP 数の累積値。 |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | RoCE 反応ポイントで処理された CNP 数の累積値。 |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | RDMA ポートのバッファ不足イベント数の累積値。 |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes`（レートクエリでは `bytes_per_second`） | RDMA ポートの受信バイト数の累積値。 |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes`（レートクエリでは `bytes_per_second`） | RDMA ポートの送信バイト数の累積値。 |
+
+カウンター収集は次のルールに従います。
+
+- **64 ビットカウンター優先**：GPUStack は、狭い InfiniBand PMA `counters/`（`255` や `65535` で飽和する 8 ビットの `link_downed` や 16 ビットの `symbol_error` など）よりも、64 ビットのベンダー `hw_counters/`、拡張カウンター（`counters_ext/`）、netdev カウンター、および Linux Generic Netlink `ethtool` 統計を優先します。
+- **FEC 系列の分離**：`gpustack:worker_rdma_fec_corrected_bits_total`、`gpustack:worker_rdma_fec_corrected_blocks_total`、`gpustack:worker_rdma_fec_uncorrectable_blocks_total` は別々のメトリクスとして維持されます。GPUStack が訂正ビット数を訂正ブロック数に合算することはありません。
+- **バイト換算**：InfiniBand および RoCE の `port_rcv_data` と `port_xmit_data` カウンターは 4 バイトワード単位で報告されるため、4 倍してバイト単位で公開します。Ethernet の `netdev` フォールバックカウンター（`statistics/rx_bytes`、`statistics/tx_bytes`）はそのままバイト単位で公開します。
+- **`Unavailable` と `0` の区別**：ドライバー、NIC、またはカーネルがカウンターを公開していない場合や `UINT64_MAX` センチネル値を返す場合、GPUStack は `0` を出力せず `/metrics` からそのサンプルを省略し、UI 上で `Unavailable` と表示します。
+
+### 収集要件、コンテナに関する注意事項、および適用範囲 { #collection-requirements-container-notes-and-scope-boundaries }
+
+- **Worker からの自動公開**：Worker `MetricExporter`（`:10151`）は、組み込み Prometheus と外部 Prometheus（`tunnel` フォワードプロキシ経由でスクレイプされる Worker を含む）の両方に対してすべての RDMA ポートメトリクスを直接公開します。`node_exporter` を追加展開したり、ホストから Worker へのリラベルルールを設定したりする必要はありません。
+- **物理 PCIe アダプターのみ対象**：GPUStack は `/sys/class/infiniband` を検査し、障害中やフラッピング中のポートも可視化できるよう、すべての動作状態（`DOWN`、`INIT`、`ARMED`、`ACTIVE`、`ACTIVE_DEFER`、`UNKNOWN`）にある物理ホスト PCIe InfiniBand および RoCE ポートを保持します。SR-IOV 仮想機能（`device/physfn`）および仮想ソフトウェア RDMA デバイス（PCI `device` シンボリックリンクを持たない `rxe` や `siw`）は除外されます。
+- **コンテナ化された Worker**：ホストネットワーク（Docker の `--network=host` または Kubernetes の `hostNetwork: true`）で動作する Linux Worker は、アクティブなネットワーク名前空間で一致する `ifindex` を検証したうえで、sysfs カウンターを読み取り、Linux `>= 5.13` の Generic Netlink `ethtool`（`ETHTOOL_MSG_FEC_GET`、`ETHTOOL_MSG_STATS_GET`）をプロセス内で直接問い合わせます。`ethtool` CLI バイナリも `CAP_NET_ADMIN` も不要です。分離されたネットワーク名前空間や Generic Netlink 統計にアクセスできない古いカーネルで Worker が動作している場合、GPUStack は未対応カウンターを省略し、UI では `0` ではなく `Unavailable` と表示します。
+
+!!! note "適用範囲"
+
+    Ascend NPU オンボードのファームウェア RoCE ポート（Linux `/sys/class/infiniband` 外で管理されるもの）および Windows / macOS ホストは、Linux ホスト HCA リンクヘルス収集の対象外です。
+
+### Prometheus アラートルール { #prometheus-alerting-rules }
+
+繰り返される RDMA リンクドロップや新たに観測された訂正不能 FEC ブロックを検知するには、以下のそのままコピーして使える `groups:` ルールファイルを Prometheus 設定に追加します。
+
+両方の式は、6 つの不変ポート識別ラベルすべて（`worker_id`、`worker_uuid`、`owner_principal_id`、`adapter`、`port`、`link_layer`）で `gpustack:worker_rdma_port_info` と結合し、`group_left(worker_name, netdev)` を使用します。6 ラベルの完全なポートキーで結合することで物理ポートごとに厳密な 1 対 1 一致が保証され、マルチポートまたはマルチアダプター構成の Worker における Prometheus の多対多結合エラーを防ぎます。
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

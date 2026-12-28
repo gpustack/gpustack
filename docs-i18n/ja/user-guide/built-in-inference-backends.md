@@ -115,6 +115,7 @@ vLLM がサポートするパラメーターの全一覧は[こちら](https://d
 - `--tp-size`: テンソル並列サイズです。明示的に指定されていない場合、GPUStack は選択した GPU に基づいて推定し、設定します。
 - `--pp-size`: パイプライン並列サイズです。マルチノードのデプロイでは、GPUStack がモデルとクラスター設定に応じて `--tp-size` と `--pp-size` の組み合わせを決定します。
 - マルチノード引数: `--nnodes`、`--node-rank`、`--dist-init-addr`。分散推論を有効にすると、GPUStack はマルチノード通信を初期化するためにこれらの引数を注入します。
+- GPU メモリの均衡: テンソル並列では、いずれかの GPU の空き VRAM が他の GPU の 90% を下回ると、Worker をまたぐ場合も含めて SGLang は起動を拒否します。自動スケジューリングがそのような Worker を組み合わせるのは、このチェックを無効にした場合だけです。無効にするには、モデルの環境変数 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` を設定します。
 
 詳細は [SGLang のドキュメント](https://docs.sglang.ai/index.html)を参照してください。
 
@@ -125,6 +126,16 @@ vLLM がサポートするパラメーターの全一覧は[こちら](https://d
 SGLang Diffusion は画像生成と動画生成にも対応しています。検証済みの画像モデルには Qwen-Image、Flux 1 Dev があります。動画生成のデプロイには `video` カテゴリーを使用し、動画理解モデルには引き続き `llm` カテゴリーを使用します。非同期タスクの流れは[動画生成](../integrations/inference-apis.md#video-generation)を参照してください。参照画像と参照動画への対応は、選択したモデルとエンジンのバージョンによって異なります。
 
 ### サポート対象機能 { #supported-features_1 }
+
+#### データ並列ルーティング { #data-parallel-routing }
+
+PD 分離を使用しない言語モデルでエンジンに複数の DP ランクがある場合、GPUStack はプライマリワーカー上で CPU を使用するルーターを起動します。すべてのランクが 1 つのエンジン API を共有します。
+
+- SGLang 1.0 以降の Runner では、単一のワーカーに `--dp-size=2`、GPU が 1 基ずつある 2 つのワーカーに `--tp-size=2 --attn-dp-size=2` を指定します。2 種類の DP オプションは併用できません。旧形式の `--dp-size=N --enable-dp-attention` は `--attn-dp-size=N` に置き換えてください。
+- ネイティブの `sgl-router` のデフォルトは `least_in_flight` です。ランクを順番に選択するには `--policy=round_robin` または `--dp-rank-policy=round_robin` を指定します。ルーターの `/metrics` は API と同じポートを使用します。
+- `cache_aware`、`random`、`power_of_two`、`manual` を使用する場合は、`sglang-router` `0.3.2` を含む SGLang `0.5.23` を選択します。デフォルトは `cache_aware` です。サポートされていないポリシーを明示的に指定すると、GPUStack は設定を拒否します。
+
+ネイティブルーターをデプロイする前に、サーバーと参加するすべてのワーカーをアップグレードしてください。
 
 #### ワーカー間の分散推論（実験的機能） { #distributed-inference-across-workers-experimental_1 }
 
