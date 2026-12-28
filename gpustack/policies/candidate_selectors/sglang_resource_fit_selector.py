@@ -146,7 +146,7 @@ def get_local_tp_stages(
     # Only the run command renders local TP. The literal entrypoint can
     # supply PP before command and deployment overrides.
     stages = find_last_int_parameter(
-        [*(entrypoint_args or []), *argv], _PP_OPTIONS, tokenized=True
+        entrypoint_args + argv if entrypoint_args else argv, _PP_OPTIONS, tokenized=True
     )
     return stages if stages and stages > 1 else None
 
