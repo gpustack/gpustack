@@ -1,11 +1,35 @@
 import json
 from typing import Optional
 
+import pytest
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.dialects import sqlite
 
 from gpustack.schemas.common import pydantic_column_type
+from gpustack.schemas.inference_backend import InferenceBackendCreate, VersionConfigDict
+
+
+@pytest.mark.parametrize("raw", [None, "null"], ids=["sql-null", "json-null"])
+def test_only_backend_version_column_defaults_to_a_fresh_map(
+    read_backend_version_configs, raw
+):
+    first = read_backend_version_configs(raw)
+    second = read_backend_version_configs(raw)
+    assert first == second == VersionConfigDict()
+    assert first.root is not second.root
+
+    other = pydantic_column_type(VersionConfigDict)()
+    assert other.result_processor(sqlite.dialect(), None)(raw) is None
+
+
+def test_version_map_still_validates_non_null_data_and_new_input(
+    read_backend_version_configs,
+):
+    with pytest.raises(ValidationError):
+        read_backend_version_configs("[]")
+    with pytest.raises(ValidationError, match="version_configs"):
+        InferenceBackendCreate(backend_name="vendor-custom", version_configs=None)
 
 
 def test_pydantic_column_type_preserves_subclass_fields():

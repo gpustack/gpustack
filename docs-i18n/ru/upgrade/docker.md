@@ -32,6 +32,8 @@ translation_status: translated
 
 ## Обновите сервер { #upgrade-the-server }
 
+Если используются встроенные шлюз и Tempo, сервер принимает трассировки от воркеров на TCP-порту `30082` интерфейса loopback. Если порт занят другим процессом, запуск сервера прерывается для защиты учётных данных воркеров. Перед обновлением укажите свободный порт в `GPUSTACK_TRACE_INGEST_PORT` или задайте `GPUSTACK_DISABLE_TRACING=true`, чтобы отключить управляемую GPUStack трассировку. Не публикуйте порт приёма.
+
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 

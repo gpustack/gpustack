@@ -9,16 +9,37 @@ HTTP callers do not hand-roll inconsistent checks.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
+import re
 import socket
-from typing import TYPE_CHECKING, Awaitable, Callable, Iterable, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 from urllib.parse import ParseResult, urlparse
 
 if TYPE_CHECKING:
+    import aiohttp
     import httpx
 
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
+_HEX_LITERAL_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
+_DISALLOWED_HOST_CHARS = frozenset("/?#@[]\\%")
+_ALLOWED_PROXY_ENDPOINT: ContextVar[Optional[Tuple[str, int]]] = ContextVar(
+    "_allowed_proxy_endpoint", default=None
+)
 
 # Cloud instance-metadata and link-local address ranges that must never be
 # targeted by user-influenced outbound requests.
@@ -116,6 +137,95 @@ def validate_http_url(
         raise URLSecurityError("URL must not include a fragment")
 
     return parsed
+
+
+def validate_host_address(
+    host: str,
+    *,
+    field_name: str = "host",
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = True,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+) -> str:
+    """Validate that ``host`` is a bare IP literal or safe DNS hostname.
+
+    Rejects URL delimiters (path, query, fragment, userinfo, port, brackets,
+    and zone IDs), whitespace/control characters, non-canonical numeric IPv4
+    spellings, and IP literals or loopback names disallowed by the policy.
+    """
+    if not isinstance(host, str) or not host:
+        raise URLSecurityError(f"{field_name} must be a non-empty string")
+    if len(host) > 253:
+        raise URLSecurityError(f"{field_name} must be at most 253 characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise URLSecurityError(
+            f"{field_name} must not contain whitespace or control characters"
+        )
+    if any(ch in _DISALLOWED_HOST_CHARS for ch in host):
+        raise URLSecurityError(f"{field_name} contains disallowed characters")
+
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        is_literal_ip = False
+    else:
+        is_literal_ip = True
+
+    if is_literal_ip:
+        reason = disallowed_ip_reason(
+            host,
+            block_metadata=block_metadata,
+            block_private=block_private,
+            block_loopback=block_loopback,
+            block_unspecified=block_unspecified,
+            block_multicast=block_multicast,
+            block_reserved=block_reserved,
+        )
+        if reason is not None:
+            raise URLSecurityError(f"{field_name} is not allowed ({reason})")
+        return host
+
+    if ":" in host:
+        raise URLSecurityError(f"{field_name} must not include a port or colon")
+
+    normalized = host[:-1] if host.endswith(".") else host
+    if not normalized:
+        raise URLSecurityError(f"{field_name} is not a valid host")
+
+    labels = normalized.split(".")
+    if any(not _HOST_LABEL_RE.match(label) for label in labels):
+        raise URLSecurityError(f"{field_name} is not a valid host")
+
+    if labels[-1].isdigit() or all(
+        _HEX_LITERAL_RE.match(label) or label.isdigit() for label in labels
+    ):
+        raise URLSecurityError(f"{field_name} is not a valid host")
+
+    if block_loopback:
+        lower_host = normalized.lower()
+        if lower_host == "localhost" or lower_host.endswith(".localhost"):
+            raise URLSecurityError(f"{field_name} is not allowed (loopback address)")
+
+    return host
+
+
+def validate_port(
+    port: int,
+    *,
+    field_name: str = "port",
+    allow_disabled_sentinel: bool = False,
+) -> int:
+    """Validate that ``port`` is a valid TCP/UDP port in 1..65535."""
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise URLSecurityError(f"{field_name} must be an integer")
+    if allow_disabled_sentinel and port == -1:
+        return port
+    if port < 1 or port > 65535:
+        raise URLSecurityError(f"{field_name} must be between 1 and 65535")
+    return port
 
 
 def normalize_ip_address(raw: str) -> IPAddress:
@@ -250,7 +360,7 @@ def validate_resolved_addresses(
             )
 
 
-async def async_check_host_addresses(
+async def async_resolve_host_addresses(
     host: str,
     *,
     block_metadata: bool = True,
@@ -260,8 +370,8 @@ async def async_check_host_addresses(
     block_multicast: bool = True,
     block_reserved: bool = False,
     fail_closed_on_dns_error: bool = True,
-) -> None:
-    """Resolve ``host`` asynchronously and verify every address against SSRF policy."""
+) -> Tuple[str, ...]:
+    """Resolve ``host`` asynchronously, verify every address, and return validated IPs."""
     if not host:
         raise URLSecurityError("URL must include a host")
     lookup_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
@@ -287,7 +397,7 @@ async def async_check_host_addresses(
             block_multicast=block_multicast,
             block_reserved=block_reserved,
         )
-        return
+        return (lookup_host,)
 
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(lookup_host, None)
@@ -296,17 +406,55 @@ async def async_check_host_addresses(
             raise URLSecurityError(
                 f"Host {lookup_host!r} could not be resolved for SSRF verification"
             ) from None
-        return
+        return ()
+
+    resolved: List[str] = []
+    seen = set()
+    for info in infos:
+        address = info[4][0]
+        if address not in seen:
+            seen.add(address)
+            resolved.append(address)
+
+    if not resolved and fail_closed_on_dns_error:
+        raise URLSecurityError(
+            f"Host {lookup_host!r} resolved to no addresses for SSRF verification"
+        )
 
     validate_resolved_addresses(
         lookup_host,
-        (info[4][0] for info in infos),
+        resolved,
         block_metadata=block_metadata,
         block_private=block_private,
         block_loopback=block_loopback,
         block_unspecified=block_unspecified,
         block_multicast=block_multicast,
         block_reserved=block_reserved,
+    )
+    return tuple(resolved)
+
+
+async def async_check_host_addresses(
+    host: str,
+    *,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+    fail_closed_on_dns_error: bool = True,
+) -> None:
+    """Resolve ``host`` asynchronously and verify every address against SSRF policy."""
+    await async_resolve_host_addresses(
+        host,
+        block_metadata=block_metadata,
+        block_private=block_private,
+        block_loopback=block_loopback,
+        block_unspecified=block_unspecified,
+        block_multicast=block_multicast,
+        block_reserved=block_reserved,
+        fail_closed_on_dns_error=fail_closed_on_dns_error,
     )
 
 
@@ -359,3 +507,124 @@ def make_ssrf_request_hook(
         )
 
     return _hook
+
+
+def _proxy_endpoint_from_url(proxy_url: Optional[str]) -> Optional[Tuple[str, int]]:
+    if not proxy_url:
+        return None
+    try:
+        parsed = urlparse(proxy_url)
+        host = parsed.hostname
+        if not host:
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if (parsed.scheme or "").lower() == "https" else 80
+    return host.lower(), port
+
+
+@contextmanager
+def allow_proxy_target(proxy_url: Optional[str]) -> Iterator[None]:
+    """Permit ``SafeWorkerResolver`` to connect to an explicit proxy hop in this task."""
+    endpoint = _proxy_endpoint_from_url(proxy_url)
+    if endpoint is None:
+        yield
+        return
+    token = _ALLOWED_PROXY_ENDPOINT.set(endpoint)
+    try:
+        yield
+    finally:
+        _ALLOWED_PROXY_ENDPOINT.reset(token)
+
+
+def create_worker_tcp_connector(**kwargs) -> "aiohttp.TCPConnector":
+    """Build an ``aiohttp.TCPConnector`` that enforces worker SSRF checks at connect time."""
+    import aiohttp
+
+    return aiohttp.TCPConnector(
+        resolver=SafeWorkerResolver(),
+        use_dns_cache=False,
+        **kwargs,
+    )
+
+
+def uses_safe_worker_resolver(client: object) -> bool:
+    """Return True when ``client`` is wired with ``SafeWorkerResolver``."""
+    connector = getattr(client, "connector", None)
+    resolver = getattr(connector, "_resolver", None)
+    return isinstance(resolver, SafeWorkerResolver)
+
+
+class SafeWorkerResolver:
+    """``aiohttp`` resolver that validates worker destinations at connection time.
+
+    Validating inside ``resolve()`` binds the security check to the exact IP
+    passed to ``create_connection()`` (preventing DNS rebinding), inherits
+    ``aiohttp``'s connect/total timeouts, and surfaces failures as standard
+    ``aiohttp.ClientConnectorError`` exceptions.
+    """
+
+    def __init__(self, resolver: Optional[object] = None):
+        if resolver is None:
+            from aiohttp.resolver import DefaultResolver
+
+            resolver = DefaultResolver()
+        self._resolver = resolver
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> List[dict]:
+        lookup_host = (
+            host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        )
+        allowed_proxy = _ALLOWED_PROXY_ENDPOINT.get()
+        if allowed_proxy is not None and allowed_proxy == (lookup_host.lower(), port):
+            return await self._resolver.resolve(host, port, family)
+
+        # Validate literal IP targets before calling the underlying resolver so
+        # scoped or embedded IPv6 literals cannot slip through.
+        try:
+            extract_effective_ips(lookup_host)
+        except ValueError:
+            is_literal_ip = False
+        else:
+            is_literal_ip = True
+
+        if is_literal_ip:
+            try:
+                validate_resolved_addresses(
+                    lookup_host,
+                    (lookup_host,),
+                    block_metadata=True,
+                    block_private=False,
+                    block_loopback=True,
+                    block_unspecified=True,
+                    block_multicast=True,
+                )
+            except URLSecurityError as exc:
+                raise OSError(str(exc)) from exc
+
+        results = await self._resolver.resolve(host, port, family)
+        if not results:
+            raise OSError(f"Host {lookup_host!r} resolved to no addresses")
+        try:
+            validate_resolved_addresses(
+                lookup_host,
+                (entry["host"] for entry in results),
+                block_metadata=True,
+                block_private=False,
+                block_loopback=True,
+                block_unspecified=True,
+                block_multicast=True,
+            )
+        except URLSecurityError as exc:
+            raise OSError(str(exc)) from exc
+        return results
+
+    async def close(self) -> None:
+        await self._resolver.close()

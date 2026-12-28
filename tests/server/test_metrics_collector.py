@@ -876,6 +876,42 @@ def test_estimate_partial_usage_skips_completed_reports():
     assert metric.total_token == 0
 
 
+@pytest.mark.parametrize("status_code", [404, 429, 500, 503])
+def test_estimate_partial_usage_skips_reported_failures(monkeypatch, status_code):
+    # A non-2xx outcome is a finished failure, not an interrupted stream: it
+    # must not receive token estimates the upstream never produced.
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_BYTES_PER_INPUT_TOKEN", 4)
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=status_code,
+        request_content_bytes=400,
+        output_chunk_count=10,
+    )
+    _estimate_partial_usage(metric)
+    assert metric.input_token == 0
+    assert metric.output_token == 0
+    assert metric.total_token == 0
+
+
+def test_estimate_partial_usage_backfills_a_cut_2xx_response(monkeypatch):
+    # A 2xx whose body was cut mid-stream still has no upstream usage, so the
+    # server estimates it from the request bytes and observed chunks.
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_BYTES_PER_INPUT_TOKEN", 4)
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_TOKENS_PER_OUTPUT_CHUNK", 2)
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=200,
+        request_content_bytes=400,
+        output_chunk_count=10,
+    )
+    _estimate_partial_usage(metric)
+    assert metric.input_token == 100
+    assert metric.output_token == 20
+    assert metric.total_token == 120
+
+
 def test_estimate_partial_usage_backfills_blank_tokens(monkeypatch):
     # Pin divisors so the assertion is independent of the production defaults.
     monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_BYTES_PER_INPUT_TOKEN", 4)

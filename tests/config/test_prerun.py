@@ -293,6 +293,26 @@ def test_prerun_skips_redaction_check_without_docker_owned_export(
     prepare_tempo.assert_called_once_with(cfg)
 
 
+def test_incluster_receiver_waits_for_resolved_api_port(
+    tmp_path, monkeypatch, mock_prerun_setup
+):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path))
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    monkeypatch.delenv("GPUSTACK_GATEWAY_CONFIG", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="incluster",
+        api_port=31472,
+        database_url="postgresql://user:pass@database.example/db",
+        disable_builtin_observability=True,
+        trace_otlp_endpoint="collector:4317",
+        trace_ingest_url="https://collector:4318/v1/traces",
+    )
+    mock_prerun_setup(cfg)
+    prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+    assert (tmp_path / "gateway/.env").read_text() == "GPUSTACK_API_PORT=31472\n"
+
+
 def test_helm_servers_use_the_service_without_a_container_tempo(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     monkeypatch.setenv("GPUSTACK_RUN_DIR", str(run_dir))
@@ -356,6 +376,23 @@ def test_check_ports_availability_accepts_a_timewait_only_port(
 
     assert "residual TCP state" in caplog.text
     assert [record.levelno for record in caplog.records] == [logging.INFO]
+
+
+def test_busy_trace_receiver_port_fails_preflight_with_configuration_hint(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        prerun, "ports_for_services", lambda cfg: {30082: "trace-ingest"}
+    )
+    monkeypatch.setattr(prerun, "is_port_available", lambda port: False)
+    monkeypatch.setattr(prerun, "is_port_reusable", lambda port: False)
+
+    with pytest.raises(Exception, match="not available"):
+        check_ports_availability(None, "trace-ingest")
+
+    assert "30082" in caplog.text
+    assert "GPUSTACK_TRACE_INGEST_PORT" in caplog.text
+    assert "GPUSTACK_DISABLE_TRACING=true" in caplog.text
 
 
 def test_check_ports_availability_fails_a_port_held_by_a_live_listener(
@@ -680,9 +717,21 @@ def test_embedded_gateway_reconfigures_tracing_without_replacing_existing_settin
     assert yaml.safe_load(restored["data"]["mesh"]) == mesh
 
 
-def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
+@pytest.mark.parametrize(
+    ("endpoint", "expected_host"),
+    [(None, "127.0.0.1"), ("collector.example:4317", "collector.example")],
+)
+def test_embedded_gateway_exports_directly_with_trace_queries(
+    embedded_gateway, endpoint, expected_host
+):
     cfg, root, _, prepare = embedded_gateway
-    cfg = cfg.model_copy(update={"advertise_address": "192.0.2.10"})
+    cfg = cfg.model_copy(
+        update={
+            "advertise_address": "192.0.2.10",
+            "trace_otlp_endpoint": endpoint,
+            "trace_query_url": "https://tempo.example" if endpoint else None,
+        }
+    )
 
     prepare(cfg)
 
@@ -690,7 +739,7 @@ def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
     cluster = config["spec"]["configPatches"][0]["patch"]["value"]
     endpoints = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"]
     assert endpoints[0]["endpoint"]["address"]["socket_address"] == {
-        "address": "127.0.0.1",
+        "address": expected_host,
         "port_value": 4317,
     }
 
@@ -1318,3 +1367,47 @@ def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
     preserved_mesh = yaml.safe_load(preserved_cm["data"]["mesh"])
     assert preserved_mesh["defaultConfig"]["drainDuration"] == "15s"
     assert preserved_mesh["defaultConfig"]["terminationDrainDuration"] == "7s"
+
+
+def test_worker_trace_ingest_runs_independently_of_usage(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        enable_worker=True,
+        disable_usage_ingest=True,
+        trace_ingest_port=31082,
+    )
+    services = prerun.determine_enabled_services(cfg, tempo_active=True)
+    assert "trace-ingest" in services and "usage-ingest" not in services
+    assert prerun.ports_for_services(cfg)[31082] == "trace-ingest"
+    assert cfg.get_worker_trace_url() == "http://127.0.0.1:31082"
+    assert cfg.effective_trace_otlp_endpoint == "127.0.0.1:4317"
+    assert cfg.get_trace_ingest_url() == "https://127.0.0.1:4318/v1/traces"
+    prepare_s6_overlay(services, [], tmp_path)
+    marker = tmp_path / "trace-ingest" / "dependencies.d" / "postgres"
+    assert marker.exists()
+    cfg.trace_ingest_port = cfg.api_port
+    with pytest.raises(Exception, match="Port conflict"):
+        prerun.ports_for_services(cfg)
+    cfg.disable_tracing = True
+    disabled = prerun.determine_enabled_services(cfg)
+    assert "trace-ingest" not in disabled
+    assert cfg.get_worker_trace_url() == cfg.get_server_url()
+    prepare_s6_overlay(disabled, [], tmp_path)
+    assert not marker.exists()
+
+
+def test_external_export_does_not_need_worker_ingest(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        trace_otlp_endpoint="collector:4317",
+        trace_query_url="http://collector:3200",
+    )
+    assert "trace-ingest" not in prerun.determine_enabled_services(cfg)
+    assert cfg.trace_ingest_port not in prerun.ports_for_services(cfg)
+    assert cfg.get_worker_trace_url() == cfg.get_server_url()
+    assert cfg.effective_trace_otlp_endpoint == "collector:4317"

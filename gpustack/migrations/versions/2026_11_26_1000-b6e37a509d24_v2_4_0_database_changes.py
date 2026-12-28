@@ -121,6 +121,9 @@ Bundles the pre-release schema changes for v2.4.0:
 13. ``revoked_sessions``: server-side denylist of session identifiers recorded
     on logout until their expiration time.
 
+14. ``metrics_configs``: shared custom metrics mapping configuration stored as
+    a singleton row so every Server instance reads and writes the same values.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -167,6 +170,7 @@ PAYLOAD_HASH = 'payload_hash'
 # platform's (no owner); the platform's materialize into catalog_model_entries
 # beside the catalog sources' recipes.
 CUSTOM_RECIPES = 'custom_recipes'
+METRICS_CONFIGS = 'metrics_configs'
 
 # Tables that carry per-request or rolled-up model usage quantities.
 _USAGE_TABLES = (
@@ -472,6 +476,7 @@ def upgrade() -> None:
 
     _upgrade_revoked_sessions()
     _upgrade_fluence_cluster_provider()
+    _upgrade_metrics_config()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -716,6 +721,7 @@ def _downgrade_request_priority_mode() -> None:
 
 def downgrade() -> None:
     _downgrade_fluence_cluster_provider()
+    _downgrade_metrics_config()
     _downgrade_revoked_sessions()
 
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
@@ -1438,3 +1444,20 @@ def _downgrade_fluence_cluster_provider() -> None:
                 sql_enum.modify_mysql_table_column_enum(
                     conn, table, column, [], [_CLUSTER_PROVIDER_ADDED]
                 )
+
+
+def _upgrade_metrics_config() -> None:
+    if table_exists(METRICS_CONFIGS):
+        return
+    op.create_table(
+        METRICS_CONFIGS,
+        sa.Column('id', sa.Integer(), nullable=False),
+        sa.Column('config', sa.JSON(), nullable=False),
+        sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+        sa.PrimaryKeyConstraint('id'),
+    )
+
+
+def _downgrade_metrics_config() -> None:
+    if table_exists(METRICS_CONFIGS):
+        op.drop_table(METRICS_CONFIGS)

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import json
 import logging
 import os
@@ -68,8 +69,13 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+    LocalTPStages,
+    get_local_tp_stages,
+)
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
+    omni_placement_model,
     parse_explicit_omni_parallelism,
     should_skip_auto_omni_tp,
 )
@@ -94,7 +100,10 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
-from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.metadata_errors import (
+    VLLMBackendUnavailable,
+    transient_metadata_error,
+)
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -176,9 +185,13 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import (
+    find_last_int_parameter,
     find_last_parameter,
     find_parameter,
+    sglang_command_parallelism,
 )
+from gpustack.utils.context_length import split_command_arguments
+from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
@@ -414,11 +427,20 @@ class Scheduler:
                             model,
                             workers=sorted_workers,
                             raise_raw=True,
+                            session=session,
                             backend_families=backend_families,
                             for_enqueue=True,
                         )
+                except SGLangLaunchUnavailable as exc:
+                    # Retry on the periodic scan without saving the whole pool as width.
+                    logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
+                    return
                 except (PDPairingError, EngineCompatibilityError):
                     raise
+                except VLLMBackendUnavailable as exc:
+                    # Leave the pool unpinned for the periodic evaluation retry.
+                    logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
+                    return
                 except Exception as e:
                     # Even if the evaluation failed, we still want to proceed to deployment.
                     # Cases can be:
@@ -1903,6 +1925,39 @@ async def apply_candidate_to_instance(
     return True
 
 
+async def omni_whole_card_width(
+    model: Model, backend_family: Optional[str], *, cpu_only: bool
+) -> Optional[int]:
+    """Resolve a version's flat Omni width before building a whole-card selector."""
+    if (
+        cpu_only
+        or backend_family != BackendEnum.VLLM
+        or not is_whole_card_claim(model.gpu_type_selector)
+        or not is_omni_model(model, backend_family=backend_family)
+    ):
+        return None
+
+    placement = await omni_placement_model(model)
+    if placement is model:
+        return None
+
+    # Only render with the version env. Resource policy stays on the model,
+    # and a stage-local TP does not describe the width of the whole member.
+    args = declared_omni_arguments(placement)
+    if should_skip_auto_omni_tp(model, args):
+        return None
+    try:
+        width, _, _ = parse_explicit_omni_parallelism(args)
+    except ValueError as err:
+        logger.warning(
+            "Cannot size the Omni version command for %s, using model settings: %s",
+            model.name,
+            err,
+        )
+        return None
+    return width
+
+
 def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> int:
     """How many whole cards one member of this deployment wants.
 
@@ -1936,8 +1991,10 @@ def build_candidate_selector(
     backend_family: Optional[str] = None,
     resource_view: ResourceView,
     managed_sglang: bool = False,
+    sglang_local_tp_stages: LocalTPStages = "auto",
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     cpu_millicores: Optional[int] = None,
+    whole_card_width: Optional[int] = None,
 ) -> ScheduleCandidatesSelector:
     """Which resource-fit selector answers "does one more member fit here".
 
@@ -1986,7 +2043,8 @@ def build_candidate_selector(
                 config,
                 model,
                 model_instances,
-                cards_per_member=_cards_per_member(model, backend_family=family),
+                cards_per_member=whole_card_width
+                or _cards_per_member(model, backend_family=family),
                 resource_view=resource_view,
                 backend_family=family,
                 families_by_owner=families_by_owner,
@@ -2042,6 +2100,7 @@ def build_candidate_selector(
             model_instances,
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            local_tp_stages=sglang_local_tp_stages,
             backend_family=family,
             families_by_owner=families_by_owner,
         )
@@ -2194,6 +2253,154 @@ def _gather_floor(
         view=view,
         weight_bearing=anchors,
     )
+
+
+class SGLangLaunchUnavailable(ConnectionError):
+    """A sanitized diagnostic for a failed SGLang backend lookup."""
+
+    def __init__(self) -> None:
+        super().__init__("Could not resolve the SGLang backend launch configuration.")
+
+
+def _sglang_local_tp_pool(
+    model: Union[Model, ModelSpec], stages: int
+) -> Union[Model, ModelSpec]:
+    """Project a whole, equally split manual pool for one pipeline replica."""
+    selector = model.gpu_selector
+    if (
+        not selector
+        or not selector.gpu_ids
+        or selector.gpus_per_replica
+        or (model.replicas or 1) != 1
+        or should_skip_gpu_count_check(model, backend_family=BackendEnum.SGLANG)
+    ):
+        return model
+    groups = group_gpu_ids_by_worker(selector.gpu_ids)
+    if len(groups) != stages or len({len(ids) for ids in groups.values()}) != 1:
+        return model
+    # Whole local TP groups can use a non-power-of-two stage count.
+    sized = selector.model_copy(update={"gpus_per_replica": len(selector.gpu_ids)})
+    return model.model_copy(update={"gpu_selector": sized})
+
+
+async def _sglang_placement_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str] = None,
+    *,
+    for_selection: bool = False,
+) -> Tuple[Union[Model, ModelSpec], Optional[int]]:
+    """Resolve static placement and Worker-local TP stages from one command."""
+    if family != BackendEnum.SGLANG or role is not None:
+        return model, None
+    if model.roles or is_image_or_video_model(model) or is_gguf_model(model):
+        return model, None
+
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    # Only image resolution replaces an empty version with the catalog default.
+    spec = (
+        model.model_copy(update={"backend_version": None})
+        if model.backend_version == "" and not model.image_name
+        else model
+    )
+    template = await _load_launch_template(session, spec)
+    if not template.resolvable:
+        raise SGLangLaunchUnavailable()
+    # The Worker supplies these variables after placement. In particular, an env
+    # entry named gpu_count cannot choose the size of its own allocation.
+    variables = dict(template.render_env)
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    command = render(template.run_command, variables, context="run command")
+    command_args = split_command_arguments(command)
+    stages = get_local_tp_stages(model, command_args=command_args)
+    if stages is not None:
+        return _sglang_local_tp_pool(model, stages), stages
+
+    argv = [*template.entrypoint_args, *command_args]
+    inherited = sglang_command_parallelism(argv, template.backend_parameters)
+    if not inherited:
+        return model, None
+    parameters = [f"--{key}={value}" for key, value in inherited.items()]
+    # An explicit DP override can still be attention-only inside inherited TP.
+    # Keep the command's DPA qualifiers alongside the inherited dimensions.
+    if "--enable-dp-attention" in argv:
+        parameters.append("--enable-dp-attention")
+    attention_aliases = ("attn-dp-size", "attention-data-parallel-size")
+    attention = find_last_int_parameter(argv, attention_aliases, tokenized=True)
+    if attention and not find_last_parameter(
+        template.backend_parameters, attention_aliases
+    ):
+        parameters.append(f"--attn-dp-size={attention}")
+    projected = model.model_copy(
+        update={"backend_parameters": [*parameters, *template.backend_parameters]}
+    )
+    selector = model.gpu_selector
+    if (
+        for_selection
+        and selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+    ):
+        # Metadata checks may have been skipped. Keep the inferred width local
+        # to selection and never shrink an unclassified diffusion allocation.
+        if not model.categories and (
+            find_last_parameter(argv, ["num-gpus"], tokenized=True)
+            or find_last_parameter(template.backend_parameters, ["num-gpus"])
+        ):
+            return projected, None
+        width = model_gpus_per_replica(projected, backend_family=family)
+        sized = selector.model_copy(update={"gpus_per_replica": width})
+        projected = projected.model_copy(update={"gpu_selector": sized})
+    return projected, None
+
+
+async def _sglang_selector_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str],
+) -> Tuple[Optional[Union[Model, ModelSpec]], Optional[int], List[str]]:
+    """Report launch configuration failures as placement refusals before selection."""
+    try:
+        projected, stages = await _sglang_placement_model(
+            session, model, family, role, for_selection=True
+        )
+        return projected, stages, []
+    except SGLangLaunchUnavailable as exc:
+        # A preview caches placement refusals. Only live instances can retry
+        # an ordinary refusal on the next scheduling cycle.
+        if isinstance(model, ModelSpec):
+            raise
+        return None, None, [str(exc)]
+    except Exception as exc:
+        message = f"Failed to resolve the SGLang backend launch configuration: {exc}"
+        return None, None, [message]
+
+
+async def set_sglang_manual_width(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    backend_families: Optional[Mapping[str, str]],
+    *,
+    before_metadata: bool = False,
+) -> Optional[bool]:
+    """Return whether the width changed, or None to defer until classification."""
+    selector = model.gpu_selector
+    if not selector or not selector.gpu_ids or selector.gpus_per_replica:
+        return False
+    family = get_backend_family(model, backend_families)
+    projected, _ = await _sglang_placement_model(session, model, family)
+    if projected is model:
+        return False
+    if before_metadata and not model.categories:
+        # Diffusion launches use --num-gpus independently of text parallelism.
+        return None
+    width = model_gpus_per_replica(projected, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+    return True
 
 
 def _instance_scheduling_model(
@@ -2802,12 +3009,27 @@ async def find_candidate(
     if len(workers) == 0:
         return None, messages
 
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    model = await vllm_version_placement_model(session, model, backend_family, role)
+    whole_card_width = await omni_whole_card_width(
+        model, backend_family, cpu_only=cpu_only
+    )
+
     # Initialize candidate selector.
+    launch_model = model
+    model, stages, errors = await _sglang_selector_model(
+        session, model, backend_family, role
+    )
+    if model is None:
+        return None, errors
+
     try:
         candidates_selector = build_candidate_selector(
             config,
             model,
             model_instances,
+            whole_card_width=whole_card_width,
             cpu_only=cpu_only,
             ram_claim=role_resources.memory if role_resources is not None else None,
             cpu_millicores=(
@@ -2817,12 +3039,16 @@ async def find_candidate(
             ),
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            sglang_local_tp_stages=stages,
             backend_family=backend_family,
             families_by_owner=families_by_owner,
         )
     except Exception as e:
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
+    # Inherited parallelism only sizes the selector. Admission and scoring use
+    # the deployment's original parameters.
+    model = launch_model
     validation = EngineValidation.for_model(model, config=config)
     candidates = await _select_candidates(
         candidates_selector,
@@ -2905,17 +3131,21 @@ async def find_candidate(
     # Pick the highest score candidate.
     candidate = pick_highest_score_candidate(candidates)
 
-    # Collect messages.
-    if candidate is None and len(workers) > 0:
-        resource_fit_messages = candidates_selector.get_messages() or [
-            "No workers meet the resource requirements."
-        ]
-        messages.extend(resource_fit_messages)
-    elif candidate and (candidate.overcommit or cpu_only):
-        messages.extend(candidates_selector.get_messages())
-
-    # Return the candidate and messages.
+    messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
+
+
+def _placement_messages(
+    candidate: Optional[ModelInstanceScheduleCandidate],
+    selector: ScheduleCandidatesSelector,
+    cpu_only: bool,
+) -> List[str]:
+    """Report placement failures and warnings after the worker filters pass."""
+    if candidate is None:
+        return selector.get_messages() or ["No workers meet the resource requirements."]
+    if candidate.overcommit or cpu_only:
+        return selector.get_messages()
+    return []
 
 
 def pick_highest_score_candidate(candidates: List[ModelInstanceScheduleCandidate]):
@@ -3110,6 +3340,7 @@ async def evaluate_pretrained_config(
     workers: Optional[List[Worker]] = None,
     raise_raw: bool = False,
     *,
+    session: Optional[AsyncSession] = None,
     backend_families: Optional[Mapping[str, str]] = None,
     validation_warnings: Optional[List[str]] = None,
     for_enqueue: bool = False,
@@ -3120,6 +3351,7 @@ async def evaluate_pretrained_config(
         model: Model to evaluate.
         workers: Optional list of workers (for LOCAL_PATH).
         raise_raw: If True, raise the raw exception.
+        session: Backend catalog session for inherited launch arguments.
         for_enqueue: Keep the metadata fallback for deployments without an
             explicit architecture validation policy.
     Returns:
@@ -3133,9 +3365,17 @@ async def evaluate_pretrained_config(
         validation_warnings=validation_warnings,
         for_enqueue=for_enqueue,
     )
+    modified = (
+        await set_sglang_manual_width(session, model, backend_families) or modified
+    )
+
     family = get_backend_family(model, backend_families)
+    version_width = await set_vllm_version_width(None, model, family)
+    modified = version_width is VLLMVersionWidth.UPDATED or modified
     try:
-        width_changed = set_model_gpus_per_replica(model, backend_family=family)
+        width_changed = await set_placement_gpus_per_replica(
+            model, backend_family=family
+        )
     except EngineCompatibilityError:
         # MindIE parses engine rules while inferring a manual pool's width.
         # Let its selector report the same retryable refusal as for automatic sizing.
@@ -3502,6 +3742,45 @@ def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:
     return True
 
 
+class VLLMVersionWidth(Enum):
+    UNCHANGED = "unchanged"
+    DEFERRED = "deferred"
+    UPDATED = "updated"
+
+
+async def set_vllm_version_width(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    *,
+    before_metadata: bool = False,
+) -> VLLMVersionWidth:
+    """Size an unpinned manual pool once the command layout is known."""
+    selector = model.gpu_selector
+    if (
+        family != BackendEnum.VLLM
+        or not selector
+        or not selector.gpu_ids
+        or selector.gpus_per_replica
+    ):
+        return VLLMVersionWidth.UNCHANGED
+
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    # Enqueue and metadata evaluation size the pool without a database session.
+    placement = await vllm_version_placement_model(
+        session, model, family, cached_catalog=session is None
+    )
+    if placement is model:
+        return VLLMVersionWidth.UNCHANGED
+    if before_metadata and not model.categories:
+        # Metadata may still identify an Omni model with a different stage layout.
+        return VLLMVersionWidth.DEFERRED
+    width = model_gpus_per_replica(placement, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+    return VLLMVersionWidth.UPDATED
+
+
 def _backend_world_size(model, backend_family):
     family = require_backend_family(get_backend(model), backend_family)
     selector = {
@@ -3519,7 +3798,10 @@ def _backend_world_size(model, backend_family):
 
 
 def model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Return the requested width, or None for capacity-based automatic sizing."""
     family = require_backend_family(get_backend(model), backend_family)
@@ -3531,7 +3813,9 @@ def model_gpus_per_replica(
     is_vllm_omni = family == BackendEnum.VLLM and is_omni_model(
         model, backend_family=family
     )
-    if is_vllm_omni and should_skip_auto_omni_tp(model, declared_omni_arguments(model)):
+    if omni_args is None:
+        omni_args = declared_omni_arguments(model) if is_vllm_omni else []
+    if is_vllm_omni and should_skip_auto_omni_tp(model, omni_args):
         # Explicit stage topologies and unmodeled advanced omni configs own
         # their GPU layout and must not be clamped by a flat per-stage TP flag.
         if selector and selector.gpu_ids:
@@ -3540,9 +3824,7 @@ def model_gpus_per_replica(
         return None
     if not should_skip_gpu_count_check(model, backend_family=family):
         if is_vllm_omni:
-            width, _, _ = parse_explicit_omni_parallelism(
-                declared_omni_arguments(model)
-            )
+            width, _, _ = parse_explicit_omni_parallelism(omni_args)
             if (
                 width
                 and width > 0
@@ -3569,8 +3851,33 @@ def model_gpus_per_replica(
     return None
 
 
+async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
+    """Use the same backend defaults as candidate selection for manual pools."""
+    selector = model.gpu_selector
+    if (
+        selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+        and backend_family == BackendEnum.VLLM
+        and is_omni_model(model, backend_family=backend_family)
+    ):
+        placement = await omni_placement_model(model)
+        if placement is not model:
+            # Backend defaults render the command. Only the deployment can
+            # opt out of GPU count checks for a manually selected pool.
+            return set_model_gpus_per_replica(
+                model,
+                backend_family=backend_family,
+                omni_args=declared_omni_arguments(placement),
+            )
+    return set_model_gpus_per_replica(model, backend_family=backend_family)
+
+
 def set_model_gpus_per_replica(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    omni_args: Optional[Sequence[str]] = None,
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
@@ -3579,7 +3886,9 @@ def set_model_gpus_per_replica(
     if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
         return False
 
-    gpus_per_replica = model_gpus_per_replica(model, backend_family=backend_family)
+    gpus_per_replica = model_gpus_per_replica(
+        model, backend_family=backend_family, omni_args=omni_args
+    )
     model.gpu_selector.gpus_per_replica = gpus_per_replica
     try:
         flag_modified(model, "gpu_selector")

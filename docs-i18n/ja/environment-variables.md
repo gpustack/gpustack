@@ -149,6 +149,8 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | トレースのエクスポート先となる外部の OTLP/gRPC `host:port`。設定すると、デフォルトの組み込み Tempo レシーバーに代わって使用されます。 | — | サーバー & ワーカー |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新しく生成するワーカー登録コマンドに含める外部 OTLP/gRPC レシーバーの `host:port`。組み込み Tempo を使用する場合など、サーバーのトレース取り込み API が有効なときは、GPUStack はこの設定を無視します。 | — | サーバー |
 | `GPUSTACK_TRACE_QUERY_URL` | デプロイの詳細画面でトレースを検索するための Tempo の HTTP(S) ベース URL。 | — | サーバー |
+| `GPUSTACK_TRACE_INGEST_PORT` | 認証済み Worker のトレースを受け取る trace-ingest の内部 HTTP ポート。外部への公開は不要です。 | `30082` | サーバー |
+| `GPUSTACK_WORKER_TRACE_INGEST_PORT` | Worker のトレース送信先の Server ポート。同じリリースで組み込み Tempo と既定の Server URL を使う場合、Helm が設定します。 この設定は HTTP にのみ適用されます。HTTPS では設定されたゲートウェイ URL を使います。 | — | Worker |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | OTLP/HTTP の完全なログ取り込み URL。例は `http://<collector-host>:4318/v1/logs` です。設定すると構造化ログのエクスポートが有効になります。 | — | サーバー & ワーカー |
 | `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` およびアシスタント/MCP の `query_system_logs` ツールでエクスポート済みプラットフォームログを検索するための Loki の HTTP(S) ベース URL。[システムヘルスとエクスポートログの検索](user-guide/observability.md#system-health-and-exported-log-queries)を参照してください。 | — | サーバー |
 | `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS の Loki ログ検索に使用する `Authorization` ヘッダー値。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |

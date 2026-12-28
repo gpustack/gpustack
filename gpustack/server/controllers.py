@@ -28,9 +28,9 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import func, inspect as sa_inspect
+from sqlalchemy import delete, func, inspect as sa_inspect
 from sqlalchemy.orm import selectinload
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.cluster_load import (
@@ -134,6 +134,7 @@ from gpustack.utils.inference_backend import (
     load_model_backend_seeds,
     resolve_backend_family_name,
 )
+from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
@@ -3536,6 +3537,33 @@ async def distribute_models_to_user(
         await asyncio.gather(*tasks)
 
 
+def _lora_model_files_complete(
+    instance: ModelInstance,
+    model: Optional[Model],
+    existing: Sequence[ModelFile],
+    primary_files: Sequence[ModelFile],
+    worker_ids: Sequence[int],
+) -> bool:
+    """Return True when every valid configured LoRA has a linked file on every required worker."""
+    entries = normalized_lora_list(model) if model else []
+    if not entries:
+        return True
+    lora_files = [file for file in existing if file.is_lora]
+    for entry in entries:
+        try:
+            lora_src = _instance_lora_source(entry, instance, primary_files)
+        except ValueError:
+            continue
+        matched_worker_ids = {
+            file.worker_id
+            for file in lora_files
+            if file.model_source_index == lora_src.model_source_index
+        }
+        if not all(wid in matched_worker_ids for wid in worker_ids):
+            return False
+    return True
+
+
 def _instance_model_files_complete(
     instance: ModelInstance, model: Optional[Model]
 ) -> bool:
@@ -3545,11 +3573,12 @@ def _instance_model_files_complete(
         return False
 
     existing = instance.model_files or []
-    # Re-enter acquisition to retry failed downloads and repair self-marked
-    # local base files, even when the instance already links every file.
+    # Re-enter acquisition to retry failed downloads, repair self-marked local
+    # base files, or drop files that do not belong to the instance's cluster.
     if any(
         file.state == ModelFileStateEnum.ERROR
         or _is_self_marked_local_base(file, instance)
+        or not _model_file_matches_instance_cluster(instance, file)
         for file in existing
     ):
         return False
@@ -3561,15 +3590,19 @@ def _instance_model_files_complete(
     if not all(wid in primary_worker_ids for wid in worker_ids):
         return False
 
-    # LoRA files: each LoRA entry × each worker should have a file
-    expected_lora_count = len(normalized_lora_list(model)) if model else 0
-    if len(existing) - len(primary_files) < expected_lora_count * len(worker_ids):
+    if not _lora_model_files_complete(
+        instance, model, existing, primary_files, worker_ids
+    ):
         return False
 
     # Draft model files
     if instance.draft_model_source:
         draft_files = instance.draft_model_files or []
-        if any(f.state == ModelFileStateEnum.ERROR for f in draft_files):
+        if any(
+            f.state == ModelFileStateEnum.ERROR
+            or not _model_file_matches_instance_cluster(instance, f)
+            for f in draft_files
+        ):
             return False
         draft_worker_ids = {f.worker_id for f in draft_files}
         if not all(wid in draft_worker_ids for wid in worker_ids):
@@ -3595,6 +3628,81 @@ async def _link_instance_primary_model_files(
                     model_instance_id=instance_id, model_file_id=f.id
                 )
             )
+
+
+async def _prune_invalid_instance_file_links(
+    session: AsyncSession, instance: ModelInstance
+) -> bool:
+    """Remove instance-to-file link rows whose ModelFile is outside the instance's cluster.
+
+    Also clears persisted resolved paths if they are not backed by the remaining
+    valid files and updates the in-memory relationship collections without
+    triggering duplicate ORM link deletes. Returns True if any links were pruned.
+    """
+    pruned = False
+    existing_primary = list(instance.model_files or [])
+    invalid_primary_ids = [
+        f.id
+        for f in existing_primary
+        if f.id is not None and not _model_file_matches_instance_cluster(instance, f)
+    ]
+    if invalid_primary_ids:
+        await session.exec(
+            delete(ModelInstanceModelFileLink).where(
+                ModelInstanceModelFileLink.model_instance_id == instance.id,
+                ModelInstanceModelFileLink.model_file_id.in_(invalid_primary_ids),
+            )
+        )
+        valid_primary = [
+            f
+            for f in existing_primary
+            if _model_file_matches_instance_cluster(instance, f)
+        ]
+        set_committed_value(instance, "model_files", valid_primary)
+        valid_primary_paths = {
+            path
+            for f in valid_primary
+            if _is_primary_instance_model_file(f, instance)
+            for path in f.resolved_paths or []
+            if path and not is_mmproj_file(path)
+        }
+        if instance.resolved_path and instance.resolved_path not in valid_primary_paths:
+            instance.resolved_path = None
+        pruned = True
+
+    existing_draft = list(instance.draft_model_files or [])
+    invalid_draft_ids = [
+        f.id
+        for f in existing_draft
+        if f.id is not None and not _model_file_matches_instance_cluster(instance, f)
+    ]
+    if invalid_draft_ids:
+        await session.exec(
+            delete(ModelInstanceDraftModelFileLink).where(
+                ModelInstanceDraftModelFileLink.model_instance_id == instance.id,
+                ModelInstanceDraftModelFileLink.model_file_id.in_(invalid_draft_ids),
+            )
+        )
+        valid_draft = [
+            f
+            for f in existing_draft
+            if _model_file_matches_instance_cluster(instance, f)
+        ]
+        set_committed_value(instance, "draft_model_files", valid_draft)
+        valid_draft_paths = {
+            path
+            for f in valid_draft
+            for path in f.resolved_paths or []
+            if path and not is_mmproj_file(path)
+        }
+        if (
+            instance.draft_model_resolved_path
+            and instance.draft_model_resolved_path not in valid_draft_paths
+        ):
+            instance.draft_model_resolved_path = None
+        pruned = True
+
+    return pruned
 
 
 async def _link_instance_draft_model_files(
@@ -3724,6 +3832,7 @@ async def get_or_create_lora_model_files_for_instance(
             _lora_file_matches_base_model(file, instance, primary_files)
             for file in existing_list
             if file.worker_id in worker_ids
+            and _model_file_matches_instance_cluster(instance, file)
         ):
             logger.warning(
                 "Skip LoRA %r for instance %s: resolves to the base model path",
@@ -3732,7 +3841,24 @@ async def get_or_create_lora_model_files_for_instance(
             )
             continue
         for worker_id in worker_ids:
-            file = next((f for f in existing_list if f.worker_id == worker_id), None)
+            if not _worker_matches_instance_cluster(instance, worker_scopes, worker_id):
+                logger.warning(
+                    "Skipping LoRA model file for instance %s on worker %s: "
+                    "worker is missing or outside cluster %s",
+                    instance.name,
+                    worker_id,
+                    instance.cluster_id,
+                )
+                continue
+            file = next(
+                (
+                    f
+                    for f in existing_list
+                    if f.worker_id == worker_id
+                    and _model_file_matches_instance_cluster(instance, f)
+                ),
+                None,
+            )
             if file:
                 if not file.is_lora or file.base_model != base_desc:
                     file.is_lora = True
@@ -3764,7 +3890,104 @@ async def get_or_create_lora_model_files_for_instance(
     return out
 
 
-async def ensure_instance_model_file(session: AsyncSession, instance: ModelInstance):
+async def _required_workers_match_instance_cluster(
+    session: AsyncSession,
+    instance: ModelInstance,
+    *,
+    tokenizer_only: bool,
+) -> bool:
+    """Return True only when every required download worker is active in ``instance.cluster_id``."""
+    required_worker_ids = (
+        [instance.worker_id]
+        if tokenizer_only and instance.worker_id is not None
+        else _get_worker_ids_for_file_download(instance)
+    )
+    if (
+        instance.cluster_id is None
+        or instance.worker_id is None
+        or not required_worker_ids
+    ):
+        logger.warning(
+            "Aborting model file synchronization for instance %s: "
+            "assigned workers %s are missing or outside cluster %s",
+            instance.name,
+            required_worker_ids,
+            instance.cluster_id,
+        )
+        return False
+    required_worker_scopes = await _get_worker_tenant_scopes(
+        session, required_worker_ids
+    )
+    if any(
+        not _worker_matches_instance_cluster(instance, required_worker_scopes, wid)
+        for wid in required_worker_ids
+    ):
+        logger.warning(
+            "Aborting model file synchronization for instance %s: "
+            "assigned workers %s are missing or outside cluster %s",
+            instance.name,
+            required_worker_ids,
+            instance.cluster_id,
+        )
+        return False
+    return True
+
+
+async def _reset_errored_model_files(
+    session: AsyncSession,
+    files: Sequence[ModelFile],
+) -> List[str]:
+    retry_model_files: List[str] = []
+    for model_file in files:
+        if model_file.state == ModelFileStateEnum.ERROR:
+            retry_model_files.append(model_file.readable_source)
+            model_file.state = ModelFileStateEnum.DOWNLOADING
+            model_file.download_progress = 0
+            model_file.state_message = ""
+            await model_file.update(session, auto_commit=False)
+    return retry_model_files
+
+
+async def _prepare_instance_file_profile(
+    session: AsyncSession,
+    instance: ModelInstance,
+    worker: Optional[Worker],
+) -> Tuple[Optional[Model], Optional[bool]]:
+    """Validate worker cluster membership and handle PD direct-start roles.
+
+    Returns ``(model, tokenizer_only)`` when file acquisition should proceed,
+    or ``(None, None)`` when aborted or promoted directly to STARTING.
+    """
+    if not await _required_workers_match_instance_cluster(
+        session, instance, tokenizer_only=True
+    ):
+        return None, None
+
+    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
+        instance.state = ModelInstanceStateEnum.STARTING
+        await ModelInstanceService(session).update(instance)
+        return None, None
+
+    model = await Model.one_by_id(session, instance.model_id)
+    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    if tokenizer_only is None:
+        return None, None
+
+    if not tokenizer_only and len(_get_worker_ids_for_file_download(instance)) > 1:
+        if not await _required_workers_match_instance_cluster(
+            session, instance, tokenizer_only=False
+        ):
+            return None, None
+
+    return model, tokenizer_only
+
+
+async def ensure_instance_model_file(
+    session: AsyncSession,
+    instance: ModelInstance,
+    *,
+    force_acquire: bool = False,
+):
     """
     Synchronize the model file of the model instance.
     """
@@ -3800,23 +4023,22 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     ):
         return
 
-    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
-        instance.state = ModelInstanceStateEnum.STARTING
-        await ModelInstanceService(session).update(instance)
-        return
-
-    model = await Model.one_by_id(session, instance.model_id)
-    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    model, tokenizer_only = await _prepare_instance_file_profile(
+        session, instance, worker
+    )
     if tokenizer_only is None:
         return
 
     # Early-return: skip expensive get_or_create queries when all files are ready
-    if not tokenizer_only and _instance_model_files_complete(instance, model):
+    if (
+        not force_acquire
+        and not tokenizer_only
+        and _instance_model_files_complete(instance, model)
+    ):
         all_files = list(instance.model_files) + list(instance.draft_model_files)
         await sync_instance_files_state(session, instance, all_files)
         return
 
-    retry_model_files = []
     if tokenizer_only:
         model_files = await get_or_create_model_files_for_instance(
             session, instance, tokenizer_only=True
@@ -3840,20 +4062,15 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
             session, instance, model, model_files
         )
 
-    for model_file in model_files + draft_model_files + lora_model_files:
-        if model_file.state == ModelFileStateEnum.ERROR:
-            # Retry the download
-            retry_model_files.append(model_file.readable_source)
-
-            model_file.state = ModelFileStateEnum.DOWNLOADING
-            model_file.download_progress = 0
-            model_file.state_message = ""
-            await model_file.update(session, auto_commit=False)
+    retry_model_files = await _reset_errored_model_files(
+        session, model_files + draft_model_files + lora_model_files
+    )
 
     await _link_instance_primary_model_files(
         session, instance.id, model_files + lora_model_files
     )
     await _link_instance_draft_model_files(session, instance.id, draft_model_files)
+    await _prune_invalid_instance_file_links(session, instance)
     # Commit file creation, retry resets, and instance <--> file links in one
     # transaction.  ModelFile events are published by the after_commit hook,
     # so ModelFileController._reconcile will only see these files after the
@@ -3979,6 +4196,15 @@ async def get_or_create_model_files_for_instance(
     worker_scopes = await _get_worker_tenant_scopes(session, missing_worker_ids)
     # Create model files for the missing worker IDs.
     for worker_id in missing_worker_ids:
+        if not _worker_matches_instance_cluster(instance, worker_scopes, worker_id):
+            logger.warning(
+                "Skipping model file creation for instance %s on worker %s: "
+                "worker is missing or outside cluster %s",
+                instance.name,
+                worker_id,
+                instance.cluster_id,
+            )
+            continue
         cluster_id, owner_principal_id = worker_scopes.get(worker_id, (None, None))
         model_file = ModelFile(
             source=model_source.source,
@@ -4039,13 +4265,17 @@ async def get_model_files_for_instance(
             model_file
             for model_file in model_files
             if model_file.worker_id == worker_id
+            and _model_file_matches_instance_cluster(instance, model_file)
         ]
 
     model_files = await ModelFileService(session).get_by_source_index(
         model_source.model_source_index
     )
     model_files = [
-        model_file for model_file in model_files if model_file.worker_id in worker_ids
+        model_file
+        for model_file in model_files
+        if model_file.worker_id in worker_ids
+        and _model_file_matches_instance_cluster(instance, model_file)
     ]
 
     if model_source.source == SourceEnum.LOCAL_PATH and model_source.local_path:
@@ -4057,6 +4287,7 @@ async def get_model_files_for_instance(
             model_file
             for model_file in local_path_model_files
             if model_file.worker_id in worker_ids
+            and _model_file_matches_instance_cluster(instance, model_file)
         ]
         existing_worker_ids = {mf.worker_id for mf in model_files}
         additional_files = [
@@ -5042,15 +5273,38 @@ def derive_model_state(
     return ModelStateEnum.RUNNING, None
 
 
+def _validated_dial_target(
+    host: Optional[str],
+    proxy: Optional[str],
+    token: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if not host:
+        return None, None, None
+    try:
+        validate_host_address(
+            host,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+    except URLSecurityError:
+        logger.warning("Refusing to dial disallowed router host: %r", host)
+        return None, None, None
+    return host, proxy, token
+
+
 def _dial_for_worker(
     worker: Optional[Worker], fallback: Optional[str]
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if worker is None:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     proxy = worker.get_proxy_address()
     if proxy:
-        return fallback, proxy, worker.token
-    return worker.get_dial_address() or fallback, None, None
+        return _validated_dial_target(fallback, proxy, worker.token)
+    return _validated_dial_target(worker.get_dial_address() or fallback, None, None)
 
 
 async def _load_workers_by_id(
@@ -5106,7 +5360,7 @@ async def _router_dial(
     """
     fallback = router_instance.worker_ip
     if not router_instance.worker_id:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     if workers_by_id is not None:
         return _dial_for_worker(workers_by_id.get(router_instance.worker_id), fallback)
     try:
@@ -5117,7 +5371,7 @@ async def _router_dial(
             router_instance.worker_id,
             e,
         )
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     return _dial_for_worker(worker, fallback)
 
 
@@ -7442,6 +7696,16 @@ async def sync_instance_files_state(
             for linked in instance.model_files + instance.draft_model_files
         ):
             continue
+        if not _model_file_matches_instance_cluster(instance, file):
+            logger.warning(
+                "Skipping model file %s state sync for instance %s: "
+                "file cluster %s does not match instance cluster %s",
+                file.id,
+                instance.name,
+                file.cluster_id,
+                instance.cluster_id,
+            )
+            continue
         if file.worker_id == instance.worker_id:
             is_draft_model = _is_draft_model_file(file, instance)
             if is_draft_model:
@@ -7569,16 +7833,29 @@ async def _promote_to_starting_if_complete(
     Returns True if promoted."""
     if not _download_completed(instance):
         return False
-    # Promotion is the single choke point into STARTING, so backfill the paths
-    # here: the subordinate path never sets them and concurrent events may carry
-    # a None snapshot, which crashes the worker on Path(None).
-    if not instance.resolved_path:
+    tokenizer_only = any(file.tokenizer_only for file in instance.model_files or [])
+    if not await _required_workers_match_instance_cluster(
+        session, instance, tokenizer_only=tokenizer_only
+    ):
+        return False
+    # Promotion is the single choke point into STARTING, so ensure the resolved
+    # paths always come from the current validated model files: the subordinate
+    # path never sets them, concurrent events may carry a None snapshot, and
+    # pruned cross-cluster links can leave stale paths behind.
+    primary_files = [
+        file
+        for file in instance.model_files or []
+        if _is_primary_instance_model_file(file, instance)
+    ]
+    valid_primary_paths = {
+        path
+        for file in primary_files
+        for path in file.resolved_paths or []
+        if path and not is_mmproj_file(path)
+    }
+    if not instance.resolved_path or instance.resolved_path not in valid_primary_paths:
         instance.resolved_path = _first_resolved_path(
-            [
-                file
-                for file in instance.model_files or []
-                if _is_primary_instance_model_file(file, instance)
-            ],
+            primary_files,
             preferred_cached_path=(
                 instance.local_path
                 if instance.source == SourceEnum.LOCAL_PATH
@@ -7586,11 +7863,21 @@ async def _promote_to_starting_if_complete(
             ),
         )
     lora_skipped = []
-    if not any(file.tokenizer_only for file in instance.model_files or []):
-        if instance.draft_model_source and not instance.draft_model_resolved_path:
-            instance.draft_model_resolved_path = _first_resolved_path(
-                instance.draft_model_files
-            )
+    if not tokenizer_only:
+        if instance.draft_model_source:
+            valid_draft_paths = {
+                path
+                for file in instance.draft_model_files or []
+                for path in file.resolved_paths or []
+                if path and not is_mmproj_file(path)
+            }
+            if (
+                not instance.draft_model_resolved_path
+                or instance.draft_model_resolved_path not in valid_draft_paths
+            ):
+                instance.draft_model_resolved_path = _first_resolved_path(
+                    instance.draft_model_files
+                )
         mounted, lora_skipped = await _build_mounted_loras_payload(session, instance)
         if mounted is not None:
             instance.mounted_loras = mounted
@@ -7698,11 +7985,33 @@ async def sync_main_worker_model_file_state(
     instance = await ModelInstance.one_by_id_with_model_files(session, instance.id)
     if not instance or instance.state == ModelInstanceStateEnum.ERROR:
         return
+    if not _model_file_matches_instance_cluster(instance, file):
+        logger.warning(
+            "Skipping main worker model file %s state sync for instance %s: "
+            "file cluster %s does not match instance cluster %s",
+            file.id,
+            instance.name,
+            file.cluster_id,
+            instance.cluster_id,
+        )
+        return
 
     logger.trace(
         f"Syncing model file {file.id} with model instance {instance.id}, file state: {file.state}, "
         f"progress: {file.download_progress}, message: {file.state_message}, instance state: {instance.state}"
     )
+
+    if (
+        file.state != ModelFileStateEnum.ERROR
+        and instance.worker_id is not None
+        and instance.state
+        in (ModelInstanceStateEnum.INITIALIZING, ModelInstanceStateEnum.DOWNLOADING)
+        and await _prune_invalid_instance_file_links(session, instance)
+    ):
+        instance.state = ModelInstanceStateEnum.INITIALIZING
+        await ModelInstanceService(session).update(instance)
+        await ensure_instance_model_file(session, instance, force_acquire=True)
+        return
 
     need_update = False
     if file.state == ModelFileStateEnum.DOWNLOADING:
@@ -7779,6 +8088,16 @@ async def sync_distributed_model_file_state(
         instance = await ModelInstance.one_by_id_with_model_files(session, instance.id)
     if not instance or instance.state == ModelInstanceStateEnum.ERROR:
         return
+    if not _model_file_matches_instance_cluster(instance, file):
+        logger.warning(
+            "Skipping distributed model file %s state sync for instance %s: "
+            "file cluster %s does not match instance cluster %s",
+            file.id,
+            instance.name,
+            file.cluster_id,
+            instance.cluster_id,
+        )
+        return
 
     if (
         not instance.distributed_servers
@@ -7801,6 +8120,18 @@ async def sync_distributed_model_file_state(
         f"Syncing distributed model file {file.id} with model instance {instance.name}, file state: {file.state}, "
         f"progress: {file.download_progress}, message: {file.state_message}, instance state: {instance.state}"
     )
+
+    if (
+        file.state == ModelFileStateEnum.READY
+        and instance.worker_id is not None
+        and instance.state
+        in (ModelInstanceStateEnum.INITIALIZING, ModelInstanceStateEnum.DOWNLOADING)
+        and await _prune_invalid_instance_file_links(session, instance)
+    ):
+        instance.state = ModelInstanceStateEnum.INITIALIZING
+        await ModelInstanceService(session).update(instance)
+        await ensure_instance_model_file(session, instance, force_acquire=True)
+        return
 
     if await _sync_subordinate_worker(session, instance, subordinate, file):
         flag_modified(instance, "distributed_servers")
@@ -7827,7 +8158,11 @@ async def _build_mounted_loras_payload(
         return [], []
     out: List[LoraListEntry] = []
     skipped: List[str] = []
-    files = instance.model_files or []
+    files = [
+        file
+        for file in instance.model_files or []
+        if _model_file_matches_instance_cluster(instance, file)
+    ]
     primary_files = [
         file for file in files if _is_primary_instance_model_file(file, instance)
     ]
@@ -7871,33 +8206,59 @@ async def _build_mounted_loras_payload(
 
 
 def _download_completed(instance: Optional[ModelInstance]) -> bool:
-    """True when every ModelFile (primary, LoRA, draft) is READY. Pure check over
-    an already-loaded instance — the caller owns the single eager load."""
-    if instance is None:
+    """True when every required ModelFile (primary, LoRA, draft) is READY and
+    belongs to ``instance.cluster_id``. Pure check over an already-loaded
+    instance — the caller owns the single eager load."""
+    if instance is None or instance.worker_id is None:
         return False
 
-    if not instance.model_files and not instance.draft_model_source:
+    model_files = instance.model_files or []
+    if not model_files and not instance.draft_model_source:
         return False
 
-    if any(file.tokenizer_only for file in instance.model_files or []):
-        return all(
-            file.tokenizer_only
-            and file.state == ModelFileStateEnum.READY
-            and file.resolved_paths
-            for file in instance.model_files
+    if any(file.tokenizer_only for file in model_files):
+        return (
+            instance.worker_id is not None
+            and any(file.worker_id == instance.worker_id for file in model_files)
+            and all(
+                file.tokenizer_only
+                and file.state == ModelFileStateEnum.READY
+                and file.resolved_paths
+                and _model_file_matches_instance_cluster(instance, file)
+                for file in model_files
+            )
         )
 
-    for model_file in instance.model_files or []:
-        if model_file.state != ModelFileStateEnum.READY:
+    required_worker_ids = _get_worker_ids_for_file_download(instance)
+    if not required_worker_ids:
+        return False
+
+    for model_file in model_files:
+        if model_file.state != ModelFileStateEnum.READY or not (
+            _model_file_matches_instance_cluster(instance, model_file)
+        ):
             return False
+
+    primary_worker_ids = {
+        model_file.worker_id
+        for model_file in model_files
+        if _is_primary_instance_model_file(model_file, instance)
+    }
+    if not all(wid in primary_worker_ids for wid in required_worker_ids):
+        return False
 
     if instance.draft_model_source:
         draft_files = instance.draft_model_files or []
         if not draft_files:
             return False
         for draft_file in draft_files:
-            if draft_file.state != ModelFileStateEnum.READY:
+            if draft_file.state != ModelFileStateEnum.READY or not (
+                _model_file_matches_instance_cluster(instance, draft_file)
+            ):
                 return False
+        draft_worker_ids = {draft_file.worker_id for draft_file in draft_files}
+        if not all(wid in draft_worker_ids for wid in required_worker_ids):
+            return False
 
     # Subordinate files are in instance.model_files (checked above) — the single
     # source of truth. The old subordinate_workers progress check raced with the
@@ -7913,8 +8274,10 @@ def _get_worker_ids_for_file_download(
     responsible for downloading the model files,
     including the main worker and distributed workers.
     """
+    if instance.worker_id is None:
+        return []
 
-    worker_ids = [instance.worker_id] if instance.worker_id else []
+    worker_ids = [instance.worker_id]
 
     if (
         instance.distributed_servers
@@ -7927,6 +8290,31 @@ def _get_worker_ids_for_file_download(
         ]
 
     return worker_ids
+
+
+def _worker_matches_instance_cluster(
+    instance: ModelInstance,
+    worker_scopes: Dict[int, Tuple[Optional[int], Optional[int]]],
+    worker_id: int,
+) -> bool:
+    """Return True only when ``worker_id`` is an active worker in ``instance.cluster_id``."""
+    if instance.cluster_id is None:
+        return False
+    scope = worker_scopes.get(worker_id)
+    if scope is None:
+        return False
+    worker_cluster_id, _ = scope
+    return worker_cluster_id == instance.cluster_id
+
+
+def _model_file_matches_instance_cluster(
+    instance: ModelInstance,
+    model_file: ModelFile,
+) -> bool:
+    """Require both instance and model file to belong to the same non-NULL cluster."""
+    if instance.cluster_id is None or model_file.cluster_id is None:
+        return False
+    return model_file.cluster_id == instance.cluster_id
 
 
 async def _get_worker_tenant_scopes(
@@ -7943,6 +8331,7 @@ async def _get_worker_tenant_scopes(
         return scopes
     workers = await Worker.all_by_fields(
         session,
+        {"deleted_at": None},
         extra_conditions=[Worker.id.in_(unique_worker_ids)],
     )
     for worker in workers:

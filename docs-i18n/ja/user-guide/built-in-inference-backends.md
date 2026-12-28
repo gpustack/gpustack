@@ -115,6 +115,7 @@ vLLM がサポートするパラメーターの全一覧は[こちら](https://d
 - `--tp-size`: テンソル並列サイズです。明示的に指定されていない場合、GPUStack は選択した GPU に基づいて推定し、設定します。
 - `--pp-size`: パイプライン並列サイズです。マルチノードのデプロイでは、GPUStack がモデルとクラスター設定に応じて `--tp-size` と `--pp-size` の組み合わせを決定します。
 - マルチノード引数: `--nnodes`、`--node-rank`、`--dist-init-addr`。分散推論を有効にすると、GPUStack はマルチノード通信を初期化するためにこれらの引数を注入します。
+- GPU メモリの均衡: テンソル並列では、いずれかの GPU の空き VRAM が他の GPU の 90% を下回ると、Worker をまたぐ場合も含めて SGLang は起動を拒否します。自動スケジューリングがそのような Worker を組み合わせるのは、このチェックを無効にした場合だけです。無効にするには、モデルの環境変数 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` を設定します。
 
 詳細は [SGLang のドキュメント](https://docs.sglang.ai/index.html)を参照してください。
 

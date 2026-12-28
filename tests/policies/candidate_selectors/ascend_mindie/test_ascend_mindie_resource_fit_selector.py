@@ -12,6 +12,7 @@ from gpustack.policies.candidate_selectors import (
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
 )
+from gpustack.scheduler.offer_slot import count_offer_slots
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
@@ -153,6 +154,54 @@ async def test_heterogeneous_heads_reject_invalid_manual_candidate(config):
         assert await selector.select_candidates([worker]) == []
 
     assert "attention heads (12)" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_mindie_replicas_use_disjoint_worker_pairs(config):
+    workers = [
+        linux_ascend_1_910b_64gx8(),
+        linux_ascend_2_910b_64gx8(),
+        linux_ascend_3_910b_64gx8(),
+        linux_ascend_4_910b_64gx8(),
+    ]
+    model = new_model(
+        1,
+        "mindie-tp16",
+        replicas=2,
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=16", "--npu-memory-fraction=0.8"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(16 << 30)},
+        gpu_selector=GPUSelector(
+            gpu_ids=[
+                f"{worker.name}:cann:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+            gpus_per_replica=16,
+        ),
+    )
+
+    def selector(instances):
+        return AscendMindIEResourceFitSelector(
+            config, model, instances, resource_view=ResourceView(instances)
+        )
+
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=32)),
+    ):
+        offer = await count_offer_slots(selector, workers, [], limit=2)
+
+    assert offer.unavailable is None
+    assert offer.slots == 2, offer.notes
+    for candidate, pair in zip(offer.placements, (workers[:2], workers[2:])):
+        [subordinate] = candidate.subordinate_workers
+        assert {candidate.worker.id, subordinate.worker_id} == {
+            worker.id for worker in pair
+        }
+        assert candidate.gpu_indexes == subordinate.gpu_indexes == list(range(8))
 
 
 @pytest.mark.parametrize("layer_head_dim", [128, 256])

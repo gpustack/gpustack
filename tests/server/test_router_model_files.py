@@ -15,6 +15,7 @@ def _router():
     instance = new_model_instance(
         1, 'router', 2, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
     )
+    instance.cluster_id = 1
     instance.role = 'router'
     instance.pd_revision_id = 1
     instance.resolved_path = '/models/old'
@@ -51,6 +52,11 @@ def _patch(monkeypatch, instance, needs, features):
         controllers,
         'get_or_create_lora_model_files_for_instance',
         AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None)}),
     )
     monkeypatch.setattr(controllers, 'sync_instance_files_state', AsyncMock())
     return service, acquire
@@ -101,3 +107,42 @@ async def test_engine_image_router_keeps_full_acquisition(monkeypatch):
 
     acquire.assert_any_await(session, instance)
     assert all('tokenizer_only' not in call.kwargs for call in acquire.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role', 'needs', 'local_path'),
+    [
+        ('kv-conductor', None, False),
+        ('router', 'none', False),
+        ('router', 'tokenizer', True),
+    ],
+)
+@pytest.mark.parametrize('scopes', [{1: (2, None)}, {}])
+async def test_pd_direct_start_roles_reject_cross_cluster_or_missing_worker(
+    monkeypatch, role, needs, local_path, scopes
+):
+    from gpustack.schemas.models import SourceEnum
+
+    instance = _router()
+    instance.role = role
+    if local_path:
+        instance.source = SourceEnum.LOCAL_PATH
+        instance.local_path = '/models/local'
+    service, acquire = _patch(
+        monkeypatch,
+        instance,
+        needs,
+        ['sglang_tokenizer_only'] if needs == 'tokenizer' else [],
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value=scopes),
+    )
+
+    await controllers.ensure_instance_model_file(MagicMock(), instance)
+
+    assert instance.state == ModelInstanceStateEnum.INITIALIZING
+    service.update.assert_not_awaited()
+    acquire.assert_not_awaited()

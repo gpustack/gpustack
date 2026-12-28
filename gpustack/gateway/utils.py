@@ -23,8 +23,9 @@ from typing import (
     Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlmodel import col, select
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -98,6 +99,11 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
 from gpustack.utils.network import is_ipaddress
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -1043,6 +1049,28 @@ async_video_regexes: List[Dict[str, str]] = [
     },
 ]
 
+# The follow-ups above as the instance receives them, with the native id.
+_video_job_path = re.compile(r"/v1/videos/[^/]+(?:/content)?")
+
+
+def unavailable_instance_status(method: str, path: str) -> int:
+    """The status for a request whose target instance is not available.
+
+    The gateway picks an instance before the request arrives, and an instance
+    that stops in between leaves requests with a target nobody serves. Another
+    replica can answer them, so they get 503: the gateway re-selects on it and
+    clients retry it. A video job lives only on the instance that created it,
+    so its follow-ups get 404 instead.
+
+    Args:
+        method: The HTTP method.
+        path: The request path as sent to the instance, without a query.
+    """
+    if method.upper() != "POST" and _video_job_path.fullmatch(path):
+        return status.HTTP_404_NOT_FOUND
+    return status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 # The model category of a deployment that serves the OpenAI video protocol
 # (SGLang Diffusion, vLLM-Omni). A route of such a deployment takes part in
 # self-routing video job IDs whether or not generic proxy is on: a follow-up
@@ -1245,7 +1273,7 @@ def model_instance_registry(
         elif worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return _worker_tunnel_proxy_registry(worker, name)
     address = model_instance.worker_advertise_address or model_instance.worker_ip
-    if address is None or address == "" or model_instance.port is None:
+    if not _is_valid_worker_endpoint(address, model_instance.port):
         return None
     domain = address
     port = model_instance.port
@@ -1263,6 +1291,25 @@ def model_instance_registry(
     )
 
 
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if not address or port is None:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+        validate_port(port, field_name="worker port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
 ) -> McpBridgeRegistry:
@@ -1276,7 +1323,7 @@ def _worker_reserve_proxy_registry(
     Returns ``None`` if the worker has no resolvable address or port.
     """
     address = worker.advertise_address or worker.ip
-    if address is None or address == "" or worker.port is None:
+    if not _is_valid_worker_endpoint(address, worker.port):
         return None
     domain = address
     port = worker.port
@@ -2205,7 +2252,7 @@ def _prospective_registry_service_name(
         registry = _worker_tunnel_proxy_registry(worker, name)
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
-    if not address:
+    if not _is_valid_worker_endpoint(address, endpoint.port):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 
@@ -3733,11 +3780,15 @@ def ai_proxy_diff_spec(
 
 async def resolve_instance_address_from_model_header(
     headers: Dict[str, str],
+    method: str = "POST",
+    uri: str = "",
 ) -> Tuple[Optional[str], int]:
     """Resolve a model identity; recognized invalid targets never use URI fallback.
 
     Non-model requests retain URI-based routing. Model targets require internal
     credentials and are rechecked against the current endpoints and Worker.
+    A target that cannot serve the request now, whether missing, not visible to
+    the caller or stopped, gets ``unavailable_instance_status``.
     The read session closes before any tunnel connection or response stream.
     """
     destination = Headers(headers).get(router_header_key)
@@ -3757,17 +3808,24 @@ async def resolve_instance_address_from_model_header(
         raise HTTPException(
             status_code=404, detail="Invalid model destination"
         ) from exc
+    unavailable_status = unavailable_instance_status(method, urlparse(uri).path)
     async with async_session() as session:
         instance = await ModelInstance.one_by_id(
             session, target.instance_id, refresh=True
         )
-        await _assert_rank_destination_visible(session, principal, instance)
+        await _assert_rank_destination_visible(
+            session, principal, instance, unavailable_status
+        )
         if instance.model_id != target.model_id:
-            raise HTTPException(status_code=404, detail="Model destination not found")
+            raise HTTPException(
+                status_code=unavailable_status, detail="Model destination not found"
+            )
         try:
             endpoint = resolve_model_instance_endpoint(instance, target)
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=unavailable_status, detail=str(exc)
+            ) from exc
         worker = await Worker.one_by_id(session, endpoint.worker_id, refresh=True)
         if (
             worker is None
@@ -3780,13 +3838,16 @@ async def resolve_instance_address_from_model_header(
             or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
-                status_code=404, detail="Destination Worker is unavailable"
+                status_code=unavailable_status,
+                detail="Destination Worker is unavailable",
             )
         await _assert_rank_destination_binding(session, principal, instance, worker)
         return worker.ip, endpoint.port
 
 
-async def _assert_rank_destination_visible(session, principal, instance):
+async def _assert_rank_destination_visible(
+    session, principal, instance, unavailable_status
+):
     """Check tenant visibility before resolving endpoints or Worker state."""
     from fastapi import Request
     from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
@@ -3798,7 +3859,7 @@ async def _assert_rank_destination_visible(session, principal, instance):
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
-        raise HTTPException(status_code=404, detail=exc.message) from exc
+        raise HTTPException(status_code=unavailable_status, detail=exc.message) from exc
     except ForbiddenException as exc:
         raise HTTPException(status_code=403, detail=exc.message) from exc
 
@@ -3823,26 +3884,42 @@ async def worker_websocket_connect_callback(
     _server: Optional[ServerInfo],
     client: Optional[RegisteredClientInfo],
     proxy_address: Optional[str] = None,
+    expected_proxy_address: Optional[str] = None,
 ) -> None:
     """Update ``worker.proxy_address`` in the database when a tunnel connects or disconnects.
 
     Called by ``MessageServerHandler`` as the ``callback_on_connect`` /
     ``callback_on_disconnect`` hook. On connect, ``proxy_address`` is the
     server-side HTTP proxy URL the gateway should route to; on disconnect it is
-    ``None``, clearing the field so the worker is no longer reachable via tunnel.
+    ``None``, clearing the field only when the stored address still matches
+    ``expected_proxy_address`` so a delayed disconnect on one process or
+    replica cannot erase a newer tunnel registered on another.
 
-    The worker is looked up by matching ``client.client_id`` against
-    ``Worker.worker_uuid``. If no matching worker is found the callback logs an
-    error and returns without modifying the database.
+    The live worker row is looked up by matching ``client.client_id`` against
+    ``Worker.worker_uuid`` with ``deleted_at IS NULL`` under a row lock. If no
+    matching live worker is found the callback logs an error and returns
+    without modifying the database.
     """
     if client is None:
         return
     async with async_session() as session:
-        worker = await Worker.one_by_field(
-            session=session, field="worker_uuid", value=str(client.client_id)
+        stmt = (
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(client.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+            .with_for_update()
         )
+        worker = (await session.exec(stmt)).first()
         if worker is None:
             logger.error(f"Worker with UUID {client.client_id} not found.")
+            return
+        if (
+            expected_proxy_address is not None
+            and worker.proxy_address != expected_proxy_address
+        ):
             return
         if worker.proxy_address == proxy_address:
             return

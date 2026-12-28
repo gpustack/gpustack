@@ -52,6 +52,45 @@ curl http://your_gpustack_server_url/v1/chat/completions \
   }'
 ```
 
+### Çok Modlu Vektör Gömmeleri { #multimodal-embeddings }
+
+Yalnızca metin içeren isteklerde `POST /v1/embeddings` standart `input` alanını kullanır. Herhangi bir giriş görsel içerdiğinde istemciler ve Vektör Gömme Deneme Alanı, her girişin `text` ve/veya `image_url` içerik parçalarından oluşan tek turlu bir konuşma olduğu 2B `messages` toplu isteği gönderir:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "qwen3-vl-embedding-2b",
+    "encoding_format": "float",
+    "messages": [
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+            { "type": "text", "text": "A cat on a sofa" }
+          ]
+        }
+      ],
+      [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "Plain text document" }
+          ]
+        }
+      ]
+    ]
+  }'
+```
+
+| Arka Uç | Gereksinim ve Ağ Geçidi Davranışı |
+| --- | --- |
+| **vLLM** | Toplu 2B `messages` yükleri için vLLM `>= 0.24.0` gerekir; önceki sürümler yalnızca tek bir konuşma kabul eder. |
+| **SGLang** | GPUStack ağ geçidi, toplu `messages` yükünü (giriş başına en fazla bir görsel) otomatik olarak SGLang'in `input` nesne dizisine (`[{ "text": "...", "image": "..." }]`) dönüştürür. |
+
 ### Video üretimi { #video-generation }
 
 Asenkron video görevleri, SGLang Diffusion ve vLLM-Omni gibi OpenAI video protokolünü destekleyen çıkarım motorlarında kullanılabilir.
@@ -163,6 +202,44 @@ curl http://your_gpustack_server_url/v1/rerank \
   }
 }
 ```
+
+### Çok Modlu Yeniden Sıralama { #multimodal-rerank }
+
+Yalnızca metin içeren isteklerde `POST /v1/rerank`, dize türünde `query` ve dize dizisi türünde `documents` alır. Görseller eklendiğinde `query` bir dize veya `{ "content": [...] }` olabilir; herhangi bir belge görsel içerdiğinde `documents` alanı `{ "content": [...] }` nesnelerinden oluşan bir dizi kullanır:
+
+```bash
+export GPUSTACK_API_KEY=your_api_key
+curl http://your_gpustack_server_url/v1/rerank \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GPUSTACK_API_KEY" \
+  -d '{
+    "model": "jina-reranker-m0",
+    "top_n": 2,
+    "query": {
+      "content": [
+        { "type": "image_url", "image_url": { "url": "https://example.com/query.png" } },
+        { "type": "text", "text": "Find the matching chart" }
+      ]
+    },
+    "documents": [
+      {
+        "content": [
+          { "type": "image_url", "image_url": { "url": "https://example.com/doc-1.png" } }
+        ]
+      },
+      {
+        "content": [
+          { "type": "text", "text": "Quarterly revenue summary" }
+        ]
+      }
+    ]
+  }'
+```
+
+| Arka Uç | Gereksinim ve Ağ Geçidi Davranışı |
+| --- | --- |
+| **vLLM** | Çok modlu `documents` dizileri için vLLM `>= 0.16.0` gerekir; `0.13.0` gibi daha eski sürümler yalnızca tek bir `documents` nesnesi veya düz dize dizisi kabul eder. |
+| **SGLang** | GPUStack ağ geçidi her `content` dizisini otomatik olarak açar ve belirtilmediğinde `return_documents: false` ayarlar. |
 
 ## System One Karar API'si { #system-one-decision-api }
 

@@ -169,6 +169,22 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
 
 
 USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
+TRACE_INGEST_REGISTRY_NAME = "gpustack-trace"
+
+
+def _trace_ingest_registry(cfg: Config) -> Optional[McpBridgeRegistry]:
+    if (
+        cfg.gateway_mode != GatewayModeEnum.embedded
+        or not cfg.use_trace_ingest_service()
+    ):
+        return None
+    return McpBridgeRegistry(
+        type="static",
+        name=TRACE_INGEST_REGISTRY_NAME,
+        port=mcp_registry_port,
+        protocol="http",
+        domain=f"127.0.0.1:{cfg.trace_ingest_port}",
+    )
 
 
 def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
@@ -262,8 +278,16 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
         usage_ingest_registry = (
             get_usage_ingest_registry(cfg) if cfg.usage_ingest_enabled() else None
         )
+        trace_registry = _trace_ingest_registry(cfg)
         registries_to_upsert = [
-            r for r in (target_registry, redis_registry, usage_ingest_registry) if r
+            r
+            for r in (
+                target_registry,
+                redis_registry,
+                usage_ingest_registry,
+                trace_registry,
+            )
+            if r
         ]
         try:
             if not default_bridge:
@@ -306,13 +330,18 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
                 # A registry whose feature was unset or became unusable must not
                 # stay behind: nothing references it, and the stale gateway
                 # config outlives the feature.
-                stale_names = []
+                stale_names = [
+                    name
+                    for name, registry in (
+                        (USAGE_INGEST_REGISTRY_NAME, usage_ingest_registry),
+                        (TRACE_INGEST_REGISTRY_NAME, trace_registry),
+                    )
+                    if registry is None
+                ]
                 if redis_registry is None:
                     from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
 
                     stale_names.append(REDIS_REGISTRY_NAME)
-                if usage_ingest_registry is None:
-                    stale_names.append(USAGE_INGEST_REGISTRY_NAME)
                 remaining = _without_registries(registries, stale_names)
                 if len(remaining) != len(registries):
                     default_bridge.spec.registries = remaining
@@ -337,11 +366,30 @@ async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient
     """
     Ensure the ingress resources to route traffic to mcpbridge are created.
     """
+    network_v1_client = k8s_client.NetworkingV1Api(api_client=api_client)
+    ingress_name = envs.GATEWAY_MIRROR_INGRESS_NAME
+    await _ensure_gateway_ingress(
+        cfg, network_v1_client, ingress_name, get_gpustack_higress_registry(cfg=cfg)
+    )
+    await _ensure_gateway_ingress(
+        cfg,
+        network_v1_client,
+        f"{ingress_name}-trace-ingest",
+        _trace_ingest_registry(cfg),
+        path="/v2/traces/otlp",
+    )
+
+
+async def _ensure_gateway_ingress(
+    cfg: Config,
+    network_v1_client: k8s_client.NetworkingV1Api,
+    ingress_name: str,
+    registry: Optional[McpBridgeRegistry],
+    path: str = "/",
+):
     gateway_namespace = cfg.gateway_namespace
     hostname = cfg.get_external_hostname()
     tls_secret_name = cfg.get_tls_secret_name()
-    network_v1_client = k8s_client.NetworkingV1Api(api_client=api_client)
-    ingress_name = envs.GATEWAY_MIRROR_INGRESS_NAME
     try:
         ingress: k8s_client.V1Ingress = await network_v1_client.read_namespaced_ingress(
             name=ingress_name, namespace=gateway_namespace
@@ -351,13 +399,18 @@ async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient
             ingress = None
         else:
             raise
-    registry = get_gpustack_higress_registry(cfg=cfg)
+    if registry is None:
+        if ingress and match_labels(ingress.metadata.labels, managed_labels):
+            await network_v1_client.delete_namespaced_ingress(
+                name=ingress_name, namespace=gateway_namespace
+            )
+        return
     expected_rule = k8s_client.V1IngressRule(
         http=k8s_client.V1HTTPIngressRuleValue(
             paths=[
                 k8s_client.V1HTTPIngressPath(
-                    path="/",
-                    path_type="Prefix",
+                    path=path,
+                    path_type="Prefix" if path == "/" else "Exact",
                     backend=k8s_client.V1IngressBackend(
                         resource=get_default_mcpbridge_ref()
                     ),

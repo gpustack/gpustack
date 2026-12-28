@@ -1508,3 +1508,28 @@ async def test_exporter_scalar_worker_projection_queries_real_session(monkeypatc
             ]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_metrics_targets_skips_disallowed_worker_addresses(monkeypatch):
+    bad_workers = [
+        _worker(id=1, name="loopback", advertise_address="127.0.0.1"),
+        _worker(
+            id=2, name="injected", advertise_address="127.0.0.1:15000/config_dump#"
+        ),
+        _worker(id=3, name="metadata", advertise_address="169.254.169.254"),
+        _worker(
+            id=4, name="bad-port", advertise_address="10.0.0.8", metrics_port=70000
+        ),
+        _worker(id=5, name="valid", advertise_address="10.0.0.9", metrics_port=10151),
+    ]
+    _patch_target_sources(monkeypatch, bad_workers, services=[])
+
+    targets = await _metrics_targets(SimpleNamespace(), is_proxy=False)
+
+    assert targets == [
+        {
+            "labels": {"cluster_id": "1", "cluster_name": "default"},
+            "targets": ["10.0.0.9:10151"],
+        }
+    ]

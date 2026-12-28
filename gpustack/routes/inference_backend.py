@@ -13,10 +13,11 @@ from starlette.responses import StreamingResponse
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
-    ForbiddenException,
+    BadRequestException,
+    ClientFacingValidationError,
+    HTTPException,
     InternalServerErrorException,
     NotFoundException,
-    BadRequestException,
 )
 from gpustack.api.tenant import (
     TenantContext,
@@ -1638,13 +1639,8 @@ async def create_inference_backend_from_yaml(  # noqa: C901
     ```
     """
     try:
-        # Extract YAML content from JSON payload
-        yaml_content = payload.get("content")
-        if not yaml_content:
-            raise BadRequestException(message="Missing 'content' field in request body")
-
-        # Parse YAML content
-        req_yaml_data = yaml.safe_load(yaml_content)
+        # Extract and parse YAML mapping
+        req_yaml_data = _load_yaml_mapping(payload)
 
         # Validate required fields
         if not req_yaml_data.get("backend_name"):
@@ -1704,12 +1700,9 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         validate_custom_suffix(yaml_data['backend_name'], None)
 
         # Validate YAML data using Pydantic model to ensure field types are correct
-        try:
-            backend = InferenceBackend.model_validate(
-                yaml_data, update={"owner_principal_id": target_org_id}
-            )
-        except ValidationError as e:
-            raise BadRequestException(message=f"Invalid YAML data: {e}")
+        backend = InferenceBackend.model_validate(
+            yaml_data, update={"owner_principal_id": target_org_id}
+        )
 
         # Create the backend
         backend = await InferenceBackend.create(session, backend)
@@ -1718,8 +1711,10 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
     except yaml.YAMLError as e:
         raise BadRequestException(message=f"Invalid YAML format: {e}")
-    except BadRequestException:
-        raise  # Re-raise BadRequestException without wrapping
+    except ValidationError as e:
+        raise BadRequestException(message=_format_yaml_validation_error(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to create inference backend from YAML: {e.__str__()}"
@@ -1748,16 +1743,11 @@ async def update_inference_backend_from_yaml(  # noqa: C901
     assert_org_owned_writable(ctx, backend, resource_label="inference backend")
 
     try:
-        # Extract YAML content from JSON payload
-        yaml_content = payload.get("content")
-        if not yaml_content:
-            raise BadRequestException(message="Missing 'content' field in request body")
-
-        # Parse YAML content
-        req_yaml_data = yaml.safe_load(yaml_content)
+        # Extract and parse YAML mapping
+        req_yaml_data = _load_yaml_mapping(payload)
 
         # Validate required fields
-        if not isinstance(req_yaml_data, dict) or not req_yaml_data.get("backend_name"):
+        if not req_yaml_data.get("backend_name"):
             raise BadRequestException(message="backend_name is required in YAML")
 
         # Check if updating to a name that already exists (excluding current backend)
@@ -1807,10 +1797,7 @@ async def update_inference_backend_from_yaml(  # noqa: C901
             yaml_data['backend_source'] = backend.backend_source
 
         # Validate YAML data using Pydantic model to ensure field types are correct
-        try:
-            backend_in = InferenceBackendUpdate.model_validate(yaml_data)
-        except ValidationError as e:
-            raise BadRequestException(message=f"Invalid YAML data: {e}")
+        backend_in = InferenceBackendUpdate.model_validate(yaml_data)
 
         await backend.update(
             session, {key: getattr(backend_in, key) for key in yaml_data}
@@ -1820,20 +1807,60 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
     except yaml.YAMLError as e:
         raise BadRequestException(message=f"Invalid YAML format: {e}")
-    except BadRequestException:
-        raise  # Re-raise BadRequestException without wrapping
-    except (ForbiddenException, NotFoundException, InternalServerErrorException):
-        raise  # Preserve the original fail-closed error and cause chain
+    except ValidationError as e:
+        raise BadRequestException(message=_format_yaml_validation_error(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to update inference backend from YAML: {e}"
         )
 
 
+def _format_yaml_validation_error(
+    exc: ValidationError, *, prefix: Tuple[str, ...] = ()
+) -> str:
+    """Format validation errors with locations and reasons, omitting input values."""
+    errors = exc.errors()
+    context = errors[0].get("ctx") if len(errors) == 1 else None
+    cause = context.get("error") if context else None
+    if isinstance(cause, ClientFacingValidationError):
+        return str(cause)
+    lines = [f"Invalid YAML data ({len(errors)} validation errors):"]
+    for err in errors:
+        loc = prefix + tuple(err["loc"])
+        lines.append(f"  {loc}: {err['msg']}")
+    return "\n".join(lines)
+
+
+def _load_yaml_mapping(payload: dict) -> dict:
+    """Extract and parse a YAML mapping from the payload's 'content' field."""
+    if (
+        "content" not in payload
+        or payload["content"] is None
+        or payload["content"] == ""
+    ):
+        raise BadRequestException(message="Missing 'content' field in request body")
+    yaml_content = payload["content"]
+    if not isinstance(yaml_content, str):
+        raise BadRequestException(message="'content' field must be a string")
+    parsed = yaml.safe_load(yaml_content)
+    if not isinstance(parsed, dict):
+        raise BadRequestException(message="YAML content must be a mapping")
+    return parsed
+
+
 def _process_version_configs(
     version_configs_data: Optional[dict],
 ) -> VersionConfigDict:
-    return VersionConfigDict.model_validate(version_configs_data or {})
+    if version_configs_data is None:
+        return VersionConfigDict()
+    try:
+        return VersionConfigDict.model_validate(version_configs_data)
+    except ValidationError as e:
+        raise BadRequestException(
+            message=_format_yaml_validation_error(e, prefix=("version_configs",))
+        )
 
 
 def _reject_manual_built_in_frameworks(

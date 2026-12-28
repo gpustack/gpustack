@@ -45,8 +45,8 @@ async def report_gateway_metrics(
                 logger.debug(
                     "usage ingest received report: request_id=%s "
                     "upstream_response_id=%s model=%s model_id=%s model_route_id=%s "
-                    "user_id=%s completed=%s input_token=%s output_token=%s "
-                    "total_token=%s ttft_ms=%s",
+                    "user_id=%s completed=%s status_code=%s input_token=%s "
+                    "output_token=%s total_token=%s ttft_ms=%s",
                     item.request_id,
                     item.upstream_response_id,
                     item.model,
@@ -54,6 +54,7 @@ async def report_gateway_metrics(
                     item.model_route_id,
                     item.user_id,
                     item.completed,
+                    item.status_code,
                     item.input_token,
                     item.output_token,
                     item.total_token,

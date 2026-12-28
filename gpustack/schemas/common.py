@@ -3,6 +3,7 @@ import json
 from typing import (
     Annotated,
     Any,
+    Callable,
     ClassVar,
     Generic,
     List,
@@ -25,8 +26,10 @@ T = TypeVar("T", bound=BaseModel)
 
 # SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
 # as "all" only bind positive IDs to the database.
-DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
-DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
+MAX_DATABASE_ID = 2**31 - 1
+MIN_DATABASE_ID = -(2**31)
+DatabaseIdOrAll = Annotated[int, Field(le=MAX_DATABASE_ID)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=MIN_DATABASE_ID)]
 
 
 class PublicFields:
@@ -218,6 +221,7 @@ def pydantic_column_type(  # noqa: C901
     exclude_defaults: bool = False,
     exclude_none: bool = False,
     exclude_unset: bool = False,
+    null_factory: Optional[Callable[[], T]] = None,
 ):
     _adapter: Optional[TypeAdapter] = None
     _is_direct_type = isinstance(pydantic_type, type)
@@ -257,14 +261,14 @@ def pydantic_column_type(  # noqa: C901
 
             return process
 
-        def result_processor(self, dialect, coltype) -> T:
+        def result_processor(self, dialect, coltype) -> Callable[[Any], Optional[T]]:
             impl_processor = self.impl.result_processor(dialect, coltype)
 
             def process(value):
                 if impl_processor:
                     value = impl_processor(value)
                 if value is None:
-                    return None
+                    return null_factory() if null_factory is not None else None
                 return _get_adapter().validate_python(value)
 
             return process

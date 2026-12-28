@@ -1291,6 +1291,10 @@ class ModelSpecBase(SQLModel, ModelSource):
     )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
+    # Only the placement copy can inherit backend values for command rendering.
+    # Keep them out of model.env, which also controls resource overrides.
+    _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
+
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
     # untouched instead of translating it to /v1/chat/completions. False, the
@@ -2225,6 +2229,13 @@ class ModelInstanceSubordinateWorker(BaseModel):
         default=None, sa_column=Column(Text, nullable=True)
     )
 
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
 
 class DistributedServerCoordinateModeEnum(Enum):
     # DELEGATED means that the subordinate workers' coordinate is by-pass to other framework.
@@ -2681,6 +2692,14 @@ class ModelInstanceDeploymentMetadata:
 class ModelInstanceBase(SQLModel, ModelSource):
     name: str = Field(index=True, unique=True)
     worker_id: Optional[int] = None
+
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
     worker_name: Optional[str] = None
     worker_advertise_address: Optional[str] = None
     worker_ip: Optional[str] = None

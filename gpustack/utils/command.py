@@ -204,6 +204,43 @@ def find_last_int_parameter(
     return None
 
 
+def sglang_command_parallelism(
+    argv: List[str], backend_parameters: Optional[List[str]] = None
+) -> Dict[str, int]:
+    """Read the command's weight layout, respecting later deployment overrides."""
+    user = flatten_to_argv(backend_parameters)
+    result = {}
+    for aliases in (
+        ("tp-size", "tensor-parallel-size", "tp"),
+        ("pp-size", "pipeline-parallel-size"),
+        ("dp-size", "data-parallel-size", "dp"),
+    ):
+        if find_last_parameter(user, aliases, tokenized=True) is not None:
+            continue
+        value = find_last_int_parameter(argv, aliases, tokenized=True)
+        if value is not None:
+            result[aliases[0]] = value
+        elif placeholders(find_last_parameter(argv, aliases, tokenized=True)):
+            # A partial layout (e.g. PP alone when TP is local GPU count)
+            # would force the missing dimension to one before placement.
+            return {}
+
+    if "dp-size" in result:
+        effective = [*argv, *user]
+        # Legacy DPA shares the TP group. With --attn-dp-size, --dp instead
+        # counts independent copies. A template default of one permits auto TP.
+        legacy_dpa = find_bool_parameter(
+            effective, ["enable-dp-attention"], last_wins=True, tokenized=True
+        ) and not find_last_int_parameter(
+            effective,
+            ["attn-dp-size", "attention-data-parallel-size"],
+            tokenized=True,
+        )
+        if result["dp-size"] == 1 or legacy_dpa:
+            del result["dp-size"]
+    return result
+
+
 def find_bool_parameter(
     parameters: List[str],
     param_names: Sequence[str],
@@ -831,6 +868,10 @@ def backend_version_in_range(
 
 # How vLLM spells its scheduling policy flag, both ways round.
 VLLM_SCHEDULING_POLICY_FLAGS = ["scheduling-policy", "scheduling_policy"]
+VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS = (
+    "distributed-executor-backend",
+    "distributed_executor_backend",
+)
 
 # How SGLang spells the flag that turns priority scheduling on.
 SGLANG_PRIORITY_SCHEDULING_FLAGS = [
@@ -1045,10 +1086,16 @@ def should_default_to_ray(
     """
     if image_name:
         return False
-    if not backend_version or "-custom" not in backend_version:
+    version = (backend_version or "").lower()
+    if not version.endswith("-custom"):
         return True
+    version = version.removesuffix("-custom")
+    if not version:
+        return True
+    if "+" not in version:
+        version = re.sub(r"-(cu[0-9]+)$", r"+\1", version)
     try:
-        return compare_versions(backend_version, _VLLM_RAY_DROPPED_FROM_DEFAULTS) < 0
+        return compare_versions(version, _VLLM_RAY_DROPPED_FROM_DEFAULTS) < 0
     except Exception:
         return True
 
@@ -1073,8 +1120,10 @@ def resolve_executor_backend(
     2. Otherwise the default depends on whether the runtime is user-supplied,
        via :func:`should_default_to_ray`.
     """
-    user_value = find_parameter(
-        backend_parameters, ["distributed-executor-backend"], tokenized=tokenized
+    user_value = find_last_parameter(
+        backend_parameters,
+        VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS,
+        tokenized=tokenized,
     )
     if user_value is not None:
         return "mp" if user_value == "mp" else "ray"

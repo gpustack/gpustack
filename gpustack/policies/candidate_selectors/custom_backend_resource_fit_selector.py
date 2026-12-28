@@ -35,7 +35,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.config import Config
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import find_last_parameter, flatten_to_argv
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -150,7 +150,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 tokens.extend(shlex.split(command))
             except ValueError:
                 pass
-        tokens.extend(self._model.backend_parameters or [])
+        tokens.extend(flatten_to_argv(self._model.backend_parameters))
         return tokens
 
     def _find_whole_card_fraction(self) -> Optional[float]:
@@ -176,7 +176,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # first; they predate `find_last_parameter` and changing them would
         # move placement for deployments that already run.)
         raw = find_last_parameter(
-            self._declared_arguments(), list(_WHOLE_CARD_FRACTION_PARAMETERS)
+            self._declared_arguments(),
+            list(_WHOLE_CARD_FRACTION_PARAMETERS),
+            tokenized=True,
         )
         if raw is None:
             return None

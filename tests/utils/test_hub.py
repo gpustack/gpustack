@@ -19,6 +19,7 @@ from gpustack.utils.hub import (
     read_safetensors_tensors,
 )
 from gpustack.worker.downloaders import select_model_scope_file_info
+from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.models import (
     Model,
     SourceEnum,
@@ -327,6 +328,43 @@ def test_modelscope_match_requires_main_file_before_mmproj(monkeypatch):
         )
         == []
     )
+
+
+def test_hugging_face_match_requires_main_file_before_mmproj(monkeypatch):
+    class FakeHfFileSystem:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def ls(self, *args, **kwargs):
+            return [
+                {"name": "test/model/model-Q8_0.gguf", "type": "file"},
+                {"name": "test/model/mmproj-F32.gguf", "type": "file"},
+            ]
+
+    monkeypatch.setattr(hub, "HfFileSystem", FakeHfFileSystem)
+
+    assert (
+        match_hugging_face_files(
+            repo_id="test/model",
+            filename="*Q4_K_M*.gguf",
+            extra_filename="*mmproj*.gguf",
+        )
+        == []
+    )
+
+
+def test_hugging_face_size_requires_main_file_before_mmproj():
+    model_file = ModelFile(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="test/model",
+        huggingface_filename="*Q4_K_M*.gguf",
+    )
+    files = [
+        FileEntry("model-Q8_0.gguf", 8),
+        FileEntry("mmproj-F32.gguf", 2),
+    ]
+
+    assert hub.match_file_and_calculate_size(files, model_file, "/cache") == (0, [])
 
 
 def test_match_file_paths_in_subdir_and_mmproj_at_root():

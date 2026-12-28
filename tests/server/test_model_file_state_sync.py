@@ -48,10 +48,13 @@ def _model_file(
     worker_id: int,
     state: ModelFileStateEnum,
     resolved_paths,
+    *,
+    cluster_id: Optional[int] = 1,
 ) -> ModelFile:
     return ModelFile(
         id=id,
         worker_id=worker_id,
+        cluster_id=cluster_id,
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="Qwen/Qwen3-0.6B",
         state=state,
@@ -69,6 +72,7 @@ def _distributed_instance(sub_download_progress: Optional[float]) -> ModelInstan
         worker_id=MAIN_WORKER_ID,
         state=ModelInstanceStateEnum.DOWNLOADING,
     )
+    instance.cluster_id = 1
     instance.download_progress = 0
     instance.distributed_servers = DistributedServers(
         download_model_files=True,
@@ -175,6 +179,7 @@ async def test_lora_acquisition_persists_flag_with_matching_base_descriptor(
     file = ModelFile(
         id=30,
         worker_id=MAIN_WORKER_ID,
+        cluster_id=1,
         source_index=adapter.model_source_index,
         is_lora=is_lora,
         base_model="org/base",
@@ -184,7 +189,11 @@ async def test_lora_acquisition_persists_flag_with_matching_base_descriptor(
     update = AsyncMock()
     monkeypatch.setattr(ModelFile, "all_by_field", AsyncMock(return_value=[file]))
     monkeypatch.setattr(ModelFile, "update", update)
-    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, None)}),
+    )
     instance.distributed_servers = None
 
     result = await controllers.get_or_create_lora_model_files_for_instance(
@@ -255,6 +264,7 @@ async def test_local_base_file_keeps_primary_role_when_preparing_loras(
         name="instance",
         model_id=1,
         model_name="base",
+        cluster_id=1,
         worker_id=MAIN_WORKER_ID,
         state=ModelInstanceStateEnum.INITIALIZING,
         **base.model_dump(),
@@ -264,6 +274,7 @@ async def test_local_base_file_keeps_primary_role_when_preparing_loras(
         return ModelFile(
             id=id,
             worker_id=MAIN_WORKER_ID,
+            cluster_id=1,
             source_index=source.model_source_index,
             state=ModelFileStateEnum.READY,
             resolved_paths=[path],
@@ -325,7 +336,11 @@ async def test_local_base_file_keeps_primary_role_when_preparing_loras(
         ModelInstance, "one_by_id_with_model_files", AsyncMock(return_value=instance)
     )
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
-    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, None)}),
+    )
     monkeypatch.setattr(controllers, "_link_instance_primary_model_files", link)
     update_instance = AsyncMock()
     monkeypatch.setattr(controllers.ModelInstanceService, "update", update_instance)
@@ -388,6 +403,7 @@ async def test_standalone_sglang_without_tokenizer_detaches_old_model_files(
     instance = new_model_instance(
         1, 'router', 2, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
     )
+    instance.cluster_id = 1
     instance.role = 'router'
     instance.pd_revision_id = 1
     instance.resolved_path = '/models/old'
@@ -418,6 +434,11 @@ async def test_standalone_sglang_without_tokenizer_detaches_old_model_files(
     monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=instance))
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
     monkeypatch.setattr(controllers.Worker, 'one_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None)}),
+    )
     monkeypatch.setattr(
         controllers, 'load_pd_execution_model', AsyncMock(return_value=frozen)
     )
@@ -451,6 +472,7 @@ async def test_standalone_sglang_tokenizer_uses_only_required_files(
     instance = new_model_instance(
         1, "router", 2, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
     )
+    instance.cluster_id = 1
     instance.role = "router"
     instance.pd_revision_id = 1
     instance.resolved_path = "/models/old"
@@ -511,6 +533,11 @@ async def test_standalone_sglang_tokenizer_uses_only_required_files(
     monkeypatch.setattr(
         controllers, "get_or_create_lora_model_files_for_instance", lora
     )
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={1: (1, None)}),
+    )
     monkeypatch.setattr(controllers, "sync_instance_files_state", AsyncMock())
 
     await ensure_instance_model_file(session, instance)
@@ -569,6 +596,7 @@ async def test_tokenizer_files_do_not_reuse_a_full_model_or_follow_subordinates(
     from gpustack.server import controllers
 
     instance = _distributed_instance(0)
+    instance.cluster_id = 5
     instance.huggingface_repo_id = "Qwen/Qwen3-0.6B"
     index = tokenizer_only_source_index(instance, MAIN_WORKER_ID)
     full = instance.model_files[0]
@@ -625,6 +653,11 @@ async def test_tokenizer_ready_promotes_router_without_a_draft_or_loras(monkeypa
     instance.model_files = [file]
     lora = AsyncMock()
     monkeypatch.setattr(controllers, "_build_mounted_loras_payload", lora)
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, None)}),
+    )
 
     assert not controllers._is_draft_model_file(file, instance)
     assert await controllers._promote_to_starting_if_complete(MagicMock(), instance)
@@ -670,6 +703,10 @@ def _patched(instance: ModelInstance, model=None):
         )
         return instance
 
+    worker_scopes = {
+        wid: (instance.cluster_id, None)
+        for wid in controllers._get_worker_ids_for_file_download(instance)
+    }
     patches = [
         patch.object(
             ModelInstance,
@@ -679,6 +716,11 @@ def _patched(instance: ModelInstance, model=None):
         patch.object(ModelInstance, "one_by_id", AsyncMock(return_value=instance)),
         patch("gpustack.server.controllers.ModelInstanceService", service),
         patch.object(Model, "one_by_id", AsyncMock(return_value=model)),
+        patch.object(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value=worker_scopes),
+        ),
     ]
     with contextlib.ExitStack() as stack:
         for p in patches:
@@ -875,7 +917,14 @@ async def test_subordinate_ready_preserves_progress_while_waiting_for_draft(
         ["/cache/draft"] if draft_ready else None,
     )
     draft_file.huggingface_repo_id = "test/draft"
-    instance.draft_model_files = [draft_file]
+    sub_draft_file = _model_file(
+        31,
+        SUB_WORKER_ID,
+        ModelFileStateEnum.READY if draft_ready else ModelFileStateEnum.DOWNLOADING,
+        ["/cache/draft"] if draft_ready else None,
+    )
+    sub_draft_file.huggingface_repo_id = "test/draft"
+    instance.draft_model_files = [draft_file, sub_draft_file]
 
     with _patched(instance) as service:
         await sync_distributed_model_file_state(
@@ -984,6 +1033,11 @@ async def test_file_preparation_checks_generation_under_lock(monkeypatch, retire
     load = AsyncMock(return_value=instance)
     monkeypatch.setattr(ModelInstance, 'one_by_id', load)
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, None), SUB_WORKER_ID: (1, None)}),
+    )
     sync = AsyncMock()
     monkeypatch.setattr(controllers, 'sync_instance_files_state', sync)
     await controllers.ensure_instance_model_file(MagicMock(), event)
@@ -1137,3 +1191,1097 @@ async def test_projector_only_ready_files_finish_download_sync():
     assert instance.state == ModelInstanceStateEnum.STARTING
     assert instance.resolved_path is None
     service.update.assert_awaited_once_with(instance)
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_model_files_skips_workers_outside_instance_cluster(
+    monkeypatch,
+):
+    instance = _distributed_instance(0)
+    instance.cluster_id = 1
+    instance.model_files = []
+    created = []
+    session = MagicMock()
+
+    async def create(_session, file, *, auto_commit):
+        assert not auto_commit
+        created.append(file)
+        return file
+
+    service = MagicMock(
+        get_by_source_index=AsyncMock(side_effect=lambda _idx: list(created))
+    )
+    monkeypatch.setattr(controllers, "ModelFileService", lambda _s: service)
+    monkeypatch.setattr(ModelFile, "create", create)
+    # Main worker is in cluster 1; subordinate worker belongs to cluster 2.
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, 10), SUB_WORKER_ID: (2, 20)}),
+    )
+
+    files = await controllers.get_or_create_model_files_for_instance(session, instance)
+
+    assert [f.worker_id for f in created] == [MAIN_WORKER_ID]
+    assert [f.worker_id for f in files] == [MAIN_WORKER_ID]
+
+
+@pytest.mark.asyncio
+async def test_get_model_files_for_instance_filters_cross_cluster_local_path(
+    monkeypatch,
+):
+    instance = new_model_instance(
+        1,
+        "local-probe",
+        1,
+        worker_id=SUB_WORKER_ID,
+        state=ModelInstanceStateEnum.DOWNLOADING,
+    )
+    instance.cluster_id = 1
+    instance.source = SourceEnum.LOCAL_PATH
+    instance.local_path = "/models/secret"
+
+    foreign_file = ModelFile(
+        id=99,
+        worker_id=SUB_WORKER_ID,
+        cluster_id=2,
+        owner_principal_id=20,
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/secret",
+        resolved_paths=["/models/secret"],
+        state=ModelFileStateEnum.READY,
+    )
+    service = MagicMock(
+        get_by_source_index=AsyncMock(return_value=[foreign_file]),
+        get_by_resolved_path=AsyncMock(return_value=[foreign_file]),
+    )
+    monkeypatch.setattr(controllers, "ModelFileService", lambda _s: service)
+
+    files = await controllers.get_model_files_for_instance(MagicMock(), instance)
+
+    assert files == []
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_lora_model_files_skips_workers_outside_instance_cluster(
+    monkeypatch,
+):
+    instance = _distributed_instance(0)
+    instance.cluster_id = 1
+    model = new_model(
+        1,
+        "lora-model",
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        lora_list=[
+            LoraListEntry(
+                lora_name="adapter-a",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/adapter-a",
+            )
+        ],
+    )
+    created = []
+
+    async def create(_session, file, *, auto_commit):
+        assert not auto_commit
+        file.id = len(created) + 1
+        created.append(file)
+        return file
+
+    service = MagicMock(get_by_source_index=AsyncMock(return_value=[]))
+    monkeypatch.setattr(controllers, "ModelFileService", lambda _s: service)
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, 10), SUB_WORKER_ID: (2, 20)}),
+    )
+
+    files = await controllers.get_or_create_lora_model_files_for_instance(
+        MagicMock(), instance, model, instance.model_files
+    )
+
+    assert [f.worker_id for f in created] == [MAIN_WORKER_ID]
+    assert [f.worker_id for f in files] == [MAIN_WORKER_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_role",
+    ["subordinate", "main"],
+)
+async def test_ensure_instance_model_file_aborts_and_blocks_promotion_on_invalid_worker(
+    monkeypatch, invalid_role
+):
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.state = ModelInstanceStateEnum.INITIALIZING
+    instance.model_files = []
+    if invalid_role == "subordinate":
+        scopes = {MAIN_WORKER_ID: (1, 10), SUB_WORKER_ID: (2, 20)}
+        partial_files = [
+            _model_file(10, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/cache/main"])
+        ]
+    else:
+        scopes = {MAIN_WORKER_ID: (2, 20), SUB_WORKER_ID: (1, 10)}
+        partial_files = [
+            _model_file(20, SUB_WORKER_ID, ModelFileStateEnum.READY, ["/cache/sub"])
+        ]
+
+    session = MagicMock(commit=AsyncMock())
+    acquire = AsyncMock()
+    sync = AsyncMock()
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        controllers, "_get_worker_tenant_scopes", AsyncMock(return_value=scopes)
+    )
+    monkeypatch.setattr(controllers, "get_or_create_model_files_for_instance", acquire)
+    monkeypatch.setattr(controllers, "sync_instance_files_state", sync)
+
+    await ensure_instance_model_file(session, instance)
+
+    assert instance.state == ModelInstanceStateEnum.INITIALIZING
+    acquire.assert_not_awaited()
+    sync.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+    # Even if only one worker's READY file were linked, _download_completed must
+    # stay False until every required worker has its READY file in the cluster.
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    instance.model_files = partial_files
+    assert controllers._download_completed(instance) is False
+
+
+@pytest.mark.asyncio
+async def test_controller_denies_null_cluster_id_for_files_and_loras(monkeypatch):
+    instance = _distributed_instance(0)
+    instance.cluster_id = None
+    instance.model_files = []
+    model = new_model(
+        1,
+        "lora-model",
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        lora_list=[
+            LoraListEntry(
+                lora_name="adapter-a",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/adapter-a",
+            )
+        ],
+    )
+    create = AsyncMock()
+    service = MagicMock(
+        get_by_source_index=AsyncMock(return_value=[]),
+        get_by_resolved_path=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(controllers, "ModelFileService", lambda _s: service)
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (2, 20), SUB_WORKER_ID: (2, 20)}),
+    )
+
+    files = await controllers.get_or_create_model_files_for_instance(
+        MagicMock(), instance
+    )
+    lora_files = await controllers.get_or_create_lora_model_files_for_instance(
+        MagicMock(), instance, model, []
+    )
+
+    assert files == []
+    assert lora_files == []
+    create.assert_not_awaited()
+    assert not controllers._model_file_matches_instance_cluster(
+        instance,
+        _model_file(
+            1, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/x"], cluster_id=None
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_existing_lora_and_completeness_checks_reject_cross_cluster_files(
+    monkeypatch,
+):
+    instance = _distributed_instance(100)
+    instance.cluster_id = 1
+    # A linked file from another cluster must disqualify both completeness checks.
+    instance.model_files[1].cluster_id = 2
+    assert controllers._instance_model_files_complete(instance, None) is False
+    assert controllers._download_completed(instance) is False
+
+    # Existing LoRA row on the same worker_id but a different cluster must not
+    # be updated or reused.
+    entry = LoraListEntry(lora_name="adapter", lora_repo_name="org/adapter")
+    model = new_model(1, "base", huggingface_repo_id="org/base")
+    model.lora_list = [entry]
+    adapter_source = lora_entry_to_model_source(entry)
+    foreign_lora = ModelFile(
+        id=99,
+        worker_id=MAIN_WORKER_ID,
+        cluster_id=2,
+        source_index=adapter_source.model_source_index,
+        is_lora=False,
+        base_model=None,
+        **adapter_source.model_dump(),
+    )
+    created = []
+
+    async def create(_session, file, *, auto_commit):
+        file.id = 100
+        created.append(file)
+        return file
+
+    update = AsyncMock()
+    instance.distributed_servers = None
+    monkeypatch.setattr(
+        ModelFile, "all_by_field", AsyncMock(return_value=[foreign_lora])
+    )
+    monkeypatch.setattr(ModelFile, "update", update)
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (1, 10)}),
+    )
+
+    result = await controllers.get_or_create_lora_model_files_for_instance(
+        MagicMock(), instance, model, []
+    )
+
+    update.assert_not_awaited()
+    assert foreign_lora.is_lora is False
+    assert [f.id for f in result] == [100]
+    assert [f.cluster_id for f in created] == [1]
+
+
+@pytest.mark.asyncio
+async def test_file_event_sync_ignores_cross_cluster_files_and_revalidates_workers_on_promotion(
+    monkeypatch,
+):
+    # Cross-cluster READY file must not populate resolved_path or promote state.
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    foreign_ready = _model_file(
+        10, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/victim/model"], cluster_id=2
+    )
+    instance.model_files = [foreign_ready]
+    with _patched(instance) as service:
+        await sync_main_worker_model_file_state(MagicMock(), foreign_ready, instance)
+    assert instance.resolved_path is None
+    assert instance.state == ModelInstanceStateEnum.DOWNLOADING
+    service.update.assert_not_awaited()
+
+    # Cross-cluster ERROR file must not write state_message or flip state to ERROR.
+    foreign_err = _model_file(
+        20, SUB_WORKER_ID, ModelFileStateEnum.ERROR, [], cluster_id=2
+    )
+    foreign_err.state_message = "secret foreign path /victim/weights"
+    instance.model_files = [foreign_err]
+    with _patched(instance) as service:
+        await sync_distributed_model_file_state(MagicMock(), foreign_err, instance)
+    assert instance.state == ModelInstanceStateEnum.DOWNLOADING
+    assert instance.state_message != foreign_err.state_message
+    service.update.assert_not_awaited()
+
+    # Even when linked files carry the right cluster_id and are READY, promotion
+    # must fail closed if a required worker is missing or moved to another cluster.
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    with (
+        _patched(instance) as service,
+        patch.object(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value={MAIN_WORKER_ID: (1, 10), SUB_WORKER_ID: (2, 20)}),
+        ),
+    ):
+        promoted = await controllers._promote_to_starting_if_complete(
+            MagicMock(), instance
+        )
+    assert promoted is False
+    assert instance.state == ModelInstanceStateEnum.DOWNLOADING
+    service.update.assert_not_awaited()
+    assert not isinstance(controllers._get_worker_tenant_scopes, AsyncMock)
+
+    # Unassigned primary worker must never be promoted by a subordinate READY event.
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.worker_id = None
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    instance.resolved_path = None
+    sub_file = instance.model_files[1]
+    instance.model_files = [sub_file]
+    with (
+        _patched(instance) as service,
+        patch.object(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value={SUB_WORKER_ID: (1, 10)}),
+        ),
+    ):
+        await sync_distributed_model_file_state(MagicMock(), sub_file, instance)
+    assert instance.state == ModelInstanceStateEnum.DOWNLOADING
+    assert instance.resolved_path is None
+    assert controllers._download_completed(instance) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_kind", ["primary", "draft", "lora"])
+@pytest.mark.parametrize("trigger", ["init", "downloading_event", "event_before_init"])
+async def test_ensure_instance_model_file_prunes_stale_cross_cluster_links_and_promotes(
+    monkeypatch, stale_kind, trigger
+):
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlmodel import select
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.links import (
+        ModelInstanceDraftModelFileLink,
+        ModelInstanceModelFileLink,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    tables = [
+        Model.__table__,
+        ModelInstance.__table__,
+        ModelFile.__table__,
+        ModelInstanceModelFileLink.__table__,
+        ModelInstanceDraftModelFileLink.__table__,
+    ]
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: [t.create(sync_conn, checkfirst=True) for t in tables]
+            )
+
+        session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        lora_entry = LoraListEntry(
+            lora_name="adapter-a", lora_repo_name="org/adapter-a"
+        )
+        lora_src = lora_entry_to_model_source(lora_entry)
+        draft_src = ModelSource(
+            source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/draft"
+        )
+        primary_src = ModelSource(
+            source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/base"
+        )
+
+        async with session_factory() as session:
+            model = Model(
+                name="test-model",
+                cluster_id=1,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                lora_list=[lora_entry] if stale_kind == "lora" else None,
+            )
+            session.add(model)
+            await session.flush()
+
+            initial_state = (
+                ModelInstanceStateEnum.DOWNLOADING
+                if trigger == "downloading_event"
+                else ModelInstanceStateEnum.INITIALIZING
+            )
+            instance = ModelInstance(
+                name="inst-1",
+                model_id=model.id,
+                model_name=model.name,
+                cluster_id=1,
+                worker_id=MAIN_WORKER_ID,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                draft_model_source=draft_src if stale_kind == "draft" else None,
+                resolved_path="/victim/base" if stale_kind == "primary" else None,
+                draft_model_resolved_path=(
+                    "/victim/draft" if stale_kind == "draft" else None
+                ),
+                state=initial_state,
+            )
+            session.add(instance)
+            await session.flush()
+
+            valid_primary = ModelFile(
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                source_index=primary_src.model_source_index,
+                worker_id=MAIN_WORKER_ID,
+                cluster_id=1,
+                state=ModelFileStateEnum.READY,
+                download_progress=100,
+                resolved_paths=["/cache/base"],
+            )
+            session.add(valid_primary)
+            await session.flush()
+            session.add(
+                ModelInstanceModelFileLink(
+                    model_instance_id=instance.id, model_file_id=valid_primary.id
+                )
+            )
+            trigger_file_id = valid_primary.id
+
+            if stale_kind == "primary":
+                stale_file = ModelFile(
+                    source=primary_src.source,
+                    huggingface_repo_id=primary_src.huggingface_repo_id,
+                    source_index="stale-primary-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/base"],
+                )
+                session.add(stale_file)
+                await session.flush()
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+            elif stale_kind == "draft":
+                valid_draft = ModelFile(
+                    source=draft_src.source,
+                    huggingface_repo_id=draft_src.huggingface_repo_id,
+                    source_index=draft_src.model_source_index,
+                    worker_id=MAIN_WORKER_ID,
+                    cluster_id=1,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/cache/draft"],
+                )
+                stale_file = ModelFile(
+                    source=draft_src.source,
+                    huggingface_repo_id=draft_src.huggingface_repo_id,
+                    source_index="stale-draft-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/draft"],
+                )
+                session.add(valid_draft)
+                session.add(stale_file)
+                await session.flush()
+                session.add(
+                    ModelInstanceDraftModelFileLink(
+                        model_instance_id=instance.id, model_file_id=valid_draft.id
+                    )
+                )
+                session.add(
+                    ModelInstanceDraftModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+                trigger_file_id = valid_draft.id
+            else:
+                valid_lora = ModelFile(
+                    source=lora_src.source,
+                    huggingface_repo_id=lora_src.huggingface_repo_id,
+                    source_index=lora_src.model_source_index,
+                    worker_id=MAIN_WORKER_ID,
+                    cluster_id=1,
+                    is_lora=True,
+                    base_model="org/base",
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/cache/lora"],
+                )
+                stale_file = ModelFile(
+                    source=lora_src.source,
+                    huggingface_repo_id=lora_src.huggingface_repo_id,
+                    source_index="stale-lora-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    is_lora=True,
+                    base_model="org/base",
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/lora"],
+                )
+                session.add(valid_lora)
+                session.add(stale_file)
+                await session.flush()
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=valid_lora.id
+                    )
+                )
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+                trigger_file_id = valid_lora.id
+
+            await session.commit()
+            instance_id = instance.id
+            stale_file_id = stale_file.id
+
+        monkeypatch.setattr(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value={MAIN_WORKER_ID: (1, 10)}),
+        )
+
+        async with session_factory() as session:
+            inst = await session.get(ModelInstance, instance_id)
+            if trigger == "init":
+                await ensure_instance_model_file(session, inst)
+            else:
+                trigger_file = await session.get(ModelFile, trigger_file_id)
+                await controllers.sync_instance_files_state(
+                    session, inst, [trigger_file]
+                )
+                if trigger == "event_before_init":
+                    await ensure_instance_model_file(session, inst)
+
+        async with session_factory() as verify_session:
+            refreshed = await ModelInstance.one_by_id_with_model_files(
+                verify_session, instance_id
+            )
+            assert refreshed.state == ModelInstanceStateEnum.STARTING
+            assert refreshed.resolved_path == "/cache/base"
+            if stale_kind == "draft":
+                assert refreshed.draft_model_resolved_path == "/cache/draft"
+            assert stale_file_id not in {f.id for f in refreshed.model_files}
+            assert stale_file_id not in {f.id for f in refreshed.draft_model_files}
+            # Underlying ModelFile row must remain intact.
+            preserved_file = (
+                await verify_session.exec(
+                    select(ModelFile).where(ModelFile.id == stale_file_id)
+                )
+            ).first()
+            assert preserved_file is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_kind", ["primary", "draft", "lora"])
+@pytest.mark.parametrize("valid_file_cached", [True, False])
+async def test_pruning_only_stale_link_during_file_event_reacquires_missing_files(
+    monkeypatch, stale_kind, valid_file_cached
+):
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlmodel import select
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.links import (
+        ModelInstanceDraftModelFileLink,
+        ModelInstanceModelFileLink,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    tables = [
+        Model.__table__,
+        ModelInstance.__table__,
+        ModelFile.__table__,
+        ModelInstanceModelFileLink.__table__,
+        ModelInstanceDraftModelFileLink.__table__,
+    ]
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: [t.create(sync_conn, checkfirst=True) for t in tables]
+            )
+
+        session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        lora_entry = LoraListEntry(
+            lora_name="adapter-a", lora_repo_name="org/adapter-a"
+        )
+        lora_src = lora_entry_to_model_source(lora_entry)
+        draft_src = ModelSource(
+            source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/draft"
+        )
+        primary_src = ModelSource(
+            source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/base"
+        )
+
+        async with session_factory() as session:
+            model = Model(
+                name="test-model",
+                cluster_id=1,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                lora_list=[lora_entry] if stale_kind == "lora" else None,
+            )
+            session.add(model)
+            await session.flush()
+
+            instance = ModelInstance(
+                name="inst-1",
+                model_id=model.id,
+                model_name=model.name,
+                cluster_id=1,
+                worker_id=MAIN_WORKER_ID,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                draft_model_source=(
+                    draft_src if stale_kind in ("primary", "draft") else None
+                ),
+                resolved_path="/victim/base" if stale_kind == "primary" else None,
+                draft_model_resolved_path=(
+                    "/victim/draft" if stale_kind == "draft" else None
+                ),
+                state=ModelInstanceStateEnum.INITIALIZING,
+            )
+            session.add(instance)
+            await session.flush()
+
+            if stale_kind == "primary":
+                # Only a valid draft file is linked; primary has only a stale cross-cluster link.
+                trigger_file = ModelFile(
+                    source=draft_src.source,
+                    huggingface_repo_id=draft_src.huggingface_repo_id,
+                    source_index=draft_src.model_source_index,
+                    worker_id=MAIN_WORKER_ID,
+                    cluster_id=1,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/cache/draft"],
+                )
+                stale_file = ModelFile(
+                    source=primary_src.source,
+                    huggingface_repo_id=primary_src.huggingface_repo_id,
+                    source_index="stale-primary-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/base"],
+                )
+                session.add(trigger_file)
+                session.add(stale_file)
+                if valid_file_cached:
+                    session.add(
+                        ModelFile(
+                            source=primary_src.source,
+                            huggingface_repo_id=primary_src.huggingface_repo_id,
+                            source_index=primary_src.model_source_index,
+                            worker_id=MAIN_WORKER_ID,
+                            cluster_id=1,
+                            state=ModelFileStateEnum.READY,
+                            download_progress=100,
+                            resolved_paths=["/cache/base"],
+                        )
+                    )
+                await session.flush()
+                session.add(
+                    ModelInstanceDraftModelFileLink(
+                        model_instance_id=instance.id, model_file_id=trigger_file.id
+                    )
+                )
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+            elif stale_kind == "draft":
+                # Valid primary is linked; draft has only a stale cross-cluster link.
+                trigger_file = ModelFile(
+                    source=primary_src.source,
+                    huggingface_repo_id=primary_src.huggingface_repo_id,
+                    source_index=primary_src.model_source_index,
+                    worker_id=MAIN_WORKER_ID,
+                    cluster_id=1,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/cache/base"],
+                )
+                stale_file = ModelFile(
+                    source=draft_src.source,
+                    huggingface_repo_id=draft_src.huggingface_repo_id,
+                    source_index="stale-draft-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/draft"],
+                )
+                session.add(trigger_file)
+                session.add(stale_file)
+                if valid_file_cached:
+                    session.add(
+                        ModelFile(
+                            source=draft_src.source,
+                            huggingface_repo_id=draft_src.huggingface_repo_id,
+                            source_index=draft_src.model_source_index,
+                            worker_id=MAIN_WORKER_ID,
+                            cluster_id=1,
+                            state=ModelFileStateEnum.READY,
+                            download_progress=100,
+                            resolved_paths=["/cache/draft"],
+                        )
+                    )
+                await session.flush()
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=trigger_file.id
+                    )
+                )
+                session.add(
+                    ModelInstanceDraftModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+            else:
+                # Valid primary is linked; LoRA has only a stale cross-cluster link.
+                trigger_file = ModelFile(
+                    source=primary_src.source,
+                    huggingface_repo_id=primary_src.huggingface_repo_id,
+                    source_index=primary_src.model_source_index,
+                    worker_id=MAIN_WORKER_ID,
+                    cluster_id=1,
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/cache/base"],
+                )
+                stale_file = ModelFile(
+                    source=lora_src.source,
+                    huggingface_repo_id=lora_src.huggingface_repo_id,
+                    source_index="stale-lora-source",
+                    worker_id=99,
+                    cluster_id=2,
+                    is_lora=True,
+                    base_model="org/base",
+                    state=ModelFileStateEnum.READY,
+                    download_progress=100,
+                    resolved_paths=["/victim/lora"],
+                )
+                session.add(trigger_file)
+                session.add(stale_file)
+                if valid_file_cached:
+                    session.add(
+                        ModelFile(
+                            source=lora_src.source,
+                            huggingface_repo_id=lora_src.huggingface_repo_id,
+                            source_index=lora_src.model_source_index,
+                            worker_id=MAIN_WORKER_ID,
+                            cluster_id=1,
+                            is_lora=True,
+                            base_model="org/base",
+                            state=ModelFileStateEnum.READY,
+                            download_progress=100,
+                            resolved_paths=["/cache/lora"],
+                        )
+                    )
+                await session.flush()
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=trigger_file.id
+                    )
+                )
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=stale_file.id
+                    )
+                )
+
+            await session.commit()
+            instance_id = instance.id
+            trigger_file_id = trigger_file.id
+            stale_file_id = stale_file.id
+
+        monkeypatch.setattr(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value={MAIN_WORKER_ID: (1, 10)}),
+        )
+
+        async with session_factory() as session:
+            inst = await session.get(ModelInstance, instance_id)
+            ev_file = await session.get(ModelFile, trigger_file_id)
+            await controllers.sync_instance_files_state(session, inst, [ev_file])
+
+        async with session_factory() as verify_session:
+            refreshed = await ModelInstance.one_by_id_with_model_files(
+                verify_session, instance_id
+            )
+            assert stale_file_id not in {f.id for f in refreshed.model_files}
+            assert stale_file_id not in {f.id for f in refreshed.draft_model_files}
+            if valid_file_cached:
+                assert refreshed.state == ModelInstanceStateEnum.STARTING
+                assert refreshed.resolved_path == "/cache/base"
+                if stale_kind in ("primary", "draft"):
+                    assert refreshed.draft_model_resolved_path == "/cache/draft"
+                if stale_kind == "lora":
+                    assert len(refreshed.mounted_loras) == 1
+                    assert refreshed.mounted_loras[0].path == "/cache/lora"
+            else:
+                assert refreshed.state == ModelInstanceStateEnum.DOWNLOADING
+                if stale_kind == "draft":
+                    assert any(
+                        f.cluster_id == 1 and f.state == ModelFileStateEnum.DOWNLOADING
+                        for f in refreshed.draft_model_files
+                    )
+                elif stale_kind == "lora":
+                    assert any(
+                        f.cluster_id == 1
+                        and f.is_lora
+                        and f.state == ModelFileStateEnum.DOWNLOADING
+                        for f in refreshed.model_files
+                    )
+                else:
+                    assert any(
+                        f.cluster_id == 1
+                        and not f.is_lora
+                        and f.state == ModelFileStateEnum.DOWNLOADING
+                        for f in refreshed.model_files
+                    )
+            preserved_file = (
+                await verify_session.exec(
+                    select(ModelFile).where(ModelFile.id == stale_file_id)
+                )
+            ).first()
+            assert preserved_file is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_updating_model_lora_during_download_does_not_block_promotion():
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    model = new_model(1, "test", huggingface_repo_id="Qwen/Qwen3-0.6B")
+    # LoRA added to model after instance started downloading (no LoRA file linked).
+    model.lora_list = [
+        LoraListEntry(lora_name="added-late", lora_repo_name="test/added-late")
+    ]
+
+    with _patched(instance, model):
+        await sync_main_worker_model_file_state(
+            MagicMock(), instance.model_files[0], instance
+        )
+
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.mounted_loras == []
+
+
+@pytest.mark.asyncio
+async def test_pruning_stale_lora_reacquires_even_when_extra_lora_satisfies_count(
+    monkeypatch,
+):
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.links import (
+        ModelInstanceDraftModelFileLink,
+        ModelInstanceModelFileLink,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    tables = [
+        Model.__table__,
+        ModelInstance.__table__,
+        ModelFile.__table__,
+        ModelInstanceModelFileLink.__table__,
+        ModelInstanceDraftModelFileLink.__table__,
+    ]
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: [t.create(sync_conn, checkfirst=True) for t in tables]
+            )
+        session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        target_lora = LoraListEntry(lora_name="target", lora_repo_name="org/target")
+        target_src = lora_entry_to_model_source(target_lora)
+        extra_lora = LoraListEntry(lora_name="old", lora_repo_name="org/old")
+        extra_src = lora_entry_to_model_source(extra_lora)
+        primary_src = ModelSource(
+            source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/base"
+        )
+
+        async with session_factory() as session:
+            model = Model(
+                name="test-model",
+                cluster_id=1,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                lora_list=[target_lora],
+            )
+            session.add(model)
+            await session.flush()
+
+            instance = ModelInstance(
+                name="inst-extra-lora",
+                model_id=model.id,
+                model_name=model.name,
+                cluster_id=1,
+                worker_id=MAIN_WORKER_ID,
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                state=ModelInstanceStateEnum.DOWNLOADING,
+            )
+            session.add(instance)
+            await session.flush()
+
+            primary_file = ModelFile(
+                source=primary_src.source,
+                huggingface_repo_id=primary_src.huggingface_repo_id,
+                source_index=primary_src.model_source_index,
+                worker_id=MAIN_WORKER_ID,
+                cluster_id=1,
+                state=ModelFileStateEnum.READY,
+                download_progress=100,
+                resolved_paths=["/cache/base"],
+            )
+            # An unrelated same-cluster LoRA satisfies count == 1 after pruning.
+            unrelated_lora = ModelFile(
+                source=extra_src.source,
+                huggingface_repo_id=extra_src.huggingface_repo_id,
+                source_index=extra_src.model_source_index,
+                worker_id=MAIN_WORKER_ID,
+                cluster_id=1,
+                is_lora=True,
+                base_model="org/base",
+                state=ModelFileStateEnum.READY,
+                download_progress=100,
+                resolved_paths=["/cache/old"],
+            )
+            stale_target_lora = ModelFile(
+                source=target_src.source,
+                huggingface_repo_id=target_src.huggingface_repo_id,
+                source_index="stale-target-lora",
+                worker_id=99,
+                cluster_id=2,
+                is_lora=True,
+                base_model="org/base",
+                state=ModelFileStateEnum.READY,
+                download_progress=100,
+                resolved_paths=["/victim/target"],
+            )
+            cached_target_lora = ModelFile(
+                source=target_src.source,
+                huggingface_repo_id=target_src.huggingface_repo_id,
+                source_index=target_src.model_source_index,
+                worker_id=MAIN_WORKER_ID,
+                cluster_id=1,
+                is_lora=True,
+                base_model="org/base",
+                state=ModelFileStateEnum.READY,
+                download_progress=100,
+                resolved_paths=["/cache/target"],
+            )
+            session.add_all(
+                [primary_file, unrelated_lora, stale_target_lora, cached_target_lora]
+            )
+            await session.flush()
+            session.add_all(
+                [
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=primary_file.id
+                    ),
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id, model_file_id=unrelated_lora.id
+                    ),
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance.id,
+                        model_file_id=stale_target_lora.id,
+                    ),
+                ]
+            )
+            await session.commit()
+            instance_id = instance.id
+            primary_file_id = primary_file.id
+
+        monkeypatch.setattr(
+            controllers,
+            "_get_worker_tenant_scopes",
+            AsyncMock(return_value={MAIN_WORKER_ID: (1, 10)}),
+        )
+
+        async with session_factory() as session:
+            inst = await session.get(ModelInstance, instance_id)
+            pf = await session.get(ModelFile, primary_file_id)
+            await controllers.sync_instance_files_state(session, inst, [pf])
+
+        async with session_factory() as verify_session:
+            refreshed = await ModelInstance.one_by_id_with_model_files(
+                verify_session, instance_id
+            )
+            assert refreshed.state == ModelInstanceStateEnum.STARTING
+            assert len(refreshed.mounted_loras) == 1
+            assert refreshed.mounted_loras[0].path == "/cache/target"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_instance_model_files_complete_checks_lora_source_index_per_worker():
+    target_lora = LoraListEntry(lora_name="target", lora_repo_name="org/target")
+    extra_lora = LoraListEntry(lora_name="old", lora_repo_name="org/old")
+    extra_src = lora_entry_to_model_source(extra_lora)
+    model = new_model(1, "base", huggingface_repo_id="Qwen/Qwen3-0.6B")
+    model.lora_list = [target_lora]
+
+    instance = _distributed_instance(sub_download_progress=100)
+    # Attach two unrelated LoRA files so raw count matches 1 LoRA * 2 workers,
+    # while target_lora is absent.
+    for file_id, worker_id in ((30, MAIN_WORKER_ID), (31, SUB_WORKER_ID)):
+        f = ModelFile(
+            id=file_id,
+            worker_id=worker_id,
+            cluster_id=1,
+            source=extra_src.source,
+            huggingface_repo_id=extra_src.huggingface_repo_id,
+            source_index=extra_src.model_source_index,
+            is_lora=True,
+            state=ModelFileStateEnum.READY,
+            resolved_paths=["/cache/old"],
+        )
+        instance.model_files.append(f)
+
+    assert controllers._instance_model_files_complete(instance, model) is False
+
+
+@pytest.mark.asyncio
+async def test_build_mounted_loras_payload_filters_cross_cluster_files_up_front(
+    monkeypatch,
+):
+    lora_entry = LoraListEntry(lora_name="adapter", lora_repo_name="org/adapter")
+    lora_src = lora_entry_to_model_source(lora_entry)
+    model = new_model(1, "base", huggingface_repo_id="Qwen/Qwen3-0.6B")
+    model.lora_list = [lora_entry]
+
+    instance = _distributed_instance(sub_download_progress=100)
+    # Cross-cluster file claiming the same path as the valid adapter must not
+    # be treated as a primary file or poison base-model conflict checks.
+    foreign_primary = _model_file(
+        99, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/cache/adapter"], cluster_id=2
+    )
+    valid_lora = ModelFile(
+        id=30,
+        worker_id=MAIN_WORKER_ID,
+        cluster_id=1,
+        source=lora_src.source,
+        huggingface_repo_id=lora_src.huggingface_repo_id,
+        source_index=lora_src.model_source_index,
+        is_lora=True,
+        state=ModelFileStateEnum.READY,
+        resolved_paths=["/cache/adapter"],
+    )
+    instance.model_files.extend([foreign_primary, valid_lora])
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+
+    mounted, skipped = await controllers._build_mounted_loras_payload(
+        MagicMock(), instance
+    )
+
+    assert skipped == []
+    assert len(mounted) == 1
+    assert mounted[0].model_file_id == 30

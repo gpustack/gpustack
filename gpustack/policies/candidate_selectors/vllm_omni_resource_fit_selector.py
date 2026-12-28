@@ -19,8 +19,10 @@ from gpustack.policies.event_recorder.recorder import (
 from gpustack.policies.omni_profiles import (
     OmniProfileEntry,
     ResolvedOmniMemoryPlan,
+    declared_omni_arguments,
     has_unmodeled_omni_config,
     match_omni_profile,
+    omni_placement_model,
     parse_explicit_omni_parallelism,
     resolve_omni_memory_plan,
     resolve_omni_platform,
@@ -93,24 +95,28 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             families_by_owner=families_by_owner,
             resource_view=resource_view,
         )
-        declared_args = self._declared_arguments()
+        # Reject invalid explicit sizes at construction. Backend defaults
+        # are available only during asynchronous candidate selection.
+        self._set_omni_arguments(model)
+        self._omni_profile: Optional[OmniProfileEntry] = None
+        self._model_index: Optional[Dict[str, Any]] = None
+        self._plans_by_platform: Dict[str, ResolvedOmniMemoryPlan] = {}
+        self._default_plan: Optional[ResolvedOmniMemoryPlan] = None
+
+    def _set_omni_arguments(self, model: Model) -> None:
+        self._omni_args = declared_omni_arguments(model)
         (
             world_size,
             model_shards,
             weight_replicas,
-        ) = parse_explicit_omni_parallelism(declared_args)
+        ) = parse_explicit_omni_parallelism(self._omni_args)
         # Flat world_size applies to unmatched open-topology deployments only;
         # explicit DP/PCP weight replication still prevents dividing full-copy
         # weights across replicas even when stage devices are explicitly pinned.
         self._explicit_world_size: Optional[int] = world_size
         self._explicit_model_shards: Optional[int] = model_shards
         self._explicit_weight_replicas: int = weight_replicas
-        self._has_unmodeled_config: bool = has_unmodeled_omni_config(declared_args)
-
-        self._omni_profile: Optional[OmniProfileEntry] = None
-        self._model_index: Optional[Dict[str, Any]] = None
-        self._plans_by_platform: Dict[str, ResolvedOmniMemoryPlan] = {}
-        self._default_plan: Optional[ResolvedOmniMemoryPlan] = None
+        self._has_unmodeled_config = has_unmodeled_omni_config(self._omni_args)
 
     async def _load_omni_metadata(self, workers: List[Worker]) -> None:
         self._pretrained_config = None
@@ -144,7 +150,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             self._model,
             pretrained_config=self._pretrained_config,
             model_index=self._model_index,
-            declared_arguments=self._declared_arguments(),
+            declared_arguments=self._omni_args,
         )
         self._plans_by_platform.clear()
 
@@ -164,7 +170,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             self._model,
             self._omni_profile,
             platform=key,
-            declared_arguments=self._declared_arguments(),
+            declared_arguments=self._omni_args,
             pretrained_config=self._pretrained_config,
         )
         self._plans_by_platform[key] = plan
@@ -668,6 +674,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
     async def select_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
+        # Backend environment values render the command, but must not
+        # become model-level resource overrides such as GPUSTACK_MODEL_VRAM_CLAIM.
+        self._set_omni_arguments(await omni_placement_model(self._model))
         await self._load_omni_metadata(workers)
 
         self._vram_claim = await estimate_model_vram(

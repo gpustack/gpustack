@@ -32,6 +32,8 @@ V0.7'den önceki kurulumlar için lütfen [geçiş kılavuzuna](../migration.md)
 
 ## Sunucuyu Yükseltme { #upgrade-the-server }
 
+Yerleşik ağ geçidi ve yerleşik Tempo birlikte kullanıldığında sunucu, Worker izlerini geri döngü adresindeki `30082` numaralı TCP portundan alır. Başka bir işlem bu portu dinliyorsa Worker kimlik bilgilerini korumak için sunucu başlatılmaz. Yükseltmeden önce `GPUSTACK_TRACE_INGEST_PORT` için boş bir port seçin veya GPUStack tarafından yönetilen izlemeyi devre dışı bırakmak için `GPUSTACK_DISABLE_TRACING=true` ayarını kullanın. Alıcı portunu dış erişime açmayın.
+
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 

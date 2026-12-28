@@ -56,7 +56,6 @@ from gpustack.schemas.models import (
     role_container_resources,
     role_takes_no_accelerator,
     BackendEnum,
-    BackendSourceEnum,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -96,7 +95,12 @@ from gpustack.utils.redaction import (
     mask_env_values,
     redact_parameters,
 )
-from gpustack.utils.template import deployment_variables, render, render_values
+from gpustack.utils.template import (
+    command_variables,
+    deployment_variables,
+    render,
+    render_values,
+)
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
 from gpustack.utils.model_config import (
@@ -110,7 +114,10 @@ from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
-from gpustack.utils.inference_backend import backend_family_for_launch
+from gpustack.utils.inference_backend import (
+    backend_family_for_launch,
+    versioned_run_command,
+)
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
@@ -2247,12 +2254,12 @@ exec "$@"
             variables.update(injection.variables)
         variables["model_path"] = resolved_model_path
         variables["port"] = resolved_port
+        command = self._model.run_command
         return render(
-            self._model.run_command,
+            command,
             {
                 **(injection.env if injection and injection.env else {}),
-                **(self._model.env or {}),
-                **variables,
+                **command_variables(command, self._model.env, variables),
             },
             context="run command",
         )
@@ -2297,27 +2304,9 @@ exec "$@"
         # a version config is shared by every deployment using that version.
         run_command = self._model.run_command
         if not run_command:
-            if not version and not family_backend:
-                return default_args, True
-
-            version_config = None
-            try:
-                version_config, version = self.inference_backend.get_version_config(
-                    version
-                )
-            except Exception:
-                version_config = self.inference_backend.version_configs.root.get(
-                    version
-                )
-
-            if version_config and (
-                version_config.built_in_frameworks is None
-                or family_backend
-                or self.inference_backend.backend_source == BackendSourceEnum.COMMUNITY
-            ):
-                run_command = version_config.run_command
-            if not run_command and family_backend:
-                run_command = self.inference_backend.default_run_command
+            run_command, version = versioned_run_command(
+                self.inference_backend, version, family_backend=family_backend
+            )
             if not run_command:
                 return default_args, True
 

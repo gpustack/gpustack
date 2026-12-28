@@ -377,6 +377,7 @@ GPUStack uses these ports for communication:
 | TCP 443   | Default port for GPUStack UI and API endpoints (TLS enabled) |
 | TCP 10161 | Default port for server metrics endpoint                     |
 | TCP 30080 | Default port for GPUStack server internal API                |
+| TCP 30082 | Internal Worker trace receiver. Keep this port private.      |
 | TCP 5432  | Default port for embedded Postgres Database                  |
 
 #### Worker Ports

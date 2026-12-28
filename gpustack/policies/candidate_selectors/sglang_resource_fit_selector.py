@@ -1,8 +1,10 @@
 import logging
-from collections import Counter, defaultdict
+import shlex
+from collections import defaultdict
 from dataclasses import replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple, Union
 
+from gpustack.utils import command, context_length, template
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -47,6 +49,8 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
+    RoleEffectiveModel,
+    is_gguf_model,
     is_image_or_video_model,
     ROUTER_DEFAULT_MEMORY,
 )
@@ -95,6 +99,49 @@ def reserve_sglang_smg_ram(
 
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
+_VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
+_TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
+_PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
+_DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
+LocalTPStages = Union[Literal["auto"], int, None]
+
+
+def get_local_tp_stages(
+    model: Model, *, command_args: Optional[List[str]] = None
+) -> Optional[int]:
+    """Read PP only when TP will occupy a whole local allocation."""
+    if (
+        model.roles
+        or isinstance(model, RoleEffectiveModel)
+        or model.gpu_type_selector
+        or is_image_or_video_model(model)
+        or is_gguf_model(model)
+    ):
+        return None
+    if command_args is None:
+        # Standalone selectors have no resolved backend template.
+        if not model.run_command or "{{" not in model.run_command:
+            return None
+        variables = dict(model.env or {})
+        for name in template.deployment_variables():
+            variables[name] = "{{" + name + "}}"
+        rendered = template.render(model.run_command, variables, context="run command")
+        if "{{gpu_count}}" not in rendered:
+            return None
+        command_args = context_length.split_command_arguments(rendered)
+    if not any("{{gpu_count}}" in arg for arg in command_args):
+        return None
+    argv = [*command_args, *command.flatten_to_argv(model.backend_parameters)]
+    if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
+        return None
+    # Independent copies have a different mapping of ranks to hosts.
+    if (
+        find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is not None
+        and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
+    ):
+        return None
+    stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
+    return stages if stages and stages > 1 else None
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
@@ -108,6 +155,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         managed_sglang: bool = False,
+        local_tp_stages: LocalTPStages = "auto",
     ):
         super().__init__(
             cfg,
@@ -161,9 +209,38 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._reserved_vram: int = 0
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
         self._is_diffusion = is_image_or_video_model(self._model)
+        self._local_tp_stages: Optional[int] = None
+        if not self._is_diffusion and not should_skip_gpu_count_check(
+            model, backend_family=self._backend_family
+        ):
+            # Only standalone selectors infer from the model alone. A resolved
+            # None can reflect an override from the backend environment.
+            self._local_tp_stages = (
+                get_local_tp_stages(model)
+                if local_tp_stages == "auto"
+                else local_tp_stages
+            )
+        if self._local_tp_stages is not None and find_last_parameter(
+            model.backend_parameters, (*_PP_OPTIONS, *_DP_OPTIONS)
+        ):
+            # A PP override or explicit DP=1 must not pin the replica width
+            # before a Worker supplies TP. The equal-node defaults already
+            # compute TP and PP from the validated allocation.
+            args = command.flatten_to_argv(model.backend_parameters)
+            for flag in (*_PP_OPTIONS, *_DP_OPTIONS):
+                args, _ = command.extract_flag_arguments(args, flag)
+            # Consumers parse backend_parameters again. Keep quoted inline
+            # values opaque even when they contain text resembling a flag.
+            parameters = []
+            for arg in args:
+                key, sep, value = arg.partition("=")
+                if sep and command.is_parameter_key(key):
+                    arg = f"{key}={shlex.quote(value)}"
+                parameters.append(arg)
+            self._model = model.model_copy(update={"backend_parameters": parameters})
 
-        world_size, strategies = (
-            SGLangResourceFitSelector.get_world_size_from_backend_parameters(model)
+        world_size, strategies = self.get_world_size_from_backend_parameters(
+            self._model
         )
         self._set_gpu_count(world_size, strategies)
 
@@ -184,15 +261,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        tp = find_last_int_parameter(
-            model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
-        )
-        pp = find_last_int_parameter(
-            model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
-        )
-        dp = find_int_parameter(
-            model.backend_parameters, ["dp-size", "data-parallel-size", "dp"]
-        )
+        tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
+        pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
+        dp = find_int_parameter(model.backend_parameters, _DP_OPTIONS)
         if any(value is not None and value <= 0 for value in (tp, pp)):
             raise ValueError("SGLang tp-size and pp-size must be positive.")
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
@@ -247,10 +318,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _validate_and_set_arguments(self):
         model = self._model
         self._tp_size = (
-            find_last_int_parameter(
-                model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
-            )
-            or 1
+            find_last_int_parameter(model.backend_parameters, _TP_OPTIONS) or 1
         )
         if self._is_diffusion:
             validate_sglang_diffusion_version(model, self._validation)
@@ -258,11 +326,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             model, backend_family=self._backend_family, validation=self._validation
         )
         self._pp_size = (
-            find_last_int_parameter(
-                model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
-            )
-            or 1
+            find_last_int_parameter(model.backend_parameters, _PP_OPTIONS) or 1
         )
+        if self._local_tp_stages is not None:
+            self._pp_size = self._local_tp_stages
+            rank = find_last_parameter(model.backend_parameters, ["node-rank"])
+            if rank is not None:
+                raise EngineCompatibilityError(
+                    "Remove --node-rank from backend parameters so each SGLang "
+                    "Worker can use its assigned rank."
+                )
         self._dp_size, _, _enable_dp_attention = sglang_parallelism(
             model.backend_parameters
         )
@@ -299,6 +372,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
         declared = self._get_nnodes()
         actual = 1 + len(candidate.subordinate_workers or [])
+        # The Worker renders TP from its own devices. Each stage therefore
+        # fills one Worker, and all Workers must render the same TP.
+        if self._local_tp_stages is not None and (
+            actual != self._local_tp_stages
+            or any(
+                len(member.gpu_indexes or []) != len(candidate.gpu_indexes or [])
+                for member in candidate.subordinate_workers or []
+            )
+        ):
+            self._add_message(
+                f"SGLang --pp-size={self._local_tp_stages} with local TP requires "
+                f"{self._local_tp_stages} workers with equal GPU counts."
+            )
+            return False
         if declared is not None and declared != actual:
             self._add_message(
                 f"--nnodes={declared} conflicts with the {actual} allocated workers."
@@ -395,28 +482,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return None
         return self._copy_vram_shortage(layout, self._usable_vram_per_gpu(candidate))
 
-    def _manual_select_multi_worker_multi_gpu_candidates(
-        self,
-        workers: List[Worker],
-        gpu_memory_utilization: float,
-        request: RequestEstimateUsage,
-        gpu_type: Optional[str] = None,
-    ) -> List[ModelInstanceScheduleCandidate]:
-        """Combine the workers with most usable VRAM among those with equal GPU counts."""
-        return super()._manual_select_multi_worker_multi_gpu_candidates(
-            sorted(
-                workers,
-                key=lambda worker: (
-                    len(worker.status.gpu_devices),
-                    self._all_gpus_meet_ratio(worker, gpu_type),
-                    self._worker_gpu_budget(worker, gpu_type),
-                ),
-                reverse=True,
-            ),
-            gpu_memory_utilization,
-            request,
-            gpu_type,
+    def _manual_multi_worker_sort_key(
+        self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
+    ) -> Tuple[int, ...]:
+        """Prefer wider workers, then rank workers of equal width by VRAM."""
+        fits, gpu_count = super()._manual_multi_worker_sort_key(
+            worker, self._min_allocatable_ratio(gpu_type), gpu_type
         )
+        return gpu_count, fits, self._worker_gpu_budget(worker, gpu_type)
 
     def _set_messages(self):
         """Set scheduling messages for SGLang."""
@@ -834,21 +907,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return 0
         return self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
 
-    def _all_gpus_meet_ratio(self, worker: Worker, gpu_type: Optional[str]) -> bool:
-        """Whether the worker has GPUs, all with enough of their VRAM allocatable."""
-        if not worker.status or not worker.status.gpu_devices:
-            return False
-        ratio = self._min_allocatable_ratio(gpu_type)
-        if not ratio:
-            return True
-        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
-        return all(
-            gpu.memory
-            and gpu.memory.total
-            and allocatable.vram.get(gpu.index, 0) / gpu.memory.total >= ratio
-            for gpu in worker.status.gpu_devices
-        )
-
     def _record_multi_gpu_capacity(
         self,
         worker: Worker,
@@ -1076,53 +1134,92 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
-            # A worker joins with all of its GPUs, so one GPU below the ratio rules
-            # out that worker, but no other.
-            usable_workers = [
-                worker
-                for worker in workers_of_type
-                if self._all_gpus_meet_ratio(worker, gpu_type)
-            ]
-            gpu_group = group_worker_gpu_by_memory(
-                usable_workers,
-                ram_claim=self._ram_claim,
-                gpu_type=gpu_type,
-                resource_view=self._resource_view,
-            )
-
-            workers_candidates = []
-            may_mix_groups = False
-            for gpu_list in gpu_group:
-                if len(gpu_list) <= 1:
-                    continue
-                worker_gpu_cnt = Counter(gpu_info.worker_id for gpu_info in gpu_list)
-                if len(set(worker_gpu_cnt.values())) == 1:
-                    may_mix_groups = True
-
-                # SGLang refuses to start when free VRAM differs too much between
-                # GPUs, so look for workers whose GPUs are all in one group first.
-                balanced_workers = [
-                    worker
-                    for worker in usable_workers
-                    if worker_gpu_cnt.get(worker.id) == len(worker.status.gpu_devices)
-                ]
-                workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
-                    balanced_workers, gpu_type
-                )
-                if workers_candidates:
-                    # Groups are in ascending order of VRAM, so this is the smallest
-                    # one that fits.
-                    break
-
-            # Mixing groups is a last resort, and only when some group has the same
-            # number of GPUs from each of its workers.
-            if not workers_candidates and may_mix_groups:
-                workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
+            candidates.extend(
+                self.auto_select_multi_worker_multi_gpu_candidates(
                     workers_of_type, gpu_type
                 )
-            candidates.extend(workers_candidates)
+            )
 
         return candidates
+
+    def _requires_similar_vram(self, gpus_per_worker: int) -> bool:
+        """Whether SGLang refuses to start on workers with different free VRAM.
+
+        With tensor parallelism, every GPU of all pipeline stages needs at least 90%
+        of the free VRAM of any other.
+        """
+        check = (self._model.env or {}).get(_VRAM_BALANCE_CHECK_ENV)
+        if str(check).lower() in ("false", "0", "no", "n"):
+            return False
+        layout = placement_parallelism(
+            self._model, self._backend_family, [gpus_per_worker] * 2
+        )
+        return layout.tp > 1
+
+    def _similar_worker_sets(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> List[List[Worker]]:
+        """The largest sets of workers with similar allocatable VRAM on all GPUs.
+
+        Sets are in ascending order of VRAM and may overlap: a worker can be similar
+        to two others that are not similar to each other.
+
+        VRAM reserved for the system counts as used, because it usually stands for
+        programs that GPUStack does not manage, and SGLang finds less free VRAM then.
+        """
+        vram_ranges = []
+        for worker in workers:
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            vram = [
+                allocatable.vram.get(gpu.index, 0) for gpu in worker.status.gpu_devices
+            ]
+            vram_ranges.append((min(vram), max(vram)))
+
+        similar_sets: List[List[int]] = []
+        for floor in sorted({lowest for lowest, _ in vram_ranges}):
+            members = [
+                position
+                for position, (lowest, highest) in enumerate(vram_ranges)
+                if lowest >= floor and highest * 0.9 <= floor
+            ]
+            if members and not (
+                similar_sets and set(members).issubset(similar_sets[-1])
+            ):
+                similar_sets.append(members)
+        return [[workers[position] for position in members] for members in similar_sets]
+
+    @staticmethod
+    def _split_by_gpu_count(workers: List[Worker]) -> List[List[Worker]]:
+        """Split workers by their number of GPUs, the highest number first."""
+        by_count = defaultdict(list)
+        for worker in workers:
+            by_count[len(worker.status.gpu_devices)].append(worker)
+        return [by_count[count] for count in sorted(by_count, reverse=True)]
+
+    def _worker_pools(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> List[List[Worker]]:
+        """Workers with the same number of GPUs that can run one model together.
+
+        Args:
+            workers: Workers that can each join a placement.
+            gpu_type: The GPU type being placed.
+
+        Returns:
+            The pools in the order to try them. Those with similar VRAM come first,
+            the smallest VRAM before the others, so that no more is taken than needed.
+        """
+        pools = [
+            pool
+            for members in self._similar_worker_sets(workers, gpu_type)
+            for pool in self._split_by_gpu_count(members)
+        ]
+        pools.extend(
+            pool
+            for pool in self._split_by_gpu_count(workers)
+            if not self._requires_similar_vram(len(pool[0].status.gpu_devices))
+        )
+        return pools
 
     def _worker_gpu_budget(self, worker: Worker, gpu_type: Optional[str]) -> int:
         """The VRAM SGLang can use on each GPU when it takes the whole worker."""
@@ -1150,10 +1247,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         order gives the largest budget for any number of workers.
         """
         fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        ratio = self._min_allocatable_ratio(gpu_type)
         usable_workers = [
             worker
             for worker in workers
-            if self._all_gpus_meet_ratio(worker, gpu_type)
+            if self._worker_gpus_meet_ratio(worker, gpu_type, ratio)
             and self._worker_ram_fits(
                 worker,
                 {
@@ -1173,60 +1271,111 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self, workers: List[Worker], gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
         """Auto select multi worker multi GPU candidates for SGLang."""
-        candidates = []
-
-        if not workers or len(workers) < 2:
-            return candidates
-
-        sort_workers_by_gpu_count(workers)
-
-        workers_by_gpu_count_dict = defaultdict(list)
+        # A worker joins with all of its GPUs, so only equal GPU counts combine.
+        workers_by_gpu_count = defaultdict(list)
         for worker in workers:
-            if not worker.status or not worker.status.gpu_devices:
-                continue
-
-            workers_by_gpu_count_dict[len(worker.status.gpu_devices)].append(worker)
+            if worker.status and worker.status.gpu_devices:
+                workers_by_gpu_count[len(worker.status.gpu_devices)].append(worker)
+        workers_by_gpu_count = {
+            gpu_count: group
+            for gpu_count, group in workers_by_gpu_count.items()
+            if len(group) > 1 and self._can_span_workers(gpu_count)
+        }
+        usable_workers = self._workers_by_gpu_budget(
+            [worker for group in workers_by_gpu_count.values() for worker in group],
+            gpu_type,
+        )
 
         # Store the optimal combination info to show
         workers_combination: List[Worker] = []
         largest_vram = 0
-        unusable_count = 0
-        device_count_per_worker = 0
-
-        # Loop through worker groups with the same number of GPUs.
-        for gpu_count, worker_group in workers_by_gpu_count_dict.items():
-            if len(worker_group) < 2 or not self._can_span_workers(gpu_count):
-                continue
-
-            selected_workers: List[Worker] = []
-            gpu_sum = 0
-            usable_workers = self._workers_by_gpu_budget(worker_group, gpu_type)
-            for worker in usable_workers:
-                selected_workers.append(worker)
-                gpu_sum += gpu_count
-                vram_sum = gpu_sum * self._worker_gpu_budget(worker, gpu_type)
+        pools = self._worker_pools(usable_workers, gpu_type)
+        for pool in pools:
+            for size, vram_sum in self._combination_sizes(pool, gpu_type):
                 if vram_sum > largest_vram:
-                    workers_combination = list(selected_workers)
+                    workers_combination = pool[:size]
                     largest_vram = vram_sum
-                    unusable_count = len(worker_group) - len(usable_workers)
-                    device_count_per_worker = gpu_count
-
-                if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
+                if not self._is_full_combination(pool, size):
                     continue
-                if self._gpu_count and gpu_sum > self._gpu_count:
-                    break
+                if vram_sum < self._vram_claim:
+                    continue
+                candidate = _create_candidate(
+                    self._model,
+                    pool[:size],
+                    self._mem_fraction_static_by_gpu_type.get(gpu_type),
+                    offloaded_ram=self._offloaded_ram,
+                )
+                if self._fits_parallelism(candidate):
+                    return [candidate]
 
-                if vram_sum >= self._vram_claim:
-                    candidate = _create_candidate(
-                        self._model,
-                        selected_workers,
-                        self._mem_fraction_static_by_gpu_type.get(gpu_type),
-                        offloaded_ram=self._offloaded_ram,
-                    )
-                    if self._fits_parallelism(candidate):
-                        return [candidate]
+        self._report_no_worker_combination(
+            workers_by_gpu_count,
+            usable_workers,
+            pools,
+            workers_combination,
+            largest_vram,
+            gpu_type,
+        )
+        return []
 
-        # Nothing can be return, construct scheduling message
+    def _combination_sizes(
+        self, pool: List[Worker], gpu_type: Optional[str]
+    ) -> List[Tuple[int, int]]:
+        """How many workers of the pool to take, and the VRAM they provide together.
+
+        Args:
+            pool: Workers with the same number of GPUs, those with most VRAM first.
+            gpu_type: The GPU type being placed.
+        """
+        gpu_count = len(pool[0].status.gpu_devices)
+        return [
+            (size, size * gpu_count * self._worker_gpu_budget(worker, gpu_type))
+            for size, worker in enumerate(pool, start=1)
+            if not self._gpu_count or size * gpu_count <= self._gpu_count
+        ]
+
+    def _is_full_combination(self, pool: List[Worker], size: int) -> bool:
+        """Whether that many workers of the pool have all GPUs a replica needs."""
+        gpu_count = len(pool[0].status.gpu_devices)
+        return size > 1 and size * gpu_count >= self._gpu_count
+
+    def _full_combination_vram(
+        self, pools: List[List[Worker]], gpu_type: Optional[str]
+    ) -> int:
+        """The most VRAM that workers of one pool with all required GPUs provide."""
+        return max(
+            (
+                vram_sum
+                for pool in pools
+                for size, vram_sum in self._combination_sizes(pool, gpu_type)
+                if self._is_full_combination(pool, size)
+            ),
+            default=0,
+        )
+
+    def _report_no_worker_combination(
+        self,
+        workers_by_gpu_count: Dict[int, List[Worker]],
+        usable_workers: List[Worker],
+        pools: List[List[Worker]],
+        workers_combination: List[Worker],
+        largest_vram: int,
+        gpu_type: Optional[str],
+    ) -> None:
+        """Explain why no workers were combined.
+
+        Args:
+            workers_by_gpu_count: The workers considered, by their number of GPUs.
+            usable_workers: Those that can join a placement, with most VRAM first.
+            pools: Those that SGLang can start on together.
+            workers_combination: The combination with most VRAM, if any.
+            largest_vram: The VRAM that combination provides.
+            gpu_type: The GPU type being placed.
+        """
+        if not usable_workers:
+            # The single-worker messages tell what is wrong with the GPUs.
+            return
+
         event_message = ListMessageBuilder([])
         if workers_combination:
             worker_names = [worker.name for worker in workers_combination]
@@ -1237,9 +1386,25 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 else str(worker_names)
             )
             message = f"The optimal combination {worker_names_msg} provides {byte_to_gib(largest_vram)} GiB of allocatable VRAM."
+            gpu_count = len(workers_combination[0].status.gpu_devices)
+            unusable_count = len(workers_by_gpu_count[gpu_count]) - sum(
+                len(worker.status.gpu_devices) == gpu_count for worker in usable_workers
+            )
             if unusable_count > 0:
-                message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {device_count_per_worker} {'GPUs' if device_count_per_worker > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
+                message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {gpu_count} {'GPUs' if gpu_count > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
             event_message.append(message)
+
+        # The largest combination can be one worker with too few GPUs, so compare
+        # only combinations that a replica could run on.
+        similar_vram = self._full_combination_vram(pools, gpu_type)
+        any_vram = self._full_combination_vram(
+            self._split_by_gpu_count(usable_workers), gpu_type
+        )
+        if similar_vram < self._vram_claim <= any_vram:
+            event_message.append(
+                f"Workers with different allocatable VRAM could provide {byte_to_gib(any_vram)} GiB together, but SGLang needs GPUs with similar allocatable VRAM. "
+                f"To turn off this check, set {_VRAM_BALANCE_CHECK_ENV}=false in the model's environment variables."
+            )
 
         event_message.append(
             "Cannot find a suitable worker combination to run the model in distributed mode. "
@@ -1250,8 +1415,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
             str(event_message),
         )
-
-        return []
 
 
 def _create_candidate(

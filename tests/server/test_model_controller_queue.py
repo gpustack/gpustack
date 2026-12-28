@@ -3592,10 +3592,12 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         assert ctx.instance.draft_model_source.local_path == (
             '/models/draft-B' if edited == 'draft' else '/models/draft-A'
         )
+    ctx.instance.cluster_id = 1
     primary_files = [
         ModelFile(
             id=wid + 4,
             worker_id=wid,
+            cluster_id=1,
             source=ctx.model.source,
             huggingface_repo_id=ctx.model.huggingface_repo_id,
             local_path=ctx.model.local_path,
@@ -3610,6 +3612,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
             ModelFile(
                 id=wid + 6,
                 worker_id=wid,
+                cluster_id=1,
                 source='local_path',
                 local_path=draft_source.local_path,
                 state='ready',
@@ -3646,6 +3649,11 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     ctx.instance.state = ModelInstanceStateEnum.INITIALIZING
     monkeypatch.setattr(
         controllers, '_build_mounted_loras_payload', AsyncMock(return_value=([], []))
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None), 2: (1, None)}),
     )
     assert await controllers._promote_to_starting_if_complete(ctx.session, ctx.instance)
     assert ctx.instance.resolved_path == primary_files[0].resolved_paths[0]
@@ -3699,6 +3707,7 @@ async def test_recovery_serializes_with_inflight_file_preparation(
     ctx.model.backend = 'vLLM'
     ctx.model.backend_parameters = ['--data-parallel-external-lb', '--tp=1', '--dp=2']
     current = ctx.instance
+    current.cluster_id = 1
     current.source = ctx.model.source
     current.huggingface_repo_id = ctx.model.huggingface_repo_id
     current.spec_digest = await controllers.model_spec_digest(ctx.session, ctx.model)
@@ -3709,6 +3718,7 @@ async def test_recovery_serializes_with_inflight_file_preparation(
         ModelFile(
             id=wid,
             worker_id=wid,
+            cluster_id=1,
             source=current.source,
             huggingface_repo_id=current.huggingface_repo_id,
             state='ready',
@@ -3760,6 +3770,11 @@ async def test_recovery_serializes_with_inflight_file_preparation(
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=ctx.model))
     monkeypatch.setattr(
         'gpustack.server.services.Worker.one_by_id', AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None), 2: (1, None)}),
     )
     monkeypatch.setattr(
         controllers.ModelFileService,

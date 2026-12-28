@@ -1493,7 +1493,7 @@ async def test_tunnel_resolver_rechecks_maintenance_path(
     else:
         with pytest.raises(HTTPException) as error:
             await utils.resolve_instance_address_from_model_header(headers)
-        assert error.value.status_code == 404
+        assert error.value.status_code == 503
 
 
 def test_registry_list_expands_ranks_and_keeps_lora_identity(
@@ -2014,3 +2014,34 @@ def test_one_providers_refusal_does_not_cost_the_others_their_gate():
         "gpt-4o": "gpt-4o",
         "*": ai_proxy_model_deny_sentinel(7),
     }
+
+
+@pytest.mark.parametrize(
+    ("address", "port"),
+    [
+        ("127.0.0.1", 15000),
+        ("127.0.0.1:15000/config_dump#", 10150),
+        ("169.254.169.254", 80),
+        ("::1", 15000),
+        ("localhost", 15000),
+        ("10.0.0.5", 70000),
+    ],
+)
+def test_worker_registry_skips_disallowed_addresses(address, port):
+    from gpustack.gateway.utils import _worker_reserve_proxy_registry
+    from gpustack.schemas.config import ModelInstanceProxyModeEnum
+    from gpustack.schemas.workers import Worker
+
+    worker = Worker(
+        id=1,
+        cluster_id=1,
+        name="worker-1",
+        hostname="worker-1",
+        ip="10.0.0.5",
+        advertise_address=address,
+        ifname="eth0",
+        port=port,
+        worker_uuid="uuid-1",
+        proxy_mode=ModelInstanceProxyModeEnum.WORKER,
+    )
+    assert _worker_reserve_proxy_registry(worker) is None

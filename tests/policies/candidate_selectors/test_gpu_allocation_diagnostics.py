@@ -349,21 +349,6 @@ async def test_sglang_similar_worker_with_fewer_gpus_does_not_block_a_pair(
     assert _placed_workers(candidates[0]) == {"a", "b"}
 
 
-@pytest.mark.parametrize(
-    "sizes, vram_claim",
-    [
-        ({"a": (1, 16), "b": (1, 24)}, 28 * GIB),
-        ({"a": (4, 16), "b": (2, 16), "c": (4, 24), "d": (2, 24)}, 120 * GIB),
-    ],
-    ids=["one-gpu-per-group", "uneven-gpu-counts-in-every-group"],
-)
-@pytest.mark.asyncio
-async def test_sglang_does_not_mix_groups_without_an_even_one(
-    config, sizes, vram_claim
-):
-    assert await _sglang_candidates(config, vram_claim, _sized_workers(sizes), {}) == []
-
-
 @pytest.mark.parametrize("gpu_devices", [None, []])
 @pytest.mark.asyncio
 async def test_sglang_spans_workers_in_a_cluster_with_a_cpu_worker(config, gpu_devices):

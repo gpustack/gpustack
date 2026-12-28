@@ -438,3 +438,551 @@ async def test_conditional_delete_requires_the_expected_placement(
 
     assert response.status_code == (200 if deleted else 412)
     assert service.delete.await_count == int(deleted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize(
+    ("fields", "cluster_id", "active_same_cluster_ids"),
+    [
+        # Primary worker belongs to another cluster or is missing/deleted.
+        ({"worker_id": 20}, 1, set()),
+        # Subordinate worker belongs to another cluster with no primary worker.
+        (
+            {
+                "distributed_servers": {
+                    "download_model_files": True,
+                    "subordinate_workers": [{"worker_id": 20}],
+                }
+            },
+            1,
+            set(),
+        ),
+        # Valid primary worker combined with a cross-cluster subordinate worker.
+        (
+            {
+                "worker_id": 10,
+                "distributed_servers": {
+                    "download_model_files": True,
+                    "subordinate_workers": [{"worker_id": 20}],
+                },
+            },
+            1,
+            {10},
+        ),
+        # Worker assignment on an unclustered instance.
+        ({"worker_id": 10}, None, {10}),
+    ],
+)
+async def test_write_rejects_workers_outside_instance_cluster(
+    api, monkeypatch, method, fields, cluster_id, active_same_cluster_ids
+):
+    api.parent.cluster_id = cluster_id
+    api.instance.cluster_id = cluster_id
+
+    async def fake_workers(_session, query_fields, extra_conditions=None):
+        assert query_fields == {"deleted_at": None, "cluster_id": cluster_id}
+        return [SimpleNamespace(id=wid) for wid in active_same_cluster_ids]
+
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(side_effect=fake_workers)
+    )
+    response = await _request(api, method, **fields)
+
+    assert response.status_code == 422
+    assert (
+        response.json()["message"]
+        == "Assigned workers must belong to the model instance's cluster"
+    )
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_write_allows_active_workers_in_instance_cluster(
+    api, monkeypatch, method
+):
+    async def fake_workers(_session, query_fields, extra_conditions=None):
+        assert query_fields == {"deleted_at": None, "cluster_id": 1}
+        return [
+            SimpleNamespace(
+                id=10,
+                name="worker-10",
+                ip="10.0.0.10",
+                advertise_address="198.51.100.10",
+                ifname="eth0",
+            ),
+            SimpleNamespace(
+                id=11,
+                name="worker-11",
+                ip="10.0.0.11",
+                advertise_address=None,
+                ifname="eth1",
+            ),
+        ]
+
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(side_effect=fake_workers)
+    )
+    response = await _request(
+        api,
+        method,
+        worker_id=10,
+        worker_name="forged-worker",
+        worker_ip="10.2.0.20",
+        worker_advertise_address="127.0.0.1",
+        worker_ifname="lo",
+        distributed_servers={
+            "download_model_files": True,
+            "subordinate_workers": [
+                {
+                    "worker_id": 11,
+                    "worker_name": "forged-sub",
+                    "worker_ip": "10.2.0.21",
+                    "worker_ifname": "lo",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_name"] == "worker-10"
+    assert body["worker_ip"] == "10.0.0.10"
+    assert body["worker_advertise_address"] == "198.51.100.10"
+    assert body["worker_ifname"] == "eth0"
+    sub = body["distributed_servers"]["subordinate_workers"][0]
+    assert sub["worker_name"] == "worker-11"
+    assert sub["worker_ip"] == "10.0.0.11"
+    assert sub["worker_ifname"] == "eth1"
+    if method == "POST":
+        api.create.assert_awaited_once()
+    else:
+        api.update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"worker_ip": "10.2.0.20"},
+        {"worker_advertise_address": "127.0.0.1"},
+        {"worker_name": "victim-worker"},
+        {"worker_ifname": "eth0"},
+        {
+            "distributed_servers": {
+                "download_model_files": True,
+                "subordinate_workers": [{"worker_ip": "10.2.0.20"}],
+            }
+        },
+    ],
+)
+async def test_write_rejects_worker_addresses_without_worker_id(api, method, fields):
+    response = await _request(api, method, **fields)
+
+    assert response.status_code == 422
+    assert (
+        response.json()["message"] == "Worker address fields require a valid worker_id"
+    )
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_put_overwrites_forged_address_when_worker_id_unchanged(api, monkeypatch):
+    api.instance.worker_id = 10
+    api.instance.worker_name = "worker-10"
+    api.instance.worker_ip = "10.0.0.10"
+    api.instance.worker_advertise_address = "198.51.100.10"
+    api.instance.worker_ifname = "eth0"
+
+    async def fake_workers(_session, query_fields, extra_conditions=None):
+        assert query_fields == {"deleted_at": None, "cluster_id": 1}
+        return [
+            SimpleNamespace(
+                id=10,
+                name="worker-10",
+                ip="10.0.0.10",
+                advertise_address="198.51.100.10",
+                ifname="eth0",
+            )
+        ]
+
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(side_effect=fake_workers)
+    )
+    response = await _request(
+        api,
+        "PUT",
+        worker_ip="10.2.0.20",
+        worker_advertise_address="10.2.0.20",
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_ip"] == "10.0.0.10"
+    assert body["worker_advertise_address"] == "198.51.100.10"
+    api.update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_put_clearing_worker_id_clears_worker_address_fields(api):
+    api.instance.worker_id = 10
+    api.instance.worker_name = "worker-10"
+    api.instance.worker_ip = "10.0.0.10"
+    api.instance.worker_advertise_address = "198.51.100.10"
+    api.instance.worker_ifname = "eth0"
+
+    response = await _request(api, "PUT", worker_id=None)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_id"] is None
+    assert body["worker_name"] is None
+    assert body["worker_ip"] is None
+    assert body["worker_advertise_address"] is None
+    assert body["worker_ifname"] is None
+    api.update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"worker_id": 2**31},
+        {"worker_id": 2**40},
+        {"worker_id": 0},
+        {"worker_id": -1},
+        {
+            "distributed_servers": {
+                "download_model_files": True,
+                "subordinate_workers": [{"worker_id": 2**31}],
+            }
+        },
+    ],
+)
+async def test_write_rejects_out_of_range_worker_ids_before_db_query(
+    api, monkeypatch, method, fields
+):
+    lookup = AsyncMock(side_effect=AssertionError("DB must not be queried"))
+    monkeypatch.setattr(routes.Worker, "all_by_fields", lookup)
+
+    response = await _request(api, method, **fields)
+
+    assert response.status_code == 422
+    assert (
+        response.json()["message"]
+        == "Assigned workers must belong to the model instance's cluster"
+    )
+    lookup.assert_not_awaited()
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_put_activating_instance_revalidates_stale_addresses_and_cross_cluster_worker(
+    api, monkeypatch
+):
+    # Case 1: valid worker in cluster, stale worker_ip on stored row; PUT only
+    # updates state to "running" without touching worker fields -> refreshes IP.
+    api.instance.state = "stopped"
+    api.instance.worker_id = 10
+    api.instance.worker_name = "stale-name"
+    api.instance.worker_ip = "10.2.0.20"
+    api.instance.worker_advertise_address = "10.2.0.20"
+    api.instance.worker_ifname = "lo"
+
+    async def fake_workers(_session, query_fields, extra_conditions=None):
+        assert query_fields == {"deleted_at": None, "cluster_id": 1}
+        return [
+            SimpleNamespace(
+                id=10,
+                name="worker-10",
+                ip="10.0.0.10",
+                advertise_address="198.51.100.10",
+                ifname="eth0",
+            )
+        ]
+
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(side_effect=fake_workers)
+    )
+    response = await _request(api, "PUT", state="running")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_name"] == "worker-10"
+    assert body["worker_ip"] == "10.0.0.10"
+    assert body["worker_advertise_address"] == "198.51.100.10"
+    assert body["worker_ifname"] == "eth0"
+
+    # Case 2: stored row references a worker outside the instance's cluster;
+    # activating via PUT state="running" must reject with 422.
+    api.update.reset_mock()
+    api.instance.state = "stopped"
+    api.instance.worker_id = 20
+    monkeypatch.setattr(routes.Worker, "all_by_fields", AsyncMock(return_value=[]))
+    response = await _request(api, "PUT", state="running")
+    assert response.status_code == 422
+    api.update.assert_not_awaited()
+
+    # Case 3: stored row has worker_id=None with stale worker_ip; activating
+    # via PUT state="running" must reject with 422.
+    api.instance.state = "stopped"
+    api.instance.worker_id = None
+    api.instance.worker_ip = "10.2.0.20"
+    response = await _request(api, "PUT", state="running")
+    assert response.status_code == 422
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_put_explicit_null_worker_id_clears_stale_addresses_when_already_unassigned(
+    api,
+):
+    api.instance.state = "stopped"
+    api.instance.worker_id = None
+    api.instance.worker_name = "stale-worker"
+    api.instance.worker_ip = "10.2.0.20"
+    api.instance.worker_advertise_address = "10.2.0.20"
+    api.instance.worker_ifname = "lo"
+
+    response = await _request(api, "PUT", worker_id=None, state="running")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_id"] is None
+    assert body["worker_name"] is None
+    assert body["worker_ip"] is None
+    assert body["worker_advertise_address"] is None
+    assert body["worker_ifname"] is None
+    api.update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target_state",
+    ["scheduled", "initializing", "downloading", "starting", "running"],
+)
+async def test_put_activating_states_refresh_stale_addresses(
+    api, monkeypatch, target_state
+):
+    api.instance.state = "stopped"
+    api.instance.worker_id = 10
+    api.instance.worker_name = "stale-name"
+    api.instance.worker_ip = "10.2.0.20"
+    api.instance.worker_advertise_address = "10.2.0.20"
+    api.instance.worker_ifname = "lo"
+
+    async def fake_workers(_session, query_fields, extra_conditions=None):
+        assert query_fields == {"deleted_at": None, "cluster_id": 1}
+        return [
+            SimpleNamespace(
+                id=10,
+                name="worker-10",
+                ip="10.0.0.10",
+                advertise_address="198.51.100.10",
+                ifname="eth0",
+            )
+        ]
+
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(side_effect=fake_workers)
+    )
+    response = await _request(api, "PUT", state=target_state)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["worker_name"] == "worker-10"
+    assert body["worker_ip"] == "10.0.0.10"
+    assert body["worker_advertise_address"] == "198.51.100.10"
+    assert body["worker_ifname"] == "eth0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"worker_id": True},
+        {"worker_id": False},
+        {
+            "distributed_servers": {
+                "download_model_files": True,
+                "subordinate_workers": [{"worker_id": True}],
+            }
+        },
+        {
+            "distributed_servers": {
+                "download_model_files": True,
+                "subordinate_workers": [{"worker_id": False}],
+            }
+        },
+    ],
+)
+async def test_write_rejects_boolean_worker_ids(api, monkeypatch, method, fields):
+    lookup = AsyncMock(side_effect=AssertionError("DB must not be queried"))
+    monkeypatch.setattr(routes.Worker, "all_by_fields", lookup)
+
+    response = await _request(api, method, **fields)
+
+    assert response.status_code == 422
+    lookup.assert_not_awaited()
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["managed", "group_recovery"])
+async def test_put_subordinate_refresh_persists_in_sqlalchemy_for_managed_instances(
+    monkeypatch, mode
+):
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.models import (
+        DistributedServers,
+        DPRankPlacement,
+        ModelInstance,
+        ModelInstanceStateEnum,
+        ModelInstanceSubordinateWorker,
+        ModelInstanceUpdate,
+        ModelInstanceWorkload,
+        ModelInstanceWorkloadStateEnum,
+        SourceEnum,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    statements: list[str] = []
+
+    def capture_sql(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: ModelInstance.__table__.create(
+                    sync_conn, checkfirst=True
+                )
+            )
+
+        session_factory = sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+        workloads = (
+            [
+                ModelInstanceWorkload(
+                    name="worker-10-primary",
+                    worker_id=10,
+                    state=ModelInstanceWorkloadStateEnum.RUNNING,
+                    dp_rank_placements=[
+                        DPRankPlacement(
+                            dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                        )
+                    ],
+                )
+            ]
+            if mode == "managed"
+            else None
+        )
+        async with session_factory() as session:
+            instance = ModelInstance(
+                name=f"inst-{mode}",
+                model_id=1,
+                model_name="qwen",
+                cluster_id=1,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/qwen",
+                state=ModelInstanceStateEnum.RUNNING,
+                worker_id=10,
+                worker_name="worker-10",
+                worker_ip="10.0.0.10",
+                worker_ifname="eth0",
+                distributed_servers=DistributedServers(
+                    download_model_files=True,
+                    workloads=workloads,
+                    subordinate_workers=[
+                        ModelInstanceSubordinateWorker(
+                            worker_id=11,
+                            worker_name="stale-sub",
+                            worker_ip="10.2.0.21",
+                            worker_ifname="lo",
+                        )
+                    ],
+                ),
+            )
+            session.add(instance)
+            await session.commit()
+            instance_id = instance.id
+
+        workers = [
+            SimpleNamespace(
+                id=10,
+                name="worker-10",
+                ip="10.0.0.10",
+                advertise_address=None,
+                ifname="eth0",
+            ),
+            SimpleNamespace(
+                id=11,
+                name="worker-11",
+                ip="10.0.0.11",
+                advertise_address=None,
+                ifname="eth1",
+            ),
+        ]
+        monkeypatch.setattr(
+            routes.Worker, "all_by_fields", AsyncMock(return_value=workers)
+        )
+
+        event.listen(engine.sync_engine, "before_cursor_execute", capture_sql)
+        try:
+            async with session_factory() as session:
+                db_instance = await session.get(ModelInstance, instance_id)
+                update = ModelInstanceUpdate.model_validate(
+                    {
+                        "name": db_instance.name,
+                        "model_id": db_instance.model_id,
+                        "model_name": db_instance.model_name,
+                        "source": db_instance.source,
+                        "huggingface_repo_id": db_instance.huggingface_repo_id,
+                        "state": ModelInstanceStateEnum.RUNNING,
+                    }
+                )
+                routes._preserve_managed_fields(
+                    db_instance,
+                    update,
+                    legacy=(mode == "group_recovery"),
+                )
+                # Confirm _preserve_managed_fields aliased the stored JSON object.
+                assert update.distributed_servers is db_instance.distributed_servers
+
+                await routes._validate_and_sync_non_worker_update(
+                    session, db_instance, update
+                )
+                assert update.distributed_servers is not db_instance.distributed_servers
+
+                statements.clear()
+                await db_instance.update(session, update, auto_commit=False)
+                await session.flush()
+                await session.commit()
+
+            assert any(
+                "UPDATE model_instances" in stmt and "distributed_servers" in stmt
+                for stmt in statements
+            )
+
+            async with session_factory() as verify_session:
+                persisted = await verify_session.get(ModelInstance, instance_id)
+                sub = persisted.distributed_servers.subordinate_workers[0]
+                assert sub.worker_name == "worker-11"
+                assert sub.worker_ip == "10.0.0.11"
+                assert sub.worker_ifname == "eth1"
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture_sql)
+    finally:
+        await engine.dispose()

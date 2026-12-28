@@ -65,8 +65,9 @@ class StallPolicy:
 # ==================== Handler Functions ====================
 ConnectionManagerGetter: TypeAlias = Callable[[str], Optional[BaseConnectionManager]]
 HeaderAuthenticator: TypeAlias = Callable[[Dict[str, str]], Coroutine[Any, Any, bool]]
+# Takes the request headers, method and URI.
 HeaderRouter: TypeAlias = Callable[
-    [Dict[str, str]], Coroutine[Any, Any, Tuple[Optional[str], int]]
+    [Dict[str, str], str, str], Coroutine[Any, Any, Tuple[Optional[str], int]]
 ]
 
 
@@ -271,7 +272,7 @@ async def _handle_http(
     host, port = (
         resolved_target
         if resolved_target is not None
-        else await header_router(headers) if header_router else (None, 0)
+        else (await header_router(headers, method, uri) if header_router else (None, 0))
     )
     # Only requests the header router claimed are inference requests. The same
     # proxy port also carries internal worker APIs -- log following, for one --
@@ -719,7 +720,7 @@ class HTTPSProxyServer:
             target_ip, _ = (
                 resolved_target
                 if resolved_target is not None
-                else await self.header_router(headers)
+                else await self.header_router(headers, method, uri)
             )
             if target_ip:
                 return target_ip
@@ -764,7 +765,9 @@ class HTTPSProxyServer:
                     return
             # Extract target address from request
             resolved_target = (
-                await self.header_router(headers) if self.header_router else None
+                await self.header_router(headers, method, uri)
+                if self.header_router
+                else None
             )
             if (
                 method == "CONNECT"

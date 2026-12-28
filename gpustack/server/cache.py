@@ -1,9 +1,11 @@
 import inspect
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 import logging
 import functools
-from typing import Any, Callable, Optional, TYPE_CHECKING, Union
+from typing import Any, Callable, Iterator, Optional, TYPE_CHECKING, Union
 from cachetools import LRUCache
 from aiocache import Cache, BaseCache, SimpleMemoryCache
 from aiocache.serializers import NullSerializer
@@ -318,6 +320,19 @@ def class_key(suffix: str):
     return builder
 
 
+_bypass_locked_cache = ContextVar("bypass_locked_cache", default=False)
+
+
+@contextmanager
+def bypass_locked_cache() -> Iterator[None]:
+    """Read fresh data without reading or populating the process-local cache."""
+    token = _bypass_locked_cache.set(True)
+    try:
+        yield
+    finally:
+        _bypass_locked_cache.reset(token)
+
+
 class locked_cached:
     def __init__(
         self,
@@ -349,6 +364,8 @@ class locked_cached:
         await self.cache.set(key, value, ttl=ttl)
 
     async def decorator(self, f, *args, **kwargs):
+        if _bypass_locked_cache.get():
+            return await f(*args, **kwargs)
         if self.key is not None:
             key = self.key(f, *args, **kwargs) if callable(self.key) else self.key
         else:

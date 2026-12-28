@@ -49,7 +49,7 @@ from gpustack.server.cluster_load import (
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
-from gpustack.server.worker_request import stream_to_worker
+from gpustack.server.worker_request import get_worker_http_clients, stream_to_worker
 from gpustack.schemas.clusters import (
     ClusterListParams,
     ClusterUpdate,
@@ -1655,13 +1655,14 @@ async def cluster_apiserver_proxy(
     # indefinitely. Connect timeout still bounds the upstream connect step.
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
 
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return StreamingResponseWithStatusCode(
         stream_to_worker(
             worker=worker,
             method=request.method,
             path=f"cluster-proxy/{path}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params=params,
             data=body,
             headers=headers,

@@ -31,6 +31,7 @@ from gpustack.utils.s6_services import (
     observability_services,
     log_collection_services,
     trace_storage_services,
+    trace_ingest_services,
     usage_ingest_services,
     gpustack_stop_services,
     all_services,
@@ -92,6 +93,11 @@ def run(args: argparse.Namespace):
             prepare_gateway_config(
                 cfg, prepare_env("GPUSTACK_GATEWAY_CONFIG", "gateway")
             )
+        elif cfg.use_trace_ingest_service():
+            # The s6 receiver waits for migrations before it parses the CLI.
+            prepare_env("GPUSTACK_GATEWAY_CONFIG", "gateway").write_text(
+                f"GPUSTACK_API_PORT={cfg.get_api_port()}\n"
+            )
         if use_builtin_grafana(cfg):
             prepare_observability_config(cfg)
         logger.info("Pre-run checks and setup completed successfully.")
@@ -139,6 +145,9 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
     if cfg.gateway_mode == GatewayModeEnum.embedded and cfg.usage_ingest_enabled():
         usage_ingest_services.set_ports(cfg, ports)
 
+    if cfg.use_trace_ingest_service():
+        trace_ingest_services.set_ports(cfg, ports)
+
     if cfg.use_builtin_tempo():
         trace_storage_services.set_ports(cfg, ports)
 
@@ -181,7 +190,14 @@ def check_ports_availability(cfg: Config, *services: str):
                 port_field.upper(),
             )
             continue
-        logger.error(f"Port {port} required for service '{service}' is not available.")
+        message = f"Port {port} required for service '{service}' is not available."
+        if service in trace_ingest_services.services:
+            # Worker credentials must not be sent to an unrelated listener.
+            message += (
+                " Set GPUSTACK_TRACE_INGEST_PORT to an available port"
+                " or set GPUSTACK_DISABLE_TRACING=true."
+            )
+        logger.error(message)
         should_fail = True
     if should_fail:
         raise Exception("One or more required ports are not available.")
@@ -434,6 +450,8 @@ def determine_enabled_services(
         services.extend(log_collection_services.all_services())
     if tempo_active:
         services.extend(trace_storage_services.all_services())
+    if cfg.use_trace_ingest_service():
+        services.extend(trace_ingest_services.all_services())
 
     return services
 
@@ -502,15 +520,13 @@ def prepare_s6_overlay(
     create_s6_services(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))
     )
-    set_usage_ingest_postgres_dependency(s6_base_path, enabled_services)
+    set_ingest_postgres_dependencies(s6_base_path, enabled_services)
     set_gateway_usage_ingest_dependency(s6_base_path, enabled_services)
     set_gpustack_stop_dependencies(s6_base_path, enabled_services)
 
 
-def set_usage_ingest_postgres_dependency(
-    s6_base_path: Path, enabled_services: List[str]
-):
-    """Make usage-ingest start after, and stop before, the bundled PostgreSQL.
+def set_ingest_postgres_dependencies(s6_base_path: Path, enabled_services: List[str]):
+    """Make ingest services start after, and stop before, the bundled PostgreSQL.
 
     s6 stops a service before its dependencies, so the dependency keeps the
     database up while the ingest service drains its last flush. A dependency
@@ -518,12 +534,13 @@ def set_usage_ingest_postgres_dependency(
     and removed here rather than shipped in the image: with an external
     database there is no PostgreSQL service to depend on.
     """
-    marker = s6_base_path / "usage-ingest" / "dependencies.d" / "postgres"
-    if {"usage-ingest", "postgres"} <= set(enabled_services):
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-    else:
-        marker.unlink(missing_ok=True)
+    for name in ("usage-ingest", "trace-ingest"):
+        marker = s6_base_path / name / "dependencies.d" / "postgres"
+        if name in enabled_services and "postgres" in enabled_services:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
 
 
 def set_gateway_usage_ingest_dependency(

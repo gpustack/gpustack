@@ -27,7 +27,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.source import SourceTypeEnum
-from gpustack.utils.template import deployment_variables, render
+from gpustack.utils.template import command_variables, deployment_variables, render
 from .common import pydantic_column_type, PaginatedList
 from .models import (
     BackendEnum,
@@ -163,8 +163,11 @@ class InferenceBackendBase(SQLModel):
             Integer, ForeignKey("principals.id", ondelete="CASCADE"), nullable=True
         ),
     )
+    # Legacy YAML imports can leave a JSON null in this nullable column.
     version_configs: VersionConfigDict = SQLField(
-        sa_column=Column(pydantic_column_type(VersionConfigDict)()),
+        sa_column=Column(
+            pydantic_column_type(VersionConfigDict, null_factory=VersionConfigDict)()
+        ),
         default_factory=lambda: VersionConfigDict(root={}),
     )
     default_version: Optional[str] = SQLField(default=None)
@@ -338,20 +341,15 @@ class InferenceBackendBase(SQLModel):
             if not command:
                 return ""
 
-        # One renderer, shared with the env-value path: the substitution used
-        # to live here, and living here is what kept it away from every
-        # built-in backend. See gpustack.utils.template.
-        variables = {
-            **(env or {}),
-            **deployment_variables(
-                model_path=model_path,
-                port=port,
-                worker_ip=worker_ip,
-                model_name=model_name,
-                gpu_count=gpu_count,
-                gpu_ids=gpu_ids,
-            ),
-        }
+        deployment = deployment_variables(
+            model_path=model_path,
+            port=port,
+            worker_ip=worker_ip,
+            model_name=model_name,
+            gpu_count=gpu_count,
+            gpu_ids=gpu_ids,
+        )
+        variables = command_variables(command, env, deployment)
         return render(command, variables, context="run command")
 
     def get_container_entrypoint(

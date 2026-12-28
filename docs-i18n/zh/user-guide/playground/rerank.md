@@ -4,11 +4,17 @@ translation_status: translated
 
 # Rerank Playground { #rerank-playground }
 
-Rerank Playground 用于测试重排序模型，根据多条文本与查询的相关性重新排列文本。可以尝试不同输入文本、自定义参数，并查看集成 API 的代码示例。
+Rerank Playground 用于测试重排序模型，根据多条文档（文本、图片或图文混合）与查询的相关性重新排列结果。可以尝试不同输入、自定义参数，并查看集成 API 的代码示例。
 
 ## 添加文本 { #add-text }
 
 在文档中添加多条文本，用于重排序。
+
+## 图片输入 { #image-input }
+
+对于多模态重排序模型，可为查询和每条文档分别附加最多一张图片，支持本地上传、剪贴板粘贴或输入图片 URL（支持 `PNG`、`JPG`、`JPEG`、`WEBP`，上限 `1 MB`）。
+
+包含图片时，Playground 会按 [多模态重排序](../../integrations/inference-apis.md#multimodal-rerank) 中的多模态请求格式发送请求（需 vLLM `>= 0.16.0`，或通过 GPUStack 网关调用 SGLang）。
 
 ## 批量输入文本 { #batch-input-text }
 

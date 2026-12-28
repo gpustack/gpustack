@@ -1,22 +1,22 @@
 import asyncio
-import base64
 import gzip
-import hashlib
 import io
-import json
 import re
 import time
 import zlib
 from collections import Counter
-from typing import Annotated, List, Optional
+from typing import Annotated, AsyncIterator, List, Optional
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi.routing import APIRoute
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+from sqlalchemy.orm import load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -38,24 +38,37 @@ from gpustack.observability.request_traces import (
     SPAN_ID,
     TRACE_ID,
     ObservationSource,
-    RequestOutcome,
+    HttpStatusFilter,
     RequestTraceCapabilities,
     RequestTraceDetail,
     RequestTraceMetrics,
-    RequestTracePage,
+    RequestTraceSamples,
     RequestTraceRecord,
-    TracePagePosition,
     TempoQueryClient,
     get_request_trace,
-    search_request_trace_page,
+    _run_trace_thread,
 )
-from gpustack.observability.trace_search import HttpStatusFilter, search_trace_entries
-from gpustack.schemas.model_usage_details import ModelUsageDetails
+from gpustack.observability.trace_search import (
+    DEFAULT_SAMPLE_SIZE,
+    MAX_SAMPLE_SIZE,
+    search_platform_requests,
+)
+from gpustack.schemas.model_usage_details import (
+    ModelUsageDetails,
+    USAGE_STATUS_ERROR,
+    USAGE_STATUS_OK,
+)
 from gpustack.schemas.models import Model, ModelInstance, member_worker_ids
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.trace_db import (
+    MAX_TRACE_UPLOADS,
+    database_error,
+    read_trace_db,
+    upload_deadline,
+)
 
 
 async def _trace_model(
@@ -95,6 +108,24 @@ def _query_client(request: Request) -> TempoQueryClient:
     return client
 
 
+def _usage_matches_entry(
+    row: RequestTraceRecord, status: Optional[int], completed: bool
+) -> bool:
+    if row.status_code is None:
+        return True
+    # An upstream interruption after the first chunk can leave a 200 entry
+    # without a client disconnect flag and an inferred 500 on the usage row.
+    if (
+        not completed
+        and row.status_code == 200
+        and row.stream is not False
+        and status in (None, USAGE_STATUS_ERROR)
+    ):
+        return True
+    success = status == USAGE_STATUS_OK if status is not None else completed
+    return (200 <= row.status_code < 300) == success
+
+
 async def _populate_request_metrics(
     session: AsyncSession,
     model_id: int,
@@ -106,30 +137,47 @@ async def _populate_request_metrics(
         for row in rows
         if row.observation_source == "platform" and row.request_id
     )
-    request_ids = {request_id for request_id, count in counts.items() if count == 1}
-    request_ids.difference_update(row.request_id for row in rows if row.usage_ambiguous)
-    if not request_ids:
+    candidates = {
+        row.request_id: row
+        for row in rows
+        if row.observation_source == "platform"
+        and counts[row.request_id] == 1
+        and not row.usage_ambiguous
+    }
+    if not candidates:
         return
 
     usage = ModelUsageDetails
     # TraceModelDep authorizes the model's traces and their metrics together.
-    # Match only this page's (model_id, request_id), including historical usage.
+    # Match only the requested (model_id, request_id), including historical usage.
     statement = select(
         usage.request_id,
         usage.ttft_ms,
         usage.completed,
         usage.prompt_token_count,
         usage.completion_token_count,
+        usage.status_code,
     ).where(
         usage.model_id == model_id,
-        usage.request_id.in_(request_ids),
+        usage.request_id.in_(candidates.keys()),
     )
     metrics = {}
-    for request_id, ttft, completed, input_tokens, output_tokens in await session.exec(
-        statement
-    ):
+    for (
+        request_id,
+        ttft,
+        completed,
+        input_tokens,
+        output_tokens,
+        status,
+    ) in await session.exec(statement):
+        # TraceQL can hide a successful retry. A request-level usage row
+        # cannot describe an attempt with a different outcome.
         # A gateway fallback can report multiple observations under one ID.
-        if request_id in metrics or (ttft is None and not completed):
+        if (
+            request_id in metrics
+            or (ttft is None and not completed)
+            or not _usage_matches_entry(candidates[request_id], status, completed)
+        ):
             metrics[request_id] = None
         else:
             metrics[request_id] = RequestTraceMetrics(
@@ -138,9 +186,8 @@ async def _populate_request_metrics(
                 output_tokens=output_tokens if completed else None,
             )
 
-    for row in rows:
-        if row.observation_source == "platform" and row.request_id in request_ids:
-            row.request_metrics = metrics.get(row.request_id)
+    for request_id, row in candidates.items():
+        row.request_metrics = metrics.get(request_id)
 
 
 @router.get("/capabilities")
@@ -166,133 +213,74 @@ async def list_traces(
     session: SessionDep,
     window: str = "24h",
     q: Optional[str] = None,
-    scope: Optional[ObservationSource] = None,
+    instance_id: Annotated[Optional[int], Query(gt=0, le=2_147_483_647)] = None,
     http_status: Optional[HttpStatusFilter] = None,
-    outcome: Optional[RequestOutcome] = None,
-    instance_id: Annotated[Optional[int], Query(gt=0)] = None,
-    no_engine: bool = False,
+    min_duration_ms: Annotated[Optional[int], Query(ge=0, le=2_147_483_647)] = None,
     start: Annotated[Optional[int], Query(ge=0)] = None,
     end: Annotated[Optional[int], Query(ge=0)] = None,
-    page_size: Annotated[int, Query(ge=1, le=50)] = 10,
-    cursor: Annotated[Optional[str], Query(max_length=12_000)] = None,
-) -> RequestTracePage:
+    original_end: Annotated[Optional[int], Query(ge=0)] = None,
+    page_size: Annotated[int, Query(ge=1, le=MAX_SAMPLE_SIZE)] = DEFAULT_SAMPLE_SIZE,
+) -> RequestTraceSamples:
+    """Find a bounded sample of platform requests in one Tempo search."""
     if q and len(q) > 255:
         raise BadRequestException(
-            message="Trace search identifier must be at most 255 characters"
+            message="Trace search identifier must be at most 255 characters",
+            details={"code": "trace_request_id_too_long"},
         )
-    if scope and (outcome or no_engine):
+    # FastAPI ignores unknown parameters. Do not silently broaden a filtered query.
+    params = request.query_params
+    if "outcome" in params or "no_engine" in params:
         raise BadRequestException(
-            message="outcome and no_engine require an unscoped query"
+            message=(
+                "Use http_status for list filtering. "
+                "Inspect trace details for outcome and engine spans."
+            )
         )
-    if http_status and scope not in ("platform", "router"):
+    if "cursor" in params or params.get("scope", "platform") != "platform":
         raise BadRequestException(
-            message="HTTP status requires platform or router scope"
+            message="Only platform request samples without cursors are supported."
         )
-    position = _page_position(cursor, window, start, end)
-    if (
-        scope
-        and cursor
-        and (
-            (start is not None and start != position.start)
-            or (end is not None and end != position.end)
-        )
-    ):
-        raise BadRequestException(message="Trace page cursor does not match range")
-    # Legacy callers have no query hash. Never resume a lightweight cursor
-    # through the branch-based query, or reuse one across models or filters.
-    if scope:
-        key = [
-            model_id,
-            scope,
-            q or None,
-            instance_id,
-            http_status,
-            position.start,
-            position.end,
-        ]
-        query_hash = hashlib.sha256(json.dumps(key).encode()).hexdigest()
-        if cursor is not None and position.query_hash != query_hash:
-            raise BadRequestException(message="Trace page cursor does not match query")
-        position.query_hash = query_hash
-        page = await search_trace_entries(
-            _query_client(request),
-            _query_url(),
-            model_id,
-            position=position,
-            page_size=page_size,
-            scope=scope,
-            identifier=q or None,
-            http_status=http_status,
-            instance_id=instance_id,
-        )
-    else:
-        if position.query_hash is not None:
-            raise BadRequestException(message="Trace page cursor does not match query")
-        page = await search_request_trace_page(
-            _query_client(request),
-            _query_url(),
-            model_id,
-            position=position,
-            page_size=page_size,
-            identifier=q or None,
-            outcome=outcome,
-            instance_id=instance_id,
-            no_engine=no_engine,
-        )
-    await _populate_request_metrics(session, model_id, page.items)
-    return page
+    start, end = _search_range(window, start, end, original_end)
+    samples = await search_platform_requests(
+        _query_client(request),
+        _query_url(),
+        model_id,
+        start=start,
+        end=end,
+        original_end=original_end,
+        limit=page_size,
+        instance_id=instance_id,
+        identifier=q or None,
+        http_status=http_status,
+        min_duration_ms=min_duration_ms,
+    )
+    await _populate_request_metrics(session, model_id, samples.items)
+    return samples
 
 
-def _page_position(
-    cursor: Optional[str], window: str, start: Optional[int], end: Optional[int]
-) -> TracePagePosition:
+def _search_range(
+    window: str, start: Optional[int], end: Optional[int], original_end: Optional[int]
+) -> tuple[int, int]:
     now = int(time.time())
-    if cursor is not None:
-        return _decode_cursor(cursor, now)
-    if start is None and end is None:
+    if start is None and end is None and original_end is None:
         end = now + 1
         try:
-            start = end - parse_window(window)
+            return end - parse_window(window), end
         except ValueError as exc:
             raise BadRequestException(message=str(exc)) from None
-    else:
-        try:
-            interval = measured_interval(start, end, now=now)
-        except ValueError:
-            raise BadRequestException(
-                message="Provide start and end in the past with a span of up to 7 days"
-            ) from None
-        start, end = int(interval.start), int(interval.end)
-    return TracePagePosition(start=start, end=end, before=end)
-
-
-def _decode_cursor(cursor: str, now: int) -> TracePagePosition:
     try:
-        position = TracePagePosition.model_validate_json(
-            base64.urlsafe_b64decode(cursor)
+        # A follow-up preserves the exclusive end of the current second, even
+        # if the next replica's clock is a couple of seconds behind.
+        interval = measured_interval(
+            start, original_end if original_end is not None else end, now=now + 3
         )
-    except ValueError:
-        raise BadRequestException(message="Invalid trace page cursor") from None
-    if (
-        not position.start < position.before <= position.end <= now + 1
-        or position.end - position.start > 7 * 24 * 3600
-    ):
-        raise BadRequestException(message="Invalid trace page cursor")
-    # A trace boundary cannot be resumed as a span boundary. An initial
-    # cursor with just the fixed window can still reopen the first page.
-    if position.query_hash is not None and (
-        position.before != position.end
-        or position.boundary is not None
-        or position.partial is not None
-        or position.after_request is not None
-        or (position.skipped and position.after_entry is None)
-    ):
-        raise BadRequestException(message="Invalid trace entry cursor")
-    if position.after_entry is not None:
-        second = position.after_entry[0] // 1_000_000_000
-        if position.query_hash is None or not position.start <= second < position.end:
-            raise BadRequestException(message="Invalid trace entry cursor")
-    return position
+        if end is None or not interval.start < end <= interval.end:
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise BadRequestException(
+            message="Provide start and end in the past with a span of up to 7 days"
+        ) from None
+    return int(interval.start), end
 
 
 @router.get("/{trace_id}")
@@ -323,7 +311,8 @@ async def get_trace(
 
 
 _MAX_TRACE_INGEST_BYTES = 4 * 1024 * 1024
-_TRACE_INGEST_TIMEOUT = 5
+# Leave time to return a retryable error before the Worker proxy's 5s timeout.
+_TRACE_INGEST_TIMEOUT = 4
 
 
 def _trace_target(
@@ -419,15 +408,8 @@ def _filter_trace_batch(batch, assigned: set[tuple[int, int]]) -> tuple[bytes, i
 
 
 async def _trace_cpu_work(function, *args, limiter: Optional[asyncio.Semaphore] = None):
-    # Cancelling the await cannot stop a running decoder thread. Drain it before
-    # releasing its CPU slot so cancellations cannot evade the cap.
     async with limiter or asyncio.Semaphore(1):
-        task = asyncio.create_task(asyncio.to_thread(function, *args))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+        return await _run_trace_thread(function, *args)
 
 
 async def _authorize_trace_batch(
@@ -443,13 +425,25 @@ async def _authorize_trace_batch(
     claims = {}
     for model_id, instance_id in targets:
         claims.setdefault(instance_id, set()).add(model_id)
-    instance_ids = sorted(claims)
-    assigned = set()
-    if instance_ids:
+
+    async def fetch_assignments():
+        instance_ids = sorted(claims)
+        assigned = set()
         async with async_session() as session:
             for start in range(0, len(instance_ids), 1000):
                 instances = await ModelInstance.all_by_ids(
-                    session, instance_ids[start : start + 1000]
+                    session,
+                    instance_ids[start : start + 1000],
+                    options=[
+                        load_only(
+                            ModelInstance.id,
+                            ModelInstance.model_id,
+                            ModelInstance.cluster_id,
+                            ModelInstance.worker_id,
+                            ModelInstance.distributed_servers,
+                            ModelInstance.deleted_at,
+                        )
+                    ],
                 )
                 for instance in instances:
                     claimed = claims[instance.id]
@@ -464,6 +458,11 @@ async def _authorize_trace_batch(
                         instance
                     ):
                         assigned.add((instance.model_id, instance.id))
+        return assigned
+
+    assigned = (
+        await read_trace_db("instance_lookup", fetch_assignments) if claims else set()
+    )
     if targets <= assigned:
         return body, encoding, 0
     # A Worker batch can include final spans from deleted or reassigned instances.
@@ -473,6 +472,43 @@ async def _authorize_trace_batch(
     return body, "", rejected
 
 
+class TraceUploadRoute(APIRoute):
+    """Bound authentication, body reads, assignment checks and forwarding together."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def upload(request: Request) -> Response:
+            try:
+                async with upload_deadline(_TRACE_INGEST_TIMEOUT):
+                    return await handler(request)
+            except TimeoutError:
+                raise ServiceUnavailableException("Trace upload timed out") from None
+            except (DBAPIError, PoolTimeout, OSError) as exc:
+                raise database_error("upload", exc) from None
+
+        return upload
+
+
+async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
+    """Bound whole uploads before reading payloads, including slow Tempo writes."""
+    slots = getattr(request.app.state, "trace_upload_slots", None)
+    if slots is None:
+        slots = request.app.state.trace_upload_slots = asyncio.Semaphore(
+            MAX_TRACE_UPLOADS
+        )
+    if slots.locked():
+        raise ServiceUnavailableException("Trace ingest is busy")
+    async with slots:
+        yield
+
+
+worker_trace_router = APIRouter(route_class=TraceUploadRoute)
+
+
+@worker_trace_router.post(
+    "/traces/otlp", dependencies=[Depends(trace_upload_slot)], include_in_schema=False
+)
 async def ingest_worker_traces(
     request: Request,
     principal: Annotated[Principal, Depends(get_worker_principal)],

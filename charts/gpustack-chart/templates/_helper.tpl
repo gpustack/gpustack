@@ -267,7 +267,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 
 
 {{ define "server_external_url" -}}
-{{- if not .Values.server.environmentConfig.GPUSTACK_SERVER_EXTERNAL_URL -}}
+{{- if not (get (.Values.server.environmentConfig | default dict) "GPUSTACK_SERVER_EXTERNAL_URL") -}}
 {{- $schema := "http" -}}
 {{- if and .Values.server.ingress.tls.cert .Values.server.ingress.tls.key }}
 {{- $schema = "https" -}}
@@ -383,6 +383,10 @@ imagePullSecrets:
 {{- if and .Values.tracing.enabled .Values.server.enabled (not .Values.tracing.endpoint) -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{- define "gpustack.traceIngestPort" -}}
+{{- get (.Values.server.environmentConfig | default dict) "GPUSTACK_TRACE_INGEST_PORT" | default 30082 | int -}}
 {{- end -}}
 
 {{- define "gpustack.tempoQueryTLSSecretName" -}}
