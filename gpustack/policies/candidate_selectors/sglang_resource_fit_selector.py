@@ -171,7 +171,13 @@ def get_local_tp_stages(
         return None
     if not _local_tp_single_copy(model, [*(entrypoint_args or []), *argv]):
         return None
-    stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
+    # Only the run command renders local TP. The literal entrypoint can
+    # supply PP before command and deployment overrides.
+    stages = find_last_int_parameter(
+        (entrypoint_args + argv) if entrypoint_args else argv,
+        _PP_OPTIONS,
+        tokenized=True,
+    )
     return stages if stages and stages > 1 else None
 
 
