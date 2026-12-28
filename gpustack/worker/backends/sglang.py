@@ -642,7 +642,7 @@ class SGLangServer(InferenceServer):
             version = definition.resolve_target_version(self._model.backend_version)
             config = definition.version_configs.root.get(version)
             command = (config and config.run_command) or definition.default_run_command
-        if "{{gpu_count}}" not in (command or ""):
+        if not command or "{{" not in command:
             return False
         # An environment expansion may supply a later TP override. Keep
         # allocation variables symbolic until the effective TP is known.
@@ -650,6 +650,9 @@ class SGLangServer(InferenceServer):
         for name in deployment_variables():
             variables[name] = "{{" + name + "}}"
         command = render(command, variables, context="run command")
+        # An env placeholder can supply the local TP value or the whole flag.
+        if "{{gpu_count}}" not in command:
+            return False
         tp = find_last_parameter(
             split_command_arguments(command),
             ["tp", "tp-size", "tensor-parallel-size"],

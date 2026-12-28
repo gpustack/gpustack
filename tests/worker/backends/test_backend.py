@@ -6723,6 +6723,22 @@ def test_sglang_version_command_multinode_tp(tp, expected_pp):
     assert (pp or 1) == expected_pp
 
 
+def _set_sglang_pipeline_workers(backend, local_width, nodes):
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = list(range(local_width))
+    instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(
+            worker_id=i, worker_ip=f"10.0.0.{i}", gpu_indexes=instance.gpu_indexes
+        )
+        for i in range(2, nodes + 1)
+    ]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+
+
 @pytest.mark.parametrize("version_template", [False, True])
 @pytest.mark.parametrize(
     "command,parameters,local_width,nodes,expected_tp,expected_pp",
@@ -6756,19 +6772,7 @@ def test_sglang_multinode_pipeline_default(
     )
     backend._model.backend_parameters = parameters
     backend._model.env = {"EXTRA": "--tp=2", "TP_ARG": "tp", "gpu_count": "9"}
-    backend._model.disaggregation = None
-    instance = backend._model_instance
-    instance.role = None
-    instance.gpu_indexes = list(range(local_width))
-    instance.distributed_servers.subordinate_workers = [
-        ModelInstanceSubordinateWorker(
-            worker_id=i, worker_ip=f"10.0.0.{i}", gpu_indexes=instance.gpu_indexes
-        )
-        for i in range(2, nodes + 1)
-    ]
-    backend._get_selected_gpu_devices = lambda: [
-        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
-    ]
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
     argv, _ = backend._build_command_args(40000, True, True)
     tp = find_last_int_parameter(
         argv, ["tp", "tp-size", "tensor-parallel-size"], tokenized=True
@@ -6778,6 +6782,37 @@ def test_sglang_multinode_pipeline_default(
     )
     assert (tp, pp) == (expected_tp, expected_pp)
     assert find_last_int_parameter(argv, ["nnodes"], tokenized=True) == nodes
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "tp,local_width,nodes,expected_pp",
+    [
+        ("{{gpu_count}}", 1, 2, 2),
+        ("{{gpu_count}}", 2, 2, 2),
+        ("{{gpu_count}}", 1, 3, 3),
+        ("2", 2, 2, 1),
+    ],
+)
+def test_sglang_multinode_rendered_env_tp(
+    version_template, tp, local_width, nodes, expected_pp
+):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend(
+        "--tp={{TP_SIZE}} --pp-size=1", version_template=version_template
+    )
+    backend._model.env = {"TP_SIZE": tp, "gpu_count": "9"}
+    backend._model.backend_parameters = []
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
+    # Once rendered, a literal TP and a worker-local TP can be identical.
+    backend.build_versioned_command_args = lambda _: (
+        [f"--tp={local_width}", "--pp-size=1"],
+        False,
+    )
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert find_last_int_parameter(argv, ["pp-size"], tokenized=True) == expected_pp
+    assert "--tp-size" not in argv
 
 
 def test_sglang_run_command_dpa_keeps_automatic_tp_for_two_gpus():
