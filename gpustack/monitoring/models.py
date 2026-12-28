@@ -35,9 +35,9 @@ from .histogram_bounds import (
     QUANTILES,
     apply_lower_bounds,
     ceiling_scopes,
-    first_bucket_statistics,
     group_key,
     histogram_lower_bounds,
+    quantile_corrections,
     requires_bound_check,
     trend_ceilings,
 )
@@ -641,14 +641,11 @@ class _Collection:
 
     @staticmethod
     def numeric_status(metric):
-        if any(
-            summary.value is not None or summary.lower_bound is not None
-            for summary in metric.summaries
-        ):
+        if any(summary.observed for summary in metric.summaries):
             metric.status, metric.reason = 'available', None
         elif any(
             value is not None for line in metric.series for _, value in line.points
-        ) or any(line.lower_bounds for line in metric.series):
+        ) or any(line.censored for line in metric.series):
             metric.status, metric.reason = 'stale', 'no_samples'
 
     def ratio_groups(self, numerator, denominator):
@@ -853,8 +850,8 @@ class _Collection:
             definition, metric, sums, counts, buckets, trend_scopes
         )
 
-    def histogram_first_bucket_points(self, rows, *, exact_zero):
-        """Map each sample to its unresolved percentiles, or None when all are 0."""
+    def histogram_corrections(self, rows, *, exact_zero):
+        """Map each verified sample to its percentile corrections."""
         points = {}
         for timestamp, parts in _histogram_range_samples(rows).items():
             groups = self.histogram_groups(
@@ -867,29 +864,31 @@ class _Collection:
             for key, group in groups.items():
                 sample = key, timestamp
                 if exact_zero and self.histogram_is_exact_zero(group):
-                    points[sample] = None
+                    points[sample] = dict.fromkeys(QUANTILES, (0.0, None))
                 elif self.histogram_group_statistics(group)[1]:
-                    points[sample] = first_bucket_statistics(
+                    points[sample] = quantile_corrections(
                         group['profiles'], group['count']
                     )
         return points
 
-    def apply_histogram_first_bucket_trends(
+    def apply_histogram_corrections(
         self, metric, percentiles, rows, *, exact_zero, failed
     ):
-        points = self.histogram_first_bucket_points(rows, exact_zero=exact_zero)
+        corrections = self.histogram_corrections(rows, exact_zero=exact_zero)
         censored, incomplete = False, False
         for line in percentiles:
-            key = group_key(line.dimensions, self.view)
+            key, limits = group_key(line.dimensions, self.view), []
             for index, (timestamp, value) in enumerate(line.points):
                 sample = key, timestamp
-                if sample not in points:
+                if sample not in corrections:
                     incomplete |= value is not None
-                elif points[sample] is None:
-                    line.points[index] = timestamp, 0.0
-                elif value is not None and line.statistic in points[sample]:
-                    line.points[index] = timestamp, None
-                    censored = True
+                elif line.statistic in corrections[sample]:
+                    value, bound = corrections[sample][line.statistic]
+                    line.points[index] = timestamp, value
+                    if bound is not None:
+                        limits.append((timestamp, bound))
+            line.upper_bounds = limits or None
+            censored |= bool(limits)
         if incomplete:
             self.histogram_bounds_unavailable(metric, failed)
         elif censored:
@@ -949,7 +948,7 @@ class _Collection:
                 except _QUERY_ERRORS:
                     failed = True
         finally:
-            self.apply_histogram_first_bucket_trends(
+            self.apply_histogram_corrections(
                 metric,
                 percentiles,
                 rows,
@@ -1066,33 +1065,31 @@ class _Collection:
             stats, compatible = self.histogram_group_statistics(group)
             all_zero = exact_zero and self.histogram_is_exact_zero(group)
             incompatible |= group['count'] > 0 and not (compatible or all_zero)
-            unresolved = (
-                first_bucket_statistics(group['profiles'], group['count'])
-                if compatible and not all_zero
-                else frozenset()
-            )
+            corrections = {}
+            if all_zero:
+                corrections = dict.fromkeys(QUANTILES, (0.0, None))
+            elif compatible:
+                corrections = quantile_corrections(group['profiles'], group['count'])
             bounds = (
                 histogram_lower_bounds(group['profiles'], count=group['count'])
                 if compatible and not all_zero
                 else {}
             )
-            if unresolved:
+            if any(bound is not None for _, bound in corrections.values()):
                 self.histogram_first_bucket_unresolved(metric)
             elif bounds and metric.reason in (None, 'no_samples'):
                 metric.reason = 'histogram_quantile_out_of_range'
             for stat in HISTOGRAM_STATISTICS:
-                value = stats[stat]
-                if stat != 'avg':
-                    if all_zero:
-                        value = 0.0
-                    elif stat in unresolved or stat in bounds:
-                        value = None
+                value, upper_bound = corrections.get(stat, (stats[stat], None))
+                if stat in bounds:
+                    value = None
                 metric.summaries.append(
                     MetricSummary(
                         statistic=stat,
                         dimensions=MetricDimensions(role=role or None),
                         value=_finite(value),
                         lower_bound=bounds.get(stat),
+                        upper_bound=upper_bound,
                         sample_count=group['count'],
                     )
                 )

@@ -2,7 +2,7 @@
 
 import math
 from collections import defaultdict
-from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries
 
@@ -47,27 +47,43 @@ def first_bucket_ceiling(
     return bound if 0 < bound < math.inf else None
 
 
-def first_bucket_statistics(
+def quantile_corrections(
     profiles: Mapping[object, Mapping[float, float]], count: float
-) -> FrozenSet[str]:
-    """Find the percentiles whose rank falls inside the first positive bucket.
+) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+    """Replace percentiles that bucket interpolation misreports.
 
-    That bucket only bounds them from above, so interpolation reflects its width
-    rather than the observations. Ranks covered by an empty-width zero bucket, or
-    landing exactly on the ceiling, are resolved.
+    A rank inside the first positive bucket is only bounded from above, so
+    interpolation reflects the bucket width rather than the observations. A rank
+    that lands on a cumulative count is the ceiling of that bucket; rounding can
+    otherwise push it past empty buckets into the next populated one.
+
+    Args:
+        profiles: Validated cumulative buckets with equal bounds, by source.
+        count: Observations across all sources.
+
+    Returns:
+        A (value, upper bound) pair for each percentile to replace. The value is
+        None when only the bound is known.
     """
-    bound = first_bucket_ceiling(profiles)
-    if bound is None or count <= 0:
-        return frozenset()
-    zero = sum(profile.get(0, 0) for profile in profiles.values()) / count
-    fraction = sum(profile[bound] for profile in profiles.values()) / count
-    return frozenset(
-        stat
-        for stat, quantile in QUANTILES.items()
-        if zero < quantile < fraction
-        and not math.isclose(quantile, fraction, rel_tol=1e-9)
-        and not math.isclose(quantile, zero, rel_tol=1e-9)
-    )
+    ceiling = first_bucket_ceiling(profiles)
+    if ceiling is None or count <= 0:
+        return {}
+    merged = {
+        bound: sum(profile[bound] for profile in profiles.values())
+        for bound in sorted(next(iter(profiles.values())))
+        if math.isfinite(bound)
+    }
+    corrections = {}
+    for stat, quantile in QUANTILES.items():
+        rank = quantile * count
+        edge = next(
+            (b for b, below in merged.items() if math.isclose(below, rank)), None
+        )
+        if edge is not None:
+            corrections[stat] = edge, None
+        elif merged.get(0, 0) < rank < merged[ceiling]:
+            corrections[stat] = None, ceiling
+    return corrections
 
 
 def group_key(dimensions: MetricDimensions, view: str) -> object:

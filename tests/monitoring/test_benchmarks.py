@@ -415,6 +415,44 @@ async def test_hidden_per_source_observation_is_restricted_without_source_count(
     assert 'secret-source' not in result.model_dump_json()
 
 
+def test_phase_projection_drops_bounds_of_masked_points():
+    from gpustack.schemas.model_metrics import MetricSeries, ModelMetric
+    from gpustack.schemas.benchmark_monitoring import BenchmarkModelMetrics
+
+    result = BenchmarkModelMetrics(
+        model_id=9,
+        start=1000,
+        end=1100,
+        step=15,
+        rate_window_seconds=75,
+        last_refreshed_at=1100,
+        history_scope='benchmark_snapshot',
+        metrics={
+            'itl': ModelMetric(
+                kind='histogram',
+                unit='seconds',
+                measurement_scope='engine_local',
+                status='available',
+                series=[
+                    MetricSeries(
+                        name='decode',
+                        statistic='p50',
+                        points=[(at, None) for at in (1000, 1075, 1100)],
+                        lower_bounds=[(1000, 5)],
+                        upper_bounds=[(1075, 0.01), (1100, 0.01)],
+                    )
+                ],
+            )
+        },
+    )
+    _module()._project_samples(result, _history(), '128:0')
+
+    line = result.metrics['itl'].series[0]
+    assert line.points == [(1000, None), (1075, None)]
+    assert line.lower_bounds is None
+    assert line.upper_bounds == [(1075, 0.01)]
+
+
 def test_short_phase_masks_rolling_points_and_retains_real_summary():
     from gpustack.schemas.model_metrics import MetricSeries, MetricSummary, ModelMetric
     from gpustack.schemas.benchmark_monitoring import BenchmarkModelMetrics

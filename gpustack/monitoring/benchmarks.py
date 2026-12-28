@@ -677,6 +677,13 @@ def _project_samples(response, history, phase_id):
                 for t, v in series.points
                 if response.start <= t < response.end
             ]
+            for name in ('lower_bounds', 'upper_bounds'):
+                bounds = [
+                    (t, bound)
+                    for t, bound in getattr(series, name) or []
+                    if earliest <= t < response.end
+                ]
+                setattr(series, name, bounds or None)
         if (
             phase_id is not None
             and metric.kind != 'gauge'

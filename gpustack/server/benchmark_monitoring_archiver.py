@@ -65,29 +65,35 @@ def _series_key(line):
 
 
 def _has_observation(metric):
-    return any(
-        summary.value is not None or summary.lower_bound is not None
-        for summary in metric.summaries
-    ) or any(
-        line.lower_bounds or any(value is not None for _, value in line.points)
+    return any(summary.observed for summary in metric.summaries) or any(
+        line.censored or any(value is not None for _, value in line.points)
         for line in metric.series
     )
 
 
 def _merge_line(current, previous, start, end):
-    """Use fresh observations while retaining durable values at missing ticks."""
+    """Use fresh observations while retaining durable values at missing ticks.
+
+    A fresh bound is an observation: it replaces a saved value at the same tick.
+    """
     samples = dict(previous.points) if previous else {}
-    bounds = dict(previous.lower_bounds or []) if previous else {}
+    lower = dict(previous.lower_bounds or []) if previous else {}
+    upper = dict(previous.upper_bounds or []) if previous else {}
+    censored = current.censored
     for at, value in current.points:
-        if value is not None or samples.get(at) is None:
+        if value is not None or at in censored or samples.get(at) is None:
             samples[at] = value
     for at, bound in current.lower_bounds or []:
-        bounds[at] = max(bound, bounds.get(at, bound))
+        lower[at] = max(bound, lower.get(at, bound))
+        upper.pop(at, None)
+    for at, bound in current.upper_bounds or []:
+        upper[at] = bound
+        lower.pop(at, None)
     line = current.model_copy()
     line.points = sorted((at, v) for at, v in samples.items() if start <= at < end)
-    line.lower_bounds = [
-        (at, bounds[at]) for at, v in line.points if v is None and at in bounds
-    ] or None
+    gaps = [at for at, v in line.points if v is None]
+    line.lower_bounds = [(at, lower[at]) for at in gaps if at in lower] or None
+    line.upper_bounds = [(at, upper[at]) for at in gaps if at in upper] or None
     return line
 
 
@@ -105,7 +111,8 @@ def _unbounded_percentile_gaps(metric):
 
 def _retains_percentile_values(current, previous, start, end):
     updated = {
-        _series_key(line): {at for at, value in line.points if value is not None}
+        _series_key(line): line.censored
+        | {at for at, value in line.points if value is not None}
         for line in current.series
         if line.statistic in QUANTILES
     }
@@ -138,7 +145,7 @@ def _merge_metric(current, previous, start, end, *, same_window, summary_only):
         summaries = {_series_key(s): s for s in current.summaries}
         for saved in previous.summaries:
             latest = summaries.get(_series_key(saved))
-            if latest is None or latest.value is None and latest.lower_bound is None:
+            if latest is None or not latest.observed:
                 summaries[_series_key(saved)] = saved
         metric.summaries = list(summaries.values())
     if metric.status in ('query_error', 'no_data') and _has_observation(metric):
@@ -230,8 +237,7 @@ def _data_partial(response):
         or (
             metric.status in ('available', 'stale')
             and any(
-                sum(v is not None for _, v in line.points)
-                + len(line.lower_bounds or [])
+                sum(v is not None for _, v in line.points) + len(line.censored)
                 < expected
                 for line in metric.series
             )
@@ -855,12 +861,13 @@ class BenchmarkMonitoringArchiver:
                     line.lower_bounds = [
                         (t, v) for t, v in line.lower_bounds if t < cutoff
                     ]
+                if line.upper_bounds:
+                    line.upper_bounds = [
+                        (t, v) for t, v in line.upper_bounds if t < cutoff
+                    ]
             for summary in metric.summaries:
-                summary.value, summary.lower_bound, summary.sample_count = (
-                    None,
-                    None,
-                    None,
-                )
+                summary.value = summary.sample_count = None
+                summary.lower_bound = summary.upper_bound = None
             if metric.status not in ('unsupported', 'not_applicable', 'query_error'):
                 metric.reason = 'historical_association_changed'
                 metric.status = 'no_data'

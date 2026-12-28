@@ -629,6 +629,21 @@ async def test_first_bucket_tpot_keeps_average_without_fabricated_percentiles(
             {'p50': 0, 'p95': None, 'p99': None},
             'histogram_first_bucket_unresolved',
         ),
+        (
+            {
+                '0': 9900 - 1e-9,
+                '0.01': 9900 - 1e-9,
+                '0.025': 9900 - 1e-9,
+                '0.05': 10000,
+            },
+            {'p50': 0, 'p95': 0, 'p99': 0},
+            None,
+        ),
+        (
+            {'0.01': 5000 - 1e-9, '0.025': 5000 - 1e-9, '0.05': 10000},
+            {'p50': 0.01, 'p95': 0.0475, 'p99': 0.0495},
+            None,
+        ),
     ],
     ids=[
         'single-outlier',
@@ -636,6 +651,8 @@ async def test_first_bucket_tpot_keeps_average_without_fabricated_percentiles(
         'rank-on-ceiling',
         'median-in-zero-bucket',
         'median-on-zero-bucket-edge',
+        'zero-bucket-edge-before-empty-buckets',
+        'first-bucket-edge-before-empty-buckets',
     ],
 )
 async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
@@ -703,6 +720,15 @@ async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
     assert {
         line.statistic: line.points[0][1] for line in metric.series
     } == pytest.approx(expected, abs=1e-12)
+    unresolved = {stat for stat, value in expected.items() if value is None}
+    assert {
+        s.statistic: s.upper_bound
+        for s in metric.summaries
+        if s.upper_bound is not None
+    } == dict.fromkeys(unresolved, 0.01)
+    assert {
+        line.statistic: line.upper_bounds for line in metric.series if line.upper_bounds
+    } == dict.fromkeys(unresolved, [(5000, 0.01)])
 
 
 @pytest.mark.asyncio
