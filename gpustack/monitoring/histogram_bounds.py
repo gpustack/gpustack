@@ -2,7 +2,7 @@
 
 import math
 from collections import defaultdict
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries
 
@@ -47,18 +47,25 @@ def first_bucket_ceiling(
     return bound if 0 < bound < math.inf else None
 
 
-def all_in_first_bucket(
+def first_bucket_statistics(
     profiles: Mapping[object, Mapping[float, float]], count: float
-) -> bool:
-    if count <= 0:
-        return False
+) -> FrozenSet[str]:
+    """Find the percentiles whose rank falls inside the first positive bucket.
+
+    That bucket only bounds them from above, so interpolation reflects its width
+    rather than the observations. Ranks covered by an empty-width zero bucket, or
+    landing exactly on the ceiling, are resolved.
+    """
     bound = first_bucket_ceiling(profiles)
-    return (
-        bound is not None
-        and all(profile.get(0, 0) == 0 for profile in profiles.values())
-        and math.isclose(
-            sum(profile[bound] for profile in profiles.values()), count, rel_tol=1e-9
-        )
+    if bound is None or count <= 0:
+        return frozenset()
+    zero = sum(profile.get(0, 0) for profile in profiles.values()) / count
+    fraction = sum(profile[bound] for profile in profiles.values()) / count
+    return frozenset(
+        stat
+        for stat, quantile in QUANTILES.items()
+        if zero < quantile < fraction
+        and not math.isclose(quantile, fraction, rel_tol=1e-9)
     )
 
 
@@ -124,12 +131,6 @@ def requires_bound_check(
         and any(value is not None and value >= bound for _, value in line.points)
         for line in series
     )
-
-
-def is_first_bucket_estimate(
-    value: Optional[float], bound: float, quantile: float
-) -> bool:
-    return value is not None and math.isclose(value, bound * quantile, rel_tol=1e-9)
 
 
 def _cdf_fractions(rows, ceilings, view):

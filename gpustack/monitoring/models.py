@@ -33,13 +33,11 @@ from gpustack.utils.model_instance_workers import (
 from .catalog import model_metric_definitions
 from .histogram_bounds import (
     QUANTILES,
-    all_in_first_bucket,
     apply_lower_bounds,
     ceiling_scopes,
-    first_bucket_ceiling,
+    first_bucket_statistics,
     group_key,
     histogram_lower_bounds,
-    is_first_bucket_estimate,
     requires_bound_check,
     trend_ceilings,
 )
@@ -856,6 +854,7 @@ class _Collection:
         )
 
     def histogram_first_bucket_points(self, rows, *, exact_zero):
+        """Map each sample to its unresolved percentiles, or None when all are 0."""
         points = {}
         for timestamp, parts in _histogram_range_samples(rows).items():
             groups = self.histogram_groups(
@@ -868,13 +867,10 @@ class _Collection:
             for key, group in groups.items():
                 sample = key, timestamp
                 if exact_zero and self.histogram_is_exact_zero(group):
-                    points[sample] = 0.0
+                    points[sample] = None
                 elif self.histogram_group_statistics(group)[1]:
-                    profiles = group['profiles']
-                    points[sample] = (
-                        first_bucket_ceiling(profiles)
-                        if all_in_first_bucket(profiles, group['count'])
-                        else None
+                    points[sample] = first_bucket_statistics(
+                        group['profiles'], group['count']
                     )
         return points
 
@@ -885,19 +881,15 @@ class _Collection:
         censored, incomplete = False, False
         for line in percentiles:
             key = group_key(line.dimensions, self.view)
-            quantile = QUANTILES[line.statistic]
             for index, (timestamp, value) in enumerate(line.points):
                 sample = key, timestamp
-                bound = points.get(sample)
-                if bound == 0:
+                if sample not in points:
+                    incomplete |= value is not None
+                elif points[sample] is None:
                     line.points[index] = timestamp, 0.0
-                elif bound is not None and is_first_bucket_estimate(
-                    value, bound, quantile
-                ):
+                elif value is not None and line.statistic in points[sample]:
                     line.points[index] = timestamp, None
                     censored = True
-                elif value is not None and sample not in points:
-                    incomplete = True
         if incomplete:
             self.histogram_bounds_unavailable(metric, failed)
         elif censored:
@@ -1074,17 +1066,17 @@ class _Collection:
             stats, compatible = self.histogram_group_statistics(group)
             all_zero = exact_zero and self.histogram_is_exact_zero(group)
             incompatible |= group['count'] > 0 and not (compatible or all_zero)
-            first_bucket_only = (
-                compatible
-                and not all_zero
-                and all_in_first_bucket(group['profiles'], group['count'])
+            unresolved = (
+                first_bucket_statistics(group['profiles'], group['count'])
+                if compatible and not all_zero
+                else frozenset()
             )
             bounds = (
                 histogram_lower_bounds(group['profiles'], count=group['count'])
                 if compatible and not all_zero
                 else {}
             )
-            if first_bucket_only:
+            if unresolved:
                 self.histogram_first_bucket_unresolved(metric)
             elif bounds and metric.reason in (None, 'no_samples'):
                 metric.reason = 'histogram_quantile_out_of_range'
@@ -1093,7 +1085,7 @@ class _Collection:
                 if stat != 'avg':
                     if all_zero:
                         value = 0.0
-                    elif first_bucket_only or stat in bounds:
+                    elif stat in unresolved or stat in bounds:
                         value = None
                 metric.summaries.append(
                     MetricSummary(
