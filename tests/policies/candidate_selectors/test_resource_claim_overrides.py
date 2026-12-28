@@ -648,19 +648,25 @@ def sglang_tp2_backend():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skip_evaluation", [False, True])
 async def test_sglang_metadata_preserves_catalog_error(
-    config, monkeypatch, sglang_tp2_backend
+    config, monkeypatch, sglang_tp2_backend, skip_evaluation
 ):
     from gpustack.scheduler import evaluator, scheduler
 
     model = deployment(
         BackendEnum.SGLANG,
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"} if skip_evaluation else {},
         backend_version="custom",
         gpu_selector=GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)]),
     )
     model.categories = []
     lookup = AsyncMock(
-        side_effect=[sglang_tp2_backend, TimeoutError("catalog timeout")]
+        side_effect=[
+            sglang_tp2_backend,
+            TimeoutError("catalog timeout"),
+            sglang_tp2_backend,
+        ]
     )
     monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
     monkeypatch.setattr(
@@ -672,7 +678,7 @@ async def test_sglang_metadata_preserves_catalog_error(
     )
     session = AsyncMock()
     await evaluator.set_default_spec(session, model, [], backend_families={})
-    with pytest.raises(ConnectionError) as error:
+    with pytest.raises(scheduler.SGLangLaunchUnavailable) as error:
         await evaluator.evaluate_model_metadata(
             config, model, [], session=session, backend_families={}
         )
@@ -681,6 +687,12 @@ async def test_sglang_metadata_preserves_catalog_error(
     )
     assert lookup.await_count == 2
     assert model.gpu_selector.gpus_per_replica is None
+
+    valid, messages = await evaluator.evaluate_model_metadata(
+        config, model, [], session=session, backend_families={}
+    )
+    assert valid, messages
+    assert model.gpu_selector.gpus_per_replica == 2
 
 
 @pytest.mark.asyncio
