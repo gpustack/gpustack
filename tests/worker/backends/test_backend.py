@@ -6868,6 +6868,164 @@ def test_sglang_run_command_accepts_rendered_tp_template():
     assert '{{TP_SIZE}}' not in argv
 
 
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("--tp={{WIDTH}}", ["--tp=2"]),
+        ("--pp-size=2", ["--pp-size=2"]),
+        ("--dp=2", []),
+        ("--dp-size=1", ["--tp-size"]),
+        ("--data-parallel-size 2 --enable-dp-attention", ["--tp-size"]),
+        ("--attn-dp-size=2", ["--tp-size"]),
+        ("--dp=2 --attn-dp-size=2", []),
+        ("--chat-template 'text --tp=1'", ["--tp-size"]),
+    ],
+)
+def test_sglang_parallelism_in_command_prevents_auto_tp(
+    version_template, command, expected
+):
+    backend = _sglang_command_contract_backend(
+        command, version_template=version_template
+    )
+    backend._model.backend_parameters = []
+    backend._model.env = {"WIDTH": "2"}
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(40000, False, True)
+    assert [arg for arg in argv if arg.startswith(("--tp", "--pp"))] == expected
+
+
+def test_sglang_entrypoint_parallelism_prevents_auto_tp():
+    backend = _sglang_command_contract_backend("--model-path {{model_path}}")
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(
+        40000, False, True, entrypoint=["sglang", "serve", "--tp=2"]
+    )
+    assert "--tp-size" not in argv
+
+
+@pytest.mark.parametrize("tp,expected_pp", [("{{gpu_count}}", 2), ("4", 1)])
+def test_sglang_version_command_multinode_tp(tp, expected_pp):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend("--tp=" + tp, version_template=True)
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = [0, 1]
+    instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert "--tp-size" not in argv
+    assert find_last_int_parameter(argv, ["tp"], tokenized=True) == 4 // expected_pp
+    pp = find_last_int_parameter(argv, ["pp-size"], tokenized=True)
+    assert (pp or 1) == expected_pp
+
+
+def _set_sglang_pipeline_workers(backend, local_width, nodes):
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = list(range(local_width))
+    instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(
+            worker_id=i, worker_ip=f"10.0.0.{i}", gpu_indexes=instance.gpu_indexes
+        )
+        for i in range(2, nodes + 1)
+    ]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "command,parameters,local_width,nodes,expected_tp,expected_pp",
+    [
+        ("--tp={{gpu_count}} --pp-size=1", [], 1, 2, 1, 2),
+        (
+            "--tensor-parallel-size {{gpu_count}} --pipeline-parallel-size 1",
+            [],
+            2,
+            2,
+            2,
+            2,
+        ),
+        ("--tp={{gpu_count}} --pp-size=1", [], 1, 3, 1, 3),
+        ("--tp={{gpu_count}} --pp-size=2", [], 1, 2, 1, 2),
+        ("--tp=2 --pp-size=1", [], 1, 2, 2, 1),
+        ("--tp=2 --pp-size=1", [], 2, 2, 2, 1),
+        ("--tp={{gpu_count}} --pp-size=1 {{EXTRA}}", [], 2, 2, 2, 1),
+        ("--{{TP_ARG}}={{gpu_count}} --pp-size=1", [], 2, 2, 2, 2),
+        ("--tp={{gpu_count}} --pp-size=1", ["--tp-size=2"], 1, 2, 2, 1),
+        ("--tp={{gpu_count}} --pp-size=1", ["--pp-size=1"], 1, 2, 1, 1),
+    ],
+)
+def test_sglang_multinode_pipeline_default(
+    version_template, command, parameters, local_width, nodes, expected_tp, expected_pp
+):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend(
+        command, version_template=version_template
+    )
+    backend._model.backend_parameters = parameters
+    backend._model.env = {"EXTRA": "--tp=2", "TP_ARG": "tp", "gpu_count": "9"}
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
+    argv, _ = backend._build_command_args(40000, True, True)
+    tp = find_last_int_parameter(
+        argv, ["tp", "tp-size", "tensor-parallel-size"], tokenized=True
+    )
+    pp = find_last_int_parameter(
+        argv, ["pp-size", "pipeline-parallel-size"], tokenized=True
+    )
+    assert (tp, pp) == (expected_tp, expected_pp)
+    assert find_last_int_parameter(argv, ["nnodes"], tokenized=True) == nodes
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "tp,local_width,nodes,expected_pp",
+    [
+        ("{{gpu_count}}", 1, 2, 2),
+        ("{{gpu_count}}", 2, 2, 2),
+        ("{{gpu_count}}", 1, 3, 3),
+        ("2", 2, 2, 1),
+    ],
+)
+def test_sglang_multinode_rendered_env_tp(
+    version_template, tp, local_width, nodes, expected_pp
+):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend(
+        "--tp={{TP_SIZE}} --pp-size=1", version_template=version_template
+    )
+    backend._model.env = {"TP_SIZE": tp, "gpu_count": "9"}
+    backend._model.backend_parameters = []
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
+    # Once rendered, a literal TP and a worker-local TP can be identical.
+    backend.build_versioned_command_args = lambda _: (
+        [f"--tp={local_width}", "--pp-size=1"],
+        False,
+    )
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert find_last_int_parameter(argv, ["pp-size"], tokenized=True) == expected_pp
+    assert "--tp-size" not in argv
+
+
 def test_sglang_run_command_dpa_keeps_automatic_tp_for_two_gpus():
     from gpustack.utils.command import find_last_parameter
 

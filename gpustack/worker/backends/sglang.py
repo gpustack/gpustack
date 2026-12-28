@@ -42,12 +42,15 @@ from gpustack.schemas.models import (
 from gpustack.utils.command import (
     backend_version_in_range,
     find_bool_parameter,
+    find_last_parameter,
     find_parameter,
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_sglang_priority_scheduling_arguments,
     request_priority_injection_enabled,
+    sglang_command_parallelism,
 )
+from gpustack.utils.context_length import split_command_arguments
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
@@ -57,6 +60,7 @@ from gpustack.utils.sglang_port_layout import (
     cp_uses_attention_tcp,
     sglang_port_layout_for_instance,
 )
+from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.backends.base import (
@@ -634,6 +638,32 @@ class SGLangServer(InferenceServer):
 
         return env
 
+    def _uses_local_tp_template(self) -> bool:
+        """Distinguish Worker-local TP from an equally sized literal TP."""
+        command = self._model.run_command
+        if not command:
+            definition = self.inference_backend
+            version = definition.resolve_target_version(self._model.backend_version)
+            config = definition.version_configs.root.get(version)
+            command = (config and config.run_command) or definition.default_run_command
+        if not command or "{{" not in command:
+            return False
+        # An environment expansion may supply a later TP override. Keep
+        # allocation variables symbolic until the effective TP is known.
+        variables = {**self._family_backend_env(), **(self._model.env or {})}
+        for name in deployment_variables():
+            variables[name] = "{{" + name + "}}"
+        command = render(command, variables, context="run command")
+        # An env placeholder can supply the local TP value or the whole flag.
+        if "{{gpu_count}}" not in command:
+            return False
+        tp = find_last_parameter(
+            split_command_arguments(command),
+            ["tp", "tp-size", "tensor-parallel-size"],
+            tokenized=True,
+        )
+        return tp == "{{gpu_count}}"
+
     def _build_command_args(
         self,
         port: int,
@@ -664,7 +694,16 @@ class SGLangServer(InferenceServer):
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
-            self._model.backend_parameters, self._model_instance, is_distributed
+            self._model.backend_parameters,
+            self._model_instance,
+            is_distributed,
+            launch_args=[*(entrypoint or []), *arguments],
+            local_tp_template=(
+                is_distributed
+                and not uses_default_command
+                and not getattr(self._model_instance, "role", None)
+                and self._uses_local_tp_template()
+            ),
         )
         arguments.extend(auto_parallelism_arguments)
 
@@ -1173,6 +1212,9 @@ def get_auto_parallelism_arguments(
     backend_parameters: List[str],
     model_instance: ModelInstance,
     is_distributed: bool,
+    *,
+    launch_args: Optional[List[str]] = None,
+    local_tp_template: bool = False,
 ) -> List[str]:
     """
     Get auto parallelism arguments for SGLang based on GPU configuration.
@@ -1196,9 +1238,22 @@ def get_auto_parallelism_arguments(
     if parallelism is not None:
         return []
 
+    # A command declaring only DPA still needs TP inferred from the allocation.
+    declared = {}
+    if launch_args and not getattr(model_instance, "role", None):
+        declared = sglang_command_parallelism(launch_args, backend_parameters)
     if is_distributed:
-        # distributed across multiple workers
         tp, pp = cal_distributed_parallelism_arguments(model_instance)
+        # A template using {{gpu_count}} names only the local TP group.
+        # Preserve the inferred stages across nodes for that layout.
+        if declared == {"tp-size": tp} or (
+            local_tp_template
+            and declared == {"tp-size": tp, "pp-size": 1}
+            and pp == 1 + len(model_instance.distributed_servers.subordinate_workers)
+        ):
+            return ["--pp-size", str(pp)]
+        if declared:
+            return []
         return [
             "--tp-size",
             str(tp),
@@ -1206,11 +1261,9 @@ def get_auto_parallelism_arguments(
             str(pp),
         ]
 
-    # Check if tensor parallelism is already specified
-    if model_instance.gpu_indexes and len(model_instance.gpu_indexes) > 1:
-        gpu_count = len(model_instance.gpu_indexes)
-        if gpu_count > 1:
-            arguments.extend(["--tp-size", str(gpu_count)])
+    gpu_count = len(model_instance.gpu_indexes or [])
+    if not declared and gpu_count > 1:
+        arguments.extend(["--tp-size", str(gpu_count)])
 
     return arguments
 

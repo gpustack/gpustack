@@ -181,9 +181,13 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import (
+    find_last_int_parameter,
     find_last_parameter,
     find_parameter,
+    sglang_command_parallelism,
 )
+from gpustack.utils.context_length import split_command_arguments
+from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
@@ -419,9 +423,14 @@ class Scheduler:
                             model,
                             workers=sorted_workers,
                             raise_raw=True,
+                            session=session,
                             backend_families=backend_families,
                             for_enqueue=True,
                         )
+                except SGLangLaunchUnavailable as exc:
+                    # Retry on the periodic scan without saving the whole pool as width.
+                    logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
+                    return
                 except (PDPairingError, EngineCompatibilityError):
                     raise
                 except VLLMBackendUnavailable as exc:
@@ -2240,6 +2249,129 @@ def _gather_floor(
     )
 
 
+class SGLangLaunchUnavailable(ConnectionError):
+    """A sanitized diagnostic for a failed SGLang backend lookup."""
+
+    def __init__(self) -> None:
+        super().__init__("Could not resolve the SGLang backend launch configuration.")
+
+
+async def _sglang_placement_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str] = None,
+    *,
+    for_selection: bool = False,
+) -> Union[Model, ModelSpec]:
+    """Include inherited SGLang parallelism without changing the launch spec."""
+    if family != BackendEnum.SGLANG or role is not None:
+        return model
+    if model.roles or is_image_or_video_model(model) or is_gguf_model(model):
+        return model
+
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    # Only image resolution replaces an empty version with the catalog default.
+    spec = (
+        model.model_copy(update={"backend_version": None})
+        if model.backend_version == "" and not model.image_name
+        else model
+    )
+    template = await _load_launch_template(session, spec)
+    if not template.resolvable:
+        raise SGLangLaunchUnavailable()
+    # The Worker supplies these variables after placement. In particular, an env
+    # entry named gpu_count cannot choose the size of its own allocation.
+    variables = dict(template.render_env)
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    command = render(template.run_command, variables, context="run command")
+    argv = [*template.entrypoint_args, *split_command_arguments(command)]
+    inherited = sglang_command_parallelism(argv, template.backend_parameters)
+    if not inherited:
+        return model
+    parameters = [f"--{key}={value}" for key, value in inherited.items()]
+    # An explicit DP override can still be attention-only inside inherited TP.
+    # Keep the command's DPA qualifiers alongside the inherited dimensions.
+    if "--enable-dp-attention" in argv:
+        parameters.append("--enable-dp-attention")
+    attention_aliases = ("attn-dp-size", "attention-data-parallel-size")
+    attention = find_last_int_parameter(argv, attention_aliases, tokenized=True)
+    if attention and not find_last_parameter(
+        template.backend_parameters, attention_aliases
+    ):
+        parameters.append(f"--attn-dp-size={attention}")
+    projected = model.model_copy(
+        update={"backend_parameters": [*parameters, *template.backend_parameters]}
+    )
+    selector = model.gpu_selector
+    if (
+        for_selection
+        and selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+    ):
+        # Metadata checks may have been skipped. Keep the inferred width local
+        # to selection and never shrink an unclassified diffusion allocation.
+        if not model.categories and (
+            find_last_parameter(argv, ["num-gpus"], tokenized=True)
+            or find_last_parameter(template.backend_parameters, ["num-gpus"])
+        ):
+            return projected
+        width = model_gpus_per_replica(projected, backend_family=family)
+        sized = selector.model_copy(update={"gpus_per_replica": width})
+        projected = projected.model_copy(update={"gpu_selector": sized})
+    return projected
+
+
+async def _sglang_selector_model(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str],
+) -> Tuple[Optional[Union[Model, ModelSpec]], List[str]]:
+    """Report launch configuration failures as placement refusals before selection."""
+    try:
+        projected = await _sglang_placement_model(
+            session, model, family, role, for_selection=True
+        )
+        return projected, []
+    except SGLangLaunchUnavailable as exc:
+        # A preview caches placement refusals. Only live instances can retry
+        # an ordinary refusal on the next scheduling cycle.
+        if isinstance(model, ModelSpec):
+            raise
+        return None, [str(exc)]
+    except Exception as exc:
+        return None, [
+            f"Failed to resolve the SGLang backend launch configuration: {exc}"
+        ]
+
+
+async def set_sglang_manual_width(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    backend_families: Optional[Mapping[str, str]],
+    *,
+    before_metadata: bool = False,
+) -> Optional[bool]:
+    """Return whether the width changed, or None to defer until classification."""
+    selector = model.gpu_selector
+    if not selector or not selector.gpu_ids or selector.gpus_per_replica:
+        return False
+    family = get_backend_family(model, backend_families)
+    projected = await _sglang_placement_model(session, model, family)
+    if projected is model:
+        return False
+    if before_metadata and not model.categories:
+        # Diffusion launches use --num-gpus independently of text parallelism.
+        return None
+    width = model_gpus_per_replica(projected, backend_family=family)
+    model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+    return True
+
+
 def _instance_scheduling_model(
     model: Model,
     instance: Optional[ModelInstance],
@@ -2854,6 +2986,11 @@ async def find_candidate(
     )
 
     # Initialize candidate selector.
+    launch_model = model
+    model, errors = await _sglang_selector_model(session, model, backend_family, role)
+    if model is None:
+        return None, errors
+
     try:
         candidates_selector = build_candidate_selector(
             config,
@@ -2875,6 +3012,9 @@ async def find_candidate(
     except Exception as e:
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
+    # Inherited parallelism only sizes the selector. Admission and scoring use
+    # the deployment's original parameters.
+    model = launch_model
     validation = EngineValidation.for_model(model, config=config)
     candidates = await _select_candidates(
         candidates_selector,
@@ -3166,6 +3306,7 @@ async def evaluate_pretrained_config(
     workers: Optional[List[Worker]] = None,
     raise_raw: bool = False,
     *,
+    session: Optional[AsyncSession] = None,
     backend_families: Optional[Mapping[str, str]] = None,
     validation_warnings: Optional[List[str]] = None,
     for_enqueue: bool = False,
@@ -3176,6 +3317,7 @@ async def evaluate_pretrained_config(
         model: Model to evaluate.
         workers: Optional list of workers (for LOCAL_PATH).
         raise_raw: If True, raise the raw exception.
+        session: Backend catalog session for inherited launch arguments.
         for_enqueue: Keep the metadata fallback for deployments without an
             explicit architecture validation policy.
     Returns:
@@ -3189,6 +3331,10 @@ async def evaluate_pretrained_config(
         validation_warnings=validation_warnings,
         for_enqueue=for_enqueue,
     )
+    modified = (
+        await set_sglang_manual_width(session, model, backend_families) or modified
+    )
+
     family = get_backend_family(model, backend_families)
     version_width = await set_vllm_version_width(None, model, family)
     modified = version_width is VLLMVersionWidth.UPDATED or modified

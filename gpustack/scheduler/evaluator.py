@@ -945,7 +945,7 @@ async def _run_pre_placement_evaluations(
     initial_width = gpu_pool_width(model)
     evaluations = [
         (evaluate_model_input, (session, model, cluster_id), {}),
-        (evaluate_model_metadata, (config, model, workers), {}),
+        (evaluate_model_metadata, (config, model, workers), {"session": session}),
         (
             evaluate_environment,
             (model, workers),
@@ -2467,6 +2467,7 @@ async def evaluate_model_metadata(
     model: ModelSpec,
     workers: List[Worker],
     *,
+    session: Optional[AsyncSession] = None,
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
     warnings = []
@@ -2530,11 +2531,16 @@ async def evaluate_model_metadata(
             await scheduler.evaluate_pretrained_config(
                 model,
                 workers=workers,
+                session=session,
                 backend_families=backend_families,
                 validation_warnings=warnings,
             )
     except Exception as e:
-        unavailable = transient_metadata_error(e)
+        unavailable = (
+            e
+            if isinstance(e, scheduler.SGLangLaunchUnavailable)
+            else transient_metadata_error(e)
+        )
         if _ignore_metadata_error(model, e):
             secrets = _evaluation_secrets(config, model)
             logger.warning(
@@ -2633,6 +2639,11 @@ async def set_default_spec(
     if get_backend(model) != original_backend:
         backend_families.update(await load_model_backend_families(session, model))
         family = get_backend_family(model, backend_families)
+    sglang_width = await scheduler.set_sglang_manual_width(
+        session, model, backend_families, before_metadata=True
+    )
+    if sglang_width:
+        modified = True
     before = model.distributed_inference_across_workers
     if (
         "distributed_inference_across_workers" not in model.model_fields_set
@@ -2653,7 +2664,7 @@ async def set_default_spec(
         return True
     # Metadata can still select Omni, whose manual GPU pool may be smaller
     # than the declared parallelism. Do not pin a text-model width before then.
-    if (
+    if sglang_width is None or (
         not model.backend
         and not model.categories
         and (model.backend_parameters or model.run_command)
@@ -3034,7 +3045,13 @@ def _extract_definition_launch_config(
     get_entrypoint = getattr(definition, "get_container_entrypoint", None)
     if callable(get_entrypoint):
         entrypoint_args = list(get_entrypoint(resolved_version) or [])
-    if not entrypoint_args:
+    # An SGLang Worker uses its own entrypoint if the version lookup returns
+    # none. A raw catalog default may describe a different GPU layout.
+    sglang = (
+        backend_name == BackendEnum.SGLANG
+        or getattr(definition, "backend_family", None) == BackendEnum.SGLANG
+    )
+    if not entrypoint_args and not (sglang and callable(get_entrypoint)):
         raw_entrypoint = (
             getattr(version_config, "entrypoint", None) if version_config else None
         ) or getattr(definition, "default_entrypoint", None)
