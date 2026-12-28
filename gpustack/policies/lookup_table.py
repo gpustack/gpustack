@@ -13,7 +13,10 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 from packaging.version import InvalidVersion, Version
 
 from gpustack import envs
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.policies.utils import (
     get_ram_claim_from_model_env,
     get_vram_claim_from_model_env,
@@ -900,21 +903,27 @@ async def _read_lookup_tensors(
             ),
         )
 
-    async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
-        try:
-            async with WorkerFilesystemClient() as client:
+    async with WorkerFilesystemClient() as client:
+
+        async def read_on_worker(worker: Worker) -> Optional[Dict[str, Dict[str, Any]]]:
+            try:
                 kwargs: Dict[str, Any] = {"pattern": pattern}
                 if require_index:
                     kwargs["require_index"] = True
                 return await client.read_safetensors_tensors(worker, path, **kwargs)
-        except Exception as e:
-            logger.debug(
-                "Failed to read safetensors headers on worker %s: %s", worker.id, e
-            )
-            return None
+            except Exception as e:
+                logger.debug(
+                    "Failed to read safetensors headers on worker %s: %s",
+                    worker.id,
+                    e,
+                )
+                return None
 
-    for task in asyncio.as_completed([read_on_worker(w) for w in workers]):
-        result = await task
+        result = await probe_workers_until_first(
+            workers,
+            read_on_worker,
+            lambda r: r is not None,
+        )
         if result is not None:
             return _store_lookup_tensors(cache, cache_key, result)
     raise FileNotFoundError(f"Cannot read safetensors headers of {path} on workers")

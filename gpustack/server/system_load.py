@@ -14,6 +14,37 @@ logger = logging.getLogger(__name__)
 _PROVISIONING_STATES = tuple(
     state for state in WorkerStateEnum if state.is_provisioning
 )
+_PROVISIONING_STATE_VALUES = frozenset(state.value for state in _PROVISIONING_STATES)
+
+
+def _is_provisioning_state(state: Any) -> bool:
+    if isinstance(state, WorkerStateEnum):
+        return state.is_provisioning
+    return getattr(state, "value", state) in _PROVISIONING_STATE_VALUES
+
+
+def _parse_raw_status(status: Any) -> Any:
+    if status is None:
+        return None
+    if isinstance(status, (str, bytes, bytearray)):
+        try:
+            status = json.loads(status)
+        except (TypeError, ValueError) as e:
+            logger.warning("Failed to parse raw worker status JSON: %s", e)
+            return None
+        if not isinstance(status, dict):
+            return None
+    return status
+
+
+def _status_gpu_count(status: Any) -> int:
+    if status is None:
+        return 0
+    if isinstance(status, dict):
+        devices = status.get("gpu_devices")
+        return len(devices) if isinstance(devices, list) else 0
+    devices = getattr(status, "gpu_devices", None)
+    return len(devices) if devices else 0
 
 
 def _extract_status_rates(
@@ -21,17 +52,9 @@ def _extract_status_rates(
 ) -> Tuple[float, float, int, float, int, float]:
     """Extract (cpu, mem, gpu_cnt, gpu_sum, vram_cnt, vram_sum) from either a
     ``WorkerStatus`` model or a raw JSON dict/string without Pydantic hydration."""
+    status = _parse_raw_status(status)
     if status is None:
         return 0.0, 0.0, 0, 0.0, 0, 0.0
-
-    if isinstance(status, (str, bytes, bytearray)):
-        try:
-            status = json.loads(status)
-        except (TypeError, ValueError) as e:
-            logger.warning("Failed to parse raw worker status JSON: %s", e)
-            return 0.0, 0.0, 0, 0.0, 0, 0.0
-        if not isinstance(status, dict):
-            return 0.0, 0.0, 0, 0.0, 0, 0.0
 
     if isinstance(status, dict):
         cpu_obj = status.get("cpu")
@@ -192,6 +215,24 @@ def compute_system_load(workers: List[Worker]) -> List[SystemLoad]:
     return _build_system_loads(cpu_memory_by_cluster, gpu_vram_by_cluster)
 
 
+def summarize_worker_rows(
+    rows: Iterable[Tuple[Optional[int], Any, Any]],
+) -> Tuple[int, int, List[SystemLoad]]:
+    """Compute (worker_count, gpu_count, system_loads) in one pass over raw
+    ``(cluster_id, state, status)`` rows without Pydantic hydration."""
+    worker_count = 0
+    gpu_count = 0
+    active_rows: List[Tuple[Optional[int], Any]] = []
+    for cluster_id, state, raw_status in rows:
+        worker_count += 1
+        parsed = _parse_raw_status(raw_status)
+        gpu_count += _status_gpu_count(parsed)
+        if not _is_provisioning_state(state):
+            active_rows.append((cluster_id, parsed))
+    cpu_mem, gpu_vram = _accumulate_cluster_loads(active_rows)
+    return worker_count, gpu_count, _build_system_loads(cpu_mem, gpu_vram)
+
+
 class SystemLoadCollector:
     def __init__(self, interval=60):
         self.interval = interval
@@ -205,7 +246,12 @@ class SystemLoadCollector:
                 Worker.state.not_in(_PROVISIONING_STATES),
             )
             rows = (await session.exec(stmt)).all()
-            cpu_mem, gpu_vram = _accumulate_cluster_loads(rows)
+            if len(rows) > 100:
+                cpu_mem, gpu_vram = await asyncio.to_thread(
+                    _accumulate_cluster_loads, rows
+                )
+            else:
+                cpu_mem, gpu_vram = _accumulate_cluster_loads(rows)
             system_loads = _build_system_loads(cpu_mem, gpu_vram)
             session.add_all(system_loads)
             await session.commit()

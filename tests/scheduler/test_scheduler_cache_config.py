@@ -93,7 +93,7 @@ def _schedule_patches(model, model_instance, candidate, resolve_mock, service_mo
             lambda: _FakeSessionCtx(),
         ),
         patch(
-            "gpustack.scheduler.scheduler.Worker.all",
+            "gpustack.scheduler.scheduler.Worker.all_by_fields",
             AsyncMock(return_value=[worker]),
         ),
         patch(

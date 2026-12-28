@@ -970,10 +970,18 @@ async def test_schedule_backend_resolution_preserves_placement_boundaries(
     )
     update = AsyncMock()
     monkeypatch.setattr(scheduler, "async_session", MagicMock())
+    ready_worker = SimpleNamespace(
+        id=1, name="w1", state=scheduler.WorkerStateEnum.READY, labels={}
+    )
     monkeypatch.setattr(
         scheduler.Worker,
-        "all",
-        AsyncMock(return_value=[] if case == "no-workers" else [object()]),
+        "all_by_fields",
+        AsyncMock(return_value=[] if case == "no-workers" else [ready_worker]),
+    )
+    monkeypatch.setattr(
+        scheduler.Worker,
+        "all_by_ids",
+        AsyncMock(return_value=[] if case == "no-workers" else [ready_worker]),
     )
     monkeypatch.setattr(
         Model,
@@ -1288,7 +1296,12 @@ async def test_mindie_engine_refusal_is_retryable_for_all_gpu_selections(
     monkeypatch.setattr(
         scheduler.ModelInstance, "all", AsyncMock(return_value=[instance])
     )
-    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[worker]))
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
     monkeypatch.setattr(
         scheduler,
         "prioritize_workers_with_model_files",

@@ -1,18 +1,20 @@
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import json
 import logging
 import os
 import queue
+from types import SimpleNamespace
 from typing import Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import Text, cast, or_
+from sqlalchemy import Text, cast, literal_column, or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload, undefer
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
@@ -88,7 +90,10 @@ from gpustack.policies.utils import (
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
 )
-from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
+from gpustack.policies.worker_filters.label_matching_filter import (
+    LabelMatchingFilter,
+    label_matching,
+)
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.gpu_schedulability_filter import (
     GPUSchedulabilityFilter,
@@ -128,6 +133,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    SourceEnum,
     apply_decision_image_input_meta,
     get_backend_family,
     get_backend,
@@ -403,11 +409,24 @@ class Scheduler:
                         await self._queue.put(instance)
                     return
 
-                # Get available workers for potential remote parsing
-                workers = await Worker.all(session)
-                sorted_workers = await prioritize_workers_with_model_files(
-                    session, model, workers
-                )
+                # Only query cluster workers when metadata may need remote worker reads.
+                if _needs_remote_worker_evaluation(model):
+                    worker_fields = (
+                        {"cluster_id": model.cluster_id}
+                        if model.cluster_id is not None
+                        else {}
+                    )
+                    workers = await Worker.all_by_fields(
+                        session,
+                        fields=worker_fields,
+                        extra_conditions=[Worker.deleted_at.is_(None)],
+                        options=[defer(Worker.status)],
+                    )
+                    sorted_workers = await prioritize_workers_with_model_files(
+                        session, model, workers
+                    )
+                else:
+                    sorted_workers = []
                 await end_read_transaction(session)
 
                 should_update_model = False
@@ -594,6 +613,8 @@ class Scheduler:
         model_instances: List[ModelInstance],
         *,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
+        topology_workers: Optional[Sequence[Worker]] = None,
+        metadata_workers: Optional[List[Worker]] = None,
     ) -> bool:
         """Place the whole group if this instance is the one that forms it.
 
@@ -635,9 +656,18 @@ class Scheduler:
         if admission_message:
             by_instance, messages = None, [admission_message]
         else:
-            workers, admission_messages = await StatusFilter(model, required).filter(
-                workers
-            )
+            if metadata_workers is not None:
+                meta_kept, admission_messages = await StatusFilter(
+                    model, required
+                ).filter(metadata_workers)
+                kept_ids = {
+                    w.id for w in meta_kept if getattr(w, "id", None) is not None
+                }
+                workers = [w for w in workers if getattr(w, "id", None) in kept_ids]
+            else:
+                workers, admission_messages = await StatusFilter(
+                    model, required
+                ).filter(workers)
             by_instance, messages = await schedule_group(
                 session,
                 self._config,
@@ -647,6 +677,11 @@ class Scheduler:
                 group_instances,
                 backend_families=backend_families,
                 families_by_owner=families_by_owner,
+                **(
+                    {"topology_workers": topology_workers}
+                    if topology_workers is not None
+                    else {}
+                ),
             )
             messages = admission_messages + messages
         if by_instance and (
@@ -752,10 +787,6 @@ class Scheduler:
         state_message = ""
 
         async with async_session() as session:
-            workers = await Worker.all(session)
-            if not workers:
-                state_message = "No available workers"
-
             model = await Model.one_by_id(session, instance.model_id)
             if model is None:
                 state_message = "Model not found"
@@ -795,24 +826,34 @@ class Scheduler:
                         model_instance.state_message = error.message
                         await ModelInstanceService(session).update(model_instance)
                     return
-                workers = [
-                    worker
-                    for worker in workers
-                    if PD_EXECUTION_SCHEMA_VERSION
-                    in (getattr(worker.status, "pd_execution_versions", None) or [])
-                ]
-                if not workers:
-                    state_message = (
-                        f"No Worker supports PD execution plan schema "
-                        f"{PD_EXECUTION_SCHEMA_VERSION}"
-                    )
 
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
             )
 
+            workers: List[Worker] = []
+            retry_workers: List[Worker] = []
+            metadata_workers: Optional[List[Worker]] = None
+            topology_workers: Optional[List[Worker]] = None
             candidate = None
-            messages = []
+            messages: List[str] = []
+            if model is not None:
+                loaded = await _load_scheduling_workers(
+                    session,
+                    model,
+                    model_instance,
+                    model_instances,
+                    revision_id=revision_id,
+                )
+                workers = loaded.workers
+                retry_workers = loaded.retry_workers
+                metadata_workers = loaded.metadata_workers
+                topology_workers = loaded.topology_workers
+                if loaded.state_message:
+                    state_message = loaded.state_message
+                if loaded.prefilter_messages:
+                    messages = loaded.prefilter_messages
+
             if workers and model:
                 group_path = bool(model.roles)
                 try:
@@ -820,6 +861,11 @@ class Scheduler:
                         session, model_instances, target=model
                     )
                     await end_read_transaction(session)
+                    extra_context = {}
+                    if topology_workers is not None:
+                        extra_context["topology_workers"] = topology_workers
+                    if metadata_workers is not None:
+                        extra_context["metadata_workers"] = metadata_workers
                     if group_path and await self._try_schedule_group(
                         session,
                         model,
@@ -827,6 +873,7 @@ class Scheduler:
                         workers,
                         model_instances,
                         families_by_owner=families_by_owner,
+                        **extra_context,
                     ):
                         return
                     group_path = False
@@ -842,6 +889,7 @@ class Scheduler:
                         is not None,
                         group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
+                        **extra_context,
                     )
                     if candidate and (
                         error := await _validate_placements(
@@ -872,7 +920,9 @@ class Scheduler:
                     ModelInstanceStateEnum.SCHEDULED,
                     ModelInstanceStateEnum.ANALYZING,
                 ):
-                    if not _retry_failed_placement(model_instance, workers):
+                    if not _retry_failed_placement(
+                        model_instance, workers or retry_workers
+                    ):
                         logger.debug(
                             "Router %s placement is still pending: %s",
                             model_instance.name,
@@ -924,6 +974,326 @@ class Scheduler:
                     f"Scheduled model instance {model_instance.name} to worker "
                     f"{model_instance.worker_name} gpu {candidate.gpu_indexes}"
                 )
+
+
+_WORKER_HYDRATE_CHUNK_SIZE = 200
+_METADATA_FILTER_TYPES = (
+    ClusterFilter,
+    GPUMatchingFilter,
+    LabelMatchingFilter,
+    StatusFilter,
+)
+
+
+@dataclass
+class _LoadedSchedulingWorkers:
+    workers: List[Worker]
+    retry_workers: List[Worker]
+    metadata_workers: Optional[List[Worker]] = None
+    topology_workers: Optional[List[Worker]] = None
+    state_message: str = ""
+    prefilter_messages: List[str] = None
+
+    def __post_init__(self):
+        if self.prefilter_messages is None:
+            self.prefilter_messages = []
+
+
+def _needs_remote_worker_evaluation(model: Union[Model, ModelSpec]) -> bool:
+    """Return True when metadata evaluation may need to read a LOCAL_PATH from workers."""
+    is_gguf = is_gguf_model(model)
+    may_check_diffusers = not is_gguf and (
+        not getattr(model, "categories", None) or is_image_or_video_model(model)
+    )
+    candidates = [model, *(getattr(model, "roles", None) or [])]
+    for entry in candidates:
+        if getattr(entry, "source", None) != SourceEnum.LOCAL_PATH:
+            continue
+        local_path = getattr(entry, "local_path", None)
+        if not local_path or not os.path.exists(local_path):
+            return True
+        if os.path.isdir(local_path):
+            if not is_gguf and not os.path.isfile(
+                os.path.join(local_path, "config.json")
+            ):
+                return True
+            if may_check_diffusers and not os.path.isfile(
+                os.path.join(local_path, "model_index.json")
+            ):
+                return True
+    return False
+
+
+def _role_selector_specs(
+    model: Union[Model, ModelSpec], role: Optional[str]
+) -> List[Tuple[Optional[Dict[str, str]], Optional[Set[str]]]]:
+    if getattr(model, "roles", None):
+        role_names = [r.name for r in model.roles]
+        if role is not None and role not in role_names:
+            role_names.append(role)
+        effective_models = [role_effective_model(model, name) for name in role_names]
+    else:
+        effective_models = [model]
+
+    specs: List[Tuple[Optional[Dict[str, str]], Optional[Set[str]]]] = []
+    for eff in effective_models:
+        gpu_names = (
+            set(group_gpu_ids_by_worker(eff.gpu_selector.gpu_ids).keys())
+            if eff.gpu_selector and eff.gpu_selector.gpu_ids
+            else None
+        )
+        specs.append((eff.worker_selector, gpu_names))
+    return specs
+
+
+def _select_scheduling_worker_ids(
+    light_workers: Sequence[Worker],
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: Sequence[ModelInstance],
+) -> Tuple[List[int], List[int]]:
+    """Return ``(eligible_ids, hydrate_ids)``.
+
+    ``eligible_ids`` contains READY cluster workers matching at least one role's
+    selectors. ``hydrate_ids`` also includes existing cohort/current workers so
+    admission checks and retry policies have hydrated ``Worker.status``.
+    """
+    specs = _role_selector_specs(model, getattr(model_instance, "role", None))
+    eligible: Set[int] = set()
+    for worker in light_workers:
+        wid = getattr(worker, "id", None)
+        if wid is None or getattr(worker, "state", None) != WorkerStateEnum.READY:
+            continue
+        labels = getattr(worker, "labels", None) or {}
+        name = getattr(worker, "name", None)
+        for worker_selector, gpu_names in specs:
+            if gpu_names is not None and name not in gpu_names:
+                continue
+            if worker_selector and not label_matching(worker_selector, labels):
+                continue
+            eligible.add(wid)
+            break
+
+    hydrate = set(eligible)
+    model_id = getattr(model, "id", None)
+    if model_id is not None:
+        hydrate.update(_cohort_worker_ids(_model_cohort(model_instances, model_id)))
+    if getattr(model_instance, "worker_id", None) is not None:
+        hydrate.add(model_instance.worker_id)
+
+    return sorted(eligible), sorted(hydrate)
+
+
+def _extract_raw_topology_facts(raw_status: object) -> Optional[Dict[str, str]]:
+    if raw_status is None:
+        return None
+    if isinstance(raw_status, (str, bytes, bytearray)):
+        try:
+            raw_status = json.loads(raw_status)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(raw_status, dict):
+        facts = raw_status.get("topology_facts")
+        return facts if isinstance(facts, dict) else None
+    facts = getattr(raw_status, "topology_facts", None)
+    return facts if isinstance(facts, dict) else None
+
+
+async def _load_topology_workers(
+    session: AsyncSession,
+    light_workers: Sequence[Worker],
+    hydrated_by_id: Mapping[int, Worker],
+    *,
+    strict: bool = False,
+) -> List[Worker]:
+    """Build a cluster-wide worker list for topology resolution without
+    hydrating full ``WorkerStatus`` on non-candidate workers."""
+    missing_ids = sorted(
+        {
+            w.id
+            for w in light_workers
+            if getattr(w, "id", None) is not None and w.id not in hydrated_by_id
+        }
+    )
+    facts_by_id: Dict[int, Optional[Dict[str, str]]] = {}
+    if missing_ids and callable(getattr(session, "exec", None)):
+        try:
+            for start in range(0, len(missing_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+                chunk = missing_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+                res = await session.exec(
+                    select(Worker.id, literal_column("workers.status"))
+                    .where(Worker.id.in_(chunk))
+                    .execution_options(autoflush=False)
+                )
+                rows = res.all() if res is not None else []
+                if isinstance(rows, list):
+                    for wid, raw_status in rows:
+                        facts_by_id[wid] = _extract_raw_topology_facts(raw_status)
+                if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
+                    await asyncio.sleep(0)
+        except Exception as e:
+            if strict:
+                raise
+            logger.warning(
+                "Falling back to worker labels for cluster topology view: %s", e
+            )
+
+    topology_workers: List[Worker] = []
+    for worker in light_workers:
+        wid = getattr(worker, "id", None)
+        if wid in hydrated_by_id:
+            topology_workers.append(hydrated_by_id[wid])
+            continue
+        topology_workers.append(
+            SimpleNamespace(
+                id=wid,
+                name=getattr(worker, "name", None),
+                cluster_id=getattr(worker, "cluster_id", None),
+                labels=getattr(worker, "labels", None) or {},
+                status=SimpleNamespace(topology_facts=facts_by_id.get(wid)),
+            )
+        )
+    return topology_workers
+
+
+async def _prefilter_metadata_messages(
+    session: AsyncSession,
+    light_workers: List[Worker],
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: List[ModelInstance],
+) -> List[str]:
+    """Run non-status filters on deferred-status workers to produce exact diagnostics."""
+    role = getattr(model_instance, "role", None)
+    effective = role_effective_model(model, role) if role else model
+    model_id = getattr(model, "id", None)
+    require_managed = get_model_instance_workloads(model_instance) is not None or (
+        model_id is not None
+        and model_requires_managed_worker_binding(
+            _model_cohort(model_instances, model_id), model_id
+        )
+    )
+    backend_family = None
+    backend = get_backend(effective)
+    if backend and not is_built_in_backend(backend):
+        families = await load_model_backend_families(session, model)
+        backend_family = get_backend_family(model, families, find_role(model, role))
+
+    filters = [
+        ClusterFilter(effective),
+        GPUMatchingFilter(effective),
+        LabelMatchingFilter(effective, backend_family=backend_family),
+        StatusFilter(effective, require_managed),
+    ]
+    _, filter_messages = await WorkerFilterChain(filters).filter(light_workers)
+    return [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
+
+
+async def _hydrate_workers_by_ids(
+    session: AsyncSession, worker_ids: Sequence[int]
+) -> List[Worker]:
+    workers: List[Worker] = []
+    for start in range(0, len(worker_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+        chunk = worker_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+        batch = await Worker.all_by_ids(
+            session, chunk, options=[undefer(Worker.status)]
+        )
+        workers.extend(batch)
+        if start + _WORKER_HYDRATE_CHUNK_SIZE < len(worker_ids):
+            await asyncio.sleep(0)
+    return workers
+
+
+async def _load_scheduling_workers(
+    session: AsyncSession,
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: List[ModelInstance],
+    *,
+    revision_id: Optional[int] = None,
+) -> _LoadedSchedulingWorkers:
+    """Two-phase worker loader for scheduling: query cluster metadata with
+    ``Worker.status`` deferred, then hydrate full ``Worker.status`` only for
+    READY selector-matching candidates (and existing cohort workers) in bounded
+    chunks that yield between batches."""
+    cluster_id = getattr(model, "cluster_id", None)
+    worker_fields = {"cluster_id": cluster_id} if cluster_id is not None else {}
+    light_workers = await Worker.all_by_fields(
+        session,
+        fields=worker_fields,
+        extra_conditions=[Worker.deleted_at.is_(None)],
+        options=[defer(Worker.status)],
+    )
+    if not light_workers:
+        return _LoadedSchedulingWorkers(
+            workers=[], retry_workers=[], state_message="No available workers"
+        )
+
+    eligible_ids, hydrate_ids = _select_scheduling_worker_ids(
+        light_workers, model, model_instance, model_instances
+    )
+    if not eligible_ids:
+        messages = await _prefilter_metadata_messages(
+            session, light_workers, model, model_instance, model_instances
+        )
+        retry_ids = (
+            [model_instance.worker_id]
+            if getattr(model_instance, "worker_id", None) is not None
+            else []
+        )
+        retry_workers = (
+            await _hydrate_workers_by_ids(session, retry_ids) if retry_ids else []
+        )
+        return _LoadedSchedulingWorkers(
+            workers=[],
+            retry_workers=retry_workers,
+            prefilter_messages=messages,
+        )
+
+    workers = await _hydrate_workers_by_ids(session, hydrate_ids)
+
+    if revision_id is not None:
+        workers = [
+            worker
+            for worker in workers
+            if PD_EXECUTION_SCHEMA_VERSION
+            in (getattr(worker.status, "pd_execution_versions", None) or [])
+        ]
+        if not workers:
+            return _LoadedSchedulingWorkers(
+                workers=[],
+                retry_workers=[],
+                state_message=(
+                    f"No Worker supports PD execution plan schema "
+                    f"{PD_EXECUTION_SCHEMA_VERSION}"
+                ),
+            )
+
+    metadata_workers = None
+    topology_workers = None
+    if len(light_workers) > len(workers):
+        metadata_workers = light_workers
+        if getattr(model, "roles", None) or getattr(model, "gather", None):
+            hydrated_map = {
+                w.id: w for w in workers if getattr(w, "id", None) is not None
+            }
+            gather = getattr(model, "gather", None)
+            strict_topology = (
+                getattr(gather, "strategy", None) == GatherStrategyEnum.MUST_GATHER
+            )
+            topology_workers = await _load_topology_workers(
+                session,
+                light_workers,
+                hydrated_map,
+                strict=strict_topology,
+            )
+
+    return _LoadedSchedulingWorkers(
+        workers=workers,
+        retry_workers=workers,
+        metadata_workers=metadata_workers,
+        topology_workers=topology_workers,
+    )
 
 
 async def resolve_scheduling_backend_families(
@@ -2876,6 +3246,8 @@ async def find_candidate(
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
     release_read_tx: bool = True,
+    topology_workers: Optional[List[Worker]] = None,
+    metadata_workers: Optional[List[Worker]] = None,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.
@@ -2943,7 +3315,12 @@ async def find_candidate(
     # are properties of the MODEL and its ROLES, and the projection below
     # flattens the roles away.
     all_workers = workers
-    topology = await _group_topology(session, model, group_id, workers)
+    topology = await _group_topology(
+        session,
+        model,
+        group_id,
+        topology_workers if topology_workers is not None else workers,
+    )
     await end_read_transaction(session, enabled=release_read_tx)
     workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
     workers, placed_gpu_memory_bands, gpu_memory_messages = (
@@ -3000,9 +3377,25 @@ async def find_candidate(
         # host says something different from "kept 0 of 40".
         filters.append(floor)
 
-    worker_filter_chain = WorkerFilterChain(filters)
-    workers, filter_messages = await worker_filter_chain.filter(workers)
-    filter_messages = platform_messages + filter_messages
+    if metadata_workers is not None:
+        split_at = 0
+        while split_at < len(filters) and isinstance(
+            filters[split_at], _METADATA_FILTER_TYPES
+        ):
+            split_at += 1
+        meta_kept, meta_messages = await WorkerFilterChain(filters[:split_at]).filter(
+            metadata_workers
+        )
+        kept_ids = {w.id for w in meta_kept if getattr(w, "id", None) is not None}
+        workers = [w for w in workers if getattr(w, "id", None) in kept_ids]
+        workers, rest_messages = await WorkerFilterChain(filters[split_at:]).filter(
+            workers
+        )
+        filter_messages = platform_messages + meta_messages + rest_messages
+    else:
+        worker_filter_chain = WorkerFilterChain(filters)
+        workers, filter_messages = await worker_filter_chain.filter(workers)
+        filter_messages = platform_messages + filter_messages
     messages = (
         [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
     )
@@ -3096,7 +3489,12 @@ async def find_candidate(
     messages.extend(port_messages)
     candidates = _prefer_cpu_retry_candidates(candidates, instance)
     candidate_scorers = [
-        PlacementScorer(model, model_instances, resource_view=resource_view),
+        PlacementScorer(
+            model,
+            model_instances,
+            resource_view=resource_view,
+            workers=all_workers,
+        ),
     ]
     locality_max_score = envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE
     if locality_max_score > 0:

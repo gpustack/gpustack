@@ -461,3 +461,246 @@ async def test_populate_clusters_load_uses_load_only_and_computes_allocation():
     idle_session = SimpleNamespace(exec=AsyncMock())
     await populate_clusters_load(idle_session, [cpu_cluster])
     idle_session.exec.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_populate_clusters_summary_and_load_matches_orm_path():
+    """Raw projection populates exact counts and live load without hydrating
+    ``cluster_workers`` or ``cluster_models`` relationships."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.clusters import ClusterProvider, ClusterStateEnum
+    from gpustack.schemas.models import (
+        ComputedResourceClaim,
+        Model,
+        ModelInstance,
+        SourceEnum,
+    )
+    from gpustack.schemas.principals import Principal, PrincipalType
+    from gpustack.schemas.workers import (
+        CPUInfo,
+        GPUCoreInfo,
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStatus,
+    )
+    from gpustack.server.cluster_load import populate_clusters_summary_and_load
+
+    gib = 1024**3
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            org = Principal(name="org", kind=PrincipalType.ORG)
+            session.add(org)
+            await session.commit()
+            await session.refresh(org)
+
+            c_gpu = Cluster(
+                name="gpu-c",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=org.id,
+            )
+            c_cpu = Cluster(
+                name="cpu-c",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=org.id,
+            )
+            session.add_all([c_gpu, c_cpu])
+            await session.commit()
+            await session.refresh(c_gpu)
+            await session.refresh(c_cpu)
+
+            w1 = Worker(
+                name="w1",
+                hostname="h1",
+                worker_uuid="u-1",
+                ip="10.0.0.1",
+                ifname="eth0",
+                port=10150,
+                cluster_id=c_gpu.id,
+                owner_principal_id=org.id,
+                state=WorkerStateEnum.READY,
+                status=WorkerStatus(
+                    cpu=CPUInfo(total=16, utilization_rate=30.0),
+                    memory=MemoryInfo(
+                        total=100 * gib, used=50 * gib, utilization_rate=50.0
+                    ),
+                    gpu_devices=[
+                        GPUDeviceStatus(
+                            vendor="NVIDIA",
+                            type="cuda",
+                            index=0,
+                            name="H100",
+                            uuid="GPU-0",
+                            core=GPUCoreInfo(total=132, utilization_rate=80.0),
+                            memory=MemoryInfo(
+                                is_unified_memory=False,
+                                total=80 * gib,
+                                used=40 * gib,
+                                utilization_rate=50.0,
+                            ),
+                        ),
+                        GPUDeviceStatus(
+                            vendor="NVIDIA",
+                            type="cuda",
+                            index=1,
+                            name="H100-MIG",
+                            uuid="MIG-part-1",
+                            core=GPUCoreInfo(total=16, utilization_rate=0.0),
+                            memory=MemoryInfo(
+                                is_unified_memory=False,
+                                total=20 * gib,
+                                used=10 * gib,
+                                utilization_rate=50.0,
+                            ),
+                        ),
+                    ],
+                ),
+            )
+            w2 = Worker(
+                name="w2-offline",
+                hostname="h2",
+                worker_uuid="u-2",
+                ip="10.0.0.2",
+                ifname="eth0",
+                port=10150,
+                cluster_id=c_gpu.id,
+                owner_principal_id=org.id,
+                state=WorkerStateEnum.NOT_READY,
+                status=WorkerStatus(
+                    cpu=CPUInfo(total=16, utilization_rate=99.0),
+                    memory=MemoryInfo(
+                        total=100 * gib, used=99 * gib, utilization_rate=99.0
+                    ),
+                    gpu_devices=[
+                        GPUDeviceStatus(
+                            vendor="NVIDIA",
+                            type="cuda",
+                            index=0,
+                            name="H100",
+                            uuid="GPU-off",
+                            core=GPUCoreInfo(total=132, utilization_rate=100.0),
+                            memory=MemoryInfo(
+                                is_unified_memory=False,
+                                total=80 * gib,
+                                used=80 * gib,
+                                utilization_rate=100.0,
+                            ),
+                        )
+                    ],
+                ),
+            )
+            w3 = Worker(
+                name="w3-cpu",
+                hostname="h3",
+                worker_uuid="u-3",
+                ip="10.0.0.3",
+                ifname="eth0",
+                port=10150,
+                cluster_id=c_cpu.id,
+                owner_principal_id=org.id,
+                state=WorkerStateEnum.READY,
+                status=WorkerStatus(
+                    cpu=CPUInfo(total=8, utilization_rate=25.0),
+                    memory=MemoryInfo(
+                        total=64 * gib, used=16 * gib, utilization_rate=25.0
+                    ),
+                    gpu_devices=[],
+                ),
+            )
+            w4_deleted = Worker(
+                name="w4-del",
+                hostname="h4",
+                worker_uuid="u-4",
+                ip="10.0.0.4",
+                ifname="eth0",
+                port=10150,
+                cluster_id=c_cpu.id,
+                owner_principal_id=org.id,
+                state=WorkerStateEnum.READY,
+                deleted_at=datetime.now(timezone.utc),
+                status=WorkerStatus(
+                    cpu=CPUInfo(total=8, utilization_rate=99.0),
+                    memory=MemoryInfo(
+                        total=64 * gib, used=64 * gib, utilization_rate=100.0
+                    ),
+                    gpu_devices=[],
+                ),
+            )
+            session.add_all([w1, w2, w3, w4_deleted])
+            model = Model(
+                name="m1",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/m1",
+                cluster_id=c_gpu.id,
+                owner_principal_id=org.id,
+                replicas=1,
+            )
+            session.add(model)
+            await session.commit()
+            await session.refresh(w1)
+            await session.refresh(model)
+
+            session.add(
+                ModelInstance(
+                    name="mi1",
+                    source=SourceEnum.HUGGING_FACE,
+                    model_id=model.id,
+                    model_name=model.name,
+                    cluster_id=c_gpu.id,
+                    owner_principal_id=org.id,
+                    worker_id=w1.id,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        ram=0, cpu_millicores=0, vram={0: 50 * gib}
+                    ),
+                )
+            )
+            await session.commit()
+
+        # Re-read clusters without eager relationship loading.
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            clusters = await Cluster.all_by_fields(session, fields={"deleted_at": None})
+            await populate_clusters_summary_and_load(session, clusters)
+            by_name = {c.name: c for c in clusters}
+
+            gpu_c = by_name["gpu-c"]
+            cpu_c = by_name["cpu-c"]
+
+            # Relationships were never hydrated (noload leaves empty lists).
+            assert gpu_c.cluster_workers == []
+            assert gpu_c.cluster_models == []
+
+            assert gpu_c.workers == 2
+            assert gpu_c.ready_workers == 1
+            assert gpu_c.gpus == 3
+            assert gpu_c.models == 1
+            assert gpu_c.load is not None
+            assert gpu_c.load.ready_workers == 1
+            assert gpu_c.load.online_gpus == 2
+            assert gpu_c.load.gpu_utilization == 80.0
+            assert gpu_c.load.vram_utilization == 50.0
+            assert gpu_c.load.vram_total == 100 * gib
+            assert gpu_c.load.vram_allocated == 50 * gib
+            assert gpu_c.load.vram_allocation_rate == 50.0
+
+            assert cpu_c.workers == 2
+            assert cpu_c.ready_workers == 2
+            assert cpu_c.gpus == 0
+            assert cpu_c.models == 0
+            assert cpu_c.load is not None
+            assert cpu_c.load.ready_workers == 1
+            assert cpu_c.load.cpu_utilization == 25.0
+            assert cpu_c.load.vram_allocated is None
+    finally:
+        await engine.dispose()

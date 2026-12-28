@@ -159,7 +159,9 @@ async def worker_port_snapshots(
     retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
 ) -> Dict[int, WorkerPortAvailability]:
     """Fetch each candidate Worker's advisory port state once per scheduling pass."""
-    semaphore = asyncio.Semaphore(8)
+    if not workers:
+        return {}
+    semaphore = asyncio.Semaphore(32)
     async with (
         aiohttp.ClientSession(
             connector=create_worker_tcp_connector(force_close=True),

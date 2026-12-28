@@ -47,7 +47,9 @@ from gpustack.schemas.models import (
     role_effective_model,
     role_takes_no_accelerator,
 )
-from gpustack.schemas.workers import Worker
+from gpustack.policies.worker_filters.label_matching_filter import label_matching
+from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.utils.gpu import group_gpu_ids_by_worker
 from gpustack.scheduler.port_budget import worker_port_snapshots
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
@@ -65,6 +67,41 @@ from gpustack.topology.tree import TopologyError
 from gpustack.topology.view import build_view
 
 logger = logging.getLogger(__name__)
+
+
+def _eligible_port_probe_workers(
+    model: Model, workers: Sequence[Worker]
+) -> List[Worker]:
+    """Narrow port-reservation probes to READY workers matching at least one
+    role's worker_selector and gpu_selector."""
+    effective_models = (
+        [role_effective_model(model, role.name) for role in model.roles]
+        if model.roles
+        else [model]
+    )
+    role_selectors = []
+    for effective in effective_models:
+        gpu_names = (
+            set(group_gpu_ids_by_worker(effective.gpu_selector.gpu_ids).keys())
+            if effective.gpu_selector and effective.gpu_selector.gpu_ids
+            else None
+        )
+        role_selectors.append((effective.worker_selector, gpu_names))
+
+    eligible: List[Worker] = []
+    for worker in workers:
+        if getattr(worker, "state", None) != WorkerStateEnum.READY:
+            continue
+        labels = getattr(worker, "labels", None) or {}
+        name = getattr(worker, "name", None)
+        for worker_selector, gpu_names in role_selectors:
+            if gpu_names is not None and name not in gpu_names:
+                continue
+            if worker_selector and not label_matching(worker_selector, labels):
+                continue
+            eligible.append(worker)
+            break
+    return eligible
 
 
 def is_group_forming(model: Model, instances: Sequence[ModelInstance]) -> bool:
@@ -157,6 +194,7 @@ async def schedule_group(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
+    topology_workers: Optional[Sequence[Worker]] = None,
 ) -> Tuple[Optional[Dict[int, object]], List[str]]:
     """Solve the whole group, and return one candidate per member row.
 
@@ -181,8 +219,13 @@ async def schedule_group(
     # worker(s)" — fourteen of which were never candidates and nothing an
     # operator did to them could have changed the answer.
     in_cluster = [w for w in workers if w.cluster_id == model.cluster_id]
+    topology_in_cluster = (
+        [w for w in topology_workers if w.cluster_id == model.cluster_id]
+        if topology_workers is not None
+        else in_cluster
+    )
     try:
-        view = build_view(cluster.topology if cluster else None, in_cluster)
+        view = build_view(cluster.topology if cluster else None, topology_in_cluster)
     except TopologyError as e:
         # A declaration that cannot become a tree is an operator error, not a
         # capacity one. Refusing the group with the reason beats placing it
@@ -226,7 +269,9 @@ async def schedule_group(
         model_instances, cache_resource_reservations(cache_instances)
     )
     port_snapshots = (
-        await worker_port_snapshots(in_cluster) if model.disaggregation else None
+        await worker_port_snapshots(_eligible_port_probe_workers(model, in_cluster))
+        if model.disaggregation
+        else None
     )
     capacity = GroupCapacity(
         config,

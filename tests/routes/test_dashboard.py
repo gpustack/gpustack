@@ -281,3 +281,188 @@ async def test_empty_cluster_usage_does_not_fall_back_to_platform_totals():
     assert result.prompt_token_history == []
     for call in session.exec.await_args_list:
         _assert_usage_scope(call.args[0], 7, None)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_single_worker_projection_and_tenant_parity():
+    """Dashboard shares one raw Worker projection across resource_counts and
+    system_load, preserves provisioning semantics, and enforces org/cluster scope."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+    from gpustack.schemas.models import Model, ModelInstance, SourceEnum
+    from gpustack.schemas.principals import Principal, PrincipalType
+    from gpustack.schemas.workers import (
+        CPUInfo,
+        GPUCoreInfo,
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    def _status(cpu_u: float, ram_u: float, gpu_u: float, vram_u: float, gpus: int):
+        return WorkerStatus(
+            cpu=CPUInfo(total=16, utilization_rate=cpu_u),
+            memory=MemoryInfo(total=100, used=int(ram_u), utilization_rate=ram_u),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="NVIDIA",
+                    type="cuda",
+                    index=i,
+                    name="H100",
+                    core=GPUCoreInfo(total=132, utilization_rate=gpu_u),
+                    memory=MemoryInfo(
+                        is_unified_memory=False,
+                        total=100,
+                        used=int(vram_u),
+                        utilization_rate=vram_u,
+                    ),
+                )
+                for i in range(gpus)
+            ],
+        )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            org1 = Principal(name="org-1", kind=PrincipalType.ORG)
+            org2 = Principal(name="org-2", kind=PrincipalType.ORG)
+            session.add_all([org1, org2])
+            await session.commit()
+            await session.refresh(org1)
+            await session.refresh(org2)
+
+            c1 = Cluster(
+                name="c1",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=org1.id,
+            )
+            c2 = Cluster(
+                name="c2",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=org2.id,
+            )
+            session.add_all([c1, c2])
+            await session.commit()
+            await session.refresh(c1)
+            await session.refresh(c2)
+
+            session.add_all(
+                [
+                    Worker(
+                        name="w1-ready",
+                        hostname="h1",
+                        worker_uuid="u-1",
+                        ip="10.0.0.1",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=c1.id,
+                        owner_principal_id=org1.id,
+                        state=WorkerStateEnum.READY,
+                        status=_status(20.0, 40.0, 60.0, 80.0, gpus=2),
+                    ),
+                    # Provisioning worker counts toward resources, excluded from load.
+                    Worker(
+                        name="w1-prov",
+                        hostname="h2",
+                        worker_uuid="u-2",
+                        ip="10.0.0.2",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=c1.id,
+                        owner_principal_id=org1.id,
+                        state=WorkerStateEnum.PROVISIONING,
+                        status=_status(100.0, 100.0, 100.0, 100.0, gpus=1),
+                    ),
+                    Worker(
+                        name="w2-ready",
+                        hostname="h3",
+                        worker_uuid="u-3",
+                        ip="10.0.0.3",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=c2.id,
+                        owner_principal_id=org2.id,
+                        state=WorkerStateEnum.READY,
+                        status=_status(80.0, 60.0, 20.0, 40.0, gpus=2),
+                    ),
+                ]
+            )
+            m1 = Model(
+                name="m1",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/m1",
+                cluster_id=c1.id,
+                owner_principal_id=org1.id,
+                replicas=1,
+            )
+            m2 = Model(
+                name="m2",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/m2",
+                cluster_id=c2.id,
+                owner_principal_id=org2.id,
+                replicas=1,
+            )
+            session.add_all([m1, m2])
+            await session.commit()
+            await session.refresh(m1)
+            await session.refresh(m2)
+            session.add_all(
+                [
+                    ModelInstance(
+                        name="mi1",
+                        source=SourceEnum.HUGGING_FACE,
+                        model_id=m1.id,
+                        model_name=m1.name,
+                        cluster_id=c1.id,
+                        owner_principal_id=org1.id,
+                    ),
+                    ModelInstance(
+                        name="mi2",
+                        source=SourceEnum.HUGGING_FACE,
+                        model_id=m2.id,
+                        model_name=m2.name,
+                        cluster_id=c2.id,
+                        owner_principal_id=org2.id,
+                    ),
+                ]
+            )
+            await session.commit()
+
+            # Count how many SQL statements touch workers inside one dashboard() call.
+            executed_sql = []
+            orig_exec = session.exec
+
+            async def tracking_exec(stmt, *args, **kwargs):
+                executed_sql.append(str(stmt))
+                return await orig_exec(stmt, *args, **kwargs)
+
+            session.exec = tracking_exec
+
+            org1_ctx = _ctx(owner_id=org1.id, role=OrgRole.OWNER, grants=())
+            summary = await route.dashboard(session, org1_ctx, cluster_id=None)
+
+            assert summary.resource_counts.cluster_count == 1
+            assert summary.resource_counts.worker_count == 2
+            assert summary.resource_counts.gpu_count == 3
+            assert summary.resource_counts.model_count == 1
+            assert summary.resource_counts.model_instance_count == 1
+            assert summary.system_load.current.cpu == pytest.approx(20.0)
+            assert summary.system_load.current.ram == pytest.approx(40.0)
+            assert summary.system_load.current.gpu == pytest.approx(60.0)
+            assert summary.system_load.current.vram == pytest.approx(80.0)
+
+            worker_queries = [sql for sql in executed_sql if "FROM workers" in sql]
+            assert len(worker_queries) == 1
+    finally:
+        await engine.dispose()
