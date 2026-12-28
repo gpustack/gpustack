@@ -44,6 +44,33 @@ async def _read_metrics_config(session: AsyncSession) -> Optional[Dict[str, Any]
     return row.config if row is not None else None
 
 
+async def _promote_metrics_config(
+    session: AsyncSession, config: Dict[str, Any]
+) -> Dict[str, Any]:
+    row = await session.get(MetricsConfig, _METRICS_CONFIG_ROW_ID)
+    if row is not None:
+        return row.config
+    session.add(
+        MetricsConfig(
+            id=_METRICS_CONFIG_ROW_ID,
+            config=config,
+            updated_at=datetime.now(timezone.utc),
+        )
+    )
+    try:
+        await session.commit()
+        return config
+    except IntegrityError:
+        await session.rollback()
+        row = await session.get(MetricsConfig, _METRICS_CONFIG_ROW_ID)
+        if row is None:
+            raise
+        return row.config
+    except Exception:
+        await session.rollback()
+        raise
+
+
 async def _upsert_metrics_config(session: AsyncSession, config: Dict[str, Any]) -> None:
     # Retry once when concurrent first writes race to insert the singleton row.
     for attempt in range(2):
@@ -89,15 +116,19 @@ async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
 
     data_dir = get_global_config().data_dir
     custom_metrics_config_path = f"{data_dir}/custom_metrics_config.yaml"
+    if os.path.exists(custom_metrics_config_path):
+        local_config = await _load_metrics_yaml(custom_metrics_config_path)
+        if isinstance(local_config, dict):
+            try:
+                return await _promote_metrics_config(session, local_config)
+            except SQLAlchemyError as exc:
+                raise ServiceUnavailableException(
+                    message="Failed to save metrics config"
+                ) from exc
+        return local_config
 
     builtin_metrics_config_path = get_builtin_metrics_config_file_path()
-    file_path = (
-        custom_metrics_config_path
-        if os.path.exists(custom_metrics_config_path)
-        else builtin_metrics_config_path
-    )
-
-    return await _load_metrics_yaml(file_path)
+    return await _load_metrics_yaml(builtin_metrics_config_path)
 
 
 @router.post("/config")

@@ -239,6 +239,26 @@ async def test_metrics_config_falls_back_to_local_file_then_builtin(metrics_api)
 
 
 @pytest.mark.asyncio
+async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    legacy = {"runtime_mapping": {"legacy": True}}
+    metrics_api.path.write_text(yaml.safe_dump(legacy))
+
+    response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 200
+    assert response.json() == legacy
+    row = await _get_metrics_config_row(metrics_api.engine)
+    assert row is not None
+    assert row.config == legacy
+
+    metrics_api.path.write_text(yaml.safe_dump({"runtime_mapping": {"changed": True}}))
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 200
+    assert response.json() == legacy
+
+
+@pytest.mark.asyncio
 async def test_metrics_config_payload_must_be_object(metrics_api):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
 
@@ -275,6 +295,33 @@ async def test_metrics_config_database_error_returns_503(metrics_api):
         "/v2/metrics/config", json={"runtime_mapping": {}}
     )
     assert response.status_code == 503
+    session.rollback.assert_awaited_once()
+
+    metrics_api.path.write_text(yaml.safe_dump({"runtime_mapping": {"legacy": True}}))
+    session.rollback.reset_mock()
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 503
+    session.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert():
+    existing = MetricsConfig(
+        config={"winner": True},
+        updated_at=datetime.now(timezone.utc),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[None, existing]),
+        commit=AsyncMock(
+            side_effect=IntegrityError("insert", {}, Exception("duplicate"))
+        ),
+        rollback=AsyncMock(),
+        add=MagicMock(),
+    )
+
+    result = await metrics._promote_metrics_config(session, {"local": True})
+
+    assert result == {"winner": True}
     session.rollback.assert_awaited_once()
 
 
