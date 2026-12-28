@@ -59,6 +59,12 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.trace_db import (
+    MAX_TRACE_UPLOADS,
+    database_error,
+    read_trace_db,
+    upload_deadline,
+)
 
 
 async def _trace_model(
@@ -452,9 +458,10 @@ async def _authorize_trace_batch(
     claims = {}
     for model_id, instance_id in targets:
         claims.setdefault(instance_id, set()).add(model_id)
-    instance_ids = sorted(claims)
-    assigned = set()
-    if instance_ids:
+
+    async def fetch_assignments():
+        instance_ids = sorted(claims)
+        assigned = set()
         async with async_session() as session:
             for start in range(0, len(instance_ids), 1000):
                 instances = await ModelInstance.all_by_ids(
@@ -484,6 +491,11 @@ async def _authorize_trace_batch(
                         instance
                     ):
                         assigned.add((instance.model_id, instance.id))
+        return assigned
+
+    assigned = (
+        await read_trace_db("instance_lookup", fetch_assignments) if claims else set()
+    )
     if targets <= assigned:
         return body, encoding, 0
     # A Worker batch can include final spans from deleted or reassigned instances.
@@ -501,14 +513,12 @@ class TraceUploadRoute(APIRoute):
 
         async def upload(request: Request) -> Response:
             try:
-                async with asyncio.timeout(_TRACE_INGEST_TIMEOUT):
+                async with upload_deadline(_TRACE_INGEST_TIMEOUT):
                     return await handler(request)
             except TimeoutError:
                 raise ServiceUnavailableException("Trace upload timed out") from None
-            except (DBAPIError, PoolTimeout, OSError):
-                raise ServiceUnavailableException(
-                    "Trace ingest is unavailable"
-                ) from None
+            except (DBAPIError, PoolTimeout, OSError) as exc:
+                raise database_error("upload", exc) from None
 
         return upload
 
@@ -517,7 +527,9 @@ async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
     """Bound whole uploads before reading payloads, including slow Tempo writes."""
     slots = getattr(request.app.state, "trace_upload_slots", None)
     if slots is None:
-        slots = request.app.state.trace_upload_slots = asyncio.Semaphore(16)
+        slots = request.app.state.trace_upload_slots = asyncio.Semaphore(
+            MAX_TRACE_UPLOADS
+        )
     if slots.locked():
         raise ServiceUnavailableException("Trace ingest is busy")
     async with slots:

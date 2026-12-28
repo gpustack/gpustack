@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 import hmac
 import ipaddress
 import logging
@@ -59,6 +59,7 @@ from gpustack.security import (
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.passwords import verify_password
 from gpustack.server.services import APIKeyService, RevokedSessionService, UserService
+from gpustack.server.trace_db import in_trace_upload, read_trace_db
 from gpustack.extension import Plugin, PluginContext, plugin_needs_instantiation
 from gpustack.websocket_proxy.authenticator import (
     Authenticator as WebsocketAuthenticator,
@@ -285,13 +286,19 @@ async def get_current_user(
     # non-``Depends`` parameter (e.g. ``session``) -- FastAPI would try to
     # build a Pydantic field for it and fail route registration. Callers that
     # already hold a session should call ``authenticate_request`` directly.
-    return await authenticate_request(
+    authenticate = partial(
+        authenticate_request,
         request,
         basic_credentials=basic_credentials,
         bearer_token=bearer_token,
         x_api_key=x_api_key,
         cookie_token=cookie_token,
     )
+    # Direct Worker uploads can miss the API's credential cache. The dedicated
+    # receiver already resolved this identity before entering this dependency.
+    if in_trace_upload() and not hasattr(request.state, "user"):
+        return await read_trace_db("worker_auth", authenticate)
+    return await authenticate()
 
 
 async def authenticate_request(

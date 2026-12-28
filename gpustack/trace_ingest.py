@@ -33,6 +33,7 @@ from gpustack.security import (
 from gpustack.server.app import load_authentication_plugins
 from gpustack.server.db import async_session
 from gpustack.server.init_db import connect_db
+from gpustack.server.trace_db import read_trace_db
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +60,12 @@ async def _worker_binding(access: str, *, with_policy: bool):
         )
         .options(worker)
     )
-    async with asyncio.timeout(_WORKER_LOOKUP_TIMEOUT), async_session() as session:
-        return (await session.exec(stmt)).first()
+
+    async def fetch():
+        async with async_session() as session:
+            return (await session.exec(stmt)).first()
+
+    return await read_trace_db("worker_auth", fetch, timeout=_WORKER_LOOKUP_TIMEOUT)
 
 
 async def _authenticate_worker(
