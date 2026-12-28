@@ -168,7 +168,7 @@ All planning tools run in stateless read-only mode over `/mcp`: they evaluate pl
 | `get_model_instance_logs` | Org Owner / Platform Admin | Read a bounded log excerpt for a model instance, optionally filtered by keyword or restart attempt. |
 | `get_resource_metrics` | Any authenticated | Summarize historical hardware metrics for a worker or GPU device. |
 | `get_model_metrics` | Org Owner / Platform Admin | Summarize historical inference runtime metrics (TTFT, TPOT, latency percentiles, queue depth, KV cache, preemptions, prefix cache) for a model. |
-| `lookup_request_traces` | Org Owner / Platform Admin | Look up a model's request traces by exact `request_id`/`trace_id`, or inspect one bounded page (up to 10 entries) of recent traces filtered by outcome or `instance_id`. |
+| `lookup_request_traces` | Org Owner / Platform Admin | Find up to 10 platform request samples by exact request ID, time range (default `24h`), entry `instance_id`, `http_status` or `min_duration_ms`. Inspect details for the final outcome. |
 | `inspect_request_trace` | Org Owner / Platform Admin | Inspect a single request trace by `trace_id`, `request_id`, or Request Tracing URL to break down gateway, proxy, PD router, queue, prefill, and decode latency. |
 
 For all three instance log tools, `log_round` accepts `auto` (default), `current`, or `previous`.
