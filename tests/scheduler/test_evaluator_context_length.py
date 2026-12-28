@@ -10,12 +10,14 @@ from gpustack.schemas.model_evaluations import ModelEvaluationResult, RoleResour
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
+    BackendSourceEnum,
     CategoryEnum,
     ComputedResourceClaim,
     DisaggregationSpec,
     RoleSpec,
     SourceEnum,
 )
+from gpustack.utils.inference_backend import versioned_run_command
 
 GIB = 1024**3
 
@@ -614,6 +616,49 @@ def test_launch_config_fallback_uses_only_the_requested_version(version, expecte
     )
     assert entrypoint == ["vllm"]
     assert command == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [BackendSourceEnum.BUILT_IN, BackendSourceEnum.COMMUNITY, BackendSourceEnum.CUSTOM],
+    ids=["built-in", "community", "family"],
+)
+@pytest.mark.parametrize("version", [None, "", "custom", "runner", "removed"])
+@pytest.mark.parametrize("image_name", [None, "explicit:latest"])
+def test_sglang_placement_and_worker_command_selection(source, version, image_name):
+    family = source == BackendSourceEnum.CUSTOM
+    definition = InferenceBackend(
+        backend_name="vendor-sglang" if family else BackendEnum.SGLANG,
+        backend_family=BackendEnum.SGLANG if family else None,
+        backend_source=source,
+        is_built_in=source == BackendSourceEnum.BUILT_IN,
+        default_version="custom",
+        default_run_command="--tp=4",
+        version_configs=VersionConfigDict(
+            root={
+                "custom": {
+                    "image_name": "vendor:custom",
+                    "run_command": "--tp={{gpu_count}}",
+                },
+                "runner": {"built_in_frameworks": ["cuda"], "run_command": "--tp=2"},
+            }
+        ),
+    )
+    _, placement, _, resolved = evaluator._extract_definition_launch_config(
+        definition, definition.backend_name, version, family, image_name
+    )
+    worker, _ = versioned_run_command(definition, version, family_backend=family)
+
+    if version is None and image_name is None:
+        # Placement anticipates the version the Worker records during image
+        # resolution, before it builds the command.
+        assert resolved == "custom"
+        assert placement == "--tp={{gpu_count}}"
+        assert worker == (placement if family else None)
+        worker, _ = versioned_run_command(definition, resolved, family_backend=family)
+    else:
+        assert resolved is None
+    assert placement == worker
 
 
 @pytest.mark.asyncio
