@@ -898,3 +898,41 @@ async def test_subscribe_use_cache_false_bypasses_cached_all(monkeypatch):
     assert event.data.id == 9
     cached_mock.assert_not_awaited()
     direct_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_worker_status_flush_does_not_broadcast_cache_invalidation(
+    monkeypatch, engine
+):
+    from gpustack.schemas.workers import Maintenance
+    from gpustack.server import services as services_module
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    async with AsyncSession(engine) as session:
+        worker = await session.get(Worker, 1)
+        worker.maintenance = Maintenance(enabled=True, message="planned")
+        worker.state = WorkerStateEnum.MAINTENANCE
+        session.add(worker)
+        await session.commit()
+
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    sync_flags = []
+    orig_delete = services_module.delete_cache_by_key
+
+    async def _recording_delete(*args, **kwargs):
+        sync_flags.append(kwargs.get("sync_coordinator"))
+        return await orig_delete(*args, **kwargs)
+
+    monkeypatch.setattr(services_module, "delete_cache_by_key", _recording_delete)
+
+    buffer.worker_status_flush_buffer[1] = {
+        "status": WorkerStatus(),
+        "heartbeat_time": received,
+    }
+    await buffer.flush_worker_status()
+
+    assert sync_flags
+    assert all(flag is False for flag in sync_flags)

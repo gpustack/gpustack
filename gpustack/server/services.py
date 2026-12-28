@@ -874,10 +874,9 @@ class WorkerService:
             )
 
         for w, old_key in zip(workers, old_keys):
-            row_sync = sync_coordinator or (
-                publish_event_ids is not None and w.id in publish_event_ids
+            await delete_cache_by_key(
+                self.get_by_id, w.id, sync_coordinator=sync_coordinator
             )
-            await delete_cache_by_key(self.get_by_id, w.id, sync_coordinator=row_sync)
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
