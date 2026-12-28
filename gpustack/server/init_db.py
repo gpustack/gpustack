@@ -5,7 +5,7 @@ import threading
 import time
 import traceback
 import re
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 import asyncpg
@@ -137,7 +137,7 @@ def get_query_count() -> int:
         return _query_counter
 
 
-async def connect_db(db_url: str):
+async def connect_db(db_url: str, *, pool_limit: Optional[int] = None) -> AsyncEngine:
     """Create the engine and its connection hooks without touching the schema.
 
     For processes that join a server which already migrated: ``init_db``
@@ -145,8 +145,9 @@ async def connect_db(db_url: str):
     must not happen under a live API.
     """
     if db.engine is None:
-        db.engine = await init_db_engine(db_url)
+        db.engine = await init_db_engine(db_url, pool_limit=pool_limit)
         listen_events(db.engine)
+    return db.engine
 
 
 async def init_db(db_url: str):
@@ -370,11 +371,41 @@ def build_postgres_connect_args(
     return db_url, connect_args
 
 
-async def init_db_engine(db_url: str, pooled: bool = True) -> AsyncEngine:
+def _pool_options(pool_limit: Optional[int]) -> Dict[str, Any]:
+    pool_size = envs.DB_POOL_SIZE
+    overflow = envs.DB_MAX_OVERFLOW
+    if pool_limit is not None:
+        # SQLAlchemy treats size zero as unlimited. A sibling must stay within
+        # its share of the database even when the API uses an unbounded pool.
+        pool_size = min(pool_size or pool_limit, pool_limit)
+        overflow = 0
+        if (pool_size, overflow) != (envs.DB_POOL_SIZE, envs.DB_MAX_OVERFLOW):
+            logger.info(
+                "Database pool capped at pool_size=%d, max_overflow=%d "
+                "(configured pool_size=%d, max_overflow=%d)",
+                pool_size,
+                overflow,
+                envs.DB_POOL_SIZE,
+                envs.DB_MAX_OVERFLOW,
+            )
+    return {
+        "pool_size": pool_size,
+        "max_overflow": overflow,
+        "pool_timeout": envs.DB_POOL_TIMEOUT,
+        "pool_recycle": envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
+        "pool_pre_ping": True,
+    }
+
+
+async def init_db_engine(
+    db_url: str, *, pool_limit: Optional[int] = None, pooled: bool = True
+) -> AsyncEngine:
     """Create an engine for the configured database.
 
     Args:
         db_url: The database URL as configured.
+        pool_limit: The most connections the pool may hold, for a process that
+            shares the database with the API server.
         pooled: False to open a new connection on every checkout.
 
     Returns:
@@ -398,15 +429,7 @@ async def init_db_engine(db_url: str, pooled: bool = True) -> AsyncEngine:
     # to apply it here or the first checkout fails to parse the version.
     patch_pg_version_info()
 
-    pool_options: Dict[str, Any] = {"poolclass": NullPool}
-    if pooled:
-        pool_options = {
-            "pool_size": envs.DB_POOL_SIZE,
-            "max_overflow": envs.DB_MAX_OVERFLOW,
-            "pool_timeout": envs.DB_POOL_TIMEOUT,
-            "pool_recycle": envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
-            "pool_pre_ping": True,
-        }
+    pool_options = _pool_options(pool_limit) if pooled else {"poolclass": NullPool}
     engine = create_async_engine(
         db_url, echo=envs.DB_ECHO, connect_args=connect_args, **pool_options
     )

@@ -2229,6 +2229,13 @@ class ModelInstanceSubordinateWorker(BaseModel):
         default=None, sa_column=Column(Text, nullable=True)
     )
 
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
 
 class DistributedServerCoordinateModeEnum(Enum):
     # DELEGATED means that the subordinate workers' coordinate is by-pass to other framework.
@@ -2685,6 +2692,14 @@ class ModelInstanceDeploymentMetadata:
 class ModelInstanceBase(SQLModel, ModelSource):
     name: str = Field(index=True, unique=True)
     worker_id: Optional[int] = None
+
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
     worker_name: Optional[str] = None
     worker_advertise_address: Optional[str] = None
     worker_ip: Optional[str] = None

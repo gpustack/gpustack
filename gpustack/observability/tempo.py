@@ -5,7 +5,10 @@ import logging
 import os
 from pathlib import Path
 import re
+import ssl
+from typing import Optional
 
+import aiohttp
 import yaml
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -32,6 +35,15 @@ _TEMPO_DURATION_UNITS = {
     "m": 60_000_000_000,
     "h": 3_600_000_000_000,
 }
+
+
+def tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession:
+    context: ssl.SSLContext | bool = True
+    if directory:
+        path = Path(directory)
+        context = ssl.create_default_context(cafile=str(path / "ca.crt"))
+        context.load_cert_chain(path / "client.crt", path / "client.key")
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context))
 
 
 def _valid_tempo_retention(retention: str) -> bool:

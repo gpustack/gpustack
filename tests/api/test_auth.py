@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import re
 import ssl
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -2799,7 +2800,7 @@ async def test_on_authenticated_rejection_refuses_the_request(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_on_authenticated_crash_fails_closed(monkeypatch):
+async def test_on_authenticated_crash_fails_closed(monkeypatch, caplog):
     _auth_hook_session(monkeypatch)
 
     class CrashingPlugin(Plugin):
@@ -2822,6 +2823,8 @@ async def test_on_authenticated_crash_fails_closed(monkeypatch):
 
     with pytest.raises(InternalServerErrorException):
         await authenticate_request(request, x_api_key="sk_hook")
+    assert re.search(r"RuntimeError.*test_auth\.py:\d+", caplog.text)
+    assert "policy engine exploded" not in caplog.text
 
 
 @pytest.mark.asyncio

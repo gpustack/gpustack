@@ -292,7 +292,7 @@ class Worker:
             return
         try:
             proxy = LocalOTLPTraceProxy(
-                server_url=self._config.get_server_url(),
+                server_url=self._config.get_worker_trace_url(),
                 headers=self._clientset.headers,
                 upstream_endpoint=(
                     self._config.trace_otlp_endpoint

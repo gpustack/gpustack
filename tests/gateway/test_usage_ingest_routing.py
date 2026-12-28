@@ -1,5 +1,5 @@
 import pytest
-from kubernetes.client.rest import ApiException
+from kubernetes_asyncio.client.rest import ApiException
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -240,3 +240,44 @@ async def test_mcp_bridge_registers_ingest_service_and_prunes_it_when_disabled(
     else:
         ingest = next(r for r in registries if r.name == USAGE_INGEST_REGISTRY_NAME)
         assert ingest.domain == "127.0.0.1:30081"
+
+
+@pytest.mark.asyncio
+async def test_worker_trace_route_is_exact_and_removed_when_ingest_is_disabled(
+    tmp_path, monkeypatch
+):
+    from gpustack import gateway
+
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path))
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = _cfg(tmp_path)
+    bridge = _bridge_api(None)
+    monkeypatch.setattr(gateway.gw_client, "NetworkingHigressIoV1Api", lambda _: bridge)
+    await gateway.ensure_mcp_resources(cfg, api_client=MagicMock())
+    registries = bridge.create_mcpbridge.await_args.kwargs["body"].spec.registries
+    assert {(r.name, r.domain) for r in registries} >= {
+        ("gpustack-usage", "127.0.0.1:30081"),
+        ("gpustack-trace", "127.0.0.1:30082"),
+    }
+    api = AsyncMock()
+    api.read_namespaced_ingress.side_effect = gateway.ApiException(status=404)
+    monkeypatch.setattr(gateway.k8s_client, "NetworkingV1Api", lambda **kw: api)
+    await gateway.ensure_ingress_resources(cfg, None)
+    ingresses = [
+        c.kwargs["body"] for c in api.create_namespaced_ingress.await_args_list
+    ]
+    assert len(ingresses) == 2
+    root, trace = ingresses
+    assert root.spec.rules[0].http.paths[0].path == "/"
+    assert (
+        trace.metadata.annotations["higress.io/destination"]
+        == "gpustack-trace.static:80"
+    )
+    route = trace.spec.rules[0].http.paths[0]
+    assert (route.path, route.path_type) == ("/v2/traces/otlp", "Exact")
+    api.read_namespaced_ingress.side_effect = [root, trace]
+    cfg.disable_tracing = True
+    await gateway.ensure_ingress_resources(cfg, None)
+    api.delete_namespaced_ingress.assert_awaited_once_with(
+        name=trace.metadata.name, namespace=cfg.gateway_namespace
+    )

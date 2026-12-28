@@ -1,10 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 import hmac
 import ipaddress
 import logging
+from pathlib import Path
 from fastapi import Depends, Request, WebSocket
 from starlette.datastructures import Headers
 from starlette.types import Scope
@@ -59,6 +60,12 @@ from gpustack.security import (
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.passwords import verify_password
 from gpustack.server.services import APIKeyService, RevokedSessionService, UserService
+from gpustack.server.trace_db import (
+    DB_ERRORS,
+    database_error,
+    in_trace_upload,
+    read_trace_db,
+)
 from gpustack.extension import Plugin, PluginContext, plugin_needs_instantiation
 from gpustack.websocket_proxy.authenticator import (
     Authenticator as WebsocketAuthenticator,
@@ -285,13 +292,19 @@ async def get_current_user(
     # non-``Depends`` parameter (e.g. ``session``) -- FastAPI would try to
     # build a Pydantic field for it and fail route registration. Callers that
     # already hold a session should call ``authenticate_request`` directly.
-    return await authenticate_request(
+    authenticate = partial(
+        authenticate_request,
         request,
         basic_credentials=basic_credentials,
         bearer_token=bearer_token,
         x_api_key=x_api_key,
         cookie_token=cookie_token,
     )
+    # Direct Worker uploads can miss the API's credential cache. The dedicated
+    # receiver already resolved this identity before entering this dependency.
+    if in_trace_upload() and not hasattr(request.state, "user"):
+        return await read_trace_db("worker_auth", authenticate)
+    return await authenticate()
 
 
 async def authenticate_request(
@@ -540,17 +553,31 @@ async def _run_authenticated_hooks(
                 _mark_policy_rejection(e)
                 raise
             logger.warning(
-                "on_authenticated hook of plugin %s raised %r on an "
+                "on_authenticated hook of plugin %s raised HTTP %s on an "
                 "already-failed auth; keeping the original error",
                 name,
-                e,
+                e.status_code,
             )
-        except Exception:
-            logger.exception("on_authenticated hook of plugin %s crashed", name)
-            if error is None:
-                raise InternalServerErrorException(
+        except Exception as exc:
+            # Plugin exceptions may contain SQL parameters or credentials.
+            if in_trace_upload() and isinstance(exc, DB_ERRORS):
+                failure = database_error("worker_auth", exc)
+            else:
+                tb = exc.__traceback__
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
+                logger.error(
+                    "on_authenticated hook of plugin %s crashed (%s) at %s:%d",
+                    name,
+                    type(exc).__name__,
+                    Path(tb.tb_frame.f_code.co_filename).name,
+                    tb.tb_lineno,
+                )
+                failure = InternalServerErrorException(
                     message="Authentication policy hook failed"
                 )
+            if error is None:
+                raise failure from None
 
 
 async def get_admin_user(
@@ -865,6 +892,15 @@ async def _verify_secret_against_key(api_key: ApiKey, plaintexts: List[str]) -> 
     return False
 
 
+async def verify_api_key(api_key: ApiKey, plaintexts: List[str]) -> bool:
+    """Check a live key against the credential presentations allowed by its caller."""
+    if api_key.expires_at is not None and api_key.expires_at <= datetime.now(
+        timezone.utc
+    ):
+        return False
+    return await _verify_secret_against_key(api_key, plaintexts)
+
+
 async def _get_api_token_candidates(
     session: Optional[AsyncSession], access_key: str
 ) -> List[ApiKey]:
@@ -904,11 +940,6 @@ async def get_user_from_api_token(
             await session.rollback()
 
         for api_key in candidates:
-            if api_key.expires_at is not None and api_key.expires_at <= datetime.now(
-                timezone.utc
-            ):
-                continue
-
             # Deployment-token rows can hash the UUID-wrapped secret or the
             # whole configured token. Standard-shaped tokens reaching this
             # fallback need one argon2 verify per row, against the whole string.
@@ -921,7 +952,7 @@ async def get_user_from_api_token(
                 elif token != secret_key:
                     plaintexts.append(token)
 
-            if await _verify_secret_against_key(api_key, plaintexts):
+            if await verify_api_key(api_key, plaintexts):
                 user: Optional[User] = await UserService(session).get_by_id(
                     user_id=api_key.user_id,
                 )

@@ -32,6 +32,8 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 
 ## サーバーのアップグレード { #upgrade-the-server }
 
+組み込みゲートウェイと組み込み Tempo を併用する場合、サーバーはループバックアドレスの TCP ポート `30082` で Worker からトレースを受信します。別のプロセスが使用中の場合は、Worker の認証情報を保護するためサーバーの起動を中止します。アップグレード前に `GPUSTACK_TRACE_INGEST_PORT` に空きポートを指定するか、`GPUSTACK_DISABLE_TRACING=true` で GPUStack が管理するトレースを無効にしてください。受信ポートは外部に公開しないでください。
+
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 

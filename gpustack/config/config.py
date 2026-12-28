@@ -420,6 +420,9 @@ class Config(WorkerConfig, BaseSettings):
     trace_query_tls_dir: Optional[str] = None
     trace_otlp_tls_dir: Optional[str] = None
     trace_ingest_url: Optional[str] = None
+    trace_ingest_port: int = Field(default=30082, gt=0, le=65535)
+    # In-release Helm Workers contact the Server service without using Ingress.
+    worker_trace_ingest_port: Optional[int] = Field(default=None, gt=0, le=65535)
     builtin_tempo_otlp_listen_address: str = "127.0.0.1"
     builtin_tempo_otlp_port: int = Field(default=4317, gt=0, le=65535)
     builtin_tempo_otlp_http_port: int = Field(default=4318, gt=0, le=65535)
@@ -1245,6 +1248,28 @@ class Config(WorkerConfig, BaseSettings):
     def get_log_query_url(self) -> Optional[str]:
         """Return the explicitly configured Loki query endpoint."""
         return self.log_query_url
+
+    def use_trace_ingest_service(self) -> bool:
+        """Run a sibling HTTP receiver only where the gateway can route to it."""
+        return bool(
+            os.getenv("GPUSTACK_RUN_DIR")
+            and not self._is_worker()
+            and self.gateway_mode
+            in (GatewayModeEnum.embedded, GatewayModeEnum.incluster)
+            and self.get_trace_ingest_url()
+        )
+
+    def get_worker_trace_url(self) -> str:
+        """The embedded Worker normally bypasses the gateway's HTTP routes."""
+        if self.use_trace_ingest_service():
+            return f"http://127.0.0.1:{self.trace_ingest_port}"
+        if self.server_url and self.worker_trace_ingest_port:
+            # Only the internal HTTP service has a separate receiver port.
+            # HTTPS Workers must use the gateway for TLS termination.
+            url = httpx.URL(self.server_url)
+            if url.scheme == "http":
+                return str(url.copy_with(port=self.worker_trace_ingest_port))
+        return self.get_server_url()
 
     def get_trace_ingest_url(self) -> Optional[str]:
         """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""
