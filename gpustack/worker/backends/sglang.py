@@ -68,6 +68,7 @@ from gpustack.worker.backends.base import (
 
 from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
+    explicit_sglang_runner,
     sglang_algorithm_name,
     get_model_instance_workloads,
     is_native_sglang_version,
@@ -358,11 +359,14 @@ class SGLangServer(InferenceServer):
             logger.warning("Instance %s: %s", self._model_instance.name, message)
 
         if managed:
+            dependencies = self._resolved_image_dependencies
+            if dependencies is None and (runner := explicit_sglang_runner(self._model)):
+                dependencies = runner.dependencies
             self._smg_router_version = resolve_sglang_smg_router_version(
-                self._resolved_image_dependencies,
+                dependencies,
                 native_if_unprobed=uses_native_sglang_router(self._model),
             )
-            if self._resolved_image_dependencies is None:
+            if dependencies is None:
                 logger.warning(
                     "No dependency metadata for SGLang image %s; attempting "
                     "managed SMG startup assuming %s compatibility",
