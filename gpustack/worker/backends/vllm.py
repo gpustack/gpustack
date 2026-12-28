@@ -225,6 +225,27 @@ def _round_up_vllm_lora_rank(rank: int) -> int:
     return rank  # Beyond the known set: pass through and let vLLM validate it.
 
 
+def _uses_vllm_rust_frontend(env: Dict[str, str]) -> bool:
+    """Whether ``VLLM_USE_RUST_FRONTEND`` enables vLLM's Rust frontend.
+
+    vLLM parses this variable with ``int()``, so only non-zero integers enable it.
+    """
+    raw = str(env.get("VLLM_USE_RUST_FRONTEND") or "").strip()
+    try:
+        return bool(int(raw))
+    except ValueError:
+        return False
+
+
+def _rust_frontend_supports_tracing(engine_version: Optional[str]) -> bool:
+    """Whether vLLM's Rust frontend can export request traces.
+
+    No vLLM release supports this yet. Upstream support is tracked in
+    https://github.com/vllm-project/vllm/issues/44757.
+    """
+    return False
+
+
 def extend_vllm_mounted_lora_arguments(
     arguments: List[str],
     mounted_loras: Optional[list],
@@ -1899,16 +1920,26 @@ class VLLMServer(InferenceServer):
             and "--otlp-traces-endpoint" not in options
             and allows_managed_engine_tracing(env)
         ):
-            arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
-            self._set_engine_trace_headers(env)
-            set_engine_trace_service_name(env, "vllm", self._model_instance.role)
-            set_engine_trace_instance(
-                env,
-                self._model_instance.id,
-                self._model_instance.name,
-                self._model_instance.model_id,
-                self._model_instance.role,
-            )
+            if _uses_vllm_rust_frontend(env) and not _rust_frontend_supports_tracing(
+                engine_version
+            ):
+                logger.info(
+                    "Skipping automatic engine tracing for instance %s because "
+                    "VLLM_USE_RUST_FRONTEND=%s does not support --otlp-traces-endpoint",
+                    self._model_instance.name,
+                    env.get("VLLM_USE_RUST_FRONTEND"),
+                )
+            else:
+                arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
+                self._set_engine_trace_headers(env)
+                set_engine_trace_service_name(env, "vllm", self._model_instance.role)
+                set_engine_trace_instance(
+                    env,
+                    self._model_instance.id,
+                    self._model_instance.name,
+                    self._model_instance.model_id,
+                    self._model_instance.role,
+                )
         return arguments
 
     def _make_args_context(
