@@ -283,6 +283,29 @@ async def test_invalid_legacy_metrics_config_is_rejected(metrics_api, caplog, co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"runtime_mapping: [\n",
+        b"\xff\xfe",
+    ],
+    ids=["syntax", "encoding"],
+)
+async def test_unparseable_legacy_metrics_config_is_rejected(
+    metrics_api, caplog, payload
+):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    metrics_api.path.write_bytes(payload)
+
+    with caplog.at_level(logging.ERROR, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 422
+    assert str(metrics_api.path) in caplog.text
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
 async def test_metrics_config_payload_must_be_object(metrics_api):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
 
@@ -390,7 +413,7 @@ async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert(ca
         )
 
     assert result == {"winner": True}
-    assert "Promoted legacy metrics config" not in caplog.text
+    assert "Promoted legacy custom metrics config" not in caplog.text
     session.rollback.assert_awaited_once()
 
 

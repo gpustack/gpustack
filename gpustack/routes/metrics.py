@@ -158,7 +158,17 @@ async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
     data_dir = get_global_config().data_dir
     custom_metrics_config_path = f"{data_dir}/custom_metrics_config.yaml"
     if os.path.exists(custom_metrics_config_path):
-        local_config = await _load_metrics_yaml(custom_metrics_config_path)
+        try:
+            local_config = await _load_metrics_yaml(custom_metrics_config_path)
+        except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
+            logger.error(
+                "Invalid legacy metrics config at %s: %s",
+                custom_metrics_config_path,
+                exc,
+            )
+            raise InvalidException(
+                message="Metrics config could not be loaded"
+            ) from exc
         if isinstance(local_config, dict):
             try:
                 _validate_metrics_config(local_config)
