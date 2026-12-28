@@ -26,8 +26,10 @@ T = TypeVar("T", bound=BaseModel)
 
 # SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
 # as "all" only bind positive IDs to the database.
-DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
-DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
+MAX_DATABASE_ID = 2**31 - 1
+MIN_DATABASE_ID = -(2**31)
+DatabaseIdOrAll = Annotated[int, Field(le=MAX_DATABASE_ID)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=MIN_DATABASE_ID)]
 
 
 class PublicFields:

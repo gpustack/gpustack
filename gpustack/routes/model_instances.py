@@ -58,7 +58,7 @@ from gpustack.scheduler.pd_artifact_platform import worker_for_bound_engine
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import DatabaseId, Pagination
+from gpustack.schemas.common import DatabaseId, MAX_DATABASE_ID, Pagination
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.tenant import (
     TenantContext,
@@ -1609,6 +1609,252 @@ async def get_model_instance_log_options(
     )
 
 
+_WORKER_ADDRESS_FIELDS = (
+    "worker_name",
+    "worker_ip",
+    "worker_advertise_address",
+    "worker_ifname",
+)
+_SUBORDINATE_ADDRESS_FIELDS = (
+    "worker_name",
+    "worker_ip",
+    "worker_ifname",
+)
+
+
+def _referenced_worker_ids(
+    worker_id: Optional[int],
+    distributed_servers: Optional[DistributedServers],
+) -> set[int]:
+    """Return every primary or subordinate worker ID referenced by an instance payload."""
+    worker_ids: set[int] = set()
+    if worker_id is not None:
+        worker_ids.add(worker_id)
+    if distributed_servers is not None:
+        for sub in distributed_servers.subordinate_workers or []:
+            if sub.worker_id is not None:
+                worker_ids.add(sub.worker_id)
+    return worker_ids
+
+
+def _subordinate_bindings(
+    distributed_servers: Optional[DistributedServers],
+) -> Tuple[Tuple[Optional[int], Optional[str], Optional[str], Optional[str]], ...]:
+    if distributed_servers is None or not distributed_servers.subordinate_workers:
+        return ()
+    return tuple(
+        sorted(
+            (
+                (sub.worker_id, sub.worker_name, sub.worker_ip, sub.worker_ifname)
+                for sub in distributed_servers.subordinate_workers
+            ),
+            key=lambda item: (
+                item[0] is None,
+                item[0] or 0,
+                item[1] or "",
+                item[2] or "",
+                item[3] or "",
+            ),
+        )
+    )
+
+
+def _assert_no_unassigned_worker_addresses(
+    worker_id: Optional[int],
+    payload,
+    distributed_servers: Optional[DistributedServers],
+    *,
+    fields_to_check: Optional[set[str]] = None,
+) -> None:
+    """Reject caller-supplied worker address fields when no worker_id is bound."""
+    if worker_id is None:
+        for field in _WORKER_ADDRESS_FIELDS:
+            if fields_to_check is not None and field not in fields_to_check:
+                continue
+            if getattr(payload, field, None):
+                raise InvalidException(
+                    message="Worker address fields require a valid worker_id"
+                )
+    if distributed_servers is not None:
+        for sub in distributed_servers.subordinate_workers or []:
+            if sub.worker_id is None and any(
+                getattr(sub, field, None) for field in _SUBORDINATE_ADDRESS_FIELDS
+            ):
+                raise InvalidException(
+                    message="Worker address fields require a valid worker_id"
+                )
+
+
+async def _load_validated_instance_workers(
+    session,
+    cluster_id: Optional[int],
+    worker_ids: set[int],
+) -> Dict[int, Worker]:
+    """Verify every referenced worker is active and belongs to ``cluster_id``."""
+    if not worker_ids:
+        return {}
+    if cluster_id is None or any(
+        isinstance(wid, bool) or wid < 1 or wid > MAX_DATABASE_ID for wid in worker_ids
+    ):
+        raise InvalidException(
+            message="Assigned workers must belong to the model instance's cluster"
+        )
+    workers = await Worker.all_by_fields(
+        session,
+        {"deleted_at": None, "cluster_id": cluster_id},
+        extra_conditions=[Worker.id.in_(worker_ids)],
+    )
+    workers_by_id = {worker.id: worker for worker in workers if worker.id is not None}
+    if set(workers_by_id) != worker_ids:
+        raise InvalidException(
+            message="Assigned workers must belong to the model instance's cluster"
+        )
+    return workers_by_id
+
+
+_PREPARING_STATES = {
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.INITIALIZING,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.STARTING,
+}
+
+_ACTIVE_INSTANCE_STATES = _PREPARING_STATES | {ModelInstanceStateEnum.RUNNING}
+
+
+async def _validate_and_sync_non_worker_update(
+    session,
+    model_instance: ModelInstance,
+    model_instance_in: ModelInstanceUpdate,
+) -> None:
+    """Validate effective worker bindings and refresh authoritative addresses on PUT."""
+    fields_set = model_instance_in.model_fields_set
+    effective_worker_id = (
+        model_instance_in.worker_id
+        if "worker_id" in fields_set
+        else model_instance.worker_id
+    )
+    subordinates_touched = "distributed_servers" in fields_set
+    effective_distributed_servers = (
+        model_instance_in.distributed_servers
+        if subordinates_touched
+        else model_instance.distributed_servers
+    )
+    effective_state = (
+        model_instance_in.state if "state" in fields_set else model_instance.state
+    )
+    activating = effective_state in _ACTIVE_INSTANCE_STATES
+
+    _assert_no_unassigned_worker_addresses(
+        effective_worker_id,
+        model_instance_in,
+        model_instance_in.distributed_servers if subordinates_touched else None,
+        fields_to_check=fields_set,
+    )
+    unassigning_worker = (
+        "worker_id" in fields_set and model_instance_in.worker_id is None
+    )
+    if activating:
+        effective_primary_addresses = any(
+            getattr(model_instance_in if f in fields_set else model_instance, f, None)
+            for f in _WORKER_ADDRESS_FIELDS
+        )
+        if (
+            effective_worker_id is None
+            and not unassigning_worker
+            and effective_primary_addresses
+        ):
+            raise InvalidException(
+                message="Worker address fields require a valid worker_id"
+            )
+        if effective_distributed_servers is not None:
+            for sub in effective_distributed_servers.subordinate_workers or []:
+                if sub.worker_id is None and any(
+                    getattr(sub, field, None) for field in _SUBORDINATE_ADDRESS_FIELDS
+                ):
+                    raise InvalidException(
+                        message="Worker address fields require a valid worker_id"
+                    )
+
+    primary_value_changed = any(
+        field in fields_set
+        and getattr(model_instance_in, field) != getattr(model_instance, field)
+        for field in ("worker_id", *_WORKER_ADDRESS_FIELDS)
+    )
+    subordinates_changed = subordinates_touched and (
+        _subordinate_bindings(model_instance_in.distributed_servers)
+        != _subordinate_bindings(model_instance.distributed_servers)
+    )
+    effective_worker_ids = _referenced_worker_ids(
+        effective_worker_id, effective_distributed_servers
+    )
+    if not (
+        primary_value_changed
+        or unassigning_worker
+        or subordinates_changed
+        or (activating and effective_worker_ids)
+    ):
+        return
+
+    workers_by_id = await _load_validated_instance_workers(
+        session, model_instance.cluster_id, effective_worker_ids
+    )
+    apply_primary = (
+        primary_value_changed
+        or unassigning_worker
+        or (activating and effective_worker_id is not None)
+    )
+    has_subordinates = bool(
+        effective_distributed_servers
+        and effective_distributed_servers.subordinate_workers
+    )
+    apply_subordinates = subordinates_changed or (activating and has_subordinates)
+    if apply_subordinates and effective_distributed_servers is not None:
+        # Always detach from the ORM instance's JSON object so in-place subordinate
+        # refreshes are detected as dirty by SQLAlchemy on flush.
+        model_instance_in.distributed_servers = (
+            effective_distributed_servers.model_copy(deep=True)
+        )
+    _apply_authoritative_worker_addresses(
+        model_instance_in,
+        workers_by_id,
+        effective_worker_id=effective_worker_id,
+        apply_primary=apply_primary,
+        apply_subordinates=apply_subordinates,
+    )
+
+
+def _apply_authoritative_worker_addresses(
+    payload,
+    workers_by_id: Dict[int, Worker],
+    *,
+    effective_worker_id: Optional[int],
+    apply_primary: bool = True,
+    apply_subordinates: bool = True,
+) -> None:
+    """Populate worker identity and address fields from validated Worker rows."""
+    if apply_primary:
+        if effective_worker_id is not None:
+            worker = workers_by_id[effective_worker_id]
+            payload.worker_name = worker.name
+            payload.worker_ip = worker.ip
+            payload.worker_advertise_address = worker.advertise_address
+            payload.worker_ifname = worker.ifname
+        else:
+            for field in _WORKER_ADDRESS_FIELDS:
+                setattr(payload, field, None)
+    if apply_subordinates and payload.distributed_servers is not None:
+        for sub in payload.distributed_servers.subordinate_workers or []:
+            if sub.worker_id is not None:
+                sub_worker = workers_by_id[sub.worker_id]
+                sub.worker_name = sub_worker.name
+                sub.worker_ip = sub_worker.ip
+                sub.worker_ifname = sub_worker.ifname
+            else:
+                for field in _SUBORDINATE_ADDRESS_FIELDS:
+                    setattr(sub, field, None)
+
+
 @router.post("", response_model=ModelInstancePublic)
 async def create_model_instance(
     session: SessionDep,
@@ -1656,6 +1902,26 @@ async def create_model_instance(
     ):
         raise BadRequestException(
             message="Router CPU reservations are made by the scheduler"
+        )
+    _assert_no_unassigned_worker_addresses(
+        model_instance_in.worker_id,
+        model_instance_in,
+        model_instance_in.distributed_servers,
+    )
+    referenced_worker_ids = _referenced_worker_ids(
+        model_instance_in.worker_id,
+        model_instance_in.distributed_servers,
+    )
+    if referenced_worker_ids:
+        workers_by_id = await _load_validated_instance_workers(
+            session, model_instance_in.cluster_id, referenced_worker_ids
+        )
+        _apply_authoritative_worker_addresses(
+            model_instance_in,
+            workers_by_id,
+            effective_worker_id=model_instance_in.worker_id,
+            apply_primary=model_instance_in.worker_id is not None,
+            apply_subordinates=True,
         )
     try:
         model_instance = await ModelInstance.create(session, model_instance_in)
@@ -2856,14 +3122,6 @@ async def _preserve_model_config_snapshot(session, instance, update, source, ctx
         source["model_config_snapshot"] = snapshot
 
 
-_PREPARING_STATES = {
-    ModelInstanceStateEnum.SCHEDULED,
-    ModelInstanceStateEnum.INITIALIZING,
-    ModelInstanceStateEnum.DOWNLOADING,
-    ModelInstanceStateEnum.STARTING,
-}
-
-
 def _member_launch_changed(member, update) -> bool:
     return (
         "state" in update.model_fields_set
@@ -3083,6 +3341,10 @@ async def _prepare_snapshot_update(
         reporting_worker=reporting_worker,
         allow_dynamic_vgpu_rekey=allow_dynamic_vgpu_rekey,
     )
+    if reporting_worker is None:
+        await _validate_and_sync_non_worker_update(
+            session, model_instance, model_instance_in
+        )
     if model_instance.group_id and _snapshot_requests_launch(
         model_instance, model_instance_in
     ):

@@ -211,9 +211,38 @@ async def _apply_report(instance, report):
         current_principal_id=None,
         org_role=None,
     )
+    worker_ids = {
+        wid
+        for wid in [
+            instance.worker_id,
+            *(
+                sw.worker_id
+                for sw in (
+                    (instance.distributed_servers.subordinate_workers or [])
+                    if instance.distributed_servers
+                    else []
+                )
+            ),
+        ]
+        if wid is not None
+    }
+    workers = [
+        SimpleNamespace(
+            id=wid,
+            name=f"worker-{wid}",
+            ip=f"10.0.0.{wid}",
+            advertise_address=None,
+            ifname="eth0",
+        )
+        for wid in sorted(worker_ids)
+    ]
     with (
         patch.object(ModelInstance, "one_by_id", AsyncMock(return_value=instance)),
         patch.object(ModelInstance, "save", AsyncMock()),
+        patch(
+            "gpustack.routes.model_instances.Worker.all_by_fields",
+            AsyncMock(return_value=workers),
+        ),
         patch(
             "gpustack.routes.model_instances.ModelInstanceService", return_value=service
         ),
@@ -227,6 +256,7 @@ async def test_state_report_preserves_controller_download_progress(progress):
     instance = new_model_instance(
         13, "qwen3-8b", 2, worker_id=2, state=ModelInstanceStateEnum.DOWNLOADING
     )
+    instance.cluster_id = 1
     instance.source = SourceEnum.HUGGING_FACE
     instance.huggingface_repo_id = "Qwen/Qwen3-8B"
     instance.download_progress = 97.95
@@ -256,10 +286,24 @@ async def test_state_report_preserves_controller_download_progress(progress):
     )
     service = MagicMock()
     service.update = AsyncMock()
+    workers = [
+        SimpleNamespace(
+            id=wid,
+            name=f"worker-{wid}",
+            ip=f"10.0.0.{wid}",
+            advertise_address=None,
+            ifname="eth0",
+        )
+        for wid in (1, 2, 3)
+    ]
     with (
         patch.object(
             ModelInstance, "one_by_id", AsyncMock(return_value=instance)
         ) as get,
+        patch(
+            "gpustack.routes.model_instances.Worker.all_by_fields",
+            AsyncMock(return_value=workers),
+        ),
         patch(
             "gpustack.routes.model_instances.ModelInstanceService", return_value=service
         ),
@@ -3575,6 +3619,21 @@ def router_report_api(report_api, monkeypatch):
     model.replicas = 1
     model.restart_on_error = True
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        routes.Worker,
+        'all_by_fields',
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=1,
+                    name='worker-1',
+                    ip='10.0.0.1',
+                    advertise_address=None,
+                    ifname='eth0',
+                )
+            ]
+        ),
+    )
     monkeypatch.setattr(
         routes.ModelInstance, 'all_by_field', AsyncMock(return_value=[row])
     )
