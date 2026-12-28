@@ -57,7 +57,7 @@ from .benchmark_access import (
 )
 from .catalog import HARDWARE_KEYS, model_metric_definitions
 from .config import get_query_config
-from .histogram_bounds import FIRST_BUCKET_UNRESOLVED
+from .histogram_bounds import refresh_bound_reason
 from .models import (
     _Collection,
     collect_model_metrics,
@@ -684,8 +684,7 @@ def _project_samples(response, history, phase_id):
             and response.end - response.start <= response.rate_window_seconds
         ):
             metric.reason = 'insufficient_phase_rate_window'
-        if metric.reason == FIRST_BUCKET_UNRESOLVED and not metric.has_upper_bounds:
-            metric.reason = None if metric.observed else 'no_samples'
+        refresh_bound_reason(metric)
         if metric.kind == 'gauge':
             metric.summaries = []
             for line in metric.series:

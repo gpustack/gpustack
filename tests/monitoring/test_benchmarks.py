@@ -511,6 +511,69 @@ async def test_live_phase_availability_follows_visible_bounds(
     assert result.metrics['itl'].reason == reason
 
 
+@pytest.mark.parametrize(
+    'at, initial, p99, expected',
+    [
+        (
+            1080,
+            'histogram_first_bucket_unresolved',
+            {'lower_bound': 5},
+            'histogram_first_bucket_unresolved',
+        ),
+        (
+            1000,
+            'histogram_first_bucket_unresolved',
+            {'lower_bound': 5},
+            'histogram_quantile_out_of_range',
+        ),
+        (1000, 'histogram_first_bucket_unresolved', {'value': 0.02}, None),
+        (1000, 'histogram_first_bucket_unresolved', {}, 'no_samples'),
+        (1000, 'query_failed', {'lower_bound': 5}, 'query_failed'),
+        (
+            1000,
+            'histogram_bounds_unavailable',
+            {'value': 0.02},
+            'histogram_bounds_unavailable',
+        ),
+    ],
+    ids=['upper', 'lower', 'value', 'nothing', 'query-failed', 'bounds-unavailable'],
+)
+def test_phase_reason_matches_the_remaining_observations(at, initial, p99, expected):
+    from gpustack.schemas.model_metrics import MetricSeries, MetricSummary, ModelMetric
+    from gpustack.schemas.benchmark_monitoring import BenchmarkModelMetrics
+
+    metric = ModelMetric(
+        kind='histogram',
+        unit='seconds',
+        measurement_scope='engine_local',
+        status='available',
+        reason=initial,
+        summaries=[MetricSummary(statistic='p99', **{'value': None, **p99})],
+        series=[
+            MetricSeries(
+                name='P50',
+                statistic='p50',
+                points=[(at, None)],
+                upper_bounds=[(at, 0.01)],
+            )
+        ],
+    )
+    result = BenchmarkModelMetrics(
+        model_id=9,
+        start=1000,
+        end=1100,
+        step=5,
+        rate_window_seconds=75,
+        last_refreshed_at=1100,
+        history_scope='benchmark_snapshot',
+        metrics={'itl': metric},
+    )
+
+    _module()._project_samples(result, _history(), '128:0')
+
+    assert result.metrics['itl'].reason == expected
+
+
 def test_short_phase_masks_rolling_points_and_retains_real_summary():
     from gpustack.schemas.model_metrics import MetricSeries, MetricSummary, ModelMetric
     from gpustack.schemas.benchmark_monitoring import BenchmarkModelMetrics

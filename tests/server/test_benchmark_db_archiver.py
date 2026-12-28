@@ -174,6 +174,46 @@ def test_retained_bounds_keep_their_reason_after_an_idle_capture(reason):
     assert metric.reason == 'histogram_first_bucket_unresolved'
 
 
+@pytest.mark.parametrize('warning', ['query_failed', 'histogram_bounds_unavailable'])
+@pytest.mark.parametrize('bound', ['upper', 'lower'])
+@pytest.mark.parametrize('end', [1015, 1020], ids=['repair', 'incremental'])
+def test_fresh_bounds_keep_the_warning_of_unverified_percentiles(warning, bound, end):
+    previous = first_bucket_capture(0.005, 100)
+    previous.metrics['ttft'].reason = warning
+    current = first_bucket_capture(None, 200)
+    metric = current.metrics['ttft']
+    metric.reason = {
+        'upper': 'histogram_first_bucket_unresolved',
+        'lower': 'histogram_quantile_out_of_range',
+    }[bound]
+    line = metric.series[0]
+    line.points = [(end - 5, None)]
+    setattr(line, f'{bound}_bounds', [(end - 5, 0.01)])
+
+    metric = worker._merge_scope(current, previous, 1000, end).metrics['ttft']
+
+    assert metric.series[0].points[0] == (1000, 0.005)
+    assert metric.series[0].points[-1] == (end - 5, None)
+    assert metric.reason == warning
+
+
+@pytest.mark.parametrize('warning', ['query_failed', 'histogram_bounds_unavailable'])
+@pytest.mark.parametrize(
+    'value, bound, reason',
+    [(None, 0.01, 'histogram_first_bucket_unresolved'), (0.0125, None, None)],
+)
+def test_warning_clears_once_every_percentile_is_verified(
+    warning, value, bound, reason
+):
+    previous = first_bucket_capture(0.005, 100)
+    previous.metrics['ttft'].reason = warning
+    current = first_bucket_capture(value, 200, bound=bound)
+
+    metric = worker._merge_scope(current, previous, 1000, 1015).metrics['ttft']
+
+    assert metric.reason == reason
+
+
 def test_verified_bounds_count_as_archive_coverage():
     response = first_bucket_capture(None, 200, bound=0.01)
     assert worker._archive_outcome(

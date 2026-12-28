@@ -194,6 +194,12 @@ class ModelMetric(BaseModel):
         )
 
     @property
+    def has_lower_bounds(self) -> bool:
+        return any(summary.lower_bound is not None for summary in self.summaries) or (
+            any(line.lower_bounds for line in self.series)
+        )
+
+    @property
     def has_upper_bounds(self) -> bool:
         return any(summary.upper_bound is not None for summary in self.summaries) or (
             any(line.upper_bounds for line in self.series)

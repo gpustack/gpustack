@@ -33,6 +33,7 @@ from gpustack.utils.model_instance_workers import (
 from .catalog import model_metric_definitions
 from .histogram_bounds import (
     FIRST_BUCKET_UNRESOLVED,
+    QUANTILE_OUT_OF_RANGE,
     QUANTILES,
     apply_lower_bounds,
     ceiling_scopes,
@@ -797,7 +798,7 @@ class _Collection:
             reason = metric.reason
             self.numeric_status(metric)
             if incompatible or reason in (
-                'histogram_quantile_out_of_range',
+                QUANTILE_OUT_OF_RANGE,
                 FIRST_BUCKET_UNRESOLVED,
                 'histogram_bounds_unavailable',
                 'query_failed',
@@ -958,7 +959,7 @@ class _Collection:
                     'no_samples',
                     'zero_observations',
                 ):
-                    metric.reason = 'histogram_quantile_out_of_range'
+                    metric.reason = QUANTILE_OUT_OF_RANGE
 
     def histogram_groups(
         self, sums, counts, buckets, *, by_instance=False, validate_buckets=False
@@ -1070,7 +1071,7 @@ class _Collection:
             if any(bound is not None for _, bound in corrections.values()):
                 mark_first_bucket_unresolved(metric)
             elif bounds and metric.reason in (None, 'no_samples'):
-                metric.reason = 'histogram_quantile_out_of_range'
+                metric.reason = QUANTILE_OUT_OF_RANGE
             for stat in HISTOGRAM_STATISTICS:
                 value, upper_bound = corrections.get(stat, (stats[stat], None))
                 if stat in bounds:

@@ -10,6 +10,7 @@ from .queries import MetricQueryScope, histogram_statistics
 
 QUANTILES = {'p50': 0.5, 'p95': 0.95, 'p99': 0.99}
 FIRST_BUCKET_UNRESOLVED = 'histogram_first_bucket_unresolved'
+QUANTILE_OUT_OF_RANGE = 'histogram_quantile_out_of_range'
 # Covers rounding of summed bucket increases only. A looser tolerance would treat
 # neighboring ranks of a large population as equal.
 _RANK_TOLERANCE = 1e-12
@@ -102,9 +103,23 @@ def mark_first_bucket_unresolved(metric: ModelMetric) -> None:
         None,
         'no_samples',
         'zero_observations',
-        'histogram_quantile_out_of_range',
+        QUANTILE_OUT_OF_RANGE,
     ):
         metric.reason = FIRST_BUCKET_UNRESOLVED
+
+
+def refresh_bound_reason(metric: ModelMetric) -> None:
+    """Match a bound reason to the observations left after filtering or merging.
+
+    Reasons unrelated to bounds, such as a failed query, are kept.
+    """
+    if metric.has_upper_bounds:
+        mark_first_bucket_unresolved(metric)
+    elif metric.reason in (FIRST_BUCKET_UNRESOLVED, QUANTILE_OUT_OF_RANGE):
+        if metric.has_lower_bounds:
+            metric.reason = QUANTILE_OUT_OF_RANGE
+        else:
+            metric.reason = None if metric.observed else 'no_samples'
 
 
 def group_key(dimensions: MetricDimensions, view: str) -> object:

@@ -24,8 +24,9 @@ from gpustack.monitoring.benchmark_payload import (
 )
 from gpustack.monitoring.histogram_bounds import (
     FIRST_BUCKET_UNRESOLVED,
+    QUANTILE_OUT_OF_RANGE,
     QUANTILES,
-    mark_first_bucket_unresolved,
+    refresh_bound_reason,
 )
 from gpustack.monitoring.time_range import MonitoringInterval
 from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS, Benchmark
@@ -163,17 +164,26 @@ def _merge_metric(current, previous, start, end, *, same_window, summary_only):
     if (
         previous
         and previous.reason in ('histogram_bounds_unavailable', 'query_failed')
-        and (summary_only or metric.reason in (None, 'no_samples', 'zero_observations'))
+        and (
+            summary_only
+            or metric.reason
+            in (
+                None,
+                'no_samples',
+                'zero_observations',
+                FIRST_BUCKET_UNRESOLVED,
+                QUANTILE_OUT_OF_RANGE,
+            )
+        )
         and _retains_percentile_values(current, previous, start, end)
     ):
-        # Validation applies to the window of each retained rolling percentile.
+        # Validation applies to the window of each retained rolling percentile, so
+        # a fresh bound does not vouch for the values it leaves in place.
         metric.reason = previous.reason
-    elif metric.has_upper_bounds:
-        mark_first_bucket_unresolved(metric)
-    elif _retains_unbounded_censoring(metric, previous):
+    elif not metric.has_upper_bounds and _retains_unbounded_censoring(metric, previous):
         metric.reason = metric.reason or previous.reason
-    elif metric.reason == FIRST_BUCKET_UNRESOLVED:
-        metric.reason = None
+    else:
+        refresh_bound_reason(metric)
     return metric
 
 
