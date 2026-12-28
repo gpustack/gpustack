@@ -326,7 +326,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if self._local_tp_stages is not None:
             self._pp_size = self._local_tp_stages
             rank = find_last_parameter(model.backend_parameters, ["node-rank"])
-            if self._pp_size > 1 and rank is not None:
+            if rank is not None:
                 raise EngineCompatibilityError(
                     "Remove --node-rank from backend parameters so each SGLang "
                     "Worker can use its assigned rank."
