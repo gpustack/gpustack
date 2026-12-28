@@ -2477,9 +2477,16 @@ async def lmcache_service_serves_hybrid_models(
 
 def _ignore_metadata_error(model, error: Exception) -> bool:
     # The compatibility checks themselves have already applied the server
-    # policy. Keep the legacy metadata fallback for unrelated read failures.
+    # policy. A failed launch lookup must remain retryable even when the
+    # deployment allows skipping unrelated metadata reads.
     return should_skip_model_evaluation(model.env) and not isinstance(
-        error, (EngineCompatibilityError, PDPairingError, VLLMBackendUnavailable)
+        error,
+        (
+            EngineCompatibilityError,
+            PDPairingError,
+            VLLMBackendUnavailable,
+            scheduler.SGLangLaunchUnavailable,
+        ),
     )
 
 
