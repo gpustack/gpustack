@@ -490,6 +490,41 @@ async def test_must_gather_topology_preserves_layers_from_non_matching_workers()
 
 
 @pytest.mark.asyncio
+async def test_load_topology_workers_strict_raises_and_non_strict_warns(caplog):
+    """MustGather topology loading must fail closed on DB query errors instead of
+    dropping discovered topology_facts, while non-strict callers degrade with a warning.
+    """
+    from gpustack.scheduler.scheduler import _load_topology_workers
+
+    light_workers = [
+        SimpleNamespace(id=1, name="w1", cluster_id=1, labels={"pool": "target"}),
+        SimpleNamespace(
+            id=2,
+            name="w2",
+            cluster_id=1,
+            labels={"pool": "other", "topology.gpustack.ai/zone": "z1"},
+        ),
+    ]
+    hydrated_by_id = {1: light_workers[0]}
+    failing_session = SimpleNamespace(
+        exec=AsyncMock(side_effect=RuntimeError("db err"))
+    )
+
+    with pytest.raises(RuntimeError, match="db err"):
+        await _load_topology_workers(
+            failing_session, light_workers, hydrated_by_id, strict=True
+        )
+
+    with caplog.at_level("WARNING", logger="gpustack.scheduler.scheduler"):
+        result = await _load_topology_workers(
+            failing_session, light_workers, hydrated_by_id, strict=False
+        )
+    assert len(result) == 2
+    assert result[1].labels == {"pool": "other", "topology.gpustack.ai/zone": "z1"}
+    assert "Falling back to worker labels for cluster topology view" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_find_candidate_metadata_workers_preserve_not_ready_diagnostics(config):
     """When NOT_READY workers are pre-filtered out before status hydration,
     find_candidate still reports full-cluster READY/GPU diagnostics."""

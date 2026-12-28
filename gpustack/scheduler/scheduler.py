@@ -1090,6 +1090,8 @@ async def _load_topology_workers(
     session: AsyncSession,
     light_workers: Sequence[Worker],
     hydrated_by_id: Mapping[int, Worker],
+    *,
+    strict: bool = False,
 ) -> List[Worker]:
     """Build a cluster-wide worker list for topology resolution without
     hydrating full ``WorkerStatus`` on non-candidate workers."""
@@ -1117,7 +1119,9 @@ async def _load_topology_workers(
                 if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
                     await asyncio.sleep(0)
         except Exception as e:
-            logger.debug(
+            if strict:
+                raise
+            logger.warning(
                 "Falling back to worker labels for cluster topology view: %s", e
             )
 
@@ -1260,8 +1264,15 @@ async def _load_scheduling_workers(
             hydrated_map = {
                 w.id: w for w in workers if getattr(w, "id", None) is not None
             }
+            gather = getattr(model, "gather", None)
+            strict_topology = (
+                getattr(gather, "strategy", None) == GatherStrategyEnum.MUST_GATHER
+            )
             topology_workers = await _load_topology_workers(
-                session, light_workers, hydrated_map
+                session,
+                light_workers,
+                hydrated_map,
+                strict=strict_topology,
             )
 
     return _LoadedSchedulingWorkers(
