@@ -281,7 +281,8 @@ Object.assign(page.state, {
         'prom/prometheus:v3', 'grafana/grafana:12',
         'gpustack/mirrored-higress-gateway:v1', 'gpustack/gpustack-operator:v1',
         'gpustack/ssh-server:v1', 'gpustack/mirrored-kueue:v1',
-        'gpustack/llm-router:v0.3.1', 'gpustack/higress-plugins:0.5.0.post2'
+        'gpustack/llm-router:v0.3.1', 'gpustack/higress-plugins:0.5.0.post2',
+        'gpustack/model-transfer:v0.1.2-cuda12.9'
     ],
     runnerImages: ['gpustack/runner:cuda12.8-vllm0.9.0'],
     optionalImages: {postgres: true, monitoring: true}
@@ -304,7 +305,8 @@ for (const component of ['all', 'server', 'worker']) {
                     ['gpustack-operator:v1', 'k8s'],
                     ['ssh-server:v1', 'k8s'],
                     ['mirrored-kueue:v1', 'k8s'],
-                    ['llm-router:v0.3.1', 'k8s']
+                    ['llm-router:v0.3.1', 'k8s'],
+                    ['model-transfer:v0.1.2-cuda12.9', 'k8s']
                 ];
                 for (const [image, category] of categorized) {
                     const index = lines.findIndex(line => line.startsWith('docker ') && line.endsWith(`/${image}`));
@@ -328,7 +330,7 @@ for (const component of ['all', 'server', 'worker']) {
                     )
                 );
             }
-            for (const image of ['llm-router:v0.3.1', 'higress-plugins:0.5.0.post2', 'ssh-server:v1', 'gpustack-operator:v1', 'mirrored-higress-gateway:v1', 'mirrored-kueue:v1']) {
+            for (const image of ['llm-router:v0.3.1', 'higress-plugins:0.5.0.post2', 'ssh-server:v1', 'gpustack-operator:v1', 'mirrored-higress-gateway:v1', 'mirrored-kueue:v1', 'model-transfer:v0.1.2-cuda12.9']) {
                 const expected = `${page.CONFIG.registries[registry].prefix}${image}`;
                 const included = component !== 'worker';
                 assert.equal(commands[0].some(command => command.endsWith(expected)),
