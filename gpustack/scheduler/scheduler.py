@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import json
 import logging
 import os
@@ -94,7 +95,10 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
-from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.metadata_errors import (
+    VLLMBackendUnavailable,
+    transient_metadata_error,
+)
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -419,6 +423,10 @@ class Scheduler:
                         )
                 except (PDPairingError, EngineCompatibilityError):
                     raise
+                except VLLMBackendUnavailable as exc:
+                    # Leave the pool unpinned for the periodic evaluation retry.
+                    logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
+                    return
                 except Exception as e:
                     # Even if the evaluation failed, we still want to proceed to deployment.
                     # Cases can be:
@@ -2804,10 +2812,7 @@ async def find_candidate(
 
     from gpustack.scheduler.evaluator import vllm_version_placement_model
 
-    try:
-        model = await vllm_version_placement_model(session, model, backend_family, role)
-    except EngineCompatibilityError as exc:
-        return None, [str(exc)]
+    model = await vllm_version_placement_model(session, model, backend_family, role)
 
     # Initialize candidate selector.
     try:
@@ -3145,7 +3150,8 @@ async def evaluate_pretrained_config(
         for_enqueue=for_enqueue,
     )
     family = get_backend_family(model, backend_families)
-    modified = await set_vllm_version_width(None, model, family) or modified
+    version_width = await set_vllm_version_width(None, model, family)
+    modified = version_width is VLLMVersionWidth.UPDATED or modified
     try:
         width_changed = set_model_gpus_per_replica(model, backend_family=family)
     except EngineCompatibilityError:
@@ -3514,14 +3520,20 @@ def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:
     return True
 
 
+class VLLMVersionWidth(Enum):
+    UNCHANGED = "unchanged"
+    DEFERRED = "deferred"
+    UPDATED = "updated"
+
+
 async def set_vllm_version_width(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
     family: str,
     *,
     before_metadata: bool = False,
-) -> Optional[bool]:
-    """Return whether the pool changed, or None to defer an unclassified layout."""
+) -> VLLMVersionWidth:
+    """Size an unpinned manual pool once the command layout is known."""
     selector = model.gpu_selector
     if (
         family != BackendEnum.VLLM
@@ -3529,7 +3541,7 @@ async def set_vllm_version_width(
         or not selector.gpu_ids
         or selector.gpus_per_replica
     ):
-        return False
+        return VLLMVersionWidth.UNCHANGED
 
     from gpustack.scheduler.evaluator import vllm_version_placement_model
 
@@ -3538,13 +3550,13 @@ async def set_vllm_version_width(
         session, model, family, cached_catalog=session is None
     )
     if placement is model:
-        return False
+        return VLLMVersionWidth.UNCHANGED
     if before_metadata and not model.categories:
         # Metadata may still identify an Omni model with a different stage layout.
-        return None
+        return VLLMVersionWidth.DEFERRED
     width = model_gpus_per_replica(placement, backend_family=family)
     model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
-    return True
+    return VLLMVersionWidth.UPDATED
 
 
 def _backend_world_size(model, backend_family):

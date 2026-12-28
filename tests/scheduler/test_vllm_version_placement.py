@@ -1,21 +1,29 @@
 """Version commands constrain ordinary vLLM placement without changing a deployment."""
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlmodel import Session, create_engine
 
 from gpustack.policies.candidate_selectors import base_candidate_selector
 from gpustack.policies.candidate_selectors import vllm_resource_fit_selector as vllm
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import evaluator, scheduler
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import BackendEnum, GPUSelector
+from gpustack.schemas.models import (
+    BackendEnum,
+    GPUSelector,
+    Model,
+    ModelInstance,
+    ModelInstanceStateEnum,
+)
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_19_4090_24gx2,
 )
-from tests.utils.model import new_model
+from tests.utils.model import new_model, new_model_instance
 
 
 @pytest.fixture
@@ -72,6 +80,16 @@ async def test_version_command_constrains_candidates(
     model.run_command = command
     model.backend_parameters = parameters
     worker = linux_nvidia_19_4090_24gx2() if two_cards else linux_nvidia_1_4090_24gx1()
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    assert (len(candidate.gpu_indexes) if candidate else None) == expected, messages
+    if option == "--gpu-memory-utilization=0.5":
+        total = worker.status.gpu_devices[0].memory.total
+        assert candidate.computed_resource_claim.vram == {0: int(total * 0.5)}
+    assert model.model_dump() == before
+
+
+async def _find_candidate(config, monkeypatch, model, worker):
     monkeypatch.setattr(
         scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
     )
@@ -89,8 +107,7 @@ async def test_version_command_constrains_candidates(
     monkeypatch.setattr(
         vllm, "estimate_model_vram", AsyncMock(return_value=4 * 1024**3)
     )
-    before = model.model_dump()
-    candidate, messages = await scheduler.find_candidate(
+    return await scheduler.find_candidate(
         object(),
         config,
         model,
@@ -101,11 +118,47 @@ async def test_version_command_constrains_candidates(
         backend_families={},
         release_read_tx=False,
     )
-    assert (len(candidate.gpu_indexes) if candidate else None) == expected, messages
-    if option == "--gpu-memory-utilization=0.5":
-        total = worker.status.gpu_devices[0].memory.total
-        assert candidate.computed_resource_claim.vram == {0: int(total * 0.5)}
-    assert model.model_dump() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_command", [True, False])
+async def test_reloaded_model_keeps_command_layout(
+    config, monkeypatch, deployment, own_command
+):
+    model, backend = deployment
+    if own_command:
+        model.run_command = "serve {{model_path}} --tp={{TP}}"
+        backend.version_configs.root[model.backend_version].run_command = "--tp=1"
+    engine = create_engine("sqlite://")
+    Model.__table__.create(engine)
+    with Session(engine) as session:
+        session.add(model)
+        session.commit()
+        model_id = model.id
+
+    with Session(engine) as session:
+        loaded = session.get(Model, model_id)
+        before = loaded.model_dump()
+        candidate, messages = await _find_candidate(
+            config, monkeypatch, loaded, linux_nvidia_19_4090_24gx2()
+        )
+        assert candidate and len(candidate.gpu_indexes) == 2, messages
+        if own_command:
+            cards = scheduler._cards_per_member(loaded, backend_family=BackendEnum.VLLM)
+            assert cards == 2
+        assert loaded.model_dump() == before
+        assert not session.dirty
+
+        loaded.gpu_selector = GPUSelector(
+            gpu_ids=[f"worker:cuda:{i}" for i in range(4)]
+        )
+        monkeypatch.setattr(
+            scheduler, "_evaluate_pretrained_config_core", AsyncMock(return_value=False)
+        )
+        await scheduler.evaluate_pretrained_config(loaded, for_enqueue=True)
+        assert loaded.gpu_selector.gpus_per_replica == 2
+        assert loaded.run_command == before["run_command"]
+        assert loaded.env == before["env"]
 
 
 @pytest.mark.asyncio
@@ -160,10 +213,49 @@ async def test_family_version_uses_owner_env_for_rendering_only(deployment, vers
         default_env={"TP": "2", "GPUSTACK_SKIP_GPU_COUNT_CHECK": "1"},
     )
     InferenceBackend.cached_all.return_value = [backend, owner]
-    assert await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    result = await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    assert result is scheduler.VLLMVersionWidth.UPDATED
     assert model.gpu_selector.gpus_per_replica == 2
     assert model.run_command is None
     assert model.env == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["", None])
+async def test_explicit_builtin_image_needs_no_version_lookup(deployment, version):
+    model, _ = deployment
+    model.image_name = "example/pinned"
+    model.backend_version = version
+    InferenceBackend.cached_all.side_effect = TimeoutError()
+    view = await evaluator.vllm_version_placement_model(
+        AsyncMock(), model, BackendEnum.VLLM
+    )
+    assert view is model
+    InferenceBackend.cached_all.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,expected", [("", "--tp=1"), (None, "--tp=2"), ("nightly-custom", "--tp=2")]
+)
+async def test_family_explicit_image_keeps_version_lookup(
+    deployment, version, expected
+):
+    model, backend = deployment
+    backend.backend_name = model.backend = "vendor"
+    backend.backend_family = BackendEnum.VLLM
+    backend.is_built_in = False
+    backend.default_version = model.backend_version
+    backend.default_run_command = "--tp=1"
+    backend.version_configs.root[backend.default_version].run_command = "--tp=2"
+    model.backend_version = version
+    model.image_name = "example/pinned"
+    view = await evaluator.vllm_version_placement_model(
+        AsyncMock(), model, BackendEnum.VLLM
+    )
+    assert view.run_command == expected
+    assert model.backend_version == version
+    assert model.run_command is None
 
 
 @pytest.mark.asyncio
@@ -171,7 +263,8 @@ async def test_standard_runner_does_not_inherit_custom_flags(deployment):
     model, backend = deployment
     backend.version_configs.root[model.backend_version].built_in_frameworks = ["cuda"]
     model.gpu_selector = GPUSelector(gpu_ids=["worker:cuda:0"])
-    assert not await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    result = await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    assert result is scheduler.VLLMVersionWidth.UNCHANGED
     assert model.gpu_selector.gpus_per_replica is None
 
 
@@ -192,7 +285,8 @@ async def test_version_width_waits_for_metadata_before_omni_selection(
     assert model.gpu_selector.gpus_per_replica is None
     model.categories = ["image"]
     InferenceBackend.cached_all.reset_mock()
-    assert not await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    result = await scheduler.set_vllm_version_width(None, model, BackendEnum.VLLM)
+    assert result is scheduler.VLLMVersionWidth.UNCHANGED
     InferenceBackend.cached_all.assert_not_awaited()
 
 
@@ -200,22 +294,49 @@ async def test_version_width_waits_for_metadata_before_omni_selection(
 async def test_unavailable_version_catalog_blocks_placement(
     config, deployment, monkeypatch
 ):
-    model, _ = deployment
-    worker = linux_nvidia_1_4090_24gx1()
-    InferenceBackend.cached_all.side_effect = RuntimeError("catalog unavailable")
+    model, backend = deployment
+    worker = linux_nvidia_19_4090_24gx2()
+    InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
+    with pytest.raises(scheduler.VLLMBackendUnavailable, match="vLLM backend version"):
+        await _find_candidate(config, monkeypatch, model, worker)
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    assert candidate and len(candidate.gpu_indexes) == 2, messages
+
+
+@pytest.mark.asyncio
+async def test_enqueue_retries_catalog_without_pinning_pool(monkeypatch, deployment):
+    model, backend = deployment
+    model.gpu_selector = GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)])
+    instance = new_model_instance(1, "example-0", model.id)
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
+    session = AsyncMock()
+    session.in_transaction = lambda: False
+    session.__aenter__.return_value = session
+    monkeypatch.setattr(scheduler, "async_session", lambda: session)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+        scheduler, "load_model_backend_families", AsyncMock(return_value={})
     )
-    candidate, messages = await scheduler.find_candidate(
-        object(),
-        config,
-        model,
-        [worker],
-        [],
-        resource_view=ResourceView([]),
-        families_by_owner={},
-        backend_families={},
-        release_read_tx=False,
+    monkeypatch.setattr(
+        scheduler, "_evaluate_pretrained_config_core", AsyncMock(return_value=False)
     )
-    assert candidate is None
-    assert "vLLM backend version" in messages[0]
+    monkeypatch.setattr(scheduler.ModelInstanceService, "update", AsyncMock())
+    update = AsyncMock()
+    monkeypatch.setattr(scheduler.ModelService, "update", update)
+    engine = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    engine._queue = AsyncMock()
+    InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
+
+    await engine._evaluate_instance(instance)
+    assert instance.state == ModelInstanceStateEnum.ANALYZING, instance.state_message
+    assert model.gpu_selector.gpus_per_replica is None
+    update.assert_not_awaited()
+    engine._queue.put.assert_not_awaited()
+
+    instance.updated_at -= timedelta(minutes=4)
+    await engine._evaluate_instance(instance)
+    assert model.gpu_selector.gpus_per_replica == 2
+    update.assert_awaited_once_with(model)
+    engine._queue.put.assert_awaited_once_with(instance)

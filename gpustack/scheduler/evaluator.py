@@ -60,7 +60,10 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM, gpu_pool_width
 from gpustack.scheduler import port_budget, scheduler
-from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.metadata_errors import (
+    VLLMBackendUnavailable,
+    transient_metadata_error,
+)
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
     hold_read_transaction,
@@ -2454,7 +2457,7 @@ def _ignore_metadata_error(model, error: Exception) -> bool:
     # The compatibility checks themselves have already applied the server
     # policy. Keep the legacy metadata fallback for unrelated read failures.
     return should_skip_model_evaluation(model.env) and not isinstance(
-        error, (EngineCompatibilityError, PDPairingError)
+        error, (EngineCompatibilityError, PDPairingError, VLLMBackendUnavailable)
     )
 
 
@@ -2643,9 +2646,9 @@ async def set_default_spec(
     version_width = await scheduler.set_vllm_version_width(
         session, model, family, before_metadata=True
     )
-    if version_width is None:
+    if version_width is scheduler.VLLMVersionWidth.DEFERRED:
         return modified
-    if version_width:
+    if version_width is scheduler.VLLMVersionWidth.UPDATED:
         return True
     # Metadata can still select Omni, whose manual GPU pool may be smaller
     # than the declared parallelism. Do not pin a text-model width before then.
@@ -3089,7 +3092,10 @@ async def vllm_version_placement_model(
     if (
         family != BackendEnum.VLLM
         or role is not None
-        or (model.run_command and is_built_in_backend(get_backend(model)))
+        or (
+            (model.run_command or (model.image_name and not model.backend_version))
+            and is_built_in_backend(get_backend(model))
+        )
         or model.roles
         or model.disaggregation
         or getattr(model, "_frozen_pd_mode", None)
@@ -3102,12 +3108,13 @@ async def vllm_version_placement_model(
         return model
 
     spec = model
-    if model.backend_version == "":
+    # Only image resolution replaces an empty version with the catalog default.
+    if model.backend_version == "" and not model.image_name:
         spec = model.model_copy(update={"backend_version": None})
     template = await _load_launch_template(session, spec, cached_catalog=cached_catalog)
     if not template.resolvable:
-        raise EngineCompatibilityError(
-            "Could not resolve the vLLM backend version command."
+        raise VLLMBackendUnavailable(
+            "Could not resolve the vLLM backend version command. Please retry."
         )
     if not template.run_command:
         return model
