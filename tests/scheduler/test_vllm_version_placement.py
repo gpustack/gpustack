@@ -321,31 +321,42 @@ async def test_family_version_uses_owner_env_for_rendering_only(deployment, vers
     assert model.env == {}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "default_tp,latest_tp,model_env,image,expected",
-    [
-        ("1", "2", {}, None, 1),
-        ("2", "1", {}, None, 2),
-        ("1", "2", {"TP": "2"}, None, 2),
-        ("1", "2", {}, "example/pinned", 1),
-    ],
-)
-async def test_removed_family_version_uses_default_command_env(
-    config, monkeypatch, deployment, default_tp, latest_tp, model_env, image, expected
-):
+@pytest.fixture
+def removed_family_version(deployment):
     model, backend = deployment
     backend.backend_name = model.backend = "vendor"
     backend.backend_family = BackendEnum.VLLM
     backend.is_built_in = False
     backend.default_run_command = "serve {{model_path}} --tensor-parallel-size={{TP}}"
-    backend.default_env = {"TP": default_tp}
+    backend.default_env = {"TP": "1"}
     latest = backend.version_configs.root[model.backend_version]
     latest.run_command = "serve {{model_path}} --tp=4"
     latest.entrypoint = "vllm"
-    latest.env = {"TP": latest_tp}
+    latest.env = {"TP": "2"}
     model.backend_version = "removed"
-    model.image_name = image
+    model.env = {}
+    return model, backend, latest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "default_tp,latest_tp,model_env,expected",
+    [("1", "2", {}, 1), ("2", "1", {}, 2), ("1", "2", {"TP": "2"}, 2)],
+)
+async def test_removed_family_version_uses_default_command_env(
+    config,
+    monkeypatch,
+    removed_family_version,
+    default_tp,
+    latest_tp,
+    model_env,
+    expected,
+):
+    model, backend, latest = removed_family_version
+    backend.default_env = {"TP": default_tp}
+    latest.env = {"TP": latest_tp}
+    # A custom image permits placement even when the pinned version is gone.
+    model.image_name = "example/pinned"
     model.env = model_env
 
     before = model.model_dump()
@@ -364,6 +375,26 @@ async def test_removed_family_version_uses_default_command_env(
     assert template.entrypoint_args == ["vllm"]
     assert template.run_command == backend.default_run_command
     assert template.render_env["TP"] == str(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", [None, "example/pinned"])
+async def test_removed_family_version_saves_manual_width_before_filtering(
+    monkeypatch, removed_family_version, image
+):
+    model, _, _ = removed_family_version
+    model.image_name = image
+    model.gpu_selector = GPUSelector(gpu_ids=["worker:cuda:0", "worker:cuda:1"])
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    await evaluator.set_default_spec(
+        object(), model, [], backend_families={"vendor": BackendEnum.VLLM}
+    )
+    assert model.gpu_selector.gpus_per_replica == 1
+    assert model.backend_version == "removed"
+    assert model.run_command is None
+    assert model.env == {}
 
 
 @pytest.mark.asyncio
