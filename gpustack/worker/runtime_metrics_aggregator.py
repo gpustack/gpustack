@@ -940,6 +940,11 @@ class RuntimeMetricsAggregator:
             if not isinstance(data, dict):
                 logger.warning("Online metrics config response is not a dict.")
                 return _METRICS_CONFIG_FETCH_FAILED
+            if not data:
+                logger.warning(
+                    "Online metrics config is empty; using the builtin metrics config."
+                )
+                return _METRICS_CONFIG_NOT_FOUND
 
             return data
         except Exception as e:

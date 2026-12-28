@@ -262,10 +262,56 @@ async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        "runtime_mapping:\n  vllm: 2026-01-01\n",
+        "runtime_mapping:\n  vllm: .nan\n",
+    ],
+    ids=["date", "nan"],
+)
+async def test_invalid_legacy_metrics_config_is_rejected(metrics_api, caplog, content):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    metrics_api.path.write_text(content)
+
+    with caplog.at_level(logging.ERROR, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 422
+    assert str(metrics_api.path) in caplog.text
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
 async def test_metrics_config_payload_must_be_object(metrics_api):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
 
     response = await metrics_api.client.post("/v2/metrics/config", json=[])
+
+    assert response.status_code == 422
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"runtime_mapping":',
+        '{"runtime_mapping": {"label": "\\ud800"}}',
+        '{"a":' * (metrics._MAX_METRICS_CONFIG_JSON_DEPTH + 1)
+        + "0"
+        + "}" * (metrics._MAX_METRICS_CONFIG_JSON_DEPTH + 1),
+    ],
+    ids=["malformed", "lone-surrogate", "deep-nesting"],
+)
+async def test_metrics_config_rejects_unusable_json(metrics_api, content):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    response = await metrics_api.client.post(
+        "/v2/metrics/config",
+        content=content,
+        headers={"content-type": "application/json"},
+    )
 
     assert response.status_code == 422
     assert await _get_metrics_config_row(metrics_api.engine) is None
@@ -324,7 +370,7 @@ async def test_metrics_config_database_error_returns_503(metrics_api, db_error_t
 
 
 @pytest.mark.asyncio
-async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert():
+async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert(caplog):
     existing = MetricsConfig(
         config={"winner": True},
         updated_at=datetime.now(timezone.utc),
@@ -338,9 +384,13 @@ async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert():
         add=MagicMock(),
     )
 
-    result = await metrics._promote_metrics_config(session, {"local": True})
+    with caplog.at_level(logging.INFO, logger=metrics.__name__):
+        result = await metrics._promote_metrics_config(
+            session, {"local": True}, "/data/custom_metrics_config.yaml"
+        )
 
     assert result == {"winner": True}
+    assert "Promoted legacy metrics config" not in caplog.text
     session.rollback.assert_awaited_once()
 
 

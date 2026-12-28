@@ -353,6 +353,20 @@ def test_metrics_config_uses_builtin_without_cache_or_on_404(monkeypatch):
     assert get.call_count == 3
 
 
+def test_metrics_config_empty_response_uses_builtin(caplog):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    response = Mock(status_code=200)
+    response.json.return_value = {}
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    with caplog.at_level(logging.WARNING, logger=rma.__name__):
+        assert aggregator._get_metrics_config() == get_builtin_metrics_config()
+
+    assert get.call_count == 1
+    assert "empty" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Cache lifecycle: metrics of a model instance that is gone must stop being
 # exported. The worker cache is shared with ``MetricExporter``, which re-exports

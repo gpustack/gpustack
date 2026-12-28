@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 _METRICS_CONFIG_ROW_ID = 1
 _DATABASE_ERRORS = (SQLAlchemyError, OSError)
+_MAX_METRICS_CONFIG_JSON_DEPTH = 64
 
 
 def _load_yaml_sync(file_path: str) -> dict:
@@ -48,8 +49,40 @@ async def _read_metrics_config(session: AsyncSession) -> Optional[Dict[str, Any]
     return row.config if row is not None else None
 
 
+def _validate_metrics_config(config: Any) -> None:
+    if not isinstance(config, dict):
+        raise InvalidException(message="Metrics config must be a JSON object")
+
+    stack = [(config, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > _MAX_METRICS_CONFIG_JSON_DEPTH:
+            raise InvalidException(
+                message=(
+                    "Metrics config must not be nested more than "
+                    f"{_MAX_METRICS_CONFIG_JSON_DEPTH} levels"
+                )
+            )
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+
+    try:
+        json.dumps(config, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidException(
+            message="Metrics config must be JSON-compatible with finite numbers"
+        ) from exc
+
+
 async def _promote_metrics_config(
-    session: AsyncSession, config: Dict[str, Any]
+    session: AsyncSession, config: Dict[str, Any], source_path: str
 ) -> Dict[str, Any]:
     row = await session.get(MetricsConfig, _METRICS_CONFIG_ROW_ID)
     if row is not None:
@@ -63,6 +96,10 @@ async def _promote_metrics_config(
     )
     try:
         await session.commit()
+        logger.info(
+            "Promoted legacy custom metrics config from %s",
+            source_path,
+        )
         return config
     except IntegrityError:
         await session.rollback()
@@ -124,16 +161,22 @@ async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
         local_config = await _load_metrics_yaml(custom_metrics_config_path)
         if isinstance(local_config, dict):
             try:
-                promoted_config = await _promote_metrics_config(session, local_config)
+                _validate_metrics_config(local_config)
+            except InvalidException as exc:
+                logger.error(
+                    "Invalid legacy metrics config at %s: %s",
+                    custom_metrics_config_path,
+                    exc.message,
+                )
+                raise
+            try:
+                return await _promote_metrics_config(
+                    session, local_config, custom_metrics_config_path
+                )
             except _DATABASE_ERRORS as exc:
                 raise ServiceUnavailableException(
                     message="Failed to save metrics config"
                 ) from exc
-            logger.info(
-                "Promoted legacy custom metrics config from %s",
-                custom_metrics_config_path,
-            )
-            return promoted_config
         return local_config
 
     builtin_metrics_config_path = get_builtin_metrics_config_file_path()
@@ -146,15 +189,11 @@ async def update_metrics_config(
     request: Request,
     session: SessionDep,
 ):
-    new_config = await request.json()
-    if not isinstance(new_config, dict):
-        raise InvalidException(message="Metrics config must be a JSON object")
     try:
-        json.dumps(new_config, allow_nan=False)
-    except ValueError as exc:
-        raise InvalidException(
-            message="Metrics config must contain only finite JSON numbers"
-        ) from exc
+        new_config = await request.json()
+    except (ValueError, RecursionError) as exc:
+        raise InvalidException(message="Metrics config must be valid JSON") from exc
+    _validate_metrics_config(new_config)
     try:
         await _upsert_metrics_config(session, new_config)
     except _DATABASE_ERRORS as exc:

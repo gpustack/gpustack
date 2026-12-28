@@ -286,8 +286,12 @@ provider catalog's version-resolved metric declarations. The version-override
 contract is covered by `test_metrics_for_resolves_version_override` in
 `tests/server/test_cache_provider_catalog.py`.
 
-The Worker fetches `/v2/metrics/config`, with its packaged YAML as a fallback,
-and caches the result for 300 seconds. An administrator's custom configuration
+The Worker fetches `/v2/metrics/config`, caches a successful response for 300
+seconds, and uses its packaged YAML as a fallback. When a refresh fails
+transiently (for example, a 5xx response or a network error), the Worker keeps
+the last successfully fetched configuration and retries after 30 seconds. It
+uses the packaged YAML only before the first successful fetch, on a 404, or when
+the Server returns an empty object. An administrator's custom configuration
 therefore affects normalization for newly collected samples; it does not rewrite
 old Prometheus samples or install a different set of chart queries. The sample
 identity does not currently include a mapping-configuration revision.
