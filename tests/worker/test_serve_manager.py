@@ -5015,7 +5015,9 @@ def test_dynamo_server_class_mapping_and_health_check():
         get.return_value = SimpleNamespace(status_code=200)
         assert is_ready(BackendEnum.DYNAMO, mi, None, model) is True
 
-    get.assert_called_once_with("http://10.0.0.1:8000/health", timeout=1)
+    get.assert_called_once_with(
+        "http://10.0.0.1:8000/v1/models/dynamo-test/ready", timeout=1
+    )
 
     pd_model = new_model(
         2,

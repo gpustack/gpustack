@@ -6495,6 +6495,70 @@ def _dynamo_served_model_name(model: Model) -> Optional[str]:
     return getattr(model, "name", None)
 
 
+def _dynamo_default_ready_path(model: Model) -> Optional[str]:
+    """Return Dynamo's real readiness endpoint for standalone deployments.
+
+    ``dynamo.frontend`` returns HTTP 200 on ``/health`` before ``dynamo.vllm``
+    finishes registering (observed ~53s false-ready window on 1.6.1).
+    """
+    from urllib.parse import quote
+
+    model_name = _dynamo_served_model_name(model)
+    if not model_name:
+        return None
+    return f"/v1/models/{quote(model_name, safe='')}/ready"
+
+
+def _resolve_health_check_path(
+    backend: str,
+    mi: ModelInstance,
+    model: Optional[Model],
+    health_check_path: Optional[str],
+    *,
+    custom_image: bool,
+    is_built_in: bool,
+) -> tuple[Optional[bool], Optional[str]]:
+    if backend == BackendEnum.ASCEND_MINDIE and not health_check_path:
+        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
+        # /info provides metadata information and requires more time to respond. Use it for health check.
+        return None, "/info"
+    if (
+        backend == BackendEnum.SGLANG
+        and model
+        and is_image_or_video_model(model)
+        and not health_check_path
+    ):
+        version = mi.backend_version or model.backend_version
+        if custom_image:
+            # A custom image's version key does not establish which health
+            # endpoints its server implements.
+            return None, "/health"
+        if not version:
+            # version may be empty at initialization, consider it not ready.
+            return False, None
+        if compare_versions(version, "0.5.5.post3") >= 0:
+            # SGLang Diffusion supported health check path at v0.5.5.post3
+            return None, "/health"
+        # Older versions do not support health check, consider it always ready.
+        return True, None
+    if (
+        backend == BackendEnum.DYNAMO
+        and model is not None
+        and health_check_path in (None, "/health")
+    ):
+        path = _dynamo_default_ready_path(model)
+        return (None, path) if path else (False, None)
+    if (
+        backend in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.DYNAMO)
+        and not health_check_path
+    ):
+        return None, "/health"
+    if is_built_in and backend != BackendEnum.CUSTOM and not health_check_path:
+        # VoxBox uses the OpenAI model list as its default health endpoint.
+        return None, "/v1/models"
+    return None, health_check_path
+
+
 def _dynamo_nixl_component_ready(
     mi: ModelInstance, model: Model, role: str, *, timeout: int
 ) -> bool:
@@ -6610,52 +6674,16 @@ def is_ready(
         # If custom backend does not have health check path, consider it always ready.
         return True
 
-    if backend == BackendEnum.ASCEND_MINDIE and not health_check_path:
-        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
-        # /info provides metadata information and requires more time to respond. Use it for health check.
-        health_check_path = "/info"
-    elif (
-        backend == BackendEnum.SGLANG
-        and model
-        and is_image_or_video_model(model)
-        and not health_check_path
-    ):
-        version = mi.backend_version or model.backend_version
-        if custom_image:
-            # A custom image's version key does not establish which health
-            # endpoints its server implements.
-            health_check_path = "/health"
-        elif not version:
-            # version may be empty at initialization, consider it not ready.
-            return False
-        elif compare_versions(version, "0.5.5.post3") >= 0:
-            # SGLang Diffusion supported health check path at v0.5.5.post3
-            health_check_path = "/health"
-        else:
-            # Older versions do not support health check, consider it always ready.
-            return True
-    elif (
-        backend == BackendEnum.DYNAMO
-        and model is not None
-        and health_check_path in (None, "/health")
-    ):
-        # dynamo.frontend returns HTTP 200 on /health before dynamo.vllm
-        # finishes registering (observed ~53s false-ready window on 1.6.1).
-        # Probe per-model readiness when using the default health path.
-        from urllib.parse import quote
-
-        model_name = _dynamo_served_model_name(model)
-        if not model_name:
-            return False
-        health_check_path = f"/v1/models/{quote(model_name, safe='')}/ready"
-    elif (
-        backend in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.DYNAMO)
-        and not health_check_path
-    ):
-        health_check_path = "/health"
-    elif is_built_in and backend != BackendEnum.CUSTOM and not health_check_path:
-        # VoxBox uses the OpenAI model list as its default health endpoint.
-        health_check_path = "/v1/models"
+    ready_override, health_check_path = _resolve_health_check_path(
+        backend,
+        mi,
+        model,
+        health_check_path,
+        custom_image=custom_image,
+        is_built_in=is_built_in,
+    )
+    if ready_override is not None:
+        return ready_override
 
     if timeout is None:
         timeout = (
