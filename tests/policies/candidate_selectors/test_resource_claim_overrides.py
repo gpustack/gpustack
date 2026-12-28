@@ -595,9 +595,10 @@ async def test_sglang_explicit_image_uses_only_resolved_entrypoint(
     monkeypatch.setattr(
         evaluator, "load_backend_definition", AsyncMock(return_value=definition)
     )
-    view = await scheduler._sglang_placement_model(
+    view, stages = await scheduler._sglang_placement_model(
         AsyncMock(), model, BackendEnum.SGLANG
     )
+    assert stages is None
     if version:
         assert view.backend_parameters == ["--tp-size=8"]
     else:
@@ -626,9 +627,10 @@ async def test_sglang_family_explicit_image_keeps_version_lookup(
     monkeypatch.setattr(
         evaluator, "load_backend_definition", AsyncMock(return_value=definition)
     )
-    view = await scheduler._sglang_placement_model(
+    view, stages = await scheduler._sglang_placement_model(
         AsyncMock(), model, BackendEnum.SGLANG
     )
+    assert stages is None
     assert view.backend_parameters == [f"--tp-size={width}"]
     assert model.backend_version == version
     assert not model.backend_parameters

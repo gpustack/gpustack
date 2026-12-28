@@ -69,6 +69,10 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+    LocalTPStages,
+    get_local_tp_stages,
+)
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
     omni_placement_model,
@@ -1987,6 +1991,7 @@ def build_candidate_selector(
     backend_family: Optional[str] = None,
     resource_view: ResourceView,
     managed_sglang: bool = False,
+    sglang_local_tp_stages: LocalTPStages = "auto",
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     cpu_millicores: Optional[int] = None,
     whole_card_width: Optional[int] = None,
@@ -2095,6 +2100,7 @@ def build_candidate_selector(
             model_instances,
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            local_tp_stages=sglang_local_tp_stages,
             backend_family=family,
             families_by_owner=families_by_owner,
         )
@@ -2256,6 +2262,27 @@ class SGLangLaunchUnavailable(ConnectionError):
         super().__init__("Could not resolve the SGLang backend launch configuration.")
 
 
+def _sglang_local_tp_pool(
+    model: Union[Model, ModelSpec], stages: int
+) -> Union[Model, ModelSpec]:
+    """Project a whole, equally split manual pool for one pipeline replica."""
+    selector = model.gpu_selector
+    if (
+        not selector
+        or not selector.gpu_ids
+        or selector.gpus_per_replica
+        or (model.replicas or 1) != 1
+        or should_skip_gpu_count_check(model, backend_family=BackendEnum.SGLANG)
+    ):
+        return model
+    groups = group_gpu_ids_by_worker(selector.gpu_ids)
+    if len(groups) != stages or len({len(ids) for ids in groups.values()}) != 1:
+        return model
+    # Whole local TP groups can use a non-power-of-two stage count.
+    sized = selector.model_copy(update={"gpus_per_replica": len(selector.gpu_ids)})
+    return model.model_copy(update={"gpu_selector": sized})
+
+
 async def _sglang_placement_model(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
@@ -2263,12 +2290,12 @@ async def _sglang_placement_model(
     role: Optional[str] = None,
     *,
     for_selection: bool = False,
-) -> Union[Model, ModelSpec]:
-    """Include inherited SGLang parallelism without changing the launch spec."""
+) -> Tuple[Union[Model, ModelSpec], Optional[int]]:
+    """Resolve static placement and Worker-local TP stages from one command."""
     if family != BackendEnum.SGLANG or role is not None:
-        return model
+        return model, None
     if model.roles or is_image_or_video_model(model) or is_gguf_model(model):
-        return model
+        return model, None
 
     from gpustack.scheduler.evaluator import _load_launch_template
 
@@ -2287,10 +2314,15 @@ async def _sglang_placement_model(
     for name in deployment_variables():
         variables[name] = "{{" + name + "}}"
     command = render(template.run_command, variables, context="run command")
-    argv = [*template.entrypoint_args, *split_command_arguments(command)]
+    command_args = split_command_arguments(command)
+    stages = get_local_tp_stages(model, command_args=command_args)
+    if stages is not None:
+        return _sglang_local_tp_pool(model, stages), stages
+
+    argv = [*template.entrypoint_args, *command_args]
     inherited = sglang_command_parallelism(argv, template.backend_parameters)
     if not inherited:
-        return model
+        return model, None
     parameters = [f"--{key}={value}" for key, value in inherited.items()]
     # An explicit DP override can still be attention-only inside inherited TP.
     # Keep the command's DPA qualifiers alongside the inherited dimensions.
@@ -2318,11 +2350,11 @@ async def _sglang_placement_model(
             find_last_parameter(argv, ["num-gpus"], tokenized=True)
             or find_last_parameter(template.backend_parameters, ["num-gpus"])
         ):
-            return projected
+            return projected, None
         width = model_gpus_per_replica(projected, backend_family=family)
         sized = selector.model_copy(update={"gpus_per_replica": width})
         projected = projected.model_copy(update={"gpu_selector": sized})
-    return projected
+    return projected, None
 
 
 async def _sglang_selector_model(
@@ -2330,23 +2362,22 @@ async def _sglang_selector_model(
     model: Union[Model, ModelSpec],
     family: str,
     role: Optional[str],
-) -> Tuple[Optional[Union[Model, ModelSpec]], List[str]]:
+) -> Tuple[Optional[Union[Model, ModelSpec]], Optional[int], List[str]]:
     """Report launch configuration failures as placement refusals before selection."""
     try:
-        projected = await _sglang_placement_model(
+        projected, stages = await _sglang_placement_model(
             session, model, family, role, for_selection=True
         )
-        return projected, []
+        return projected, stages, []
     except SGLangLaunchUnavailable as exc:
         # A preview caches placement refusals. Only live instances can retry
         # an ordinary refusal on the next scheduling cycle.
         if isinstance(model, ModelSpec):
             raise
-        return None, [str(exc)]
+        return None, None, [str(exc)]
     except Exception as exc:
-        return None, [
-            f"Failed to resolve the SGLang backend launch configuration: {exc}"
-        ]
+        message = f"Failed to resolve the SGLang backend launch configuration: {exc}"
+        return None, None, [message]
 
 
 async def set_sglang_manual_width(
@@ -2361,7 +2392,7 @@ async def set_sglang_manual_width(
     if not selector or not selector.gpu_ids or selector.gpus_per_replica:
         return False
     family = get_backend_family(model, backend_families)
-    projected = await _sglang_placement_model(session, model, family)
+    projected, _ = await _sglang_placement_model(session, model, family)
     if projected is model:
         return False
     if before_metadata and not model.categories:
@@ -2987,7 +3018,9 @@ async def find_candidate(
 
     # Initialize candidate selector.
     launch_model = model
-    model, errors = await _sglang_selector_model(session, model, backend_family, role)
+    model, stages, errors = await _sglang_selector_model(
+        session, model, backend_family, role
+    )
     if model is None:
         return None, errors
 
@@ -3006,6 +3039,7 @@ async def find_candidate(
             ),
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            sglang_local_tp_stages=stages,
             backend_family=backend_family,
             families_by_owner=families_by_owner,
         )
