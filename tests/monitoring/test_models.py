@@ -624,8 +624,19 @@ async def test_first_bucket_tpot_keeps_average_without_fabricated_percentiles(
             {'p50': 0, 'p95': None, 'p99': None},
             'histogram_first_bucket_unresolved',
         ),
+        (
+            {'0': 5000 - 1e-9, '0.01': 9999, '0.025': 10000},
+            {'p50': 0, 'p95': None, 'p99': None},
+            'histogram_first_bucket_unresolved',
+        ),
     ],
-    ids=['single-outlier', 'only-median', 'rank-on-ceiling', 'median-in-zero-bucket'],
+    ids=[
+        'single-outlier',
+        'only-median',
+        'rank-on-ceiling',
+        'median-in-zero-bucket',
+        'median-on-zero-bucket-edge',
+    ],
 )
 async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
     monkeypatch, view, buckets, expected, reason
@@ -685,11 +696,13 @@ async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
     metric = result.metrics['itl']
     expected = {'avg': average, **expected}
     assert metric.reason == reason
-    assert {s.statistic: s.value for s in metric.summaries} == pytest.approx(expected)
+    assert {s.statistic: s.value for s in metric.summaries} == pytest.approx(
+        expected, abs=1e-12
+    )
     assert all(len(line.points) == 1 for line in metric.series)
     assert {
         line.statistic: line.points[0][1] for line in metric.series
-    } == pytest.approx(expected)
+    } == pytest.approx(expected, abs=1e-12)
 
 
 @pytest.mark.asyncio

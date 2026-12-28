@@ -66,6 +66,7 @@ def first_bucket_statistics(
         for stat, quantile in QUANTILES.items()
         if zero < quantile < fraction
         and not math.isclose(quantile, fraction, rel_tol=1e-9)
+        and not math.isclose(quantile, zero, rel_tol=1e-9)
     )
 
 
