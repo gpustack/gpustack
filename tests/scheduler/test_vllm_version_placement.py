@@ -1,4 +1,4 @@
-"""Version commands constrain ordinary vLLM placement without changing a deployment."""
+"""Version commands constrain vLLM placement without changing a deployment."""
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -8,6 +8,7 @@ import pytest
 from sqlmodel import Session, create_engine
 
 from gpustack.policies.candidate_selectors import base_candidate_selector
+from gpustack.policies.candidate_selectors import vgpu_resource_fit_selector as vgpu
 from gpustack.policies.candidate_selectors import vllm_resource_fit_selector as vllm
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import evaluator, scheduler
@@ -15,6 +16,7 @@ from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
     GPUSelector,
+    GPUTypeSelector,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
@@ -89,7 +91,106 @@ async def test_version_command_constrains_candidates(
     assert model.model_dump() == before
 
 
-async def _find_candidate(config, monkeypatch, model, worker):
+@pytest.fixture
+def omni_pool(deployment, monkeypatch):
+    model, backend = deployment
+    model.gpu_type_selector = GPUTypeSelector(type="pool")
+    model.backend_parameters = ["--omni"]
+    model.env = {"gpu_count": "4"}
+    detail = vgpu.GPUInstanceTypeDetail(
+        manufacturer="NVIDIA", product="Device 2685 (VGA compatible)", memory="24Gi"
+    )
+    monkeypatch.setattr(
+        vgpu.VGPUResourceFitSelector,
+        "_get_instance_type_detail",
+        AsyncMock(return_value=detail),
+    )
+    monkeypatch.setattr(
+        vgpu.VGPUResourceFitSelector,
+        "_load_cluster_devices",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        vgpu, "estimate_model_vram", AsyncMock(return_value=4 * 1024**3)
+    )
+    return model, backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "two_cards,option,command,parameters,expected",
+    [
+        (False, "--tensor-parallel-size=2", None, [], None),
+        (True, "--tensor-parallel-size=2", None, [], 2),
+        (True, "--pp=2", None, [], 2),
+        (True, "--tp=2", "serve --tp=1", [], 1),
+        (True, "--tp=2", None, ["--tp 1"], 1),
+        (True, "--tp={{gpu_count}}", None, [], 1),
+        (True, "--deploy-config=custom --tp=2", None, [], 1),
+        (True, "--tp=2", None, ["--pp=2"], None),
+        (True, "--tp=0", None, ["--pp=2"], 2),
+    ],
+)
+async def test_omni_version_sizes_whole_card_claim(
+    config, monkeypatch, omni_pool, two_cards, option, command, parameters, expected
+):
+    model, backend = omni_pool
+    version = backend.version_configs.root[model.backend_version]
+    version.run_command = "serve {{model_path}} " + option
+    model.run_command = command
+    model.backend_parameters.extend(parameters)
+    worker = linux_nvidia_19_4090_24gx2() if two_cards else linux_nvidia_1_4090_24gx1()
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    assert model.model_dump() == before
+    if expected is None:
+        assert candidate is None
+    else:
+        assert candidate is not None, messages
+        assert candidate.computed_resource_claim.vram == {
+            i: 24 * 1024**3 for i in range(expected)
+        }
+
+
+@pytest.mark.asyncio
+async def test_omni_whole_cards_render_version_env(config, monkeypatch, omni_pool):
+    model, backend = omni_pool
+    model.backend = backend.backend_name = "vendor"
+    backend.backend_family = BackendEnum.VLLM
+    version = backend.version_configs.root[model.backend_version]
+    version.env = {"TP": "2", "GPUSTACK_MODEL_RAM_CLAIM": "12345"}
+    worker = linux_nvidia_19_4090_24gx2()
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(
+        config, monkeypatch, model, worker, {model.backend: BackendEnum.VLLM}
+    )
+    assert candidate is not None, messages
+    assert len(candidate.computed_resource_claim.vram) == 2
+    assert candidate.computed_resource_claim.ram == 0
+    assert model.model_dump() == before
+
+
+@pytest.mark.asyncio
+async def test_omni_pool_capacity_uses_the_same_version_width(
+    config, monkeypatch, omni_pool
+):
+    from gpustack.scheduler.group_capacity import GroupCapacity
+
+    model, backend = omni_pool
+    backend.version_configs.root[model.backend_version].run_command = "serve --tp=2"
+    small = linux_nvidia_1_4090_24gx1()
+    large = linux_nvidia_19_4090_24gx2()
+    workers = [small, large]
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=(workers, []))
+    )
+    capacity = GroupCapacity(config, model, workers, [], resource_view=ResourceView([]))
+    slots = await capacity(None, [small.id, large.id], [])
+    assert slots == {small.id: 0, large.id: 1}
+    InferenceBackend.cached_all.assert_awaited_once()
+
+
+async def _find_candidate(config, monkeypatch, model, worker, backend_families=None):
     monkeypatch.setattr(
         scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
     )
@@ -115,7 +216,7 @@ async def _find_candidate(config, monkeypatch, model, worker):
         [],
         resource_view=ResourceView([]),
         families_by_owner={},
-        backend_families={},
+        backend_families=backend_families or {},
         release_read_tx=False,
     )
 

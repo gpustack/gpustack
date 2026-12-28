@@ -1912,6 +1912,39 @@ async def apply_candidate_to_instance(
     return True
 
 
+async def omni_whole_card_width(
+    model: Model, backend_family: Optional[str], *, cpu_only: bool
+) -> Optional[int]:
+    """Resolve a version's flat Omni width before building a whole-card selector."""
+    if (
+        cpu_only
+        or backend_family != BackendEnum.VLLM
+        or not is_whole_card_claim(model.gpu_type_selector)
+        or not is_omni_model(model, backend_family=backend_family)
+    ):
+        return None
+
+    placement = await omni_placement_model(model)
+    if placement is model:
+        return None
+
+    # Only render with the version env. Resource policy stays on the model,
+    # and a stage-local TP does not describe the width of the whole member.
+    args = declared_omni_arguments(placement)
+    if should_skip_auto_omni_tp(model, args):
+        return None
+    try:
+        width, _, _ = parse_explicit_omni_parallelism(args)
+    except ValueError as err:
+        logger.warning(
+            "Cannot size the Omni version command for %s, using model settings: %s",
+            model.name,
+            err,
+        )
+        return None
+    return width
+
+
 def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> int:
     """How many whole cards one member of this deployment wants.
 
@@ -1947,6 +1980,7 @@ def build_candidate_selector(
     managed_sglang: bool = False,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     cpu_millicores: Optional[int] = None,
+    whole_card_width: Optional[int] = None,
 ) -> ScheduleCandidatesSelector:
     """Which resource-fit selector answers "does one more member fit here".
 
@@ -1995,7 +2029,8 @@ def build_candidate_selector(
                 config,
                 model,
                 model_instances,
-                cards_per_member=_cards_per_member(model, backend_family=family),
+                cards_per_member=whole_card_width
+                or _cards_per_member(model, backend_family=family),
                 resource_view=resource_view,
                 backend_family=family,
                 families_by_owner=families_by_owner,
@@ -2814,6 +2849,9 @@ async def find_candidate(
     from gpustack.scheduler.evaluator import vllm_version_placement_model
 
     model = await vllm_version_placement_model(session, model, backend_family, role)
+    whole_card_width = await omni_whole_card_width(
+        model, backend_family, cpu_only=cpu_only
+    )
 
     # Initialize candidate selector.
     try:
@@ -2821,6 +2859,7 @@ async def find_candidate(
             config,
             model,
             model_instances,
+            whole_card_width=whole_card_width,
             cpu_only=cpu_only,
             ram_claim=role_resources.memory if role_resources is not None else None,
             cpu_millicores=(
