@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -9,6 +10,8 @@ from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import evaluator, scheduler
 from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
 from gpustack.schemas.models import BackendEnum, GPUSelector, Model
+from gpustack.schemas.port_reservations import WorkerPortAvailability
+from gpustack.utils.command import find_last_int_parameter
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_4_4080_16gx4,
     linux_nvidia_5_a100_80gx2,
@@ -60,6 +63,16 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
         "filter",
         AsyncMock(return_value=(workers, [])),
     )
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.worker_port_snapshots",
+        AsyncMock(return_value=snapshots),
+    )
     if manual:
         ids = [
             f"{worker.name}:cuda:{gpu.index}"
@@ -88,11 +101,9 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
     session = AsyncMock()
     session.in_transaction = lambda: False
     if manual == "infer":
-        await scheduler.set_placement_gpus_per_replica(
-            model, backend_family=BackendEnum.SGLANG
-        )
+        await scheduler.set_sglang_manual_width(session, model, {})
         assert model.gpu_selector.gpus_per_replica == sum(widths)
-    result = await scheduler.find_candidate(
+    candidate, messages = await scheduler.find_candidate(
         session,
         config,
         model,
@@ -104,7 +115,7 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
     )
     assert model.run_command == options.get("run_command")
     assert (model.backend_parameters or []) == options.get("backend_parameters", [])
-    return result
+    return candidate, messages, model
 
 
 @pytest.mark.asyncio
@@ -121,12 +132,13 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
 async def test_local_tp_requires_one_worker_per_stage(
     config, monkeypatch, catalog, widths, options
 ):
-    candidate, messages = await _select(config, monkeypatch, widths, **options)
+    candidate, messages, _ = await _select(config, monkeypatch, widths, **options)
     if widths == [4]:
         assert candidate is None
         assert "pp-size" in " ".join(messages)
         return
     assert candidate, messages
+    catalog.assert_awaited_once()
     assert candidate.parallelism == {"tp": widths[0], "pp": 2, "dp": 1}
     assert [
         len(w.gpu_indexes) for w in [candidate, *candidate.subordinate_workers]
@@ -135,14 +147,19 @@ async def test_local_tp_requires_one_worker_per_stage(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version_template", [False, True])
-@pytest.mark.parametrize("widths", [[2, 2], [1, 1, 1]])
+@pytest.mark.parametrize("widths", [[1, 1], [2, 2], [1, 1, 1]])
 async def test_indirect_local_tp_matches_pipeline_workers(
     config, monkeypatch, catalog, version_template, widths
 ):
+    from tests.worker.backends.test_backend import (
+        _set_sglang_pipeline_workers,
+        _sglang_command_contract_backend,
+    )
+
     command = "--tp={{LOCAL_TP}} --pp-size=2"
     if version_template:
         catalog.return_value[0].version_configs.root[VERSION].run_command = command
-    candidate, messages = await _select(
+    candidate, messages, model = await _select(
         config,
         monkeypatch,
         widths,
@@ -153,16 +170,30 @@ async def test_indirect_local_tp_matches_pipeline_workers(
     if len(widths) == 3:
         assert candidate is None
         assert messages
-    else:
-        assert candidate, messages
-        assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+        return
+
+    assert candidate, messages
+    members = [candidate, *candidate.subordinate_workers]
+    assert [len(member.gpu_indexes) for member in members] == widths
+    assert candidate.parallelism == {"tp": widths[0], "pp": 2, "dp": 1}
+
+    backend = _sglang_command_contract_backend(None)
+    backend._model = model
+    backend.inference_backend = catalog.return_value[0]
+    _set_sglang_pipeline_workers(backend, len(candidate.gpu_indexes), len(members))
+    for rank, member in enumerate(members):
+        backend._worker = SimpleNamespace(id=rank + 1, ip=f"10.0.0.{rank + 1}")
+        argv, _ = backend._build_command_args(40000, True, rank == 0)
+        assert f"--tp={len(member.gpu_indexes)}" in argv
+        assert "--tp-size" not in argv
+        assert find_last_int_parameter(argv, ["pp-size"], tokenized=True) == 2
+        assert find_last_int_parameter(argv, ["nnodes"], tokenized=True) == 2
+        assert find_last_int_parameter(argv, ["node-rank"], tokenized=True) == rank
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env,expected", [({}, 2), ({"LOCAL_TP": "2"}, None)])
-async def test_family_command_uses_inherited_env_only_when_needed(
-    monkeypatch, env, expected
-):
+async def test_family_command_uses_effective_env(monkeypatch, env, expected):
     model = Model(
         name="family",
         backend="custom-sglang",
@@ -178,11 +209,13 @@ async def test_family_command_uses_inherited_env_only_when_needed(
         )
     )
     monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
-    stages = await scheduler._sglang_pipeline_stages(
-        AsyncMock(), model, BackendEnum.SGLANG, None
+    view, stages = await scheduler._sglang_placement_model(
+        AsyncMock(), model, BackendEnum.SGLANG
     )
     assert stages == expected
-    assert lookup.await_count == (1 if expected else 0)
+    lookup.assert_awaited_once()
+    if expected is None:
+        assert view.backend_parameters == ["--tp-size=2", "--pp-size=2"]
 
 
 @pytest.mark.asyncio
@@ -223,13 +256,13 @@ async def test_family_pp_override_survives_selector_construction(
     monkeypatch.setattr(
         evaluator, "load_backend_definition", AsyncMock(return_value=definition)
     )
-    stages = await scheduler._sglang_pipeline_stages(
-        AsyncMock(), model, BackendEnum.SGLANG, None
+    view, stages = await scheduler._sglang_placement_model(
+        AsyncMock(), model, BackendEnum.SGLANG
     )
     assert stages is None
     selector = scheduler.build_candidate_selector(
         config,
-        model,
+        view,
         [],
         backend_family=BackendEnum.SGLANG,
         sglang_local_tp_stages=stages,
@@ -271,7 +304,7 @@ async def test_model_command_takes_precedence(
     config, monkeypatch, catalog, command, params, manual, expected
 ):
     tp, pp = expected
-    candidate, messages = await _select(
+    candidate, messages, _ = await _select(
         config,
         monkeypatch,
         [2, 2] if manual else [2, 2, 2],
@@ -297,7 +330,7 @@ async def test_model_command_takes_precedence(
 async def test_local_tp_rejects_incompatible_topology(
     config, monkeypatch, catalog, widths, options
 ):
-    candidate, messages = await _select(
+    candidate, messages, _ = await _select(
         config, monkeypatch, widths, run_command=COMMAND, **options
     )
     assert candidate is None
@@ -320,7 +353,7 @@ async def test_local_tp_rejects_incompatible_topology(
     ],
 )
 async def test_unpinned_stage_pools(config, monkeypatch, catalog, widths, options):
-    candidate, messages = await _select(
+    candidate, messages, _ = await _select(
         config, monkeypatch, widths, manual="infer", **options
     )
     assert candidate, messages
@@ -334,7 +367,7 @@ async def test_unpinned_stage_pools(config, monkeypatch, catalog, widths, option
 async def test_full_worker_still_cannot_host_two_local_stages(
     config, monkeypatch, catalog, options
 ):
-    candidate, messages = await _select(config, monkeypatch, [4], gib=44, **options)
+    candidate, messages, _ = await _select(config, monkeypatch, [4], gib=44, **options)
     assert candidate is None
     assert "pp-size" in " ".join(messages)
 
@@ -357,19 +390,48 @@ async def test_unclassified_manual_pool_waits_for_metadata(
     monkeypatch.setattr(
         evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
     )
-    await evaluator.set_default_spec(AsyncMock(), model, [], backend_families={})
+    session = AsyncMock()
+    await evaluator.set_default_spec(session, model, [], backend_families={})
     assert model.gpu_selector.gpus_per_replica is None
+    catalog.assert_awaited_once()
     model.categories = [category]
-    await scheduler.set_placement_gpus_per_replica(
-        model, backend_family=BackendEnum.SGLANG
+    monkeypatch.setattr(
+        scheduler, "_evaluate_pretrained_config_core", AsyncMock(return_value=False)
+    )
+    await scheduler.evaluate_pretrained_config(
+        model, session=session, backend_families={}
     )
     assert model.gpu_selector.gpus_per_replica == width
 
 
 @pytest.mark.asyncio
+async def test_local_tp_manual_width_retries_in_session(monkeypatch, catalog):
+    session = AsyncMock()
+    model = Model(
+        name="retry",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        backend=BackendEnum.SGLANG,
+        backend_version=VERSION,
+        categories=["llm"],
+        gpu_selector=GPUSelector(gpu_ids=["a:cuda:0", "b:cuda:0"]),
+    )
+    lookup = AsyncMock(side_effect=[TimeoutError(), catalog.return_value[0]])
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+
+    with pytest.raises(scheduler.SGLangLaunchUnavailable):
+        await scheduler.set_sglang_manual_width(session, model, {})
+    assert model.gpu_selector.gpus_per_replica is None
+    assert await scheduler.set_sglang_manual_width(session, model, {})
+    assert model.gpu_selector.gpus_per_replica == 2
+    assert lookup.await_count == 2
+    assert all(call.args[0] is session for call in lookup.await_args_list)
+
+
+@pytest.mark.asyncio
 async def test_missing_catalog_does_not_guess_layout(config, monkeypatch, catalog):
     catalog.side_effect = RuntimeError("private details")
-    candidate, messages = await _select(
+    candidate, messages, _ = await _select(
         config, monkeypatch, [4], backend_version=VERSION
     )
     assert candidate is None

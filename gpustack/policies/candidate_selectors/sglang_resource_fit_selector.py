@@ -106,36 +106,10 @@ _DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
 LocalTPStages = Union[Literal["auto"], int, None]
 
 
-def may_use_local_tp(
-    launch: str, env: Optional[Dict[str, str]], *, inherit_env: bool = False
-) -> bool:
-    """Check for a possible local TP before parsing the effective arguments."""
-    names = set(template.placeholders(launch))
-    if "gpu_count" in names:
-        return True
-    # Deployment variables are never supplied by the backend. An unknown
-    # env name may still come from the selected version of a family backend.
-    values = env or {}
-    for name in names.difference(template.deployment_variables()):
-        if inherit_env and name not in values:
-            return True
-        value = values.get(name)
-        if isinstance(value, str) and "{{gpu_count}}" in value:
-            return True
-    return False
-
-
 def get_local_tp_stages(
-    model: Model,
-    *,
-    run_command: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
+    model: Model, *, command_args: Optional[List[str]] = None
 ) -> Optional[int]:
     """Read PP only when TP will occupy a whole local allocation."""
-    launch = run_command or model.run_command
-    values = model.env if env is None else env
-    if not launch or not may_use_local_tp(launch, values):
-        return None
     if (
         model.roles
         or isinstance(model, RoleEffectiveModel)
@@ -144,12 +118,20 @@ def get_local_tp_stages(
         or is_gguf_model(model)
     ):
         return None
-    variables = dict(values or {})
-    for name in template.deployment_variables():
-        variables[name] = "{{" + name + "}}"
-    rendered = template.render(launch, variables, context="run command")
-    argv = context_length.split_command_arguments(rendered)
-    argv.extend(command.flatten_to_argv(model.backend_parameters))
+    if command_args is None:
+        # Standalone selectors have no resolved backend template.
+        if not model.run_command or "{{" not in model.run_command:
+            return None
+        variables = dict(model.env or {})
+        for name in template.deployment_variables():
+            variables[name] = "{{" + name + "}}"
+        rendered = template.render(model.run_command, variables, context="run command")
+        if "{{gpu_count}}" not in rendered:
+            return None
+        command_args = context_length.split_command_arguments(rendered)
+    if not any("{{gpu_count}}" in arg for arg in command_args):
+        return None
+    argv = [*command_args, *command.flatten_to_argv(model.backend_parameters)]
     if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
         return None
     # Independent copies have a different mapping of ranks to hosts.
