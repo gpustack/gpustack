@@ -238,10 +238,12 @@ async def worker_is_registered(client: Optional[RegisteredClientInfo]) -> bool:
 
 
 def load_authentication_plugins(app: FastAPI, cfg: Config) -> None:
-    """Install policy state and middleware on the receiver, keeping only its routes."""
+    """Install policy state and middleware before registering receiver routes."""
     routes = list(app.routes)
+    lifespan = app.router.lifespan_context
     _load_extension_plugins(app, cfg, auth_only=True)
     app.router.routes[:] = routes
+    app.router.lifespan_context = lifespan
     app.add_middleware(middlewares.GatewayHopMiddleware, cfg=cfg)
 
 

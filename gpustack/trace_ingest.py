@@ -113,6 +113,8 @@ def create_trace_ingest_app(cfg: Config) -> FastAPI:
         openapi_url=None,
     )
     app.state.server_config = cfg
+    # Plugins may attach API-only dependencies to every existing route.
+    load_authentication_plugins(app, cfg)
     app.add_api_route("/healthz", healthz, methods=["GET"], include_in_schema=False)
     app.include_router(
         worker_trace_router,
@@ -123,7 +125,6 @@ def create_trace_ingest_app(cfg: Config) -> FastAPI:
             Depends(auth.management_scope),
         ],
     )
-    load_authentication_plugins(app, cfg)
     exceptions.register_handlers(app)
     return app
 

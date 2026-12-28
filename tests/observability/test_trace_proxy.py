@@ -1382,11 +1382,20 @@ async def test_dedicated_ingest_checks_worker_and_instance_before_forwarding(
 async def test_ingest_runs_authentication_policies_without_serving_plugin_routes(
     monkeypatch,
 ):
+    from contextlib import asynccontextmanager
+
+    from fastapi.dependencies.utils import get_dependant
+    from fastapi.routing import APIRoute
+
     from gpustack import trace_ingest
     from gpustack.api import auth
     from gpustack.extension import Plugin
 
     events = []
+    api_events = []
+
+    async def api_dependency():
+        api_events.append("route dependency")
 
     class Audit(Plugin):
         @classmethod
@@ -1397,6 +1406,21 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
         def setup(cls, ctx):
             ctx.set("policy", "active")
             ctx.app.get("/plugin-route")(lambda: "private")
+            for route in ctx.app.routes:
+                if isinstance(route, APIRoute):
+                    route.dependant.dependencies.append(
+                        get_dependant(path=route.path_format, call=api_dependency)
+                    )
+
+            lifespan = ctx.app.router.lifespan_context
+
+            @asynccontextmanager
+            async def plugin_lifespan(app):
+                async with lifespan(app):
+                    api_events.append("startup")
+                    yield
+
+            ctx.app.router.lifespan_context = plugin_lifespan
 
             @ctx.app.middleware("http")
             async def identify(request, call_next):
@@ -1444,18 +1468,25 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
     monkeypatch.setattr(
         auth, "_verify_secret_against_key", AsyncMock(side_effect=[True, True, False])
     )
+    monkeypatch.setattr(trace_ingest, "connect_db", AsyncMock())
+    monkeypatch.setattr(trace_ingest, "tempo_http_client", MagicMock())
     upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
     monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
     app = trace_ingest.create_trace_ingest_app(MagicMock())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://local"
-    ) as client:
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://local"
+        ) as client,
+    ):
         assert (await client.get("/plugin-route")).status_code == 404
+        assert (await client.get("/healthz")).status_code == 200
         statuses = [
             (await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)).status_code
             for _ in range(3)
         ]
     assert statuses == [200, 403, 401]
+    assert api_events == []
     assert "workers.name" in str(identity.exec.await_args.args[0])
     assert events[:2] == [(principal, None), (principal, None)]
     assert events[2][0] is None

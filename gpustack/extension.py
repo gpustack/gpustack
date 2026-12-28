@@ -233,10 +233,10 @@ class Plugin:
 
     @classmethod
     def setup(cls, ctx: "PluginContext") -> None:
-        """One-shot wiring during ``create_app``, after core routes are
-        registered: mount the plugin's own routers, mutate ``app``, and
-        construct the plugin's shared components into ``ctx.set`` so
-        later hooks reuse the same objects.
+        """One-shot wiring during app creation. On the main API, core
+        routes are already registered. Mount the plugin's routers, mutate
+        ``app``, and store shared components with ``ctx.set`` so later
+        hooks reuse the same objects.
 
         Runs before a coordinator exists — ``ctx.coordinator`` is still
         ``None`` here; anything leadership-aware belongs in
@@ -362,11 +362,13 @@ class Plugin:
         only logged, never masking the real auth error.
 
         The dedicated trace receiver invokes this hook for Worker uploads.
-        It runs ``setup`` in its own process, with a separate context store
-        and no coordinator, ``async_tasks`` or ``leader_async_tasks``. The
-        receiver bypasses core's ``locked_cached`` for this hook because it
-        cannot receive policy invalidations. Plugins with their own caches
-        must also check for changes through the supplied session.
+        It runs ``setup`` before registering its routes and keeps plugin
+        middleware and policy state. Plugin routes and lifespan wrappers
+        stay on the main API. The receiver has no coordinator,
+        ``async_tasks`` or ``leader_async_tasks``. It bypasses core's
+        ``locked_cached`` for this hook because it cannot receive policy
+        invalidations. Plugins with their own caches must also check for
+        changes through the supplied session.
 
         The hook may only reject: it has no return value, because letting
         it rewrite ``user`` / ``api_key`` would be an

@@ -5,6 +5,7 @@ from functools import lru_cache, partial
 import hmac
 import ipaddress
 import logging
+from pathlib import Path
 from fastapi import Depends, Request, WebSocket
 from starlette.datastructures import Headers
 from starlette.types import Scope
@@ -562,10 +563,15 @@ async def _run_authenticated_hooks(
             if in_trace_upload() and isinstance(exc, DB_ERRORS):
                 failure = database_error("worker_auth", exc)
             else:
+                tb = exc.__traceback__
+                while tb.tb_next is not None:
+                    tb = tb.tb_next
                 logger.error(
-                    "on_authenticated hook of plugin %s crashed (%s)",
+                    "on_authenticated hook of plugin %s crashed (%s) at %s:%d",
                     name,
                     type(exc).__name__,
+                    Path(tb.tb_frame.f_code.co_filename).name,
+                    tb.tb_lineno,
                 )
                 failure = InternalServerErrorException(
                     message="Authentication policy hook failed"
