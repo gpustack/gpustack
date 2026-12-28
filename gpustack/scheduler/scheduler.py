@@ -422,7 +422,7 @@ class Scheduler:
                             backend_families=backend_families,
                             for_enqueue=True,
                         )
-                except _SGLangLaunchUnavailable as exc:
+                except SGLangLaunchUnavailable as exc:
                     # Retry on the periodic scan without saving the whole pool as width.
                     logger.warning("Deferring evaluation of %s: %s", instance_id, exc)
                     return
@@ -2205,8 +2205,11 @@ def _gather_floor(
     )
 
 
-class _SGLangLaunchUnavailable(ConnectionError):
-    """Backend defaults could not be read for this placement attempt."""
+class SGLangLaunchUnavailable(ConnectionError):
+    """A sanitized diagnostic for a failed SGLang backend lookup."""
+
+    def __init__(self) -> None:
+        super().__init__("Could not resolve the SGLang backend launch configuration.")
 
 
 async def _sglang_placement_model(
@@ -2233,9 +2236,7 @@ async def _sglang_placement_model(
     )
     template = await _load_launch_template(session, spec)
     if not template.resolvable:
-        raise _SGLangLaunchUnavailable(
-            "Could not resolve the SGLang backend launch configuration."
-        )
+        raise SGLangLaunchUnavailable()
     # The Worker supplies these variables after placement. In particular, an env
     # entry named gpu_count cannot choose the size of its own allocation.
     variables = dict(template.render_env)
@@ -2292,7 +2293,7 @@ async def _sglang_selector_model(
             session, model, family, role, for_selection=True
         )
         return projected, []
-    except _SGLangLaunchUnavailable as exc:
+    except SGLangLaunchUnavailable as exc:
         # A preview caches placement refusals. Only live instances can retry
         # an ordinary refusal on the next scheduling cycle.
         if isinstance(model, ModelSpec):

@@ -2532,7 +2532,11 @@ async def evaluate_model_metadata(
                 validation_warnings=warnings,
             )
     except Exception as e:
-        unavailable = transient_metadata_error(e)
+        unavailable = (
+            e
+            if isinstance(e, scheduler.SGLangLaunchUnavailable)
+            else transient_metadata_error(e)
+        )
         if _ignore_metadata_error(model, e):
             secrets = _evaluation_secrets(config, model)
             logger.warning(

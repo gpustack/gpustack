@@ -648,6 +648,42 @@ def sglang_tp2_backend():
 
 
 @pytest.mark.asyncio
+async def test_sglang_metadata_preserves_catalog_error(
+    config, monkeypatch, sglang_tp2_backend
+):
+    from gpustack.scheduler import evaluator, scheduler
+
+    model = deployment(
+        BackendEnum.SGLANG,
+        backend_version="custom",
+        gpu_selector=GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)]),
+    )
+    model.categories = []
+    lookup = AsyncMock(
+        side_effect=[sglang_tp2_backend, TimeoutError("catalog timeout")]
+    )
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    monkeypatch.setattr(
+        scheduler, "_evaluate_pretrained_config_core", AsyncMock(return_value=False)
+    )
+    session = AsyncMock()
+    await evaluator.set_default_spec(session, model, [], backend_families={})
+    with pytest.raises(ConnectionError) as error:
+        await evaluator.evaluate_model_metadata(
+            config, model, [], session=session, backend_families={}
+        )
+    assert (
+        str(error.value) == "Could not resolve the SGLang backend launch configuration."
+    )
+    assert lookup.await_count == 2
+    assert model.gpu_selector.gpus_per_replica is None
+
+
+@pytest.mark.asyncio
 async def test_sglang_preview_retries_version_lookup(
     config, monkeypatch, engine_metadata, sglang_tp2_backend
 ):
