@@ -84,7 +84,7 @@ async def test_inference_spans_and_worker_response_lifetime(outcome):
     )
     worker = SimpleNamespace(
         id=7,
-        ip="worker",
+        ip="10.0.0.7",
         advertise_address=None,
         port=80,
         token="private token",
