@@ -187,7 +187,7 @@ async def test_lookup_request_traces_forwards_one_bounded_sample():
         )
 
     assert result["items"] == [item]
-    assert "has_more" not in result
+    assert result["has_more"] is False
     assert requested == [f"{_TRACE_PATH}/capabilities", _TRACE_PATH]
 
 

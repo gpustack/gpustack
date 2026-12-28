@@ -597,6 +597,7 @@ async def lookup_request_traces(
     return {
         'available': True,
         'model_id': model_id,
+        'has_more': bool(samples.get('next_query')),
         'truncated': samples.get('truncated', False),
         'items': [
             _select_fields(item, _LIST_FIELDS) for item in samples['items'][:page_size]

@@ -43,7 +43,6 @@ from gpustack.observability.request_traces import (
     RequestTraceRecord,
     TempoQueryClient,
     get_request_trace,
-    has_disconnect_flag,
 )
 from gpustack.observability.trace_search import (
     DEFAULT_SAMPLE_SIZE,
@@ -104,13 +103,13 @@ def _usage_matches_entry(
 ) -> bool:
     if row.status_code is None:
         return True
-    # A disconnect after response headers can have an observed first chunk
-    # but an inferred failure status when the usage report lacks a code.
+    # An upstream interruption after the first chunk can leave a 200 entry
+    # without a client disconnect flag and an inferred 500 on the usage row.
     if (
         not completed
         and row.status_code == 200
+        and row.stream is not False
         and status in (None, USAGE_STATUS_ERROR)
-        and has_disconnect_flag(row.response_flags)
     ):
         return True
     success = status == USAGE_STATUS_OK if status is not None else completed
@@ -209,6 +208,7 @@ async def list_traces(
     min_duration_ms: Annotated[Optional[int], Query(ge=0, le=2_147_483_647)] = None,
     start: Annotated[Optional[int], Query(ge=0)] = None,
     end: Annotated[Optional[int], Query(ge=0)] = None,
+    original_end: Annotated[Optional[int], Query(ge=0)] = None,
     page_size: Annotated[int, Query(ge=1, le=MAX_SAMPLE_SIZE)] = DEFAULT_SAMPLE_SIZE,
 ) -> RequestTraceSamples:
     """Find a bounded sample of platform requests in one Tempo search."""
@@ -230,13 +230,14 @@ async def list_traces(
         raise BadRequestException(
             message="Only platform request samples without cursors are supported."
         )
-    start, end = _search_range(window, start, end)
+    start, end = _search_range(window, start, end, original_end)
     samples = await search_platform_requests(
         _query_client(request),
         _query_url(),
         model_id,
         start=start,
         end=end,
+        original_end=original_end,
         limit=page_size,
         instance_id=instance_id,
         identifier=q or None,
@@ -248,10 +249,10 @@ async def list_traces(
 
 
 def _search_range(
-    window: str, start: Optional[int], end: Optional[int]
+    window: str, start: Optional[int], end: Optional[int], original_end: Optional[int]
 ) -> tuple[int, int]:
     now = int(time.time())
-    if start is None and end is None:
+    if start is None and end is None and original_end is None:
         end = now + 1
         try:
             return end - parse_window(window), end
@@ -260,12 +261,16 @@ def _search_range(
     try:
         # A follow-up preserves the exclusive end of the current second, even
         # if the next replica's clock is a couple of seconds behind.
-        interval = measured_interval(start, end, now=now + 3)
-    except ValueError:
+        interval = measured_interval(
+            start, original_end if original_end is not None else end, now=now + 3
+        )
+        if end is None or not interval.start < end <= interval.end:
+            raise ValueError
+    except (ValueError, OverflowError):
         raise BadRequestException(
             message="Provide start and end in the past with a span of up to 7 days"
         ) from None
-    return int(interval.start), int(interval.end)
+    return int(interval.start), end
 
 
 @router.get("/{trace_id}")

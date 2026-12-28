@@ -496,7 +496,21 @@ async def test_lookup_traces_exposes_partial_search_results():
     )
     result = await lookup_request_traces(read_json=read_json, model_id=4)
     assert result['truncated'] is True
+    assert result['has_more'] is False
     assert len(result['items']) == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_trace_batch_can_offer_more_without_being_truncated():
+    followup = {'start': 90, 'end': 100, 'original_end': 110, 'page_size': 20}
+    read_json = AsyncMock(
+        side_effect=[_CAPABILITIES, {'items': [], 'next_query': followup}]
+    )
+    result = await lookup_request_traces(read_json=read_json, model_id=4)
+    assert result['items'] == []
+    assert result['has_more'] is True
+    assert result['truncated'] is False
+    assert read_json.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -533,7 +547,7 @@ async def test_lookup_traces_reads_one_bounded_sample(requested, page_size):
             },
         ),
     ]
-    assert 'has_more' not in result
+    assert result['has_more'] is False
     assert 'may omit' in result['note']
     assert len(result['items']) == page_size
     assert result['items'][0] == {

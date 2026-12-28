@@ -314,6 +314,71 @@ def test_followup_accepts_small_clock_skew_between_replicas(search_client, monke
     assert tempo.get_json.await_args.args[1]["end"] == 100003
 
 
+@pytest.mark.parametrize(
+    "page_size,times",
+    [
+        (20, [(t, t) for t in range(100, 121)] + [(93, 113), (91, 91)]),
+        (3, [(100, 100)] * 7 + [(91, 107)] * 8),
+        (20, [(t, t + (t % 26 + 5 if t % 5 == 0 else 0)) for t in range(100, 220)]),
+    ],
+)
+def test_older_traces_can_fill_a_page_with_later_entries(
+    search_client, page_size, times
+):
+    client, tempo, _ = search_client
+    traces = []
+    # Tempo limits by trace start. A fallback can enter this model much later.
+    for i, (root, entry) in enumerate(times + [(94, 250)], 1):
+        span = _search_entry(i, str(i), start=entry * 10**9 + i)
+        trace = _search_result(span, trace_id=f"{i:x}")["traces"][0]
+        trace["startTimeUnixNano"] = str(root * 10**9 + i)
+        traces.append(trace)
+    traces.sort(key=lambda trace: int(trace["startTimeUnixNano"]), reverse=True)
+
+    def search(url, params):
+        assert url.endswith("/api/search")
+        candidates = [
+            t for t in traces if int(t["startTimeUnixNano"]) < params["end"] * 10**9
+        ]
+        return {"traces": candidates[: params["limit"]]}
+
+    tempo.get_json.side_effect = search
+    params = {"start": 90, "end": 250, "page_size": page_size}
+    seen = set()
+    for batch in range(1, 16):
+        response = client.get(_TRACE_URL, params=params)
+        assert response.status_code == 200
+        assert tempo.get_json.await_count == batch
+        sample = response.json()
+        assert not sample["truncated"]
+        starts = [row["started_at_ms"] for row in sample["items"]]
+        assert starts == sorted(starts, reverse=True)
+        seen.update(row["request_id"] for row in sample["items"])
+        params = sample["next_query"]
+        if not params:
+            break
+        assert params["original_end"] == 250
+    assert params is None
+    assert seen == {str(i) for i in range(1, len(times) + 1)}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"original_end": 110},
+        {"start": 90, "end": 100, "original_end": 99},
+        {"start": 90, "end": 100, "original_end": 90 + 7 * 86400 + 1},
+        {"start": 90, "end": 100, "original_end": 10**350},
+        {"start": 90, "end": 100, "original_end": 3600},
+    ],
+)
+def test_invalid_followup_range_never_queries_tempo(search_client, monkeypatch, params):
+    client, tempo, _ = search_client
+    monkeypatch.setattr(request_traces, "time", SimpleNamespace(time=lambda: 3000))
+    assert client.get(_TRACE_URL, params=params).status_code == 400
+    tempo.get_json.assert_not_awaited()
+
+
 def test_custom_trace_query_preserves_exact_time_bounds(search_client, monkeypatch):
     client, tempo, _ = search_client
     search = AsyncMock(return_value=request_traces.RequestTraceSamples(items=[]))
@@ -339,6 +404,7 @@ def test_custom_trace_query_preserves_exact_time_bounds(search_client, monkeypat
         42,
         start=start,
         end=end,
+        original_end=None,
         limit=9,
         instance_id=7,
         identifier="req-1",
@@ -674,23 +740,32 @@ def test_incomplete_tempo_search_does_not_report_no_matches(search_client, query
 
 
 @pytest.mark.parametrize(
-    ("flags", "usage_status", "keep_ttft"),
+    ("flags", "stream", "usage_status", "keep_ttft"),
     [
-        ("DC", 500, True),
-        ("UC, DC", None, True),
-        ("DC", 503, False),
-        ("-", 500, False),
-        ("DCX", None, False),
+        ("DC", None, 500, True),
+        ("UC, DC", True, None, True),
+        ("DC", None, 503, False),
+        ("-", None, 500, True),
+        ("UC", True, None, True),
+        (None, True, 500, True),
+        (None, None, None, True),
+        ("-", True, 503, False),
+        (None, False, 500, False),
     ],
 )
 def test_interrupted_response_preserves_only_observed_first_chunk_latency(
-    search_client, flags, usage_status, keep_ttft
+    search_client, flags, stream, usage_status, keep_ttft
 ):
     client, tempo, session = search_client
     entry = _search_entry(1, "interrupted")
-    entry["attributes"].append(
-        {"key": "response_flags", "value": {"stringValue": flags}}
-    )
+    if flags:
+        entry["attributes"].append(
+            {"key": "response_flags", "value": {"stringValue": flags}}
+        )
+    if stream is not None:
+        entry["attributes"].append(
+            {"key": "gpustack.stream", "value": {"boolValue": stream}}
+        )
     tempo.get_json.return_value = _search_result(entry)
     session.exec.return_value = [("interrupted", 27, False, 9, 4, usage_status)]
     response = client.get(_TRACE_URL, params={"start": 90, "end": 110})

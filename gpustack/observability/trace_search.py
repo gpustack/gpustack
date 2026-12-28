@@ -3,7 +3,7 @@
 import json
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 from gpustack.api.exceptions import BadRequestException, ServiceUnavailableException
 from gpustack.observability.request_traces import (
@@ -36,60 +36,60 @@ MAX_SAMPLE_SIZE = 200
 
 def _next_sample(
     sample: RequestTraceSamples,
-    start: int,
-    end: int,
-    limit: int,
-    extra_ns: Optional[int],
+    query: TraceSampleQuery,
+    trace_seconds: List[int],
 ) -> None:
     """Offer a single follow-up search, keeping a split second in range."""
-    boundary = sample.items[-1].started_at_ms // 1000
-    newest = sample.items[0].started_at_ms // 1000
+    limit = query.page_size
+    boundary = trace_seconds[len(sample.items) - 1]
+    newest = trace_seconds[0]
     # Tempo limits traces, not matching entries. Filtering a trace at the
     # boundary can consume the lookahead without yielding another visible row.
-    split = extra_ns is None or extra_ns // _NANOSECONDS_PER_SECOND == boundary
+    has_extra = len(trace_seconds) > limit
+    split = not has_extra or trace_seconds[limit] == boundary
     if split and limit == MAX_SAMPLE_SIZE and newest > boundary:
         # Newer seconds consumed part of the budget. Give the oldest second
         # a full batch, even when it is the first second of the search.
-        sample.next_query = TraceSampleQuery(
-            start=start, end=boundary + 1, page_size=limit
-        )
+        sample.next_query = query.model_copy(update={"end": boundary + 1})
         return
     if split and limit < MAX_SAMPLE_SIZE:
         # If a whole batch fits in one second, avoid re-reading the same
         # entries on several successive clicks just to reach the cap.
-        dense = (
-            limit >= DEFAULT_SAMPLE_SIZE and extra_ns is not None and newest == boundary
-        )
-        sample.next_query = TraceSampleQuery(
-            start=start,
-            end=end if extra_ns is None else boundary + 1,
-            page_size=MAX_SAMPLE_SIZE if dense else min(limit * 2, MAX_SAMPLE_SIZE),
+        dense = limit >= DEFAULT_SAMPLE_SIZE and has_extra and newest == boundary
+        sample.next_query = query.model_copy(
+            update={
+                "end": boundary + 1 if has_extra else query.end,
+                "page_size": (
+                    MAX_SAMPLE_SIZE if dense else min(limit * 2, MAX_SAMPLE_SIZE)
+                ),
+            }
         )
         return
     sample.truncated = split
-    if start < boundary < end:
-        sample.next_query = TraceSampleQuery(
-            start=start, end=boundary, page_size=min(limit, DEFAULT_SAMPLE_SIZE)
+    if query.start < boundary < query.end:
+        sample.next_query = query.model_copy(
+            update={"end": boundary, "page_size": min(limit, DEFAULT_SAMPLE_SIZE)}
         )
 
 
 def _empty_sample(
-    start: int, end: int, limit: int, latest_overlap_ns: int
+    query: TraceSampleQuery, latest_overlap_ns: int
 ) -> RequestTraceSamples:
     """Move past overlapping traces whose matching entries start beyond end."""
     sample = RequestTraceSamples(items=[])
     # Tempo selects whole traces. Only entries beyond the right edge provide
     # a cutoff, even when older entries also consume the candidate budget.
-    earlier = min(end - 1, latest_overlap_ns // _NANOSECONDS_PER_SECOND)
-    if start < earlier:
+    earlier = min(query.end - 1, latest_overlap_ns // _NANOSECONDS_PER_SECOND)
+    if query.start < earlier:
         sample.truncated = True
-        sample.next_query = TraceSampleQuery(
-            start=start, end=earlier, page_size=min(limit, DEFAULT_SAMPLE_SIZE)
+        sample.next_query = query.model_copy(
+            update={
+                "end": earlier,
+                "page_size": min(query.page_size, DEFAULT_SAMPLE_SIZE),
+            }
         )
-    elif limit < MAX_SAMPLE_SIZE:
-        sample.next_query = TraceSampleQuery(
-            start=start, end=end, page_size=MAX_SAMPLE_SIZE
-        )
+    elif query.page_size < MAX_SAMPLE_SIZE:
+        sample.next_query = query.model_copy(update={"page_size": MAX_SAMPLE_SIZE})
     else:
         sample.truncated = True
     return sample
@@ -219,9 +219,8 @@ class _PlatformSearch:
             )
         return query + suffix
 
-    def samples(
-        self, payload: dict, start: int, end: int, limit: int
-    ) -> RequestTraceSamples:
+    def samples(self, payload: dict, query: TraceSampleQuery) -> RequestTraceSamples:
+        limit = query.page_size
         entries = {}
         usage_entries = defaultdict(set)
         traces = payload.get("traces") or []
@@ -230,6 +229,7 @@ class _PlatformSearch:
             trace_id = _tempo_trace_id(trace["traceID"])
             if not trace_id:
                 continue
+            trace_start = int(trace.get("startTimeUnixNano") or 0)
             # Older Tempo responses expose just the first group as spanSet.
             for group in trace.get("spanSets") or [trace["spanSet"]]:
                 for item in group["spans"]:
@@ -241,23 +241,28 @@ class _PlatformSearch:
                     usage_entries[row.request_id].add(identity)
                     if not self.matches(row):
                         continue
+                    # A fallback can start after the narrowed Tempo cutoff.
+                    # Only the original user window bounds the entry time.
                     second = span.start // _NANOSECONDS_PER_SECOND
-                    if second >= end:
-                        latest_overlap_ns = max(
-                            latest_overlap_ns, int(trace.get("startTimeUnixNano") or 0)
-                        )
-                    elif second >= start:
-                        entries[identity] = (span.start, row)
+                    root = (trace_start or span.start) // _NANOSECONDS_PER_SECOND
+                    if second >= query.original_end or root >= query.end:
+                        latest_overlap_ns = max(latest_overlap_ns, trace_start)
+                    elif second >= query.start:
+                        entries[identity] = (max(root, query.start), span.start, row)
         if not entries and len(traces) > limit:
-            return _empty_sample(start, end, limit, latest_overlap_ns)
-        ordered = sorted(entries, key=lambda k: (entries[k][0], k), reverse=True)
-        items = [entries[k][1] for k in ordered[:limit]]
+            return _empty_sample(query, latest_overlap_ns)
+        # Select the batch in Tempo's trace order so late entries cannot push
+        # the next search forward. Display the selected rows in entry order.
+        ordered = sorted(entries, key=lambda k: (entries[k][:2], k), reverse=True)
+        visible = sorted(
+            ordered[:limit], key=lambda k: (entries[k][1], k), reverse=True
+        )
+        items = [entries[k][2] for k in visible]
         for row in items:
             row.usage_ambiguous = len(usage_entries[row.request_id]) > 1
         sample = RequestTraceSamples(items=items)
         if len(ordered) > limit or len(traces) > limit:
-            extra_ns = entries[ordered[limit]][0] if len(ordered) > limit else None
-            _next_sample(sample, start, end, limit, extra_ns)
+            _next_sample(sample, query, [entries[k][0] for k in ordered])
         # Tempo may stop early after filling its limit (including lookahead).
         # Otherwise an unfinished search cannot establish an empty result.
         metrics = payload.get("metrics") or {}
@@ -292,6 +297,7 @@ async def search_platform_requests(
     http_status: Optional[HttpStatusFilter],
     min_duration_ms: Optional[int],
     instance_id: Optional[int] = None,
+    original_end: Optional[int] = None,
 ) -> RequestTraceSamples:
     """Use one search with a lookahead, without automatically refilling a batch."""
     search = _PlatformSearch(
@@ -307,7 +313,13 @@ async def search_platform_requests(
             "spss": 1,
         },
     )
+    query = TraceSampleQuery(
+        start=start,
+        end=end,
+        original_end=original_end if original_end is not None else end,
+        page_size=limit,
+    )
     try:
-        return await client.run(search.samples, payload, start, end, limit)
+        return await client.run(search.samples, payload, query)
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ServiceUnavailableException("Trace query returned invalid data") from None

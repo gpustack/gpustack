@@ -197,13 +197,13 @@ def _entry(
 def _trace(trace_id, *spans, matched=None):
     return {
         "traceID": trace_id,
-        "startTimeUnixNano": "100000000000",
+        "startTimeUnixNano": spans[0]["startTimeUnixNano"],
         "spanSets": [{"spans": list(spans), "matched": matched or len(spans)}],
     }
 
 
 def _grouped_trace(trace_id, *spans):
-    trace = _trace(trace_id)
+    trace = _trace(trace_id, *spans)
     trace["spanSets"] = [{"spans": [span], "matched": 1} for span in spans]
     return trace
 
@@ -347,7 +347,12 @@ async def test_load_more_preserves_start_and_moves_past_complete_seconds():
     )
     sample = await _samples(client, limit=2)
     assert [r.started_at_ms for r in sample.items] == [103000, 102000]
-    assert sample.next_query.model_dump() == {"start": 90, "end": 102, "page_size": 2}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 102,
+        "page_size": 2,
+    }
     assert not sample.truncated
     client.get_json.assert_awaited_once()
 
@@ -356,7 +361,12 @@ async def test_load_more_preserves_start_and_moves_past_complete_seconds():
 async def test_more_in_the_same_second_only_widens_the_next_user_search():
     client = _client(*[_trace(f"{n:x}", _entry(n)) for n in range(1, 4)])
     sample = await _samples(client, limit=2)
-    assert sample.next_query.model_dump() == {"start": 90, "end": 101, "page_size": 4}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 101,
+        "page_size": 4,
+    }
     assert not sample.truncated
     client.get_json.assert_awaited_once()
 
@@ -365,7 +375,12 @@ async def test_more_in_the_same_second_only_widens_the_next_user_search():
 async def test_full_second_gets_one_wider_search_then_restores_normal_batch_size():
     client = _client(*[_trace(f"{n:x}", _entry(n)) for n in range(1, 22)])
     sample = await _samples(client)
-    assert sample.next_query.model_dump() == {"start": 90, "end": 101, "page_size": 200}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 101,
+        "page_size": 200,
+    }
     client.get_json.assert_awaited_once()
 
 
@@ -391,7 +406,12 @@ async def test_limit_across_seconds_preserves_the_oldest_partial_second(counts):
     sample = await _samples(client, limit=200)
     assert len(sample.items) == 200
     assert not sample.truncated
-    assert sample.next_query.model_dump() == {"start": 90, "end": 91, "page_size": 200}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 91,
+        "page_size": 200,
+    }
     client.get_json.assert_awaited_once()
 
 
@@ -414,6 +434,7 @@ async def test_saturated_out_of_range_traces_advance_to_older_entries(
     assert sample.next_query.model_dump() == {
         "start": 90,
         "end": expected_end,
+        "original_end": 110,
         "page_size": 20,
     }
     client.get_json.assert_awaited_once()
@@ -437,7 +458,12 @@ async def test_mixed_out_of_range_entries_can_continue_past_the_overlap():
     client = _client(*traces)
     sample = await _samples(client, limit=200)
     assert not sample.items and sample.truncated
-    assert sample.next_query.model_dump() == {"start": 90, "end": 108, "page_size": 20}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 108,
+        "page_size": 20,
+    }
     client.get_json.assert_awaited_once()
 
 
@@ -488,7 +514,12 @@ async def test_filtered_boundary_does_not_discard_earlier_candidates():
     )
     sample = await _samples(client, limit=1)
     assert len(sample.items) == 1
-    assert sample.next_query.model_dump() == {"start": 90, "end": 110, "page_size": 2}
+    assert sample.next_query.model_dump() == {
+        "start": 90,
+        "original_end": 110,
+        "end": 110,
+        "page_size": 2,
+    }
     client.get_json.assert_awaited_once()
 
 

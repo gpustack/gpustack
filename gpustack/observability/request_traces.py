@@ -129,6 +129,7 @@ class RequestTraceRecord(BaseModel):
 class TraceSampleQuery(BaseModel):
     start: int
     end: int
+    original_end: int
     page_size: int
 
 
