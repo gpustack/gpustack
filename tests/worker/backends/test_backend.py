@@ -6688,6 +6688,20 @@ def test_sglang_parallelism_in_command_prevents_auto_tp(
     assert [arg for arg in argv if arg.startswith(("--tp", "--pp"))] == expected
 
 
+def test_sglang_entrypoint_parallelism_prevents_auto_tp():
+    backend = _sglang_command_contract_backend("--model-path {{model_path}}")
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(
+        40000, False, True, entrypoint=["sglang", "serve", "--tp=2"]
+    )
+    assert "--tp-size" not in argv
+
+
 @pytest.mark.parametrize("tp,expected_pp", [("{{gpu_count}}", 2), ("4", 1)])
 def test_sglang_version_command_multinode_tp(tp, expected_pp):
     from gpustack.utils.command import find_last_int_parameter
