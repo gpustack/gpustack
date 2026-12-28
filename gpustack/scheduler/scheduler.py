@@ -2315,7 +2315,9 @@ async def _sglang_placement_model(
         variables[name] = "{{" + name + "}}"
     command = render(template.run_command, variables, context="run command")
     command_args = split_command_arguments(command)
-    stages = get_local_tp_stages(model, command_args=command_args)
+    stages = get_local_tp_stages(
+        model, command_args=command_args, entrypoint_args=template.entrypoint_args
+    )
     if stages is not None:
         return _sglang_local_tp_pool(model, stages), stages
 

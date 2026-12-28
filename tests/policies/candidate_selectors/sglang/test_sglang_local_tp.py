@@ -192,6 +192,97 @@ async def test_indirect_local_tp_matches_pipeline_workers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("default_entrypoint", [False, True])
+@pytest.mark.parametrize("widths", [[2], [1, 1, 1], [2, 2]])
+async def test_entrypoint_stages_match_worker_command(
+    config, monkeypatch, catalog, widths, default_entrypoint
+):
+    from tests.worker.backends.test_backend import (
+        _set_sglang_pipeline_workers,
+        _sglang_command_contract_backend,
+    )
+
+    definition = catalog.return_value[0]
+    version = definition.version_configs.root[VERSION]
+    version.run_command = "--tp={{LOCAL_TP}}"
+    definition.default_entrypoint = "sglang serve --pp-size=2"
+    if not default_entrypoint:
+        definition.default_entrypoint = "sglang serve --pp-size=3"
+        version.entrypoint = "sglang serve --pipeline-parallel-size 2"
+
+    candidate, messages, model = await _select(
+        config, monkeypatch, widths, backend_version=VERSION
+    )
+    catalog.assert_awaited_once()
+    if widths == [2]:
+        assert candidate is None
+        assert "pp-size=2" in " ".join(messages)
+        return
+
+    assert candidate, messages
+    members = [candidate, *candidate.subordinate_workers]
+    assert [len(member.gpu_indexes) for member in members] == [widths[0]] * 2
+    assert candidate.parallelism == {"tp": widths[0], "pp": 2, "dp": 1}
+    backend = _sglang_command_contract_backend(None)
+    backend._model = model
+    backend.inference_backend = definition
+    _set_sglang_pipeline_workers(backend, widths[0], len(members))
+    entry = backend._get_configured_entrypoint(["sglang", "serve"])
+    args, _ = backend._build_command_args(40000, True, True, entrypoint=entry)
+    assert f"--tp={widths[0]}" in args
+    assert (
+        find_last_int_parameter(
+            [*entry, *args], ["pp-size", "pipeline-parallel-size"], tokenized=True
+        )
+        == 2
+    )
+    assert find_last_int_parameter(args, ["nnodes"], tokenized=True) == 2
+
+
+@pytest.mark.asyncio
+async def test_entrypoint_attention_dp_preserves_pipeline(config, monkeypatch, catalog):
+    catalog.return_value[0].default_entrypoint = (
+        "sglang serve --dp-size=2 --enable-dp-attention"
+    )
+    candidate, messages, _ = await _select(
+        config, monkeypatch, [2, 2], backend_version=VERSION
+    )
+    assert candidate, messages
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry,command,parameters,expected",
+    [
+        ("--pp-size=3", COMMAND, [], 2),
+        ("--pp-size=3", "--tp={{gpu_count}}", ["--pp-size=2"], 2),
+        ("--pp-size=2", "--tp={{gpu_count}}", ["--tp=1"], None),
+        ("--pp-size=2", "--tp={{gpu_count}} --pp-size=1", [], None),
+        ("--name 'text --pp-size=2'", "--tp={{gpu_count}}", [], None),
+        ("--tp={{gpu_count}} --pp-size=2", "--other={{gpu_count}}", [], None),
+    ],
+)
+async def test_local_tp_entrypoint_precedence(
+    catalog, entry, command, parameters, expected
+):
+    catalog.return_value[0].default_entrypoint = f"sglang serve {entry}"
+    model = Model(
+        name="entrypoint",
+        backend=BackendEnum.SGLANG,
+        backend_version=VERSION,
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        run_command=command,
+        backend_parameters=parameters,
+    )
+    _, stages = await scheduler._sglang_placement_model(
+        AsyncMock(), model, BackendEnum.SGLANG
+    )
+    assert stages == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("env,expected", [({}, 2), ({"LOCAL_TP": "2"}, None)])
 async def test_family_command_uses_effective_env(monkeypatch, env, expected):
     model = Model(

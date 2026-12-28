@@ -107,7 +107,10 @@ LocalTPStages = Union[Literal["auto"], int, None]
 
 
 def get_local_tp_stages(
-    model: Model, *, command_args: Optional[List[str]] = None
+    model: Model,
+    *,
+    command_args: Optional[List[str]] = None,
+    entrypoint_args: Optional[List[str]] = None,
 ) -> Optional[int]:
     """Read PP only when TP will occupy a whole local allocation."""
     if (
@@ -140,7 +143,11 @@ def get_local_tp_stages(
         and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
     ):
         return None
-    stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
+    # Only the run command renders local TP. The literal entrypoint can
+    # supply PP before command and deployment overrides.
+    stages = find_last_int_parameter(
+        [*(entrypoint_args or []), *argv], _PP_OPTIONS, tokenized=True
+    )
     return stages if stages and stages > 1 else None
 
 
