@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -239,15 +240,17 @@ async def test_metrics_config_falls_back_to_local_file_then_builtin(metrics_api)
 
 
 @pytest.mark.asyncio
-async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api):
+async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api, caplog):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
     legacy = {"runtime_mapping": {"legacy": True}}
     metrics_api.path.write_text(yaml.safe_dump(legacy))
 
-    response = await metrics_api.client.get("/v2/metrics/config")
+    with caplog.at_level(logging.INFO, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
 
     assert response.status_code == 200
     assert response.json() == legacy
+    assert str(metrics_api.path) in caplog.text
     row = await _get_metrics_config_row(metrics_api.engine)
     assert row is not None
     assert row.config == legacy
@@ -269,10 +272,26 @@ async def test_metrics_config_payload_must_be_object(metrics_api):
 
 
 @pytest.mark.asyncio
-async def test_metrics_config_database_error_returns_503(metrics_api):
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+async def test_metrics_config_rejects_non_finite_numbers(metrics_api, literal):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    response = await metrics_api.client.post(
+        "/v2/metrics/config",
+        content=f'{{"runtime_mapping": {{"value": {literal}}}}}',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db_error_type", [SQLAlchemyError, OSError])
+async def test_metrics_config_database_error_returns_503(metrics_api, db_error_type):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
     session = SimpleNamespace(
-        get=AsyncMock(side_effect=SQLAlchemyError("database unavailable")),
+        get=AsyncMock(side_effect=db_error_type("database unavailable")),
         commit=AsyncMock(),
         rollback=AsyncMock(),
         add=MagicMock(),
@@ -290,7 +309,7 @@ async def test_metrics_config_database_error_returns_503(metrics_api):
     session.rollback.assert_not_awaited()
 
     session.get = AsyncMock(return_value=None)
-    session.commit = AsyncMock(side_effect=SQLAlchemyError("commit failed"))
+    session.commit = AsyncMock(side_effect=db_error_type("commit failed"))
     response = await metrics_api.client.post(
         "/v2/metrics/config", json={"runtime_mapping": {}}
     )

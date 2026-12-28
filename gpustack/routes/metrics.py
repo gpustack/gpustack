@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import os
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -16,8 +18,10 @@ from gpustack.server.deps import CurrentAdminUserDep, CurrentUserDep, SessionDep
 from gpustack.utils.metrics import get_builtin_metrics_config_file_path
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _METRICS_CONFIG_ROW_ID = 1
+_DATABASE_ERRORS = (SQLAlchemyError, OSError)
 
 
 def _load_yaml_sync(file_path: str) -> dict:
@@ -107,7 +111,7 @@ async def get_default_metrics_config(user: CurrentUserDep):
 async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
     try:
         config = await _read_metrics_config(session)
-    except SQLAlchemyError as exc:
+    except _DATABASE_ERRORS as exc:
         raise ServiceUnavailableException(
             message="Failed to load metrics config"
         ) from exc
@@ -120,11 +124,16 @@ async def get_metrics_config(user: CurrentUserDep, session: SessionDep):
         local_config = await _load_metrics_yaml(custom_metrics_config_path)
         if isinstance(local_config, dict):
             try:
-                return await _promote_metrics_config(session, local_config)
-            except SQLAlchemyError as exc:
+                promoted_config = await _promote_metrics_config(session, local_config)
+            except _DATABASE_ERRORS as exc:
                 raise ServiceUnavailableException(
                     message="Failed to save metrics config"
                 ) from exc
+            logger.info(
+                "Promoted legacy custom metrics config from %s",
+                custom_metrics_config_path,
+            )
+            return promoted_config
         return local_config
 
     builtin_metrics_config_path = get_builtin_metrics_config_file_path()
@@ -141,8 +150,14 @@ async def update_metrics_config(
     if not isinstance(new_config, dict):
         raise InvalidException(message="Metrics config must be a JSON object")
     try:
+        json.dumps(new_config, allow_nan=False)
+    except ValueError as exc:
+        raise InvalidException(
+            message="Metrics config must contain only finite JSON numbers"
+        ) from exc
+    try:
         await _upsert_metrics_config(session, new_config)
-    except SQLAlchemyError as exc:
+    except _DATABASE_ERRORS as exc:
         raise ServiceUnavailableException(
             message="Failed to save metrics config"
         ) from exc
