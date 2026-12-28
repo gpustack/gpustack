@@ -16,9 +16,11 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlalchemy import DDL, Connection, event, text
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.pool import NullPool
 
 from gpustack import envs
 from gpustack.server import db
+from gpustack.server.db_readiness import DatabaseReadiness
 from gpustack.utils.db import (
     disable_mysql_autocommit,
     is_opengauss,
@@ -151,6 +153,16 @@ async def connect_db(db_url: str, *, pool_limit: Optional[int] = None) -> AsyncE
 async def init_db(db_url: str):
     await connect_db(db_url)
     await create_db_and_tables(db.engine)
+    if db.readiness is None:
+        db.readiness = DatabaseReadiness.for_engine(
+            await init_db_engine(db_url, pooled=False),
+            max_connection_age=(
+                envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else None
+            ),
+        )
+        # Setting up the first connection takes the longest. Have it done by
+        # the time the first probe arrives.
+        db.readiness.start()
 
 
 def is_read_only_transaction_error(exc: BaseException) -> bool:
@@ -365,9 +377,46 @@ def build_postgres_connect_args(
     return db_url, connect_args
 
 
+def _pool_options(pool_limit: Optional[int]) -> Dict[str, Any]:
+    pool_size = envs.DB_POOL_SIZE
+    overflow = envs.DB_MAX_OVERFLOW
+    if pool_limit is not None:
+        # SQLAlchemy treats size zero as unlimited. A sibling must stay within
+        # its share of the database even when the API uses an unbounded pool.
+        pool_size = min(pool_size or pool_limit, pool_limit)
+        overflow = 0
+        if (pool_size, overflow) != (envs.DB_POOL_SIZE, envs.DB_MAX_OVERFLOW):
+            logger.info(
+                "Database pool capped at pool_size=%d, max_overflow=%d "
+                "(configured pool_size=%d, max_overflow=%d)",
+                pool_size,
+                overflow,
+                envs.DB_POOL_SIZE,
+                envs.DB_MAX_OVERFLOW,
+            )
+    return {
+        "pool_size": pool_size,
+        "max_overflow": overflow,
+        "pool_timeout": envs.DB_POOL_TIMEOUT,
+        "pool_recycle": envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
+        "pool_pre_ping": True,
+    }
+
+
 async def init_db_engine(
-    db_url: str, *, pool_limit: Optional[int] = None
+    db_url: str, *, pool_limit: Optional[int] = None, pooled: bool = True
 ) -> AsyncEngine:
+    """Create an engine for the configured database.
+
+    Args:
+        db_url: The database URL as configured.
+        pool_limit: The most connections the pool may hold, for a process that
+            shares the database with the API server.
+        pooled: False to open a new connection on every checkout.
+
+    Returns:
+        The engine. No connection has been opened on it yet.
+    """
     connect_args = {}
     if db_url.startswith("postgresql://"):
         # Probe once to see whether we're talking to openGauss — it presents
@@ -386,31 +435,9 @@ async def init_db_engine(
     # to apply it here or the first checkout fails to parse the version.
     patch_pg_version_info()
 
-    pool_size = envs.DB_POOL_SIZE
-    overflow = envs.DB_MAX_OVERFLOW
-    if pool_limit is not None:
-        # SQLAlchemy treats size zero as unlimited. A sibling must stay within
-        # its share of the database even when the API uses an unbounded pool.
-        pool_size = min(pool_size or pool_limit, pool_limit)
-        overflow = 0
-        if (pool_size, overflow) != (envs.DB_POOL_SIZE, envs.DB_MAX_OVERFLOW):
-            logger.info(
-                "Database pool capped at pool_size=%d, max_overflow=%d "
-                "(configured pool_size=%d, max_overflow=%d)",
-                pool_size,
-                overflow,
-                envs.DB_POOL_SIZE,
-                envs.DB_MAX_OVERFLOW,
-            )
+    pool_options = _pool_options(pool_limit) if pooled else {"poolclass": NullPool}
     engine = create_async_engine(
-        db_url,
-        echo=envs.DB_ECHO,
-        pool_size=pool_size,
-        max_overflow=overflow,
-        pool_timeout=envs.DB_POOL_TIMEOUT,
-        pool_recycle=envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
-        pool_pre_ping=True,
-        connect_args=connect_args,
+        db_url, echo=envs.DB_ECHO, connect_args=connect_args, **pool_options
     )
     disable_mysql_autocommit(engine.sync_engine)
     return engine

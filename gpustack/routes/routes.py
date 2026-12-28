@@ -684,7 +684,7 @@ api_router.include_router(
     prefix="/token-auth",
     include_in_schema=False,
 )
-api_router.include_router(probes.router, tags=["Probes"])
+api_router.include_router(probes.server_router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
 api_router.include_router(

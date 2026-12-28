@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 from gpustack import envs
@@ -207,3 +208,11 @@ async def test_listen_events_skips_the_handler_on_mysql(contained_listen_events)
         )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unpooled_engine_opens_a_connection_per_checkout(monkeypatch):
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    engine = await init_db_engine(POSTGRES_URL, pooled=False)
+
+    assert isinstance(engine.pool, NullPool)
