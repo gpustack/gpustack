@@ -223,6 +223,7 @@ Higress 网关（Envoy）承载所有客户端推理流量。其内存占用随�
 
 - **在内存触顶前关注它。** 内置 Prometheus 采集的是网关的 Envoy 指标，请对 `envoy_server_memory_allocated` 和 `envoy_server_memory_heap_size` 告警（Higress 部署在其他命名空间时参见 `gateway.namespace`）。`container_memory_working_set_bytes` 是 kubelet/cAdvisor 指标，只有集群级 Prometheus 才有。若正常负载下内存持续逼近 limit，请提高 `higress-core.gateway.resources.limits.memory`，不要等到第一次 OOMKill。
 - **至少保留 2 个副本以保证可用性。** 网关 Deployment 默认 `2` 副本（`higress-core.gateway.replicas`），这样滚动重启或单 Pod 故障不会中断全部流量。副本数不会降低配置与连接负载带来的单 Pod 内存——每个副本都持有完整路由；但副本会分摊请求流量，使每个 Pod 上在途的大请求更少（见下文）。注意 `higress-core.gateway.service.externalTrafficPolicy` 为 `Local`：使用 LoadBalancer/NodePort Service 时，外部 LB 必须对 `healthCheckNodePort` 做健康检查，否则没有网关 Pod 的节点会丢弃流量。
+- **在关闭前让长连接完成排空。** 内置网关默认使用 `higress-core.gateway.env.EXIT_ON_ZERO_ACTIVE_CONNECTIONS=true`、`MINIMUM_DRAIN_DURATION=15s`、15 秒的 `preStop` 等待以及 `terminationGracePeriodSeconds=600`。`preStop` 延迟用于在 SIGTERM 前让 Service/EndpointSlice 更新传播；随后代理会等待活跃连接在宽限期内排空。宽限期同时包含 `preStop` 延迟和代理排空时间，因此服务更长 SSE 流时应调大，或为更快滚动升级而调小。若希望按固定时长关闭而不是按活跃连接数排空，请设置 `EXIT_ON_ZERO_ACTIVE_CONNECTIONS=false`，并调整 `terminationGracePeriodSeconds` 覆盖最长请求。对于外部 Higress 安装（`higress-core.enabled=false`），请应用等价配置。
 - **内存 limit 才是应对 OOM 的手段。** 子 Chart 自带基于 CPU 利用率的 HPA，可以平滑请求负载，但**不能**防止 OOM——网关内存取决于连接数和请求大小，而非 CPU。即使开启自动扩缩容，也必须为内存 limits 预留足够余量。
 - **HPA 会覆盖 `replicas`。** 设置 `higress-core.gateway.autoscaling.enabled=true` 后 Deployment 不再使用 `replicas`，而子 Chart 的 `autoscaling.minReplicas` 默认为 `1`，仅开启 HPA 会让网关缩到 1 个 Pod。只要启用 HPA，就把 `autoscaling.minReplicas` 设为至少 `2`。
 
@@ -364,6 +365,9 @@ global:
 | `higress-core.gateway.resources` | limits `4` CPU / `4096Mi` | 网关资源；limits 高于子 Chart 默认值。参见 [Higress 网关资源配置](#sizing-the-higress-gateway)。 |
 | `higress-core.gateway.autoscaling.enabled` | `false` | 网关的基于 CPU 的 HPA；不能防止 OOM，仍需合理配置内存 limits。 |
 | `higress-core.gateway.autoscaling.minReplicas` | `1`                      | 启用 HPA 时的最小副本数；HPA 会覆盖 `replicas`，请设为至少 2。 |
+| `higress-core.gateway.env` | `EXIT_ON_ZERO_ACTIVE_CONNECTIONS=true`、`MINIMUM_DRAIN_DURATION=15s` | 网关代理排空配置。参见 [优雅关闭](#sizing-the-higress-gateway)。 |
+| `higress-core.gateway.lifecycle` | `preStop` 等待 15 秒 | 可选的网关生命周期钩子；默认延迟 SIGTERM 以便端点传播。 |
+| `higress-core.gateway.terminationGracePeriodSeconds` | `600` | 网关 Pod 宽限期，包含 `preStop` 和活跃连接排空。 |
 | `worker.serverURL` | `""` | Worker 注册的 Server 地址；为空时使用集群内 Server Service。避免经由网关路由。 |
 | `worker.enabled` | `false` | 生成 Worker DaemonSet。 |
 | `worker.gpuVendors` | `[nvidia]` | GPU 厂商；每个厂商对应一个 DaemonSet，此外还有 CPU DaemonSet。 |
