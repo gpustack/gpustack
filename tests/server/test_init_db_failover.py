@@ -1,10 +1,12 @@
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import event
 from sqlmodel import SQLModel
 
 from gpustack import envs
 from gpustack.server import init_db as init_db_module
-from gpustack.server import trace_db
+from gpustack.server import db, trace_db
 from gpustack.server.init_db import (
     READ_ONLY_SQL_TRANSACTION_SQLSTATE,
     init_db_engine,
@@ -159,13 +161,17 @@ async def test_pool_recycle_can_be_disabled(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", [POSTGRES_URL, MYSQL_URL])
-async def test_trace_read_hooks_cover_both_drivers(
+async def test_only_engines_receiving_uploads_install_trace_read_hooks(
     monkeypatch, contained_listen_events, url
 ):
     monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
     engine = await init_db_engine(url)
     try:
         listen_events(engine)
+        assert not event.contains(engine.sync_engine, "checkout", trace_db._checkout)
+        monkeypatch.setattr(db, "engine", engine)
+        for _ in range(2):
+            await trace_db.read_trace_db("worker_auth", AsyncMock())
         assert event.contains(engine.sync_engine, "checkout", trace_db._checkout)
         assert event.contains(engine.sync_engine, "invalidate", trace_db._invalidate)
         assert event.contains(engine.sync_engine, "handle_error", trace_db._disconnect)

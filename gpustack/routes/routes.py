@@ -396,14 +396,7 @@ worker_client_router.add_api_route(
     response_model=inference_backend.RunnerOverrideEntriesPublic,
     tags=["Inference Backend"],
 )
-worker_client_router.add_api_route(
-    path="/traces/otlp",
-    endpoint=request_traces.ingest_worker_traces,
-    route_class_override=request_traces.TraceUploadRoute,
-    methods=["POST"],
-    dependencies=[Depends(request_traces.trace_upload_slot)],
-    include_in_schema=False,
-)
+worker_client_router.include_router(request_traces.worker_trace_router)
 
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).

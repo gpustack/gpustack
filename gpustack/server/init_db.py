@@ -19,7 +19,6 @@ from sqlalchemy import inspect as sa_inspect
 
 from gpustack import envs
 from gpustack.server import db
-from gpustack.server.trace_db import listen_for_trace_reads
 from gpustack.utils.db import (
     disable_mysql_autocommit,
     is_opengauss,
@@ -454,8 +453,6 @@ def _view_exists(connection: Connection, view_name: str) -> bool:
 
 def listen_events(engine: AsyncEngine):
     dialect_name = engine.dialect.name
-    if dialect_name in ("postgresql", "mysql"):
-        listen_for_trace_reads(engine)
 
     def _manage_worker_view(target, connection, **kw):
         d = connection.dialect.name

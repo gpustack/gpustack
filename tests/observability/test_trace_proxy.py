@@ -1398,9 +1398,15 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
             ctx.set("policy", "active")
             ctx.app.get("/plugin-route")(lambda: "private")
 
+            @ctx.app.middleware("http")
+            async def identify(request, call_next):
+                request.state.policy_app = ctx.app
+                return await call_next(request)
+
         @classmethod
         async def on_authenticated(cls, ctx, request, session, error):
             assert ctx.get("policy") == "active"
+            assert request.state.policy_app is request.app
             events.append((getattr(request.state, "user", None), error))
             if error:
                 raise exceptions.ForbiddenException("Preserve the credential failure")
@@ -1458,51 +1464,61 @@ async def test_ingest_runs_authentication_policies_without_serving_plugin_routes
 
 
 @pytest.mark.asyncio
-async def test_simultaneous_worker_lookups_share_only_the_database_read(monkeypatch):
+async def test_worker_policy_and_identity_share_the_auth_deadline(monkeypatch):
     from gpustack import trace_ingest
     from gpustack.api import auth
-    from gpustack.security import API_KEY_PREFIX
+    from gpustack.extension import Plugin
 
-    pending = {}
-    app = SimpleNamespace(state=SimpleNamespace(worker_lookups=pending))
-    key = SimpleNamespace(expires_at=None)
-    principal = SimpleNamespace(is_active=True)
     started = asyncio.Event()
-    release = asyncio.Event()
+    finished = asyncio.Event()
 
-    async def lookup(access, *, with_policy):
-        assert access == "worker"
-        started.set()
-        await release.wait()
-        return key, principal
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            if not started.is_set():
+                started.set()
+                try:
+                    await session.exec("policy")
+                finally:
+                    finished.set()
 
-    read = AsyncMock(side_effect=lookup)
-    monkeypatch.setattr(trace_ingest, "_worker_binding", read)
-    verify = AsyncMock(side_effect=lambda api_key, candidates: candidates == ["good"])
-    monkeypatch.setattr(auth, "_verify_secret_against_key", verify)
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes", lambda: [("policy", Policy)]
+    )
+    session = MagicMock()
+    session.__aenter__.return_value = session
 
-    async def attempt(secret):
-        request = SimpleNamespace(app=app, state=SimpleNamespace())
-        bearer = SimpleNamespace(credentials=f"{API_KEY_PREFIX}_worker_{secret}")
-        await trace_ingest._authenticate_worker(request, bearer)
-        return request.state.user
+    async def hung(*args):
+        await asyncio.Event().wait()
 
-    first = asyncio.create_task(attempt("good"))
-    await asyncio.wait_for(started.wait(), timeout=2)
-    second = asyncio.create_task(attempt("wrong"))
-    await asyncio.sleep(0)
-    release.set()
-    assert await first is principal
-    with pytest.raises(exceptions.UnauthorizedException):
-        await second
-    read.assert_awaited_once()
-    assert verify.await_count == 2
-    assert not pending
-    read.side_effect = None
-    read.return_value = None
-    with pytest.raises(exceptions.UnauthorizedException):
-        await attempt("good")
-    assert read.await_count == 2
+    session.exec = AsyncMock(side_effect=hung)
+    monkeypatch.setattr(auth, "async_session", lambda: session)
+    monkeypatch.setattr(trace_ingest, "_WORKER_LOOKUP_TIMEOUT", 0.05)
+    key = SimpleNamespace(expires_at=None, scope=[auth.PermissionScope.MANAGEMENT])
+    principal = SimpleNamespace(
+        id=7, worker=SimpleNamespace(id=1), is_active=True, kind=PrincipalType.SYSTEM
+    )
+    lookup = AsyncMock(side_effect=[(key, principal), (key, principal), None])
+    monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
+    monkeypatch.setattr(
+        auth, "_verify_secret_against_key", AsyncMock(return_value=True)
+    )
+    upload = AsyncMock(return_value=trace_routes.Response(status_code=200))
+    monkeypatch.setattr(trace_routes, "_ingest_worker_trace_batch", upload)
+    app = trace_ingest.create_trace_ingest_app(MagicMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+
+        async def post():
+            return await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
+
+        assert (await asyncio.wait_for(post(), 1)).status_code == 503
+        await asyncio.wait_for(finished.wait(), 1)
+        assert (await post()).status_code == 200
+        assert (await post()).status_code == 401
+    upload.assert_awaited_once()
+    assert lookup.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -1514,7 +1530,7 @@ async def test_dedicated_ingest_rejects_expired_and_disabled_worker_credentials(
     from gpustack import trace_ingest
     from gpustack.api import auth
 
-    app = SimpleNamespace(state=SimpleNamespace(worker_lookups={}))
+    app = SimpleNamespace(state=SimpleNamespace())
     request = SimpleNamespace(app=app, state=SimpleNamespace())
     bearer = SimpleNamespace(credentials="worker-secret")
     key = SimpleNamespace(expires_at=datetime.now(timezone.utc))
@@ -1546,39 +1562,6 @@ async def test_trace_ingest_rejects_unbound_worker_tokens(monkeypatch, access):
     with pytest.raises(exceptions.UnauthorizedException):
         await trace_ingest._authenticate_worker(MagicMock(), bearer)
     lookup.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_worker_auth_releases_pending_lookup_after_failure(monkeypatch):
-    from gpustack import trace_ingest
-
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def lookup(access, *, with_policy):
-        started.set()
-        await release.wait()
-        raise RuntimeError("database unavailable")
-
-    pending = {}
-    request = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace(worker_lookups=pending))
-    )
-    monkeypatch.setattr(trace_ingest, "_worker_binding", lookup)
-    waiting = asyncio.create_task(
-        trace_ingest._authenticate_worker(
-            request, SimpleNamespace(credentials="secret")
-        )
-    )
-    await asyncio.wait_for(started.wait(), timeout=2)
-    read = next(iter(pending.values()))
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-    assert not read.cancelled()
-    release.set()
-    await asyncio.wait({read}, timeout=2)
-    assert read.done() and not pending
-    assert not read._log_traceback
 
 
 @pytest.fixture(scope="module")
@@ -1711,8 +1694,6 @@ async def test_trace_lookup_deadline_does_not_wait_for_database_cleanup(
             assert done and upload.result().status_code == 503
             assert f"stage={stage} cause=TimeoutError" in caplog.text
             assert not app.state.trace_upload_slots.locked()
-            if stage == "worker_auth":
-                assert not app.state.worker_lookups
         finally:
             release.set()
             await asyncio.gather(upload, return_exceptions=True)
@@ -1784,7 +1765,6 @@ async def test_stalled_worker_lookup_expires_and_can_be_retried(monkeypatch):
             client.post(path, headers=_WORKER_HEADERS), timeout=2
         )
         assert response.status_code == 503
-        assert not app.state.worker_lookups
         await asyncio.wait_for(cancelled.wait(), timeout=1)
         session.__aexit__.assert_awaited_once()
         session.exec.side_effect = None

@@ -12,18 +12,24 @@ import asyncpg
 from cachetools import TTLCache
 from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
-from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import PoolProxiedConnection
 
 from gpustack.api.exceptions import (
     InternalServerErrorException,
     ServiceUnavailableException,
 )
+from gpustack.server import db
 
 logger = logging.getLogger(__name__)
 MAX_TRACE_UPLOADS = 16
-_CHECKOUT_CANCEL_GRACE = 0.05
-_DB_ERRORS = (DBAPIError, PoolTimeout, OSError, asyncpg.PostgresError)
+_CHECKOUT_CANCEL_INTERVAL = 0.05
+_DB_ERRORS = (
+    DBAPIError,
+    PoolTimeout,
+    OSError,
+    asyncpg.PostgresError,
+    asyncpg.TargetServerAttributeNotMatched,
+)
 _T = TypeVar("_T")
 _logged = TTLCache(maxsize=128, ttl=60)
 
@@ -33,6 +39,32 @@ class _Read:
     owner: Optional[asyncio.Task] = None
     connection: Optional[PoolProxiedConnection] = None
     aborted: bool = False
+    pending_cancel: Optional[asyncio.TimerHandle] = None
+
+    def stop_cancelling(self) -> None:
+        if self.pending_cancel is not None:
+            self.pending_cancel.cancel()
+            self.pending_cancel = None
+
+    def abort(self, task: asyncio.Task) -> None:
+        self.aborted = True
+        if self.connection is not None and self.connection.is_valid:
+            _terminate(self.connection.driver_connection)
+            # A policy can hold a connection while awaiting a non-DB operation.
+            task.cancel()
+            return
+
+        # A ping can enter a blocking rollback after cancellation. Only
+        # interrupt the wait until the pool starts disposing of the connection.
+        def interrupt():
+            if not task.done():
+                task.cancel()
+                self.pending_cancel = loop.call_later(
+                    _CHECKOUT_CANCEL_INTERVAL, interrupt
+                )
+
+        loop = asyncio.get_running_loop()
+        self.pending_cancel = loop.call_later(_CHECKOUT_CANCEL_INTERVAL, interrupt)
 
 
 _current: ContextVar[Optional[_Read]] = ContextVar("trace_db_read", default=None)
@@ -47,6 +79,7 @@ def _checkout(dbapi, record, proxy: PoolProxiedConnection) -> None:
     # An authentication hook can spawn independent tasks inheriting this context.
     if read is not None and read.owner is asyncio.current_task():
         if read.aborted:
+            read.stop_cancelling()
             raise asyncio.CancelledError
         read.connection = proxy
 
@@ -62,8 +95,10 @@ def _invalidate(dbapi, record, error) -> None:
     # A cancelled pool pre-ping has no checked-out proxy yet. Stop the
     # transport before the dialect tries to wait for a cancellation reply.
     read = _current.get()
-    if read is not None and read.aborted and isinstance(error, asyncio.CancelledError):
-        _terminate(dbapi.driver_connection)
+    if read is not None and read.aborted and read.owner is asyncio.current_task():
+        read.stop_cancelling()
+        if isinstance(error, asyncio.CancelledError):
+            _terminate(dbapi.driver_connection)
 
 
 def _disconnect(context) -> None:
@@ -74,11 +109,15 @@ def _disconnect(context) -> None:
         context.invalidate_pool_on_disconnect = False
 
 
-def listen_for_trace_reads(engine: AsyncEngine) -> None:
-    """Track only connections borrowed by the current trace read."""
-    event.listen(engine.sync_engine, "checkout", _checkout)
-    event.listen(engine.sync_engine, "invalidate", _invalidate)
-    event.listen(engine.sync_engine, "handle_error", _disconnect)
+def _observe_trace_pool() -> None:
+    """Attach once, only to engines actually serving Worker uploads."""
+    if db.engine is None or db.engine.dialect.name not in ("postgresql", "mysql"):
+        return
+    engine = db.engine.sync_engine
+    if not event.contains(engine, "checkout", _checkout):
+        event.listen(engine, "checkout", _checkout)
+        event.listen(engine, "invalidate", _invalidate)
+        event.listen(engine, "handle_error", _disconnect)
 
 
 def in_trace_upload() -> bool:
@@ -136,6 +175,7 @@ async def read_trace_db(
     # Fail fast if the driver stops making progress even after a local abort.
     if len(_draining) >= MAX_TRACE_UPLOADS:
         raise ServiceUnavailableException("Trace ingest is busy")
+    _observe_trace_pool()
     read = _Read()
 
     async def run():
@@ -144,6 +184,7 @@ async def read_trace_db(
         try:
             return await query()
         finally:
+            read.stop_cancelling()
             _current.reset(token)
             read.owner = None
 
@@ -170,16 +211,4 @@ async def read_trace_db(
     finally:
         if not task.done():
             _draining.add(task)
-            read.aborted = True
-            # Leave the session owner to unwind the transaction and check in
-            # the invalidated connection, including during shielded rollback.
-            if read.connection is not None and read.connection.is_valid:
-                _terminate(read.connection.driver_connection)
-            else:
-                # Cancelling asyncpg between opening a socket and awaiting
-                # the handshake can orphan the driver's connection future.
-                # Let a late checkout abort in _checkout, then cancel any
-                # remaining wait for the pool or its pre-ping off the HTTP path.
-                asyncio.get_running_loop().call_later(
-                    _CHECKOUT_CANCEL_GRACE, task.cancel
-                )
+            read.abort(task)

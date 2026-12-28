@@ -46,6 +46,7 @@ from gpustack.observability.request_traces import (
     RequestTraceRecord,
     TempoQueryClient,
     get_request_trace,
+    _run_trace_thread,
 )
 from gpustack.observability.trace_search import (
     DEFAULT_SAMPLE_SIZE,
@@ -407,20 +408,8 @@ def _filter_trace_batch(batch, assigned: set[tuple[int, int]]) -> tuple[bytes, i
 
 
 async def _trace_cpu_work(function, *args, limiter: Optional[asyncio.Semaphore] = None):
-    # Cancelling the await cannot stop a running decoder thread. Drain it before
-    # releasing its CPU slot so cancellations cannot evade the cap.
     async with limiter or asyncio.Semaphore(1):
-        task = asyncio.create_task(asyncio.to_thread(function, *args))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            drain = asyncio.gather(task, return_exceptions=True)
-            while not drain.done():
-                try:
-                    await asyncio.shield(drain)
-                except asyncio.CancelledError:
-                    continue
-            raise
+        return await _run_trace_thread(function, *args)
 
 
 async def _authorize_trace_batch(
@@ -514,6 +503,12 @@ async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
         yield
 
 
+worker_trace_router = APIRouter(route_class=TraceUploadRoute)
+
+
+@worker_trace_router.post(
+    "/traces/otlp", dependencies=[Depends(trace_upload_slot)], include_in_schema=False
+)
 async def ingest_worker_traces(
     request: Request,
     principal: Annotated[Principal, Depends(get_worker_principal)],

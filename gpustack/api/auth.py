@@ -872,6 +872,15 @@ async def _verify_secret_against_key(api_key: ApiKey, plaintexts: List[str]) -> 
     return False
 
 
+async def verify_api_key(api_key: ApiKey, plaintexts: List[str]) -> bool:
+    """Check a live key against the credential presentations allowed by its caller."""
+    if api_key.expires_at is not None and api_key.expires_at <= datetime.now(
+        timezone.utc
+    ):
+        return False
+    return await _verify_secret_against_key(api_key, plaintexts)
+
+
 async def _get_api_token_candidates(
     session: Optional[AsyncSession], access_key: str
 ) -> List[ApiKey]:
@@ -911,11 +920,6 @@ async def get_user_from_api_token(
             await session.rollback()
 
         for api_key in candidates:
-            if api_key.expires_at is not None and api_key.expires_at <= datetime.now(
-                timezone.utc
-            ):
-                continue
-
             # Deployment-token rows can hash the UUID-wrapped secret or the
             # whole configured token. Standard-shaped tokens reaching this
             # fallback need one argon2 verify per row, against the whole string.
@@ -928,7 +932,7 @@ async def get_user_from_api_token(
                 elif token != secret_key:
                     plaintexts.append(token)
 
-            if await _verify_secret_against_key(api_key, plaintexts):
+            if await verify_api_key(api_key, plaintexts):
                 user: Optional[User] = await UserService(session).get_by_id(
                     user_id=api_key.user_id,
                 )

@@ -1,9 +1,7 @@
 """Dedicated HTTP endpoint for Worker and engine OTLP exports."""
 
-import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from typing import Annotated, AsyncIterator, Optional
 
 import uvicorn
@@ -17,9 +15,8 @@ from gpustack.config.config import Config
 from gpustack.observability.tempo import tempo_http_client
 from gpustack.routes.probes import healthz
 from gpustack.routes.request_traces import (
-    TraceUploadRoute,
     ingest_worker_traces,
-    trace_upload_slot,
+    worker_trace_router,
 )
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.api_keys import ApiKey
@@ -37,7 +34,7 @@ from gpustack.server.trace_db import read_trace_db
 
 logger = logging.getLogger(__name__)
 
-# A shared lookup can outlive a cancelled request. Bound the read itself.
+# Leave time in the upload budget for workload authorization and delivery.
 _WORKER_LOOKUP_TIMEOUT = 2
 
 
@@ -61,11 +58,8 @@ async def _worker_binding(access: str, *, with_policy: bool):
         .options(worker)
     )
 
-    async def fetch():
-        async with async_session() as session:
-            return (await session.exec(stmt)).first()
-
-    return await read_trace_db("worker_auth", fetch, timeout=_WORKER_LOOKUP_TIMEOUT)
+    async with async_session() as session:
+        return (await session.exec(stmt)).first()
 
 
 async def _authenticate_worker(
@@ -74,48 +68,24 @@ async def _authenticate_worker(
         Optional[HTTPAuthorizationCredentials], Depends(auth.bearer_auth)
     ],
 ) -> None:
-    """Read the current key, principal and Worker binding in one short transaction."""
+    """Apply the API authentication policy to a fresh Worker binding."""
     if not bearer:
         raise auth.credentials_exception()
-    # An unresolved identity is audited as a failed credential by the same
-    # policy hooks as the main API.
-    identity = await _resolve_worker(request, bearer.credentials)
-    key, principal = identity or (None, None)
-    await auth._settle_authentication(request, None, principal, key, None)
 
+    async def authenticate():
+        access, secret = get_key_pair(bearer.credentials)
+        row = None
+        if not is_legacy_token_access_key(access) and parse_hyphen_uuid(access) is None:
+            row = await _worker_binding(
+                access, with_policy=auth._has_authenticated_hooks(request)
+            )
+        key, principal = row or (None, None)
+        if key is not None and not await auth.verify_api_key(key, [secret]):
+            key, principal = None, None
+        # A hook may query its own tables. Include it in the same auth budget.
+        await auth._settle_authentication(request, None, principal, key, None)
 
-async def _resolve_worker(
-    request: Request, token: str
-) -> Optional[tuple[ApiKey, Principal]]:
-    access, secret = get_key_pair(token)
-    if is_legacy_token_access_key(access) or parse_hyphen_uuid(access) is not None:
-        return None
-    # Concurrent uploads can share a pending read, never a verification
-    # result. No credential is retained once the database lookup completes.
-    pending = request.app.state.worker_lookups
-    task = pending.get(access)
-    if task is None or task.done():
-        task = pending[access] = asyncio.create_task(
-            _worker_binding(access, with_policy=auth._has_authenticated_hooks(request))
-        )
-
-        def forget(done):
-            if pending.get(access) is done:
-                del pending[access]
-            # The last waiter may have been cancelled during the shielded read.
-            if not done.cancelled():
-                done.exception()
-
-        task.add_done_callback(forget)
-    row = await asyncio.shield(task)
-    if row is None:
-        return None
-    key, principal = row
-    if key.expires_at is not None and key.expires_at <= datetime.now(timezone.utc):
-        return None
-    if not await auth._verify_secret_against_key(key, [secret]):
-        return None
-    return key, principal
+    await read_trace_db("worker_auth", authenticate, timeout=_WORKER_LOOKUP_TIMEOUT)
 
 
 def create_trace_ingest_app(cfg: Config) -> FastAPI:
@@ -141,23 +111,18 @@ def create_trace_ingest_app(cfg: Config) -> FastAPI:
         openapi_url=None,
     )
     app.state.server_config = cfg
-    app.state.plugin_contexts = load_authentication_plugins(cfg)
-    app.state.worker_lookups = {}
-    exceptions.register_handlers(app)
     app.add_api_route("/healthz", healthz, methods=["GET"], include_in_schema=False)
-    app.router.add_api_route(
-        "/v2/traces/otlp",
-        ingest_worker_traces,
-        route_class_override=TraceUploadRoute,
-        methods=["POST"],
+    app.include_router(
+        worker_trace_router,
+        prefix="/v2",
         dependencies=[
             Depends(_authenticate_worker),
             Depends(auth.require_system_route_access({("POST", ingest_worker_traces)})),
             Depends(auth.management_scope),
-            Depends(trace_upload_slot),
         ],
-        include_in_schema=False,
     )
+    load_authentication_plugins(app, cfg)
+    exceptions.register_handlers(app)
     return app
 
 

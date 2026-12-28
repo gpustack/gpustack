@@ -237,14 +237,12 @@ async def worker_is_registered(client: Optional[RegisteredClientInfo]) -> bool:
     return any(worker.deleted_at is None for worker in workers)
 
 
-def load_authentication_plugins(cfg: Config) -> dict[str, PluginContext]:
-    """Initialize policy state without exposing plugin routes on an ingest port."""
-    # setup() can both initialize the hook's store and mount management APIs.
-    # Only the contexts are shared with the receiver, never this application.
-    host = FastAPI()
-    host.state.server_config = cfg
-    _load_extension_plugins(host, cfg, auth_only=True)
-    return host.state.plugin_contexts
+def load_authentication_plugins(app: FastAPI, cfg: Config) -> None:
+    """Install policy state and middleware on the receiver, keeping only its routes."""
+    routes = list(app.routes)
+    _load_extension_plugins(app, cfg, auth_only=True)
+    app.router.routes[:] = routes
+    app.add_middleware(middlewares.GatewayHopMiddleware, cfg=cfg)
 
 
 def _load_extension_plugins(app: FastAPI, cfg: Config, *, auth_only: bool = False):
