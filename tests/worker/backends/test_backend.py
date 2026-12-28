@@ -6057,6 +6057,64 @@ def _sglang_launch_backend(config, monkeypatch):
     return backend
 
 
+@pytest.mark.parametrize(
+    'version,router_version,command,policy',
+    [
+        ('1.0.0', '0.1.0', ['sgl-router'], 'least_in_flight'),
+        (
+            '0.5.23',
+            '0.3.2',
+            ['python3', '-m', 'sglang_router.launch_router'],
+            'cache_aware',
+        ),
+    ],
+)
+def test_explicit_sglang_runner_uses_catalog_router(
+    config, monkeypatch, version, router_version, command, policy
+):
+    from gpustack.utils.model_ports import model_port_requests
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    image = f'gpustack/runner:cuda13.0-sglang{version}'
+    model = backend._model
+    model.image_name = image
+    model.backend_version = None
+    model.backend_parameters = ['--dp-size=2', f'--policy={policy}']
+    mi = backend._model_instance
+    requests = model_port_requests(model, None, [2])
+    mi.named_ports = {name: mi.named_ports[name] for name, _, _ in requests}
+    mi.ports = [band.base for band in mi.named_ports.values()]
+    assert ('_sglang_smg_metrics' in mi.named_ports) == (version == '0.5.23')
+
+    backend._start()
+
+    (engine, smg), (_, plan) = backend._workload_plan_callback.call_args.args
+    assert engine.component.router_version == router_version
+    assert smg.component.metrics_port == (40003 if version == '0.5.23' else None)
+    assert (
+        plan.containers[0].image == engine.component.image == model.image_name == image
+    )
+    assert plan.containers[0].execution.command == command
+    assert policy in plan.containers[0].execution.args
+    assert model.backend_version is None
+    assert model.backend_parameters == ['--dp-size=2', f'--policy={policy}']
+
+
+def test_explicit_sglang_runner_requires_consistent_platform_metadata(monkeypatch):
+    from gpustack.utils import model_instance_workers as workers
+
+    model = _managed_sglang_backend()._model
+    model.image_name = 'vendor/sglang:latest'
+    rows = [
+        types.SimpleNamespace(
+            docker_image=model.image_name, service_version='1.0.0', dependencies=deps
+        )
+        for deps in (None, {})
+    ]
+    monkeypatch.setattr(workers, 'list_runners', lambda **kw: rows)
+    assert workers.explicit_sglang_runner(model) is None
+
+
 def _probed_sglang_backend(config, monkeypatch, image, dependencies):
     backend = _sglang_launch_backend(config, monkeypatch)
 
