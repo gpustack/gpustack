@@ -194,6 +194,7 @@ async def schedule_group(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
+    topology_workers: Optional[Sequence[Worker]] = None,
 ) -> Tuple[Optional[Dict[int, object]], List[str]]:
     """Solve the whole group, and return one candidate per member row.
 
@@ -218,8 +219,13 @@ async def schedule_group(
     # worker(s)" — fourteen of which were never candidates and nothing an
     # operator did to them could have changed the answer.
     in_cluster = [w for w in workers if w.cluster_id == model.cluster_id]
+    topology_in_cluster = (
+        [w for w in topology_workers if w.cluster_id == model.cluster_id]
+        if topology_workers is not None
+        else in_cluster
+    )
     try:
-        view = build_view(cluster.topology if cluster else None, in_cluster)
+        view = build_view(cluster.topology if cluster else None, topology_in_cluster)
     except TopologyError as e:
         # A declaration that cannot become a tree is an operator error, not a
         # capacity one. Refusing the group with the reason beats placing it

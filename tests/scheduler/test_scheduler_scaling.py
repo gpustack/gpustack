@@ -78,13 +78,38 @@ def test_needs_remote_worker_evaluation_skips_non_local_and_server_local(tmp_pat
     )
     assert not _needs_remote_worker_evaluation(hf_model)
 
-    server_local = Model(
-        name="local-on-server",
+    # An empty server directory lacks config.json and model_index.json -> must fall back.
+    incomplete_dir_model = Model(
+        name="incomplete-dir",
         source=SourceEnum.LOCAL_PATH,
         local_path=str(existing_dir),
         replicas=1,
     )
-    assert not _needs_remote_worker_evaluation(server_local)
+    assert _needs_remote_worker_evaluation(incomplete_dir_model)
+
+    (existing_dir / "config.json").write_text("{}")
+
+    # Classified LLM with config.json present on server skips worker lookup.
+    complete_llm = Model(
+        name="local-llm",
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(existing_dir),
+        categories=["llm"],
+        replicas=1,
+    )
+    assert not _needs_remote_worker_evaluation(complete_llm)
+
+    # Unclassified directory without model_index.json still loads workers for Diffusers fallback.
+    unclassified_dir = Model(
+        name="maybe-diffusers",
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(existing_dir),
+        replicas=1,
+    )
+    assert _needs_remote_worker_evaluation(unclassified_dir)
+
+    (existing_dir / "model_index.json").write_text("{}")
+    assert not _needs_remote_worker_evaluation(unclassified_dir)
 
     worker_only = Model(
         name="local-on-worker",
@@ -219,17 +244,20 @@ async def test_load_scheduling_workers_defers_non_matching_and_hydrates_candidat
                 state=ModelInstanceStateEnum.ANALYZING,
             )
 
-            loaded, state_msg, messages = await _load_scheduling_workers(
+            loaded = await _load_scheduling_workers(
                 session, model, instance, [instance]
             )
-            assert state_msg == ""
-            assert messages == []
-            assert [w.name for w in loaded] == ["w-match"]
+            assert loaded.state_message == ""
+            assert loaded.prefilter_messages == []
+            assert [w.name for w in loaded.workers] == ["w-match"]
+            assert loaded.metadata_workers is not None
+            assert len(loaded.metadata_workers) == 3
             # Full status must be hydrated on the returned worker without lazy loading.
-            assert loaded[0].status is not None
-            assert len(loaded[0].status.gpu_devices) == 1
+            assert loaded.workers[0].status is not None
+            assert len(loaded.workers[0].status.gpu_devices) == 1
 
-        # Zero matching workers must skip Worker.all_by_ids and still return diagnostics.
+        # Zero matching workers must skip Worker.all_by_ids and still return diagnostics,
+        # even when the model already has an existing replica on another worker.
         async with AsyncSession(engine, expire_on_commit=False) as session:
             unmatched_model = Model(
                 id=2,
@@ -239,26 +267,298 @@ async def test_load_scheduling_workers_defers_non_matching_and_hydrates_candidat
                 cluster_id=c1.id,
                 backend="vLLM",
                 worker_selector={"rack": "rack-99"},
-                replicas=1,
+                replicas=2,
+            )
+            existing_replica = ModelInstance(
+                id=10,
+                name="unmatched-0",
+                source=SourceEnum.HUGGING_FACE,
+                model_id=2,
+                model_name="unmatched",
+                cluster_id=c1.id,
+                worker_id=workers[0].id,
+                state=ModelInstanceStateEnum.RUNNING,
             )
             instance = ModelInstance(
                 id=11,
                 name="unmatched-1",
+                source=SourceEnum.HUGGING_FACE,
                 model_id=2,
                 model_name="unmatched",
                 cluster_id=c1.id,
                 state=ModelInstanceStateEnum.ANALYZING,
             )
             with patch.object(Worker, "all_by_ids", AsyncMock()) as hydrate_mock:
-                loaded, state_msg, messages = await _load_scheduling_workers(
-                    session, unmatched_model, instance, [instance]
+                loaded = await _load_scheduling_workers(
+                    session,
+                    unmatched_model,
+                    instance,
+                    [existing_replica, instance],
                 )
             hydrate_mock.assert_not_awaited()
-            assert loaded == []
-            assert state_msg == ""
-            assert any("label selector" in m for m in messages)
+            assert loaded.workers == []
+            assert loaded.state_message == ""
+            assert any("label selector" in m for m in loaded.prefilter_messages)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_must_gather_topology_preserves_layers_from_non_matching_workers():
+    """Topology resolution must include non-matching/non-READY cluster workers so
+    a MustGather tier present elsewhere in the cluster is not silently dropped."""
+    from gpustack.scheduler.group_schedule import schedule_group
+    from gpustack.schemas.clusters import GatherStrategyEnum
+    from gpustack.schemas.models import DisaggregationSpec, GatherSpec
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            org = Principal(name="org", kind=PrincipalType.ORG)
+            session.add(org)
+            await session.commit()
+            await session.refresh(org)
+
+            cluster = Cluster(
+                name="c-topo",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=org.id,
+            )
+            session.add(cluster)
+            await session.commit()
+            await session.refresh(cluster)
+
+            # w1 and w2 match the selector but have NO rack label; w3 does NOT match
+            # the selector and carries a rack fact in status.topology_facts.
+            w3_status = _gpu_status()
+            w3_status.topology_facts = {"topology.gpustack.ai/rack": "rack-a"}
+            session.add_all(
+                [
+                    Worker(
+                        name="w1",
+                        hostname="h1",
+                        worker_uuid="u-1",
+                        ip="10.0.0.1",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=cluster.id,
+                        owner_principal_id=org.id,
+                        state=WorkerStateEnum.READY,
+                        labels={"pool": "target"},
+                        status=_gpu_status(),
+                    ),
+                    Worker(
+                        name="w2",
+                        hostname="h2",
+                        worker_uuid="u-2",
+                        ip="10.0.0.2",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=cluster.id,
+                        owner_principal_id=org.id,
+                        state=WorkerStateEnum.READY,
+                        labels={"pool": "target"},
+                        status=_gpu_status(),
+                    ),
+                    Worker(
+                        name="w3-other",
+                        hostname="h3",
+                        worker_uuid="u-3",
+                        ip="10.0.0.3",
+                        ifname="eth0",
+                        port=10150,
+                        cluster_id=cluster.id,
+                        owner_principal_id=org.id,
+                        state=WorkerStateEnum.READY,
+                        labels={"pool": "other"},
+                        status=w3_status,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            model = Model(
+                id=1,
+                name="pd-must-gather",
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/pd",
+                cluster_id=cluster.id,
+                backend="vLLM",
+                worker_selector={"pool": "target"},
+                gather=GatherSpec(
+                    layer="builtin-000003", strategy=GatherStrategyEnum.MUST_GATHER
+                ),
+                disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+                roles=[
+                    RoleSpec(name="prefill", replicas=1),
+                    RoleSpec(name="decode", replicas=1),
+                ],
+                replicas=1,
+            )
+            mi_p = ModelInstance(
+                id=1,
+                name="pd-p",
+                source=SourceEnum.HUGGING_FACE,
+                model_id=1,
+                model_name="pd-must-gather",
+                cluster_id=cluster.id,
+                role="prefill",
+                group_id="g1",
+                state=ModelInstanceStateEnum.ANALYZING,
+            )
+            mi_d = ModelInstance(
+                id=2,
+                name="pd-d",
+                source=SourceEnum.HUGGING_FACE,
+                model_id=1,
+                model_name="pd-must-gather",
+                cluster_id=cluster.id,
+                role="decode",
+                group_id="g1",
+                state=ModelInstanceStateEnum.ANALYZING,
+            )
+
+            loaded = await _load_scheduling_workers(session, model, mi_p, [mi_p, mi_d])
+            assert sorted(w.name for w in loaded.workers) == ["w1", "w2"]
+            assert loaded.topology_workers is not None
+            assert len(loaded.topology_workers) == 3
+
+            # Capture the TopologyView built inside schedule_group: rack (builtin-000003)
+            # must be present when built from topology_workers so MustGather refuses
+            # placing unclassified w1+w2 together, whereas filtered workers drop it.
+            from gpustack.topology.view import build_view
+
+            filtered_view = build_view(None, loaded.workers)
+            assert "builtin-000003" not in filtered_view.tiers()
+            view = build_view(None, loaded.topology_workers)
+            assert "builtin-000003" in view.tiers()
+
+            # Simulate capacity where each worker fits at most 1 role (forces cross-host):
+            # MustGather(rack) must refuse since w1 and w2 are unclassified on rack.
+            class OneSlotPerWorkerCapacity:
+                async def sizing(self, role, worker_ids):
+                    return {
+                        wid: (1 if wid in {w.id for w in loaded.workers} else 0)
+                        for wid in worker_ids
+                    }
+
+                async def __call__(self, role, worker_ids, already_placed):
+                    used = {p.worker_id for p in already_placed}
+                    return {
+                        wid: (
+                            1
+                            if wid in {w.id for w in loaded.workers} and wid not in used
+                            else 0
+                        )
+                        for wid in worker_ids
+                    }
+
+                async def commit(self, role, worker_ids, already_placed):
+                    return [SimpleNamespace(worker_id=wid) for wid in worker_ids]
+
+                def notes_for(self, role):
+                    return []
+
+            with (
+                patch(
+                    "gpustack.scheduler.group_schedule.worker_port_snapshots",
+                    AsyncMock(return_value={}),
+                ),
+                patch(
+                    "gpustack.scheduler.group_schedule.GroupCapacity",
+                    return_value=OneSlotPerWorkerCapacity(),
+                ),
+            ):
+                placement, messages = await schedule_group(
+                    session,
+                    SimpleNamespace(),
+                    model,
+                    loaded.workers,
+                    [mi_p, mi_d],
+                    [mi_p, mi_d],
+                    topology_workers=loaded.topology_workers,
+                )
+            assert placement is None
+            assert messages
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_find_candidate_metadata_workers_preserve_not_ready_diagnostics(config):
+    """When NOT_READY workers are pre-filtered out before status hydration,
+    find_candidate still reports full-cluster READY/GPU diagnostics."""
+    from gpustack.scheduler.scheduler import find_candidate
+
+    w_ready = Worker(
+        id=1,
+        name="w1",
+        hostname="h1",
+        worker_uuid="u-1",
+        ip="10.0.0.1",
+        ifname="eth0",
+        port=10150,
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        labels={"os": "linux"},
+        status=_gpu_status(),
+    )
+    w_offline = Worker(
+        id=2,
+        name="w2",
+        hostname="h2",
+        worker_uuid="u-2",
+        ip="10.0.0.2",
+        ifname="eth0",
+        port=10150,
+        cluster_id=1,
+        state=WorkerStateEnum.NOT_READY,
+        labels={"os": "linux"},
+        status=_gpu_status(),
+    )
+    model = Model(
+        id=1,
+        name="m-gpu",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m",
+        cluster_id=1,
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=["w1:cuda:0", "w2:cuda:0"]),
+        replicas=1,
+    )
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.load_resource_view",
+            AsyncMock(return_value=ResourceView([])),
+        ),
+        patch(
+            "gpustack.scheduler.scheduler.BackendFrameworkFilter.filter",
+            AsyncMock(return_value=([], ["no runner"])),
+        ),
+    ):
+        candidate, messages = await find_candidate(
+            SimpleNamespace(),
+            config,
+            model,
+            [w_ready],
+            [],
+            metadata_workers=[w_ready, w_offline],
+            backend_families={},
+            families_by_owner={},
+            release_read_tx=False,
+        )
+
+    assert candidate is None
+    joined = "\n".join(messages)
+    assert "Missing workers: w2" not in joined
+    assert "Matched 2 workers by gpu selector." in joined
+    assert "Matched 1/2 workers by READY status." in joined
 
 
 def test_eligible_port_probe_workers_narrows_to_ready_matching_roles():

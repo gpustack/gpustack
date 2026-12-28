@@ -648,3 +648,60 @@ async def test_get_local_model_weight_size_advances_batches_until_hit():
     assert size == 123456
     assert all(wid < 16 for wid in touched)
     assert 10 in touched
+
+
+@pytest.mark.asyncio
+async def test_probe_workers_sliding_window_does_not_stall_on_hung_hosts():
+    """Hung workers in early slots must not block later workers from being probed."""
+    import time
+
+    from gpustack.client.worker_filesystem_client import probe_workers_until_first
+
+    workers = [SimpleNamespace(id=i, name=f"worker-{i}") for i in range(40)]
+    hung_ids = {0, 8, 16, 24}
+    cancelled = []
+
+    async def probe(worker):
+        if worker.id in hung_ids:
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled.append(worker.id)
+                raise
+        if worker.id == 35:
+            return {"found": True}
+        return None
+
+    t0 = time.monotonic()
+    result = await probe_workers_until_first(
+        workers, probe, lambda r: r is not None, batch_size=8
+    )
+    elapsed = time.monotonic() - t0
+
+    assert result == {"found": True}
+    assert elapsed < 0.5
+    assert set(cancelled) == hung_ids
+
+
+@pytest.mark.asyncio
+async def test_probe_workers_tries_ready_workers_before_non_ready():
+    """READY workers are probed ahead of NOT_READY workers."""
+    from gpustack.client.worker_filesystem_client import probe_workers_until_first
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    workers = [
+        SimpleNamespace(id=1, name="w-offline", state=WorkerStateEnum.NOT_READY),
+        SimpleNamespace(id=2, name="w-ready", state=WorkerStateEnum.READY),
+    ]
+    order = []
+
+    async def probe(worker):
+        order.append(worker.name)
+        return {"ok": True} if worker.name == "w-ready" else None
+
+    result = await probe_workers_until_first(
+        workers, probe, lambda r: r is not None, batch_size=1
+    )
+
+    assert result == {"ok": True}
+    assert order == ["w-ready"]

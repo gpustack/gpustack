@@ -668,7 +668,14 @@ async def test_failed_router_placement_keeps_legacy_worker_binding(config, statu
     instance.updated_at = datetime.now(timezone.utc) - timedelta(minutes=4)
     before = instance.model_dump()
     runner = Scheduler(config)
-    worker = SimpleNamespace(id=2, status=status)
+    worker = SimpleNamespace(
+        id=2,
+        name='worker-2',
+        cluster_id=None,
+        state=scheduling.WorkerStateEnum.READY,
+        labels={},
+        status=status,
+    )
     model = new_model(1, 'test', huggingface_repo_id='org/repo')
     update = AsyncMock()
 

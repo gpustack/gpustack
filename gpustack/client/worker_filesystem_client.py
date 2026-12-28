@@ -1,12 +1,12 @@
 import asyncio
 import json
 import logging
-from typing import Awaitable, Callable, Dict, Optional, Sequence, TypeVar
+from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Set, TypeVar
 
 import aiohttp
 from gpustack.schemas.filesystem import FileExistsResponse
 from gpustack.schemas.models import Model
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.worker_request import request_to_worker
 from gpustack.utils.url_security import create_worker_tcp_connector
 from gpustack import envs
@@ -20,6 +20,22 @@ DEFAULT_WORKER_PROBE_BATCH_SIZE = 8
 _ProbeResultT = TypeVar("_ProbeResultT")
 
 
+def _order_workers_ready_first(workers: Sequence[Worker]) -> List[Worker]:
+    """Order READY workers before non-READY workers while preserving priority order."""
+    ready: List[Worker] = []
+    other: List[Worker] = []
+    for worker in workers:
+        state = getattr(worker, "state", None)
+        if (
+            state is None
+            or getattr(state, "value", state) == WorkerStateEnum.READY.value
+        ):
+            ready.append(worker)
+        else:
+            other.append(worker)
+    return ready + other
+
+
 async def probe_workers_until_first(
     workers: Sequence[Worker],
     probe_fn: Callable[[Worker], Awaitable[_ProbeResultT]],
@@ -27,23 +43,39 @@ async def probe_workers_until_first(
     *,
     batch_size: int = DEFAULT_WORKER_PROBE_BATCH_SIZE,
 ) -> Optional[_ProbeResultT]:
-    """Probe workers in bounded batches, returning the first matching result
-    and cancelling any remaining tasks in the active batch."""
-    step = max(1, batch_size)
-    for start in range(0, len(workers), step):
-        batch = workers[start : start + step]
-        tasks = [asyncio.create_task(probe_fn(worker)) for worker in batch]
-        try:
-            for completed in asyncio.as_completed(tasks):
-                result = await completed
+    """Probe workers using a sliding window of up to ``batch_size`` concurrent
+    tasks, trying READY workers first and cancelling remaining tasks on first hit."""
+    ordered = _order_workers_ready_first(workers)
+    if not ordered:
+        return None
+    window = max(1, batch_size)
+    iterator = iter(ordered)
+    pending: Set[asyncio.Task[_ProbeResultT]] = set()
+
+    def _fill_window() -> None:
+        while len(pending) < window:
+            try:
+                worker = next(iterator)
+            except StopIteration:
+                break
+            pending.add(asyncio.create_task(probe_fn(worker)))
+
+    _fill_window()
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                result = task.result()
                 if is_hit(result):
                     return result
-        finally:
-            pending = [t for t in tasks if not t.done()]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            _fill_window()
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
     return None
 
 
