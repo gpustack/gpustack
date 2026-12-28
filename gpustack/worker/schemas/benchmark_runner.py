@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import Any, Dict, Generic, Literal, Optional, Self, TypeVar
 from pydantic import BaseModel, Field, field_validator
 
-from gpustack.schemas.benchmark import BenchmarkMetrics
+from gpustack.schemas.benchmark import (
+    BenchmarkImageWorkload,
+    BenchmarkMetrics,
+    BenchmarkRequestModalities,
+)
 
 BaseModelT = TypeVar("BaseModelT", bound=BaseModel)
 RegisterClassT = TypeVar("RegisterClassT", bound=type)
@@ -549,6 +553,12 @@ class GenerativeBenchmark(BaseModel):
             "requests_exhausted = dataset ran out; duration/error constraints = early "
             "stop). Kept only to derive the termination reason, then dropped."
         ),
+    )
+    request_modalities: Optional[BenchmarkRequestModalities] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    image_workload: Optional[BenchmarkImageWorkload] = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     termination: Optional[dict] = Field(
         default=None,

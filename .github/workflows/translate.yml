@@ -10,13 +10,21 @@ on:
     types: [created, edited]
 jobs:
   translate:
+    # A translated copy would duplicate form headings and change the reviewed YAML.
+    if: >-
+      !(github.event_name == 'issues' &&
+        (contains(github.event.issue.labels.*.name, 'recipe') ||
+         contains(github.event.issue.body, '### Recipe YAML'))) &&
+      !(github.event_name == 'issue_comment' &&
+        github.event.comment.user.login == 'github-actions[bot]' &&
+        startsWith(github.event.comment.body, '<!-- recipe-validation -->'))
     permissions:
       issues: write
       discussions: write
       pull-requests: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - uses: lizheming/github-translate-action@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

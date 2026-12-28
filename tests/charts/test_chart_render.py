@@ -68,7 +68,8 @@ def chart_dependencies(tmp_path_factory):
 
     `helm template` resolves dependencies while loading the chart — before any
     value is read — so a missing `charts/` fails every render here regardless of
-    what the test asks for, including when its sub-charts are disabled.
+    what the test asks for, including when its sub-charts are disabled. Higress
+    is checked in under charts/, while the operator is downloaded when missing.
 
     `dependency update` rather than `build`: the lock file is not tracked either,
     and `build` refuses a repository that was never `helm repo add`-ed, which is
@@ -216,6 +217,11 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
         assert env.get("GPUSTACK_DISABLE_TRACING") == (
             "true" if trace_mode == "disabled" else None
         )
+        if kind == "DaemonSet":
+            assert env.get("GPUSTACK_WORKER_TRACE_INGEST_PORT") == (
+                "30082" if trace_mode == "builtin" else None
+            )
+    _check_trace_ingest_routes(docs, 30082 if trace_mode == "builtin" else None)
     server = container_env(docs, "StatefulSet", "gpustack-server")
     assert (
         server.get("GPUSTACK_TRACE_QUERY_URL")
@@ -236,9 +242,63 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
     for kind in ("Deployment", "ConfigMap"):
         assert ("gpustack-alloy" in names(docs, kind)) is logs
     assert "gpustack-higress-log-collector" not in names(docs, "DaemonSet")
-    assert ("gpustack-otel-tracing" in names(docs, "EnvoyFilter")) is (
-        logs or trace_mode != "disabled"
+    assert "gpustack-otel-tracing" in names(docs, "EnvoyFilter")
+    if trace_mode == "disabled" and not logs:
+        tracing_ef = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "EnvoyFilter"
+            and doc["metadata"]["name"] == "gpustack-otel-tracing"
+        )
+        patches = tracing_ef["spec"]["configPatches"]
+        assert [p["applyTo"] for p in patches] == [
+            "NETWORK_FILTER",
+            "ROUTE_CONFIGURATION",
+        ]
+        hcm = patches[0]["patch"]["value"]["typed_config"]
+        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert "tracing" not in hcm
+
+
+def _check_trace_ingest_routes(docs, port):
+    expected = [port] if port else []
+    ingress = next(
+        d
+        for d in docs
+        if d["kind"] == "Ingress" and d["metadata"]["name"] == "gpustack"
     )
+    paths = ingress["spec"]["rules"][0]["http"]["paths"]
+    assert paths[-1]["path"] == "/"
+    assert [
+        (p["backend"]["service"]["name"], p["backend"]["service"]["port"]["number"])
+        for p in paths
+        if p["path"] == "/v2/traces/otlp" and p["pathType"] == "Exact"
+    ] == [("gpustack-server-cluster-ip", value) for value in expected]
+    for name in ("gpustack-server", "gpustack-server-cluster-ip"):
+        service = next(
+            d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name
+        )
+        assert [
+            p["port"] for p in service["spec"]["ports"] if p["name"] == "trace-http"
+        ] == expected
+
+
+def test_trace_receiver_accepts_null_server_environment():
+    docs = render("--set", "server.environmentConfig=null")
+    _check_trace_ingest_routes(docs, 30082)
+
+
+def test_trace_receiver_override_preserves_an_explicit_worker_server_url():
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.serverURL=https://control.example",
+        "--set-string",
+        "server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT=31337",
+    )
+    _check_trace_ingest_routes(docs, 31337)
+    worker = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert worker["GPUSTACK_SERVER_URL"] == "https://control.example"
+    assert "GPUSTACK_WORKER_TRACE_INGEST_PORT" not in worker
 
 
 @pytest.mark.parametrize("replicas", [1, 2])
@@ -297,7 +357,7 @@ def test_bundled_tempo_uses_a_dedicated_workload_and_storage(replicas, claim_nam
         "fsGroup": 10001,
     }
     (container,) = pod["containers"]
-    assert container["image"] == "docker.io/grafana/tempo:2.10.10"
+    assert container["image"] == "docker.io/gpustack/mirrored-tempo:2.10.10"
     assert "command" not in container
     assert container["args"] == ["-config.file=/etc/tempo/config.yaml"]
     assert container["readinessProbe"]["httpGet"] == {
@@ -552,7 +612,7 @@ def test_bundled_alloy_uses_the_upstream_entrypoint_and_chart_pipeline():
     assert '/etc/gpustack/logging/common.alloy' in config["kubernetes.alloy"]
     pod = resources["Deployment"]["spec"]["template"]["spec"]
     (container,) = pod["containers"]
-    assert container["image"] == "mirror.example.com/grafana/alloy:v1.22.0"
+    assert container["image"] == "mirror.example.com/gpustack/mirrored-alloy:v1.22.0"
     assert "command" not in container
     assert container["args"] == [
         "run",
@@ -998,6 +1058,20 @@ class TestServerOnly:
         assert "registration-token" not in names(render(), "Secret")
 
 
+def _cpu_millis(quantity: str) -> int:
+    """Whole millicores in a Kubernetes CPU quantity, e.g. "2" or "500m"."""
+    if quantity.endswith("m"):
+        return int(quantity[:-1])
+    return round(float(quantity) * 1000)
+
+
+def _memory_mi(quantity: str) -> int:
+    """Whole mebibytes in a Kubernetes memory quantity, e.g. "1024Mi" or "1Gi"."""
+    if quantity.endswith("Gi"):
+        return int(quantity[:-2]) * 1024
+    return int(quantity.removesuffix("Mi"))
+
+
 class TestHigressPlugins:
     """The plugin-server Deployment rides the server image by default.
 
@@ -1042,6 +1116,39 @@ class TestHigressPlugins:
         container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
         assert container["image"] == "docker.io/gpustack/higress-plugins:0.5.0.post2"
 
+    def test_default_limits_carry_the_gateway_start_up_burst(self):
+        """The default limits absorb every gateway replica's start-up downloads.
+
+        Each gateway replica downloads each wasm module it references from
+        the plugin server when it starts, one request per reference, all at
+        once -- and the agent abandons a fetch after 15s without retrying, so
+        a plugin server throttled below the burst leaves that gateway pod
+        unready until it is restarted. The defaults must clear the burst of
+        the default gateway (`higress-core.gateway.replicas: 2`).
+        """
+        resources = self._deployment(render())["spec"]["template"]["spec"][
+            "containers"
+        ][0]["resources"]
+        assert _cpu_millis(resources["limits"]["cpu"]) >= 2000
+        assert _memory_mi(resources["limits"]["memory"]) >= 1024
+
+    def test_resources_follow_the_configured_values(self):
+        docs = render(
+            "--set-string",
+            "higressPlugins.resources.requests.cpu=500m",
+            "--set-string",
+            "higressPlugins.resources.requests.memory=256Mi",
+            "--set-string",
+            "higressPlugins.resources.limits.cpu=4",
+            "--set-string",
+            "higressPlugins.resources.limits.memory=2Gi",
+        )
+        container = self._deployment(docs)["spec"]["template"]["spec"]["containers"][0]
+        assert container["resources"] == {
+            "requests": {"cpu": "500m", "memory": "256Mi"},
+            "limits": {"cpu": "4", "memory": "2Gi"},
+        }
+
 
 class TestServerAndWorker:
     def test_deploys_both_and_the_operator(self):
@@ -1076,6 +1183,68 @@ class TestServerAndWorker:
             "gpustack-worker-nvidia",
             "gpustack-worker-amd",
         }
+
+
+class TestWorkerProbes:
+    """Worker probes are values, so a worker that is slow to register or busy
+    under load can be tuned without patching the DaemonSet."""
+
+    @staticmethod
+    def _worker_container(docs: list[dict]) -> dict:
+        return next(
+            doc["spec"]["template"]["spec"]["containers"][0]
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        )
+
+    def test_worker_defers_liveness_with_a_startup_probe(self):
+        container = self._worker_container(render("--set", "worker.enabled=true"))
+        assert container["startupProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "periodSeconds": 10,
+            "timeoutSeconds": 2,
+            "failureThreshold": 30,
+        }
+        assert container["readinessProbe"] == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert container["livenessProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "initialDelaySeconds": 10,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 5,
+            "successThreshold": 1,
+        }
+
+    def test_worker_probes_merge_partial_overrides_and_can_be_disabled(self):
+        container = self._worker_container(
+            render(
+                "--set",
+                "worker.enabled=true",
+                "--set",
+                "worker.readinessProbe.timeoutSeconds=9",
+                "--set",
+                "worker.livenessProbe=null",
+            )
+        )
+        readiness = dict(container["readinessProbe"])
+        assert readiness.pop("timeoutSeconds") == 9
+        assert readiness == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert "livenessProbe" not in container
+        assert container["startupProbe"]["failureThreshold"] == 30
 
 
 @pytest.mark.parametrize(
@@ -1231,6 +1400,40 @@ class TestCPUWorkerDisabled:
         render("--set", "worker.cpuEnabled=false")
 
 
+class TestWorkerGPUVendorsValidation:
+    """`worker.gpuVendors` names must be canonical vendors; a typo fails the render."""
+
+    def test_every_listed_vendor_valid_renders_one_daemonset_each(self):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia,amd}",
+        )
+        assert {"gpustack-worker-nvidia", "gpustack-worker-amd"} <= names(
+            docs, "DaemonSet"
+        )
+
+    @pytest.mark.parametrize(
+        "vendors", ["{nvidiaa}", "{nvidia,amdd}", "{nvidia,bogus,amd}"]
+    )
+    def test_refuses_a_misspelled_vendor_even_with_the_cpu_daemonset_on(self, vendors):
+        # The CPU DaemonSet keeps the release installable, so without this guard
+        # the dropped vendor's DaemonSet is just silently absent.
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            f"worker.gpuVendors={vendors}",
+        )
+        bad = next(v for v in ("nvidiaa", "amdd", "bogus") if v in vendors)
+        assert f"unsupported GPU vendor(s) in worker.gpuVendors: {bad}" in error
+        assert "amd, ascend, cambricon" in error
+
+    def test_ignores_gpu_vendors_when_the_worker_is_off(self):
+        render("--set", "worker.gpuVendors={bogus}")
+
+
 class TestWorkerOnly:
     def test_deploys_no_server_side_components(self):
         docs = render(*WORKER_ONLY, *SERVER_AND_TOKEN)
@@ -1347,6 +1550,64 @@ class TestImagePullSecret:
         assert "would be discarded" in error
 
 
+@pytest.mark.parametrize(
+    "override,nvidia,mthreads,denglin",
+    [
+        (None, "nvidia", "mthreads", "dlrt"),
+        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
+        (
+            "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
+            "nvidia",
+            "mt",
+            "dlrt",
+        ),
+        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
+        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.nvidia.runtimeInjectsDriver=false",
+            None,
+            "mthreads",
+            "dlrt",
+        ),
+    ],
+)
+def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+    overrides = ["--set", override] if override else []
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,denglin,amd,ascend}",
+        *overrides,
+    )
+    pods = {
+        doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+        for doc in docs
+        if doc["kind"] == "DaemonSet"
+    }
+    classes = {
+        doc["metadata"]["name"]: doc["handler"]
+        for doc in docs
+        if doc["kind"] == "RuntimeClass"
+    }
+    for vendor, expected in (
+        ("nvidia", nvidia),
+        ("mthreads", mthreads),
+        ("denglin", denglin),
+    ):
+        pod = pods[f"gpustack-worker-{vendor}"]
+        if expected is None:
+            assert vendor not in classes
+            assert "runtimeClassName" not in pod
+            continue
+        runtime = pod["runtimeClassName"]
+        assert runtime == expected
+        assert classes[runtime] == expected
+    assert "runtimeClassName" not in pods["gpustack-worker"]
+    assert "runtimeClassName" not in pods["gpustack-worker-amd"]
+    assert "ascend" in classes
+    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
+
+
 class TestWorkerEnvironment:
     """The worker's environment is a contract with the runtime, not a detail.
 
@@ -1381,6 +1642,184 @@ class TestWorkerEnvironment:
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
 
+    def test_the_denglin_worker_runs_under_the_dlrt_class(self):
+        # Denglin's container runtime handler is registered as the dlrt class,
+        # the operator's vendor identity names it, and it injects the node's
+        # DLML (libdlml.so) into every pod naming the class — the same
+        # injection the operator's denglin device manager relies on. The
+        # worker pod needs that injection to load the detector, so the vendor
+        # carries a runtime class instead of a hostPath library mount.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={denglin}"
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-denglin"
+        )
+        assert vendor["spec"]["template"]["spec"]["runtimeClassName"] == "dlrt"
+
+    def test_the_intel_worker_uses_class_scoped_nfd_rule_by_default(self):
+        # NFD's generic pci-8086.present matches Intel NICs (class 02xx) on
+        # non-Intel-GPU nodes. By default the chart installs a NodeFeatureRule
+        # matching Intel display/GPU PCI classes (0300, 0380) and selects on
+        # feature.node.kubernetes.io/pci-03_8086.present instead.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
+        assert (
+            pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
+            == "true"
+        )
+        assert pod["nodeSelector"]["feature.gpustack.ai/acceleratable"] == "true"
+        assert "feature.node.kubernetes.io/pci-8086.present" not in pod["nodeSelector"]
+
+        nfr = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+        )
+        rule = nfr["spec"]["rules"][0]
+        assert rule["labels"] == {"pci-03_8086.present": "true"}
+        match = rule["matchFeatures"][0]["matchExpressions"]
+        assert match["vendor"]["value"] == ["8086"]
+        assert match["class"] == {"op": "InRegexp", "value": ["^03"]}
+
+    def test_the_intel_worker_uses_the_override_selector(self):
+        # A cluster with its own Intel NFD labels can override nodeSelector,
+        # which also suppresses the bundled Intel NodeFeatureRule.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            r"worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
+        assert pod["nodeSelector"]["intel.feature.node.kubernetes.io/gpu"] == "true"
+        assert "feature.gpustack.ai/acceleratable" not in pod["nodeSelector"]
+        assert not any("8086" in k for k in pod["nodeSelector"])
+        assert not any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
+    def test_the_intel_injection_policy_is_a_value(self):
+        # Default is empty so the runtime chooses Auto (KDP with operator >= 0.13.0,
+        # falling back to Env otherwise), while still allowing explicit overrides.
+        def policy(*extra: str):
+            docs = render(
+                "--set",
+                "worker.enabled=true",
+                "--set",
+                "worker.gpuVendors={intel}",
+                *extra,
+            )
+            return container_env(docs, "DaemonSet", "gpustack-worker-intel")
+
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in policy()
+        assert (
+            policy("--set", "worker.intel.injectionPolicy=Env")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "Env"
+        )
+        assert (
+            policy("--set", "worker.intel.injectionPolicy=Auto")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "Auto"
+        )
+        assert (
+            policy("--set", "worker.intel.injectionPolicy=KDP")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "KDP"
+        )
+
+    def test_null_worker_intel_falls_back_to_defaults(self):
+        # Passing worker.intel: null drops the sub-map during Helm value coalescing;
+        # templates must not dereference nil.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set",
+            "worker.intel=null",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
+        assert (
+            pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
+            == "true"
+        )
+        assert pod["nodeSelector"]["feature.gpustack.ai/acceleratable"] == "true"
+        assert any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
+    def test_the_cpu_worker_relies_on_acceleratable_label_with_intel(self):
+        # Operator >= 0.13.0 manages Intel acceleratable labels (including marking
+        # iGPU-only nodes acceleratable=false via ConfirmedEmpty), so the CPU worker
+        # must not add a static Intel nodeAffinity exclusion.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={intel}"
+        )
+        cpu = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        )
+        assert "nodeAffinity" not in cpu["spec"]["template"]["spec"]["affinity"]
+
+    def test_non_intel_vendors_do_not_render_intel_nfd_rule(self):
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={nvidia}"
+        )
+        assert not any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
     def test_the_cpu_worker_declares_nothing_vendor_specific(self):
         # The same variables on the CPU DaemonSet would ask the NVIDIA runtime
         # hook for a capability on nodes that have no driver to grant it.
@@ -1404,6 +1843,52 @@ class TestGuards:
             "--set", "server.enabled=false", "--set", "higress-core.enabled=false"
         )
         assert "Nothing to deploy" in error
+
+    @pytest.mark.parametrize("policy", ["env", "CDI", "auto", "true"])
+    def test_refuses_an_unknown_intel_injection_policy(self, policy):
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            f"worker.intel.injectionPolicy={policy}",
+        )
+        assert "worker.intel.injectionPolicy must be one of Env, Auto or KDP" in error
+
+    def test_refuses_a_falsy_non_string_intel_injection_policy(self):
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set",
+            "worker.intel.injectionPolicy=false",
+        )
+        assert "worker.intel.injectionPolicy must be one of Env, Auto or KDP" in error
+
+    @pytest.mark.parametrize("policy", ["Env", "Auto", "KDP", ""])
+    def test_accepts_the_known_intel_injection_policies(self, policy):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set-string",
+            f"worker.intel.injectionPolicy={policy}",
+        )
+        assert "gpustack-worker-intel" in names(docs, "DaemonSet")
+
+    def test_does_not_check_the_intel_policy_without_the_intel_worker(self):
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia}",
+            "--set-string",
+            "worker.intel.injectionPolicy=env",
+        )
+        assert "gpustack-worker-nvidia" in names(docs, "DaemonSet")
 
     @pytest.mark.xfail(
         pinned_operator_version() < OPERATOR_HUB_ALIAS_SINCE,
@@ -1438,6 +1923,44 @@ class TestGuards:
                 images.add(container["image"])
         strays = sorted(i for i in images if not i.startswith("mirror.example.com/"))
         assert not strays, f"images not pointing at the mirror: {strays}"
+
+    def test_higress_uses_existing_mirror_repositories(self):
+        images = {
+            container["image"].rsplit(":", 1)[0]
+            for doc in render()
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+        }
+        assert {
+            "docker.io/gpustack/mirrored-higress-gateway",
+            "docker.io/gpustack/mirrored-higress-higress",
+            "docker.io/gpustack/mirrored-higress-pilot",
+        } <= images
+
+    def test_gateway_api_injector_names_the_same_gateway_image(self):
+        docs = render(
+            "--set",
+            "higress-core.global.enableGatewayAPI=true",
+            "--set",
+            "higress-core.global.enableGatewayAPIDeploymentController=true",
+        )
+        # The deployment controller moves the gateway from a DaemonSet to a
+        # Deployment, so match the container rather than the workload kind.
+        gateway_image = next(
+            container["image"]
+            for doc in docs
+            if doc["kind"] in ("DaemonSet", "Deployment")
+            for container in doc["spec"]["template"]["spec"]["containers"]
+            if container["name"] == "higress-gateway"
+        )
+        injector = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "ConfigMap"
+            and doc["metadata"]["name"] == "istio-sidecar-injector"
+        )
+        values = json.loads(injector["data"]["values"])
+        assert values["gatewayImage"] == gateway_image
 
     def test_requires_an_image_tag(self):
         result = subprocess.run(

@@ -1,11 +1,14 @@
 import inspect
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from uuid import uuid4
 import logging
 import functools
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from typing import Any, Callable, Iterator, Optional, TYPE_CHECKING, Union
 from cachetools import LRUCache
-from aiocache import Cache, BaseCache
+from aiocache import Cache, BaseCache, SimpleMemoryCache
+from aiocache.serializers import NullSerializer
 
 from gpustack import envs
 from gpustack.server.coordinator.base import Event, EventType
@@ -23,9 +26,42 @@ cache = Cache(Cache.MEMORY)
 _cache_locks: LRUCache[str, asyncio.Lock] = LRUCache(
     maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE
 )
+# Monotonic per-key mutation version so an in-flight locked_cached read cannot
+# store a stale snapshot after a concurrent invalidation or write-through.
+_cache_version_seq: int = 0
+_cache_versions: LRUCache[str, int] = LRUCache(maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE)
+
+
+def _bump_cache_version(key: str) -> int:
+    global _cache_version_seq
+    _cache_version_seq += 1
+    _cache_versions[key] = _cache_version_seq
+    return _cache_version_seq
+
 
 # Global coordinator reference for distributed cache synchronization
 _coordinator: Optional["Coordinator"] = None
+# Strong references to background cache invalidation tasks until completion.
+_pending_tasks: set[asyncio.Task] = set()
+
+
+def _on_cache_task_done(task: asyncio.Task) -> None:
+    _pending_tasks.discard(task)
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Background cache task failed (%s)", type(exc).__name__)
+
+
+def _spawn_cache_task(coro) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        coro.close()
+        return
+    task = loop.create_task(coro)
+    _pending_tasks.add(task)
+    task.add_done_callback(_on_cache_task_done)
 
 
 def set_coordinator(coordinator: Optional["Coordinator"]) -> None:
@@ -42,25 +78,28 @@ def set_coordinator(coordinator: Optional["Coordinator"]) -> None:
         logger.debug("Distributed cache synchronization enabled")
 
 
+def is_distributed_cache_enabled() -> bool:
+    """Return True when a multi-replica coordinator is configured."""
+    return _coordinator is not None and bool(
+        getattr(_coordinator, "is_distributed", True)
+    )
+
+
 def _handle_cache_invalidate(event: "Event") -> None:
     """Handle cache invalidation events from other instances."""
     if event.type == EventType.DELETED and event.data:
         key = event.data.get("key")
         if key:
-            # Use asyncio.create_task since this is called from sync context
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(_local_delete_cache(key))
-            except RuntimeError:
-                # No event loop running, ignore
-                pass
+            _spawn_cache_task(_local_delete_cache(key))
 
 
 async def _local_delete_cache(key: str) -> None:
     """Delete cache locally without broadcasting (for remote events)."""
     logger.trace("Deleting cache entry (from remote)")
-    await cache.delete(key)
-    _cache_locks.pop(key, None)
+    if not _fast_delete_memory_cache_key(key):
+        _bump_cache_version(key)
+        await cache.delete(key)
+        _cache_locks.pop(key, None)
 
 
 async def _broadcast_invalidation(key: str) -> None:
@@ -77,24 +116,53 @@ async def _broadcast_invalidation(key: str) -> None:
         logger.warning("Failed to broadcast cache invalidation (%s)", type(e).__name__)
 
 
-def build_cache_key(func: Callable, *args, **kwargs):
+# Cached normalized signature metadata per underlying function for build_cache_key:
+# fn -> (normalized_sig, qualname, positional_param_count, allow_positional_fast_path)
+_SIG_CACHE: dict = {}
+
+
+def _get_cached_signature(func: Callable):
+    raw_func = getattr(func, "__func__", func)
+    is_bound = hasattr(func, "__self__")
+    cache_id = (raw_func, is_bound)
+    entry = _SIG_CACHE.get(cache_id)
+    if entry is not None:
+        return entry
     sig = inspect.signature(func)
     params = list(sig.parameters.values())
     # locked_cached.decorator strips 'self' before calling here, but unbound
     # functions still have 'self' in their signature. Strip it so keys match
     # when delete_cache_by_key is called with a bound method (no self in sig).
-    if params and params[0].name in ("self", "cls") and not hasattr(func, "__self__"):
-        sig = sig.replace(parameters=params[1:])
+    if params and params[0].name in ("self", "cls") and not is_bound:
+        params = params[1:]
+        sig = sig.replace(parameters=params)
+    allow_fast = all(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        for p in params
+    )
+    entry = (sig, func.__qualname__, len(params), allow_fast)
+    _SIG_CACHE[cache_id] = entry
+    return entry
+
+
+def build_cache_key(func: Callable, *args, **kwargs):
+    sig, qualname, param_count, allow_fast = _get_cached_signature(func)
+    if allow_fast and not kwargs and len(args) == param_count:
+        return qualname + str(args)
     try:
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         # bound.arguments follows declaration order, so kwargs ordering is stable.
-        return func.__qualname__ + str(tuple(bound.arguments.values()))
+        return qualname + str(tuple(bound.arguments.values()))
     except TypeError:
         # Fallback for callers that pass args not matching the function signature
         # (e.g. build_cache_key used as a manual key-construction helper).
         # Sort kwargs for a stable key regardless of call-site ordering.
-        return func.__qualname__ + str(args) + str(sorted(kwargs.items()))
+        return qualname + str(args) + str(sorted(kwargs.items()))
 
 
 async def delete_cache_by_key(
@@ -116,12 +184,100 @@ async def delete_cache_by_key(
             raise ValueError("Either func or key must be provided")
         key = build_cache_key(func, *args, **kwargs)
     logger.trace("Deleting cache entry")
-    await cache.delete(key)
-    _cache_locks.pop(key, None)
+    if not _fast_delete_memory_cache_key(key):
+        _bump_cache_version(key)
+        await cache.delete(key)
+        _cache_locks.pop(key, None)
 
     # Broadcast to other instances via coordinator
     if sync_coordinator:
         await _broadcast_invalidation(key)
+
+
+def _is_fast_memory_cache(target_cache: BaseCache) -> bool:
+    """True when ``target_cache`` is an unmodified ``SimpleMemoryCache`` whose
+    internal ``_cache`` / ``_handlers`` dicts can be accessed directly."""
+    return (
+        type(target_cache) is SimpleMemoryCache
+        and target_cache.namespace is None
+        and not target_cache.plugins
+        and isinstance(target_cache.serializer, NullSerializer)
+        and hasattr(target_cache, "_cache")
+        and hasattr(target_cache, "_handlers")
+    )
+
+
+def _fast_delete_memory_cache_key(key: str) -> bool:
+    """Synchronously evict ``key`` from the default in-memory cache."""
+    if not _is_fast_memory_cache(cache):
+        return False
+    _bump_cache_version(key)
+    cache._cache.pop(key, None)
+    handler = cache._handlers.pop(key, None)
+    if handler is not None:
+        handler.cancel()
+    _cache_locks.pop(key, None)
+    return True
+
+
+def _expire_memory_cache_key(key: str) -> None:
+    """Timer callback matching ``SimpleMemoryCache`` TTL expiration."""
+    cache._cache.pop(key, None)
+    cache._handlers.pop(key, None)
+
+
+def set_cache_by_key_sync(
+    func=None, *args, value: Any, ttl: Optional[int] = None, **kwargs
+) -> bool:
+    """Synchronously update the default in-memory cache from ``after_commit``.
+
+    Returns True when the default ``SimpleMemoryCache`` was updated in place;
+    returns False for custom cache backends or when no event loop is running so
+    the caller can fall back to invalidation.
+    """
+    if not _is_fast_memory_cache(cache):
+        return False
+    key = kwargs.pop("_key", None)
+    if key is None:
+        if func is None:
+            raise ValueError("Either func or key must be provided")
+        key = build_cache_key(func, *args, **kwargs)
+    if ttl is None:
+        ttl = envs.SERVER_CACHE_TTL_SECONDS
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    _bump_cache_version(key)
+    handler = cache._handlers.pop(key, None)
+    if handler is not None:
+        handler.cancel()
+    cache._cache[key] = value
+    if ttl:
+        cache._handlers[key] = loop.call_later(ttl, _expire_memory_cache_key, key)
+    return True
+
+
+def invalidate_cache_by_key_sync(
+    func=None, *args, sync_coordinator: bool = True, **kwargs
+) -> None:
+    """Evict a cache entry from synchronous SQLAlchemy ``after_commit`` hooks.
+
+    Eviction is synchronous for the default in-memory cache so readers after
+    ``commit()`` never observe stale local state; other cache backends fall
+    back to an async task, and HA coordinator broadcast is scheduled async.
+    """
+    key = kwargs.pop("_key", None)
+    if key is None:
+        if func is None:
+            raise ValueError("Either func or key must be provided")
+        key = build_cache_key(func, *args, **kwargs)
+    if _fast_delete_memory_cache_key(key):
+        if sync_coordinator and _coordinator is not None:
+            _spawn_cache_task(_broadcast_invalidation(key))
+        return
+    _bump_cache_version(key)
+    _spawn_cache_task(delete_cache_by_key(_key=key, sync_coordinator=sync_coordinator))
 
 
 async def set_cache_by_key(key: str, value: Any, ttl: Optional[int] = None):
@@ -139,6 +295,7 @@ async def set_cache_by_key(key: str, value: Any, ttl: Optional[int] = None):
     if ttl is None:
         ttl = envs.SERVER_CACHE_TTL_SECONDS
     logger.trace("Set cache entry")
+    _bump_cache_version(key)
     await cache.set(key, value, ttl=ttl)
 
 
@@ -163,16 +320,30 @@ def class_key(suffix: str):
     return builder
 
 
+_bypass_locked_cache = ContextVar("bypass_locked_cache", default=False)
+
+
+@contextmanager
+def bypass_locked_cache() -> Iterator[None]:
+    """Read fresh data without reading or populating the process-local cache."""
+    token = _bypass_locked_cache.set(True)
+    try:
+        yield
+    finally:
+        _bypass_locked_cache.reset(token)
+
+
 class locked_cached:
     def __init__(
         self,
-        ttl: int = envs.SERVER_CACHE_TTL_SECONDS,
+        ttl: Union[int, Callable[[], int]] = envs.SERVER_CACHE_TTL_SECONDS,
         cache: BaseCache = cache,
         key: str = None,
     ):
         self.cache = cache
         self.ttl = ttl
         self.key = key
+        self._is_fast_memory_cache = _is_fast_memory_cache(cache)
 
     def __call__(self, f):
         @functools.wraps(f)
@@ -184,33 +355,49 @@ class locked_cached:
         return wrapper
 
     async def get_from_cache(self, key: str):
+        if self._is_fast_memory_cache:
+            return self.cache._cache.get(key)
         return await self.cache.get(key)
 
     async def set_in_cache(self, key: str, value: Any):
-        await self.cache.set(key, value, ttl=self.ttl)
+        ttl = self.ttl() if callable(self.ttl) else self.ttl
+        await self.cache.set(key, value, ttl=ttl)
 
     async def decorator(self, f, *args, **kwargs):
+        if _bypass_locked_cache.get():
+            return await f(*args, **kwargs)
         if self.key is not None:
             key = self.key(f, *args, **kwargs) if callable(self.key) else self.key
         else:
             # no self arg
             key = build_cache_key(f, *args[1:], **kwargs)
-        value = await self.get_from_cache(key)
+        use_fast = (
+            self._is_fast_memory_cache
+            and type(self).get_from_cache is locked_cached.get_from_cache
+        )
+        value = (
+            self.cache._cache.get(key) if use_fast else await self.get_from_cache(key)
+        )
         if value is not None:
             return value
 
         lock = _cache_locks.setdefault(key, asyncio.Lock())
 
         async with lock:
-            value = await self.get_from_cache(key)
+            value = (
+                self.cache._cache.get(key)
+                if use_fast
+                else await self.get_from_cache(key)
+            )
             if value is not None:
                 return value
 
             logger.trace(
                 "cache miss for %s", getattr(f, "__qualname__", type(f).__name__)
             )
+            version_before = _cache_versions.get(key, 0)
             result = await f(*args, **kwargs)
-            if result is not None:
+            if result is not None and _cache_versions.get(key, 0) == version_before:
                 await self.set_in_cache(key, result)
 
         return result

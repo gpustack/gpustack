@@ -23,6 +23,7 @@ translation_status: translated
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -41,6 +42,8 @@ sudo docker logs -f gpustack
 ```
 
 サーバーが起動したら、ブラウザーで `http://your_host_ip` を開き、GPUStack UI にアクセスします。
+
+初回ログイン画面のコマンドでは、Docker Compose のコンテナー名 `gpustack-server` を使用しています。上記の `docker run` の例を使用した場合は、`gpustack` に置き換えてください。別の名前を指定した場合は、`docker ps` に表示されるサーバーコンテナーの名前または ID を使用してください。
 
 ユーザー名 `admin` とデフォルトのパスワードでログインします。初期パスワードは次のコマンドで取得できます。
 

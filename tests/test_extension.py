@@ -6,9 +6,14 @@ import __version__`` is bound at import time and cannot, so each surface that
 reports a version is covered here.
 """
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 import gpustack.extension as extension
+from gpustack import __git_commit__, __version__
 from gpustack.config.config import Config
 from gpustack.extension import resolve_version_info
 
@@ -88,6 +93,30 @@ class TestResolveVersionInfo:
 
 
 class TestReportingSurfaces:
+    def test_version_without_runtime_dependencies(self):
+        # A clean interpreter without site-packages catches eager imports of
+        # the server, worker, or their dependencies without a timing threshold.
+        result = subprocess.run(
+            [sys.executable, "-S", "-m", "gpustack.main", "version"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == f"{__version__} ({__git_commit__})"
+
+    @pytest.mark.parametrize(
+        "args,expected",
+        [([], f"{PLUGIN_VERSION} ({PLUGIN_COMMIT})"), (["--short"], PLUGIN_VERSION)],
+    )
+    def test_version_cli_honors_plugin(self, monkeypatch, capsys, args, expected):
+        from gpustack.main import main
+
+        _with_plugins(monkeypatch, _Plugin)
+        monkeypatch.setattr(sys, "argv", ["gpustack", "version", *args])
+        main()
+        assert capsys.readouterr().out.strip() == expected
+
     @pytest.mark.asyncio
     async def test_the_version_endpoint(self, monkeypatch):
         from gpustack.routes import probes

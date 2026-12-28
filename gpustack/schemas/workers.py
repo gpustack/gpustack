@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     PositiveInt,
     field_validator,
+    model_validator,
     Field as PydanticField,
 )
 from urllib.parse import urlparse
@@ -32,7 +33,7 @@ from gpustack.schemas.common import (
 from typing import List
 from sqlalchemy.orm import declarative_base
 
-from gpustack.utils.network import is_offline
+from gpustack.utils.network import format_url_host, is_heartbeat_offline
 from .clusters import ClusterProvider, Cluster, WorkerPool
 
 if TYPE_CHECKING:
@@ -66,6 +67,13 @@ class MemoryInfo(UtilizationInfo):
             "should not be read directly."
         ),
     ] = Field(default=None)
+    allocatable: Optional[int] = Field(
+        default=None,
+        description=(
+            "Bytes the scheduler may still place here, after current claims and "
+            "system reservations. Computed by the server for responses."
+        ),
+    )
 
 
 class CPUInfo(UtilizationInfo):
@@ -179,6 +187,26 @@ class GPUDeviceStatus(GPUDeviceInfo):
     `WorkerStatus.topology_facts` is derived from these and is what the
     scheduler reads.
     """
+
+
+class GPUMaintenance(BaseModel):
+    enabled: bool = False
+    message: Optional[str] = None
+
+
+class GPUDeviceConfig(BaseModel):
+    uuid: Optional[str] = None
+    type: Optional[str] = None
+    index: Optional[int] = None
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = None
+
+
+class GPUDeviceStatusPublic(GPUDeviceStatus):
+    model_config = ConfigDict(from_attributes=True)
+
+    labels: Dict[str, str] = Field(default_factory=dict)
+    maintenance: Optional[GPUMaintenance] = Field(default=None)
 
 
 GPUDevicesStatus = List[GPUDeviceStatus]
@@ -295,14 +323,68 @@ class Maintenance(BaseModel):
     )
 
 
+PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
+PD_FROZEN_BACKEND_FAMILY = "frozen_backend_family"
+PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
+
+
+class RDMAPortStatus(BaseModel):
+    adapter: str
+    port: int
+    link_layer: str
+    state: str
+    state_code: int = 0
+    phys_state: str = ""
+    rate_gbps: Optional[float] = None
+    netdev: Optional[str] = None
+    pci_bdf: Optional[str] = None
+    numa_node: Optional[int] = None
+    supported_counters: List[str] = Field(default_factory=list)
+
+
+class TopologyDeviceInfo(BaseModel):
+    index: int
+    bdf: Optional[str] = None
+    uuid: Optional[str] = None
+    parent_uuid: Optional[str] = None
+    name: Optional[str] = None
+    cpu_affinity: str = ""
+    numa_affinity: str = ""
+    links_count: Optional[int] = None
+    links_active_count: Optional[int] = None
+    degraded: bool = False
+
+
+class WorkerTopology(BaseModel):
+    manufacturer: str = ""
+    devices: List[TopologyDeviceInfo] = Field(default_factory=list)
+    distances: List[List[int]] = Field(default_factory=list)
+    tiers: List[List[str]] = Field(default_factory=list)
+    labels: List[List[str]] = Field(default_factory=list)
+    cross_cpu_pairs: List[List[int]] = Field(default_factory=list)
+    degraded_pairs: List[List[int]] = Field(default_factory=list)
+    gpu_rdma_distances: List[List[int]] = Field(default_factory=list)
+    gpu_rdma_tiers: List[List[str]] = Field(default_factory=list)
+    gpu_rdma_labels: List[List[str]] = Field(default_factory=list)
+    collected_at: Optional[float] = None
+
+
 class WorkerStatus(SystemInfo):
     """
     rpc_servers: Deprecated
     """
 
+    pd_execution_versions: List[int] = Field(default_factory=list)
+    """Stored PD plan schemas this Worker can execute."""
+
+    pd_execution_features: List[str] = Field(default_factory=list)
+    """Optional features supported by the Worker's stored PD plan runtime."""
+
     gpu_devices: Optional[GPUDevicesStatus] = Field(
         sa_column=Column(JSON), default=None
     )
+    supports_router_cpu_recovery: bool = False
+    """Whether the Worker can confirm a Router has stopped before reassignment."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )
@@ -314,6 +396,8 @@ class WorkerStatus(SystemInfo):
     NVLink domain its cards agree on. Read under `Worker.labels`, so a
     hand-filled label always wins over a discovered fact.
     """
+    rdma_ports: Optional[List[RDMAPortStatus]] = Field(default=None)
+    topology: Optional[WorkerTopology] = Field(default=None)
 
     kv_transfer_ifname: Optional[str] = Field(
         default=None,
@@ -354,6 +438,10 @@ class WorkerStatus(SystemInfo):
         )
 
 
+class WorkerPublicStatus(WorkerStatus):
+    gpu_devices: Optional[List[GPUDeviceStatusPublic]] = Field(default=None)
+
+
 class WorkerStatusStored(BaseModel):
     advertise_address: Optional[str] = None
     hostname: str
@@ -361,6 +449,13 @@ class WorkerStatusStored(BaseModel):
     ifname: str
     port: int
     metrics_port: Optional[int] = None
+
+    @field_validator("port", "metrics_port", mode="before")
+    @classmethod
+    def _reject_boolean_ports(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("port must be an integer, not a boolean")
+        return v
 
     system_reserved: Optional[SystemReserved] = Field(
         default=None, sa_column=Column(pydantic_column_type(SystemReserved))
@@ -451,6 +546,16 @@ class WorkerBase(WorkerCreate):
             "automatic selection."
         ),
     )
+    # Administrator-managed per-GPU control-plane configuration (labels and
+    # maintenance), stored separately from worker-reported status so frequent
+    # status flushes never overwrite operator changes.
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(Dict[str, GPUDeviceConfig]), nullable=True
+        ),
+    )
+
     state: WorkerStateEnum = WorkerStateEnum.NOT_READY
     heartbeat_time: Optional[datetime] = Field(
         sa_column=Column(UTCDateTime), default=None
@@ -482,8 +587,8 @@ class WorkerBase(WorkerCreate):
         if self.state == WorkerStateEnum.NOT_READY and self.state_message is not None:
             return
 
-        is_not_ready_flag, last_heartbeat_str = is_offline(
-            self.heartbeat_time,
+        is_not_ready_flag, last_heartbeat_str = is_heartbeat_offline(
+            self,
             envs.WORKER_HEARTBEAT_GRACE_PERIOD,
             datetime.now(timezone.utc),
         )
@@ -502,7 +607,7 @@ class WorkerBase(WorkerCreate):
 
         if self.unreachable:
             address = self.get_dial_address()
-            healthz_url = f"http://{address}:{self.port}/healthz"
+            healthz_url = f"http://{format_url_host(address)}:{self.port}/healthz"
             msg = (
                 "Server cannot access the "
                 f"worker's health check endpoint at {healthz_url}. "
@@ -669,8 +774,24 @@ class WorkerPublic(
         ),
     )
 
+    status: Optional[WorkerPublicStatus] = None
+    gpu_device_configs: Optional[Dict[str, GPUDeviceConfig]] = Field(
+        default=None, exclude=True
+    )
     worker_uuid: Optional[str] = Field(default=None, exclude=True)
     machine_id: Optional[str] = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _merge_gpu_device_configs(self) -> "WorkerPublic":
+        if (
+            self.gpu_device_configs is not None
+            and self.status is not None
+            and self.status.gpu_devices
+        ):
+            from gpustack.utils.gpu_config import apply_gpu_configs_to_status_model
+
+            apply_gpu_configs_to_status_model(self.status, self.gpu_device_configs)
+        return self
 
 
 class WorkerRegistrationPublic(WorkerPublic):

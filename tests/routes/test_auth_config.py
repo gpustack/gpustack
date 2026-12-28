@@ -7,6 +7,8 @@ command is only advertised while the password file is still present.
 
 import errno
 import logging
+import shlex
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -112,6 +114,29 @@ def test_remove_password_file_unremovable_is_not_an_error(
         auth_mod.remove_initial_password_file_if_exists(config)
 
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_docker_guide_uses_compose_container_name(tmp_path, stub, monkeypatch):
+    data_dir = tmp_path / "server data"
+    data_dir.mkdir()
+    password_file = data_dir / PASSWORD_FILE
+    password_file.write_text("pw\n")
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    exists = Path.exists
+    monkeypatch.setattr(
+        Path, "exists", lambda path: path == Path("/.dockerenv") or exists(path)
+    )
+
+    result = await auth_mod.get_auth_config(_request(data_dir), session=object())
+
+    assert shlex.split(result["get_initial_password_command"]) == [
+        "docker",
+        "exec",
+        "gpustack-server",
+        "cat",
+        str(password_file),
+    ]
 
 
 @pytest.mark.asyncio

@@ -93,7 +93,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-Use an image that supports SGLang's native multi-node startup arguments, including `--nnodes`, `--node-rank`, and `--dist-init-addr`. Managed routing also requires trusted `sglang-router` dependency metadata for the selected image.
+Use an image that supports SGLang's native multi-node startup arguments, including `--nnodes`, `--node-rank`, and `--dist-init-addr`. For managed routing, include `sglang-router` 0.3.2 in the image. GPUStack verifies the `sglang-router` version when dependency metadata is available and attempts startup when metadata is unavailable.
 
 ## Advanced Configuration
 
@@ -119,6 +119,11 @@ In this example:
 - `CACHE_DIR` and `LOG_LEVEL` are defined at the backend level
 - Version `v1` overrides `LOG_LEVEL` to `debug`
 - Both variables are referenced in the command using `{{VAR_NAME}}` syntax
+
+Environment values can also contain deployment placeholders. For example, set
+`TP_SIZE` to `{{gpu_count}}` in the deployment environment and use
+`--tp-size {{TP_SIZE}}` in `run_command`. On a worker assigned two GPUs, the
+command receives `--tp-size 2`. Environment values cannot reference each other.
 
 ### Custom Entrypoint
 

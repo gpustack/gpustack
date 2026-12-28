@@ -98,6 +98,7 @@ def _model(**kwargs) -> ModelCreate:
     kwargs.setdefault("name", "m1")
     kwargs.setdefault("source", SourceEnum.HUGGING_FACE)
     kwargs.setdefault("huggingface_repo_id", "org/model")
+    kwargs.setdefault("backend", "vLLM")
     kwargs.setdefault("cluster_id", CLUSTER_ID)
     return ModelCreate(**kwargs)
 

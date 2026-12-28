@@ -3,16 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import get_tenant_context
 from gpustack.monitoring import benchmarks as monitoring
 from gpustack.monitoring import models as engine
-from gpustack.routes.routes import management_router
 from gpustack.schemas.benchmark import Benchmark, BenchmarkSnapshot
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.deps import get_session
@@ -22,7 +19,7 @@ PATHS = ['/monitoring', '/metrics', '/resource-metrics']
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(management_app, monkeypatch):
     ctx = _ctx()
     ctx.user.id = 22
     ctx.user.is_admin = False
@@ -57,12 +54,11 @@ def api(monkeypatch):
     monkeypatch.setattr(monitoring, 'collect_storage_policy', policy)
     monkeypatch.setattr(monitoring.prometheus, 'prometheus_url', lambda: None)
     monkeypatch.setattr(engine, '_prometheus_url', lambda: None)
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: ctx.user
     app.dependency_overrides[get_tenant_context] = lambda: ctx
     app.dependency_overrides[get_session] = lambda: None
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app,
         ctx=ctx,

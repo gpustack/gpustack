@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 2
+  backend_parameters:
+  - --omni
+  - --tensor-parallel-size=2
+  # The bundled diffusion stage pins device 0. Give both TP ranks a device.
+  - '--stage-overrides={"0":{"devices":"0,1"}}'

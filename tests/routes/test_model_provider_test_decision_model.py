@@ -355,7 +355,10 @@ class TestTypeTransition:
             }
         )
         updated = await route_module.update_model_provider(
-            session=object(), ctx=SimpleNamespace(), id=5, input=update
+            session=SimpleNamespace(commit=AsyncMock()),
+            ctx=SimpleNamespace(),
+            id=5,
+            input=update,
         )
         assert updated is not None
         # The referencing routes are refreshed, not the targets removed.
@@ -415,7 +418,10 @@ class TestTypeTransition:
         )
         with pytest.raises(InvalidException) as exc_info:
             await route_module.update_model_provider(
-                session=SimpleNamespace(), ctx=SimpleNamespace(), id=5, input=update
+                session=SimpleNamespace(commit=AsyncMock()),
+                ctx=SimpleNamespace(),
+                id=5,
+                input=update,
             )
         assert "cannot change" in exc_info.value.message
 
@@ -459,7 +465,7 @@ class TestTypeTransition:
         async def failing_refresh(session, route_ids):
             raise RuntimeError("db went away")
 
-        session = SimpleNamespace(rollback=AsyncMock())
+        session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
         monkeypatch.setattr(ModelProvider, "update", do_update)
         monkeypatch.setattr(
@@ -530,14 +536,14 @@ class TestTypeTransition:
         async def do_update(self, source=None, **kw):
             self.models = [ProviderModel(**m) for m in source["models"]]
 
-        async def no_targets(cls, session, fields=None, extra_conditions=None, **kw):
+        async def no_targets(cls, session, field, value, for_update=False, **kw):
             return []
 
         refresh = AsyncMock()
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
         monkeypatch.setattr(ModelProvider, "update", do_update)
         monkeypatch.setattr(
-            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_targets)
+            mrt.ModelRouteTarget, "all_by_field", classmethod(no_targets)
         )
         monkeypatch.setattr(
             route_module, "provider_target_route_ids", AsyncMock(return_value=[3])
@@ -564,9 +570,10 @@ class TestTypeTransition:
             input=update,
         )
         refresh.assert_awaited_once_with(ANY, [3])
-        # The post-write read reloads the row: ``update`` leaves the ORM
-        # config as the raw input dict, which reads as non-decision.
-        assert reads == [None, True]
+        # The locked read and the post-write read reload the row: ``update``
+        # leaves the ORM config as the raw input dict, which reads as
+        # non-decision.
+        assert reads == [None, True, True]
 
     @pytest.mark.asyncio
     async def test_move_onto_decision_checks_only_surviving_targets(self, monkeypatch):
@@ -617,13 +624,11 @@ class TestTypeTransition:
         monkeypatch.setattr(route_module, "provider_target_route_ids", route_ids)
         import gpustack.schemas.model_routes as mrt
 
-        async def no_doomed_targets(
-            cls, session, fields=None, extra_conditions=None, **kw
-        ):
+        async def no_doomed_targets(cls, session, field, value, for_update=False, **kw):
             return []
 
         monkeypatch.setattr(
-            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_doomed_targets)
+            mrt.ModelRouteTarget, "all_by_field", classmethod(no_doomed_targets)
         )
         check = AsyncMock()
         refresh = AsyncMock()
@@ -653,9 +658,6 @@ class TestTypeTransition:
         check.assert_awaited_once_with(session, [3])
         assert lookups == [None, ["gpt-y"]]
         refresh.assert_awaited_once_with(session, [1, 3])
-        # The provider row is read unlocked: the cascade below deletes the
-        # target rows while it would be held, the reverse of the target
-        # write path's lock order.
         assert provider.config.type == ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE
 
     @pytest.mark.asyncio
@@ -708,7 +710,10 @@ class TestTypeTransition:
             }
         )
         updated = await route_module.update_model_provider(
-            session=object(), ctx=SimpleNamespace(), id=5, input=update
+            session=SimpleNamespace(commit=AsyncMock()),
+            ctx=SimpleNamespace(),
+            id=5,
+            input=update,
         )
         assert updated is not None
         refresh.assert_not_awaited()

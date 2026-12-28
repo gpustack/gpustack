@@ -1,0 +1,120 @@
+name: Sync community backends
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-community-backends
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    if: github.repository == 'gpustack/gpustack' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: hack/bundle_community_backends.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: source
+        with:
+          repository: gpustack/community-inference-backends
+          ref: main
+          path: community
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.3
+      - name: Build the catalog from community data only
+        id: bundle
+        run: python -I hack/bundle_community_backends.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: community-catalog
+          path: dist/community-inference-backends.yaml
+          if-no-files-found: error
+          retention-days: 1
+
+  propose:
+    needs: bundle
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      SYNC_BRANCH: chore/sync-community-backends
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: community-catalog
+          path: ${{ runner.temp }}/catalog
+      - name: Check for a catalog change or an obsolete sync PR
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file=gpustack/assets/community-inference-backends.yaml
+          cp "$RUNNER_TEMP/catalog/community-inference-backends.yaml" "$file"
+          diff=$(git diff --name-only -- "$file")
+          if [ -z "$diff" ]; then
+            # Let create-pull-request retire its branch when upstream reverts.
+            reconcile=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$SYNC_BRANCH" \
+              --jq 'length > 0')
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            reconcile=true
+          fi
+          echo "reconcile=$reconcile" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: steps.diff.outputs.changed == 'true'
+        with:
+          python-version: '3.12'
+      - name: Validate the exact catalog that the server will import
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          python -m pip install uv
+          uv sync --locked --no-install-project
+          .venv/bin/python -m pytest -q tests/schemas/test_source_schemas.py::test_packaged_community_backends_normalize
+      - name: Create a short-lived token for this repository only
+        if: steps.diff.outputs.reconcile == 'true'
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.CI_PRT_GENERATOR_ID }}
+          private-key: ${{ secrets.CI_PRT_GENERATOR_KEY }}
+          owner: gpustack
+          repositories: gpustack
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open, refresh or retire the catalog PR
+        if: steps.diff.outputs.reconcile == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
+        with:
+          token: ${{ steps.app.outputs.token }}
+          branch: ${{ env.SYNC_BRANCH }}
+          base: main
+          add-paths: gpustack/assets/community-inference-backends.yaml
+          commit-message: "chore(backends): refresh community inference backends"
+          title: "chore(backends): refresh community inference backends"
+          body: |
+            Update the packaged catalog from [the community repository](https://github.com/gpustack/community-inference-backends/commit/${{ needs.bundle.outputs.revision }}).
+            Review image references, launch commands and any removed versions before merging.
+          delete-branch: true

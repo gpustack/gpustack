@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 4
+  backend_parameters:
+  - --tensor-parallel-size=4
+  - --enforce-eager

@@ -819,4 +819,6 @@ def require_org_role(*allowed: OrgRole, allow_system: bool = False):
         ctx.assert_org_role(*allowed)
         return ctx
 
+    _dep.required_org_roles = frozenset(allowed)
+    _dep.allow_system = allow_system
     return _dep

@@ -82,7 +82,7 @@ Setting attention block size to 544 tokens to ensure that attention page size is
 3. 在 `Provider Source` 抽屉中选择以下三种来源之一：
 
     - `Yaml File`：将内容粘贴到编辑器，或单击 `Import` 将文件加载到编辑器。
-    - `URL`：填写 `Source URL`。GPUStack Server 会在保存时及单击 `Update Now` 时获取此文件。URL 必须使用 `http(s)`，不能包含凭据，必须直接指向文件本身而非仓库页面，且文件必须采用 UTF-8 编码，大小不超过 4 MB。
+    - `URL`：填写 `Source URL`。GPUStack Server 会在保存时及单击 `Update Now` 时获取此文件。URL 必须使用 `http(s)`，不能包含凭据，必须直接指向文件本身而非仓库页面，且文件必须采用 UTF-8 编码，大小不超过 16 MiB。
     - `Embedded`：恢复使用当前版本内置的提供商。
 
 4. 单击 `Save` 按钮。

@@ -4,6 +4,7 @@ import sys
 import threading
 from typing import List, Union
 from unittest.mock import patch
+import aiofiles
 import pytest
 
 from gpustack.worker import logs as worker_logs
@@ -166,6 +167,35 @@ async def test_log_generator_default(sample_log_file):
 
 
 @pytest.mark.asyncio
+async def test_log_replay_batches_reads_without_combining_lines(tmp_path, monkeypatch):
+    path = tmp_path / "container.log"
+    lines = [
+        "ready\n",
+        *[f"step {i}\n" for i in range(1000)],
+        "图" * 8192 + "\n",
+        "end",
+    ]
+    path.write_text("".join(lines), encoding="utf-8")
+    batches = []
+    readlines = worker_logs.AsyncTextIOWrapper.readlines
+
+    async def record_batch(file, hint=-1):
+        batch = await readlines(file, hint)
+        batches.append(len(batch))
+        return batch
+
+    monkeypatch.setattr(worker_logs.AsyncTextIOWrapper, "readlines", record_batch)
+    stream = log_generator(str(path), LogOptions())
+    try:
+        assert normalize_newlines(await anext(stream)) == lines[0]
+        assert not batches
+        assert normalize_newlines([line async for line in stream]) == lines[1:]
+    finally:
+        await stream.aclose()
+    assert any(1 < size < len(lines) - 1 for size in batches)
+
+
+@pytest.mark.asyncio
 async def test_log_generator_tail(sample_log_file):
     options = LogOptions(tail=2)
     log_path = str(sample_log_file)
@@ -203,6 +233,44 @@ async def test_log_generator_follow(sample_log_file):
         assert normalize_newlines(line6) == "line6\n"
     except StopAsyncIteration:
         pytest.fail("Expected a new line in the log file")
+
+
+@pytest.mark.asyncio
+async def test_preparation_handoff_bounds_unread_bytes_while_writer_continues(tmp_path):
+    path = tmp_path / "main.log"
+    path.write_text("已发送\n待发送\n")
+    stop = asyncio.Event()
+    stream = log_generator(
+        str(path), LogOptions(follow=True, stop_event=stop, drain_on_stop=True)
+    )
+    try:
+        assert await anext(stream) == "已发送\n"
+        with path.open("ab") as output:
+            output.write(b"\x1b[2K100%\r")
+        stop.set()
+        assert await anext(stream) == "待发送\n"
+        with path.open("ab") as output:
+            output.write(b"after handoff\n")
+        assert await anext(stream) == "\x1b[2K100%\r"
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_normal_follow_stop_keeps_immediate_eof(tmp_path):
+    path = tmp_path / "main.log"
+    path.write_text("sent\n")
+    stop = asyncio.Event()
+    async with aiofiles.open(path, "r") as file:
+        stream = worker_logs.follow_file(file, stop)
+        assert await anext(stream) == "sent\n"
+        with path.open("a") as output:
+            output.write("unread\n")
+        stop.set()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(stream), 1)
 
 
 @pytest.mark.asyncio

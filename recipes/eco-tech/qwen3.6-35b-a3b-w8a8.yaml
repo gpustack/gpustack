@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: int8
+  hardware:
+  - ascend_910b
+  gpu_count: 2
+  backend_parameters:
+  - --tensor-parallel-size=2
+  - --quantization=ascend
+  - --enable-expert-parallel
+  - --safetensors-load-strategy=lazy
+  - --mm-encoder-tp-mode=data
+  - --max-model-len=135168
+  - --max-num-batched-tokens=4096
+  - --max-num-seqs=128
+  - --gpu-memory-utilization=0.9
+  - --compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY"}
+  - --enable-auto-tool-choice
+  - --tool-call-parser=qwen3_coder
+  - --reasoning-parser=qwen3
+  env:
+    HCCL_BUFFSIZE: '1024'
+    HCCL_OP_EXPANSION_MODE: AIV
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

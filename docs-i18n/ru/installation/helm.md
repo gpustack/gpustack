@@ -27,7 +27,7 @@ translation_status: translated
 
 - Сервер GPUStack развернут как `StatefulSet` и в настоящее время **не** поддерживает более одной реплики.
 - По умолчанию используется встроенная база данных `PostgreSQL`. Для производства рекомендуется указать внешнюю базу данных через `server.externalDatabaseURL`.
-- Плагины Higress обслуживаются специальным развертыванием (Deployment), установленным вместе с GPUStack; по умолчанию оно работает на образе сервера GPUStack, поэтому версии модулей плагинов синхронизированы с сервером. Шлюз Higress загружает плагины из этого сервиса при перезапуске; если сервис недоступен, запуск шлюза блокируется до тех пор, пока плагины не станут доступны.
+- Плагины Higress обслуживаются специальным развертыванием (Deployment), установленным вместе с GPUStack; по умолчанию оно работает на образе сервера GPUStack, поэтому версии модулей плагинов синхронизированы с сервером. Шлюз Higress загружает плагины из этого сервиса при перезапуске; если сервис недоступен, запуск шлюза блокируется до тех пор, пока плагины не станут доступны. Каждая реплика шлюза при запуске одновременно загружает из этого сервиса каждый модуль плагина, поэтому ресурсы сервиса (`higressPlugins.resources`) должны выдерживать этот всплеск: если загрузка не завершается в пределах тайм-аута агента шлюза, Pod шлюза остаётся неготовым до перезапуска.
 - Входящий в комплект субчарт `higress-core` развертывает Higress в качестве входного контроллера кластера. Если другой входящий контроллер уже запущен, установите `higress-core.enabled=false` и укажите `gateway.ingressClassname` на существующий экземпляр Higress.
 
 ## Установите k3s (необязательно) { #install-k3s-optional }
@@ -105,7 +105,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 Убедитесь, что IngressClass доступен и что его имя соответствует `gateway.ingressClassname`:
@@ -155,11 +155,13 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
+Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`. Любое другое имя (например, опечатка) приводит к ошибке рендеринга со списком поддерживаемых значений.
 
 !!! note
 
     Каждый набор демонов графического процессора получает автоматическую метку присутствия PCI `nodeSelector` (например, `feature.node.kubernetes.io/pci-10de.present: "true"` для NVIDIA), рекламируемую Node Feature Discovery. **NFD должен быть установлен** в кластере, иначе ни один узел не будет нести необходимые метки и все рабочие модули останутся `Pending`.
+
+    Производитель `intel` является исключением: идентификатор PCI-производителя Intel (`8086`) используется также сетевыми картами и встроенными GPU, поэтому чарт устанавливает правило NFD `NodeFeatureRule`, которое публикует метку `feature.node.kubernetes.io/pci-03_8086.present` для устройств Intel класса дисплея (`03xx`), и выбирает узлы по ней вместе с `feature.gpustack.ai/acceleratable=true`. Для этого требуется CRD `NodeFeatureRule` из NFD. Чтобы вместо этого использовать собственные метки (это также отключает встроенное правило), задайте `worker.intel.nodeSelector`, например `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`. Узлы только со встроенным GPU помечаются оператором как `acceleratable=false` и запускают CPU-воркер; однако узел рабочей станции со встроенным GPU Intel и дискретным GPU другого производителя (например, NVIDIA) получает `acceleratable=true` от другого производителя, поэтому при включении нескольких производителей (например, `worker.gpuVendors={nvidia,intel}`) соответствует обоим DaemonSet и вызывает гонку из-за podAntiAffinity по имени хоста — задайте `worker.intel.nodeSelector`, чтобы привязать Intel-воркер к узлам с дискретными Intel GPU. Pod-ы моделей получают карты Intel через `worker.intel.injectionPolicy` (по умолчанию пусто, что передаёт выбор рантайму `Auto`: KDP при управлении картами Intel оператором и откат к `Env` в остальных случаях); см. [требования к Intel GPU](requirements.md#intel-gpu).
 
 Всякий раз, когда в списке указан хотя бы один поставщик графического процессора (т. е. `worker.gpuVendors` не пусто), каждый рабочий модуль дополнительно получает обязательный `podAntiAffinity` (topologyKey=hostname), поэтому два рабочих не могут совместно использовать узел — это защищает порты `hostNetwork: true` от коллизий.
 
@@ -302,7 +304,7 @@ worker:
 
 ### Получение образов из частного реестра { #pulling-images-from-a-private-registry }
 
-Чтобы загружать все образы (сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core: gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`. Благодаря распространению глобальных значений Helm одна настройка применяется ко всем образам:
+Чтобы загружать образы сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core (gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -312,7 +314,9 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` также передается на сервер как `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`, гарантируя, что образы механизма вывода (например, vLLM, llama.cpp) извлекаются из одного и того же реестра.
 
-Чтобы предоставить учетные данные извлечения, чарт может создать секрет `docker-registry` с именем `gpustack-image-pull-secret` и подключить его ко всем модулям:
+Если вы включаете Promtail или встроенный Higress Plugin Server, [настройте их частные репозитории образов отдельно](./air-gapped.md#optional-higress-images-for-helm).
+
+Чтобы предоставить учетные данные извлечения для рабочих нагрузок GPUStack, чарт может создать секрет `docker-registry` с именем `gpustack-image-pull-secret`:
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -398,8 +402,8 @@ global:
 2. Остановите собственные контроллеры оператора, но оставьте версию установленной, чтобы контроллеры Kueue продолжали работать — именно они завершают удаление на следующем этапе. Пока `gpustack-operator-worker` и `gpustack-operator-device-manager-*` DaemonSets работают, они воссоздают `LocalQueue`, `ClusterQueue` и `gpustack-node-devices` AdmissionCheck, как только вы их удаляете, поэтому счетчики никогда не достигают нуля:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

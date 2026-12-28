@@ -14,10 +14,14 @@ import pytest
 
 from gpustack.schemas.models import (
     ComputedResourceClaim,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
+    ModelInstanceStateEnum,
     ModelInstanceWorkload,
+    PDModeEnum,
+    RoleSpec,
     SourceEnum,
 )
 from gpustack.scheduler.scheduler import apply_candidate_to_instance
@@ -552,7 +556,12 @@ async def test_group_last_member_failure_has_zero_assignment_writes(
         'Group placement was fenced by a concurrent lifecycle or Worker change'
         in caplog.text
     )
-    assert caplog.records[-1].args == placement_identity
+    assert caplog.records[-1].levelname == 'INFO'
+    assert caplog.records[-1].args[:2] == placement_identity
+    if failure == 'drain':
+        assert 'draining' in caplog.records[-1].args[2]
+    else:
+        assert 'w8' in caplog.records[-1].args[2]
 
 
 @pytest.mark.asyncio
@@ -700,3 +709,275 @@ async def test_unbound_cohort_returns_before_resource_and_filter_work(
     selector.assert_not_called()
     if view is not None:
         view.with_model_instances.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "new_state,new_worker_id",
+    [
+        (ModelInstanceStateEnum.SCHEDULED, 8),
+        (ModelInstanceStateEnum.DOWNLOADING, 8),
+        (ModelInstanceStateEnum.STARTING, 8),
+        (ModelInstanceStateEnum.ERROR, None),
+    ],
+)
+async def test_schedule_one_drops_stale_queued_non_router_instance(
+    monkeypatch, new_state, new_worker_id
+):
+    from unittest.mock import MagicMock
+    from gpustack.scheduler import scheduler
+
+    queued = _instance().model_copy(
+        update={
+            "role": "prefill",
+            "group_id": "g1",
+            "state": ModelInstanceStateEnum.ANALYZING,
+            "worker_id": None,
+        }
+    )
+    persisted = queued.model_copy(
+        deep=True, update={"state": new_state, "worker_id": new_worker_id}
+    )
+    runner = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    runner._config = SimpleNamespace()
+    runner._try_schedule_group = AsyncMock(
+        side_effect=AssertionError("stale queue item must not schedule group")
+    )
+    find = AsyncMock(
+        side_effect=AssertionError("stale queue item must not call find_candidate")
+    )
+    apply_mock = AsyncMock(
+        side_effect=AssertionError("stale queue item must not apply candidate")
+    )
+    monkeypatch.setattr(scheduler, "async_session", MagicMock())
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[object()]))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=_model()))
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=persisted))
+    monkeypatch.setattr(scheduler, "find_candidate", find)
+    monkeypatch.setattr(scheduler, "apply_candidate_to_instance", apply_mock)
+
+    await runner._schedule_one(queued)
+
+    assert persisted.worker_id == new_worker_id
+    assert persisted.state == new_state
+    runner._try_schedule_group.assert_not_awaited()
+    find.assert_not_awaited()
+    apply_mock.assert_not_awaited()
+
+
+def _setup_group_evaluation(
+    monkeypatch,
+    *,
+    states=None,
+    worker_ids=None,
+    updated_at=None,
+    pd_revision_id=None,
+    eval_side_effect=None,
+):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    from weakref import WeakValueDictionary
+    from gpustack.scheduler import scheduler
+
+    now = datetime.now(timezone.utc)
+    roles = ["prefill", "prefill", "decode"]
+    states = states or [ModelInstanceStateEnum.PENDING] * len(roles)
+    worker_ids = worker_ids or [None] * len(roles)
+    updated_at = updated_at or [now] * len(roles)
+    model = _model().model_copy(
+        update={
+            "disaggregation": DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+            "roles": [
+                RoleSpec(name="prefill", replicas=2),
+                RoleSpec(name="decode", replicas=1),
+            ],
+        }
+    )
+    rows = {
+        idx: ModelInstance(
+            id=idx,
+            cluster_id=1,
+            name=f"pd-{role}-{idx}",
+            model_id=model.id,
+            model_name=model.name,
+            role=role,
+            group_id="g1",
+            pd_revision_id=pd_revision_id,
+            worker_id=wid,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            state=state,
+            created_at=now,
+            updated_at=ts,
+        )
+        for idx, (role, state, wid, ts) in enumerate(
+            zip(roles, states, worker_ids, updated_at), 1
+        )
+    }
+    session = MagicMock()
+    session.commit = AsyncMock()
+    session.rollback = AsyncMock()
+
+    @asynccontextmanager
+    async def session_cm():
+        yield session
+
+    async def persist_one(row):
+        rows[row.id] = row.model_copy(deep=True)
+
+    async def persist_batch(batch):
+        for row in batch:
+            rows[row.id] = row.model_copy(deep=True)
+
+    monkeypatch.setattr(scheduler, "async_session", session_cm)
+    monkeypatch.setattr(
+        ModelInstance,
+        "one_by_id",
+        AsyncMock(
+            side_effect=lambda _s, row_id, **k: rows[row_id].model_copy(deep=True)
+        ),
+    )
+    monkeypatch.setattr(
+        ModelInstance,
+        "all_by_field",
+        AsyncMock(
+            side_effect=lambda _s, _f, _v, **k: [
+                rows[k_id].model_copy(deep=True) for k_id in sorted(rows)
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        Model, "one_by_id", AsyncMock(return_value=model.model_copy(deep=True))
+    )
+    monkeypatch.setattr(
+        scheduler, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        scheduler, "prioritize_workers_with_model_files", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(scheduler, "is_gguf_model", lambda _m: False)
+    eval_mock = AsyncMock(return_value=False, side_effect=eval_side_effect)
+    monkeypatch.setattr(scheduler, "evaluate_pretrained_config", eval_mock)
+    monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
+    update_mock = AsyncMock(side_effect=persist_one)
+    batch_mock = AsyncMock(side_effect=persist_batch)
+    monkeypatch.setattr(
+        scheduler,
+        "ModelInstanceService",
+        lambda _s: SimpleNamespace(update=update_mock, batch_update=batch_mock),
+    )
+
+    enqueued = []
+    runner = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    runner._config = SimpleNamespace()
+    runner._evaluation_locks = WeakValueDictionary()
+    runner._queue = SimpleNamespace(
+        put=AsyncMock(side_effect=lambda item: enqueued.append(item))
+    )
+    return runner, rows, enqueued, eval_mock, batch_mock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["concurrent", "sequential"])
+async def test_forming_group_evaluation_coalesces_siblings_and_enqueues_once(
+    monkeypatch, mode
+):
+    import asyncio
+
+    runner, rows, enqueued, eval_mock, batch_mock = _setup_group_evaluation(monkeypatch)
+    snapshots = [rows[idx].model_copy(deep=True) for idx in sorted(rows)]
+    if mode == "concurrent":
+        await asyncio.gather(*(runner._evaluate(snap) for snap in snapshots))
+    else:
+        for snap in snapshots:
+            await runner._evaluate(snap)
+
+    eval_mock.assert_awaited_once()
+    batch_mock.assert_awaited_once()
+    assert len(enqueued) == 1
+    assert enqueued[0].id == 1
+    assert all(row.state == ModelInstanceStateEnum.ANALYZING for row in rows.values())
+    assert all(
+        row.state_message == "Evaluating resource requirements" for row in rows.values()
+    )
+
+
+@pytest.mark.asyncio
+async def test_forming_group_evaluation_failure_leaves_siblings_pending(monkeypatch):
+    from gpustack.validation.pd.environment import PDPairingError
+
+    runner, rows, enqueued, eval_mock, batch_mock = _setup_group_evaluation(
+        monkeypatch, eval_side_effect=PDPairingError("incompatible pairing")
+    )
+
+    await runner._evaluate(rows[1].model_copy(deep=True))
+
+    eval_mock.assert_awaited_once()
+    batch_mock.assert_not_awaited()
+    assert enqueued == []
+    assert rows[1].state == ModelInstanceStateEnum.ERROR
+    assert rows[2].state == ModelInstanceStateEnum.PENDING
+    assert rows[3].state == ModelInstanceStateEnum.PENDING
+
+
+@pytest.mark.asyncio
+async def test_scale_out_does_not_claim_pending_group_siblings(monkeypatch):
+    import asyncio
+
+    runner, rows, enqueued, eval_mock, batch_mock = _setup_group_evaluation(
+        monkeypatch,
+        states=[
+            ModelInstanceStateEnum.RUNNING,
+            ModelInstanceStateEnum.PENDING,
+            ModelInstanceStateEnum.PENDING,
+        ],
+        worker_ids=[7, None, None],
+    )
+    new_members = [rows[2].model_copy(deep=True), rows[3].model_copy(deep=True)]
+
+    await asyncio.gather(*(runner._evaluate(snap) for snap in new_members))
+
+    assert eval_mock.await_count == 2
+    batch_mock.assert_not_awaited()
+    assert [item.id for item in enqueued] == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_stale_analyzing_group_retry_coalesces_siblings(monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    stale_ts = datetime.now(timezone.utc) - timedelta(minutes=4)
+    runner, rows, enqueued, eval_mock, batch_mock = _setup_group_evaluation(
+        monkeypatch,
+        states=[ModelInstanceStateEnum.ANALYZING] * 3,
+        updated_at=[stale_ts] * 3,
+    )
+    snapshots = [rows[idx].model_copy(deep=True) for idx in sorted(rows)]
+
+    await asyncio.gather(*(runner._evaluate(snap) for snap in snapshots))
+
+    eval_mock.assert_awaited_once()
+    batch_mock.assert_awaited_once()
+    assert [item.id for item in enqueued] == [1]
+    assert rows[2].updated_at > stale_ts
+    assert rows[3].updated_at > stale_ts
+
+
+@pytest.mark.asyncio
+async def test_bound_pd_revision_coalesces_forming_group_siblings(monkeypatch):
+    import asyncio
+
+    runner, rows, enqueued, eval_mock, batch_mock = _setup_group_evaluation(
+        monkeypatch, pd_revision_id=23
+    )
+    snapshots = [rows[idx].model_copy(deep=True) for idx in sorted(rows)]
+
+    await asyncio.gather(*(runner._evaluate(snap) for snap in snapshots))
+
+    eval_mock.assert_not_awaited()
+    batch_mock.assert_awaited_once()
+    assert [item.id for item in enqueued] == [1]
+    assert all(row.state == ModelInstanceStateEnum.ANALYZING for row in rows.values())

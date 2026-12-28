@@ -1,13 +1,14 @@
 import os
 from urllib.parse import unquote, urlparse, urlunparse
 import aiohttp
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import logging
 import re
 from typing import Annotated, Callable, Optional
 from functools import partial
 
 from fastapi import APIRouter, Depends, Request, Response
+from starlette.types import Receive, Scope, Send
 
 from gpustack.api.auth import get_current_user
 from gpustack.api.exceptions import ForbiddenException
@@ -302,9 +303,44 @@ def proxy_rule_header_func(attach_token: bool, headers: dict) -> dict:
     return headers
 
 
+class _UpstreamStreamingResponse(StreamingResponse):
+    """
+    Relays an upstream aiohttp response body to the client chunk by chunk.
+
+    Allow-listed upstream URLs can serve arbitrarily large bodies (Hugging
+    Face and ModelScope ``/resolve/`` URLs point at multi-GB weight shards),
+    so the body is never buffered in server memory; ASGI flow control keeps
+    the upstream read pace at the client's. The upstream response and its
+    session are closed once the response ends for any reason: body fully
+    sent, upstream read error, client disconnect or cancellation.
+    """
+
+    def __init__(
+        self,
+        upstream: aiohttp.ClientResponse,
+        session: aiohttp.ClientSession,
+        headers: dict,
+    ):
+        super().__init__(
+            upstream.content.iter_any(),
+            status_code=upstream.status,
+            headers=headers,
+            media_type=headers.get("Content-Type"),
+        )
+        self._upstream = upstream
+        self._session = session
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._upstream.close()
+            await self._session.close()
+
+
 async def proxy_to(
     request: Request, url: str, header_func: Optional[Callable[[dict], dict]] = None
-):
+) -> Response:
     forwarded_headers = process_headers(request.headers)
     if header_func is not None:
         forwarded_headers = header_func(forwarded_headers)
@@ -316,27 +352,27 @@ async def proxy_to(
         )
 
         use_proxy_env = use_proxy_env_for_url(url)
-        async with aiohttp.ClientSession(
-            timeout=timeout, trust_env=use_proxy_env
-        ) as session:
-            async with session.request(
+        session = aiohttp.ClientSession(timeout=timeout, trust_env=use_proxy_env)
+        resp = None
+        try:
+            resp = await session.request(
                 method=request.method,
                 url=url,
                 headers=forwarded_headers,
                 data=data,
-            ) as resp:
-                content = await resp.read()
-                headers = {
-                    k: v
-                    for k, v in resp.headers.items()
-                    if k.lower() not in HEADER_SKIPPED
-                }
-                return Response(
-                    status_code=resp.status,
-                    content=content,
-                    headers=headers,
-                    media_type=headers.get("Content-Type"),
-                )
+            )
+            headers = {
+                k: v for k, v in resp.headers.items() if k.lower() not in HEADER_SKIPPED
+            }
+            # Building the response can fail, e.g. Starlette rejects a header
+            # value that is not Latin-1 encodable; the streaming response only
+            # takes ownership of the upstream and session once it exists.
+            return _UpstreamStreamingResponse(resp, session, headers)
+        except BaseException:
+            if resp is not None:
+                resp.close()
+            await session.close()
+            raise
     except Exception as e:
         logger.error(f"Error proxying request to {url}: {e}", exc_info=True)
         return JSONResponse(

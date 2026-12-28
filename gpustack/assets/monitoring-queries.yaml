@@ -16,6 +16,7 @@ time_windows:
   hardware:
     target_points: 240
     min_step_seconds: 15
+    rate_window_extra_seconds: 60
     freshness_seconds: 120
   # Engine and hardware share the benchmark evaluation grid. This does not
   # shorten the LLM rolling rate window or create additional scrape samples.
@@ -48,6 +49,12 @@ profiles:
     kind: gauge
     expressions:
       sample: ${family}${selector}
+  conductor_index:
+    kind: gauge
+    expressions:
+      sample: >-
+        (${family}${selector}) and
+        ((gpustack:kv_conductor_sampled_at_seconds${selector}) >= time() - 45)
   scheduler_queue_total:
     kind: gauge
     # SGLang emits a total and optional per-priority breakdowns. An empty
@@ -100,6 +107,13 @@ profiles:
     expressions:
       sample: >-
         (${selector}) and (time() - timestamp(${selector}) <= ${freshness_seconds})
+  hardware_counter:
+    kind: counter
+    scope: hardware
+    expressions:
+      rate: rate(${selector}[${window_seconds}s])
+      increase: increase(${selector}[${window_seconds}s])
+      window_rate: (${expression}) / ${window_seconds}
   gateway_average:
     kind: histogram
     scope: gateway
@@ -384,6 +398,98 @@ metrics:
     measurement_scope: router_observed_request
     query_profile: histogram
     section: pd
+  encoder_requests:
+    family: gpustack:encoder_requests_total
+    kind: counter
+    unit: requests/s
+    measurement_scope: encoder_processed_requests
+    query_profile: counter
+    section: pd
+    backend_overrides:
+      vllm:
+        # The native counter includes every finished reason.
+        family: gpustack:request_success_total
+  encoder_pending_requests:
+    family: gpustack:encoder_dp_pending_requests
+    kind: gauge
+    unit: requests
+    measurement_scope: encoder_pending_requests
+    query_profile: gauge
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:num_requests_waiting
+  encoder_queue_wait:
+    family: gpustack:encoder_queue_wait_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_queue_wait
+    query_profile: histogram
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:request_queue_time_seconds
+  encoder_preprocess:
+    family: gpustack:encoder_preprocess_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_preprocess
+    query_profile: histogram
+    section: pd
+  encoder_forward:
+    family: gpustack:encoder_model_forward_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_model_forward
+    query_profile: histogram
+    section: pd
+  encoder_transfer:
+    family: gpustack:encoder_transfer_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_transfer
+    query_profile: histogram
+    section: pd
+  encoder_e2e:
+    family: gpustack:encoder_request_e2e_latency_seconds
+    kind: histogram
+    unit: seconds
+    measurement_scope: encoder_request_e2e
+    query_profile: histogram
+    section: pd
+    backend_overrides:
+      vllm:
+        family: gpustack:e2e_request_latency_seconds
+  encoder_cache_hit_rate:
+    family: gpustack:encoder_cache_hit_files_total
+    kind: counter
+    unit: percent
+    measurement_scope: encoder_file_cache_lookup_ratio
+    query_profile: counter
+    section: pd
+    denominator: gpustack:encoder_cache_total_files_total
+    scale: 100
+  router_endpoint_inflight:
+    family: gpustack:motor_router_endpoint_inflight_requests
+    kind: gauge
+    unit: requests
+    measurement_scope: router_endpoint_state
+    query_profile: gauge
+    section: pd
+  router_endpoint_load:
+    family: gpustack:motor_router_endpoint_load_score
+    kind: gauge
+    unit: score
+    measurement_scope: router_endpoint_state
+    query_profile: gauge
+    section: pd
+  kv_conductor_index_blocks:
+    family: gpustack:kv_conductor_index_blocks
+    kind: gauge
+    unit: blocks
+    measurement_scope: kv_conductor_index
+    query_profile: conductor_index
+    section: pd
 hardware_metrics:
   gpu_utilization:
     family: worker_gpu_utilization_percent
@@ -449,6 +555,118 @@ hardware_metrics:
     minimum: 0
     maximum: 100
     model_resource: false
+  rdma_port_state:
+    family: worker_rdma_port_state
+    kind: gauge
+    unit: state
+    query_profile: hardware_gauge
+    minimum: 0
+    maximum: 6
+    model_resource: false
+  rdma_link_down:
+    family: worker_rdma_link_down_total
+    kind: counter
+    unit: events
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_pcs_symbol_errors:
+    family: worker_rdma_pcs_symbol_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_corrected_bits:
+    family: worker_rdma_fec_corrected_bits_total
+    kind: counter
+    unit: bits
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_corrected_blocks:
+    family: worker_rdma_fec_corrected_blocks_total
+    kind: counter
+    unit: blocks
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_fec_uncorrectable_blocks:
+    family: worker_rdma_fec_uncorrectable_blocks_total
+    kind: counter
+    unit: blocks
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_port_rcv_errors:
+    family: worker_rdma_port_rcv_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_port_xmit_discards:
+    family: worker_rdma_port_xmit_discards_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_excessive_buffer_overrun_errors:
+    family: worker_rdma_excessive_buffer_overrun_errors_total
+    kind: counter
+    unit: errors
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_np_cnp_sent:
+    family: worker_rdma_np_cnp_sent_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_rp_cnp_handled:
+    family: worker_rdma_rp_cnp_handled_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_out_of_buffer:
+    family: worker_rdma_out_of_buffer_total
+    kind: counter
+    unit: packets
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_rx_bytes:
+    family: worker_rdma_rx_bytes_total
+    kind: counter
+    unit: bytes_per_second
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
+  rdma_tx_bytes:
+    family: worker_rdma_tx_bytes_total
+    kind: counter
+    unit: bytes_per_second
+    query_profile: hardware_counter
+    minimum: 0
+    maximum: null
+    model_resource: false
 charts:
   model.pd_ingress:
     description: Service-ingress experience, unavailable until collected
@@ -482,6 +700,27 @@ charts:
     - router_requests
     - router_request_duration
     - router_health
+    - router_endpoint_inflight
+    - router_endpoint_load
+    apis:
+    - model_runtime
+  model.encoder:
+    description: Independent Encoder load, vision stages and file cache
+    metrics:
+    - encoder_requests
+    - encoder_pending_requests
+    - encoder_queue_wait
+    - encoder_preprocess
+    - encoder_forward
+    - encoder_transfer
+    - encoder_e2e
+    - encoder_cache_hit_rate
+    apis:
+    - model_runtime
+  model.kv_conductor_index:
+    description: Fresh KV blocks indexed by the managed Conductor
+    metrics:
+    - kv_conductor_index_blocks
     apis:
     - model_runtime
   model.ttft:
@@ -550,6 +789,7 @@ charts:
     - model_resource
     - worker_resource
     - gpu_resource
+    - cluster_resource
   gpu.memory:
     description: GPU memory usage and utilization
     metrics:
@@ -559,6 +799,7 @@ charts:
     - model_resource
     - worker_resource
     - gpu_resource
+    - cluster_resource
     derived_in_ui: Usage percent = used / total * 100, paired by device and timestamp. Device pages retain separate
       Used/Total series.
   gpu.power:
@@ -584,6 +825,7 @@ charts:
     apis:
     - model_resource
     - worker_resource
+    - cluster_resource
   worker.memory:
     description: Host memory
     metrics:
@@ -592,9 +834,44 @@ charts:
     apis:
     - model_resource
     - worker_resource
+    - cluster_resource
   worker.filesystem:
     description: Filesystem capacity utilization
     metrics:
     - filesystem_usage
+    apis:
+    - worker_resource
+  worker.rdma_link_health:
+    description: RDMA port state, link-down events, PCS symbol errors and FEC counters
+    metrics:
+    - rdma_port_state
+    - rdma_link_down
+    - rdma_pcs_symbol_errors
+    - rdma_fec_corrected_bits
+    - rdma_fec_corrected_blocks
+    - rdma_fec_uncorrectable_blocks
+    apis:
+    - worker_resource
+  worker.rdma_errors:
+    description: RDMA port receive errors, transmit discards and buffer overruns
+    metrics:
+    - rdma_port_rcv_errors
+    - rdma_port_xmit_discards
+    - rdma_excessive_buffer_overrun_errors
+    apis:
+    - worker_resource
+  worker.rdma_congestion:
+    description: RoCE congestion notification packets and out-of-buffer events
+    metrics:
+    - rdma_np_cnp_sent
+    - rdma_rp_cnp_handled
+    - rdma_out_of_buffer
+    apis:
+    - worker_resource
+  worker.rdma_throughput:
+    description: RDMA port receive and transmit byte throughput
+    metrics:
+    - rdma_rx_bytes
+    - rdma_tx_bytes
     apis:
     - worker_resource

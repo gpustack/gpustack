@@ -48,32 +48,39 @@ async def test_input_revalidation_uses_the_model_owner_without_an_explicit_scope
     from unittest.mock import AsyncMock
     from gpustack.scheduler.evaluator import evaluate_model_input
     from gpustack.schemas.inference_backend import InferenceBackend
-    from gpustack.schemas.models import Model, DisaggregationSpec, RoleSpec, SourceEnum
+    from gpustack.schemas.models import (
+        BackendEnum,
+        Model,
+        DisaggregationSpec,
+        RoleSpec,
+        SourceEnum,
+    )
 
     model = Model(
         name='pd',
         source=SourceEnum.LOCAL_PATH,
         local_path='/model',
-        backend='Custom',
+        backend='engine-custom',
         owner_principal_id=42,
-        image_name='parent:engine',
-        run_command='engine',
         roles=[
             RoleSpec(name='prefill'),
             RoleSpec(name='decode'),
-            RoleSpec(name='router', backend='router-custom'),
+            RoleSpec(
+                name='router',
+                backend='Custom',
+                image_name='custom/router:1',
+                run_command='router --port {{port}}',
+            ),
         ],
         disaggregation=DisaggregationSpec(mode='custom'),
     )
     if projection == 'spec':
         model = ModelSpec(**model.model_dump())
-    platform = InferenceBackend(
-        backend_name='router-custom', default_run_command='router {{PLATFORM_ONLY}}'
-    )
+    platform = InferenceBackend(backend_name='engine-custom', backend_family=None)
     owner = InferenceBackend(
-        backend_name='router-custom',
+        backend_name='engine-custom',
         owner_principal_id=42,
-        default_run_command='router --port {{port}}',
+        backend_family=BackendEnum.VLLM,
     )
     lookup = AsyncMock(
         side_effect=lambda session, fields: (
@@ -96,6 +103,7 @@ async def test_evaluation_cache_tracks_resolved_family_changes(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
+    from gpustack.api.tenant import TenantContext
     from gpustack.schemas.catalog_source import CatalogModelEntry, reconcile_catalog
     from gpustack.routes.model_evaluations import create_model_evaluation
     from gpustack.scheduler import evaluator
@@ -146,7 +154,12 @@ async def test_evaluation_cache_tracks_resolved_family_changes(
                 app=SimpleNamespace(state=SimpleNamespace(server_config=None))
             ),
             None,
-            SimpleNamespace(current_principal_id=42),
+            TenantContext(
+                user=None,
+                is_platform_admin=False,
+                current_principal_id=42,
+                org_role=None,
+            ),
             ModelEvaluationRequest(model_specs=[model]),
         )
         assert model.owner_principal_id == 42
@@ -187,9 +200,12 @@ async def test_evaluation_binds_existing_distributed_allocation_in_its_own_org(
     existing.backend = "vendor"
     instance = SimpleNamespace(
         id=23,
+        worker_id=None,
         role=None,
         model=existing,
-        distributed_servers=SimpleNamespace(subordinate_workers=[object()]),
+        distributed_servers=SimpleNamespace(
+            subordinate_workers=[SimpleNamespace(worker_id=2)]
+        ),
     )
     definition = InferenceBackend(
         backend_name="vendor", owner_principal_id=7, backend_family=BackendEnum.VLLM

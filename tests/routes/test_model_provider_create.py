@@ -125,3 +125,33 @@ async def test_create_without_clone(provider_store):
     assert saved["owner_principal_id"] == 20
     assert saved["api_tokens"] == ["test-new-token"]
     assert result.owner_principal_id == 20
+
+
+@pytest.mark.asyncio
+async def test_create_without_tokens_is_tokenless(provider_store):
+    # The request body may omit api_tokens entirely. The stored row is then
+    # tokenless, and the create response -- the public view -- must describe
+    # it rather than fail validation, otherwise the row is persisted yet the
+    # caller sees a 500 and the listing breaks from then on.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "npu-bge",
+            "config": {
+                "type": "openai",
+                "openaiCustomUrl": "http://192.168.10.120:8101/v1",
+            },
+            "models": [{"name": "bge-m3-npu", "category": "embedding"}],
+        }
+    )
+
+    result = await route_module.create_model_provider(None, ctx, input)
+
+    saved = provider_store.create.call_args.kwargs["source"]
+    assert saved["api_tokens"] == []
+    assert result.api_tokens == []

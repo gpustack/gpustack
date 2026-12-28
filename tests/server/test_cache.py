@@ -8,6 +8,7 @@ from gpustack.logging import TRACE_LEVEL, setup_logging
 from gpustack.server import cache as cache_module
 from gpustack.server.cache import (
     build_cache_key,
+    bypass_locked_cache,
     delete_cache_by_key,
     locked_cached,
     class_key,
@@ -115,6 +116,25 @@ class TestBuildCacheKey:
 
 
 class TestLockedCached:
+    @pytest.mark.asyncio
+    async def test_bypass_is_task_local_and_restores_cache_after_failure(self):
+        class Service:
+            @locked_cached(cache=make_cache())
+            async def fetch(self):
+                return value
+
+        service = Service()
+        value = "cached"
+        assert await service.fetch() == "cached"
+        value = "live"
+        other = asyncio.create_task(service.fetch())
+        with pytest.raises(RuntimeError, match="policy failed"):
+            with bypass_locked_cache():
+                assert await other == "cached"
+                assert await service.fetch() == "live"
+                raise RuntimeError("policy failed")
+        assert await service.fetch() == "cached"
+
     @pytest.mark.asyncio
     async def test_result_is_cached_on_second_call(self):
         call_count = 0
@@ -456,3 +476,210 @@ async def test_cache_logs_do_not_expose_keys(monkeypatch, caplog, invalidation):
     assert caplog.records
     assert credential not in caplog.text
     assert key not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalidate_cache_by_key_sync_evicts_and_broadcasts(monkeypatch):
+    coordinator = MagicMock()
+    coordinator.publish = AsyncMock()
+    monkeypatch.setattr(cache_module, "_coordinator", coordinator)
+
+    await global_cache.clear()
+    try:
+        key = "ClusterService.get_by_id(7,)"
+        await cache_module.set_cache_by_key(key, "cached-cluster", ttl=60)
+        assert await global_cache.get(key) == "cached-cluster"
+
+        cache_module.invalidate_cache_by_key_sync(_key=key, sync_coordinator=True)
+        # Check immediate eviction and task registration before yielding.
+        # Awaiting cache.get() can let the broadcast finish and unregister.
+        assert key not in global_cache._cache
+        assert len(cache_module._pending_tasks) == 1
+        await asyncio.gather(*list(cache_module._pending_tasks))
+        await asyncio.sleep(0)
+        assert not cache_module._pending_tasks
+        coordinator.publish.assert_awaited_once()
+    finally:
+        await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_post_commit_hook_failure_does_not_skip_event_bus_publish(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import EventType
+
+    published = []
+
+    async def fake_publish(topic, event):
+        published.append((topic, event.id))
+
+    called_after = []
+
+    def boom(_event):
+        raise RuntimeError("hook failure")
+
+    def after(event):
+        called_after.append(event.id)
+
+    monkeypatch.setattr(ar.event_bus, "publish", fake_publish)
+    monkeypatch.setitem(ar._POST_COMMIT_HOOKS, "hook_test_topic", [boom, after])
+
+    pending = ar.CommitEvent(
+        "hook_test_topic", EventType.UPDATED, SimpleNamespace(id=5)
+    )
+    fake_session = SimpleNamespace(
+        get_nested_transaction=lambda: None,
+        info={"pending_events": [pending]},
+    )
+    ar.send_post_commit_events(fake_session)
+    await asyncio.sleep(0)
+
+    assert called_after == [5]
+    assert published == [("hook_test_topic", 5)]
+
+
+def test_build_cache_key_matches_default_arg_arities():
+    class MyService:
+        async def fetch(self, a: int, b: int = 1):
+            return a + b
+
+    svc = MyService()
+    k_default = cache_module.build_cache_key(svc.fetch, 10)
+    k_pos = cache_module.build_cache_key(svc.fetch, 10, 1)
+    k_kw = cache_module.build_cache_key(svc.fetch, 10, b=1)
+    assert k_default == k_pos == k_kw
+
+
+@pytest.mark.asyncio
+async def test_simple_memory_cache_uses_eager_ttl_handlers():
+    """The direct ``_cache`` fast path assumes aiocache expires entries eagerly
+    via scheduled ``_handlers`` rather than lazily inside ``get()``."""
+    test_cache = make_cache()
+    assert cache_module._is_fast_memory_cache(test_cache)
+    await test_cache.set("ttl-probe", "ok", ttl=60)
+    try:
+        assert "ttl-probe" in test_cache._handlers
+        assert test_cache._cache.get("ttl-probe") == "ok"
+    finally:
+        await test_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_cluster_post_commit_hook_invalidates_cached_cluster(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.mixins.active_record import CommitEvent, send_post_commit_events
+    from gpustack.server.bus import EventType
+    from gpustack.server.services import ClusterService
+
+    coordinator = MagicMock()
+    coordinator.publish = AsyncMock()
+    monkeypatch.setattr(cache_module, "_coordinator", coordinator)
+    await global_cache.clear()
+    try:
+        key = cache_module.build_cache_key(ClusterService.get_by_id, 11)
+        await cache_module.set_cache_by_key(key, SimpleNamespace(id=11, name="old"))
+        assert await global_cache.get(key) is not None
+
+        pending = CommitEvent("cluster", EventType.UPDATED, SimpleNamespace(id=11))
+        fake_session = SimpleNamespace(
+            get_nested_transaction=lambda: None,
+            info={"pending_events": [pending]},
+        )
+        send_post_commit_events(fake_session)
+
+        assert await global_cache.get(key) is None
+        await asyncio.sleep(0)
+        coordinator.publish.assert_awaited()
+    finally:
+        await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_worker_post_commit_hook_evicts_cached_worker():
+    from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
+    from gpustack.server.bus import Event, EventType
+    from gpustack.server.services import (
+        WorkerService,
+        _invalidate_worker_cache_on_commit,
+        get_worker_commit_gen,
+    )
+
+    await global_cache.clear()
+    try:
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 42)
+        worker = Worker(
+            id=42,
+            name="w-42",
+            hostname="w-42",
+            ip="10.0.0.42",
+            ifname="eth0",
+            port=10150,
+            worker_uuid="uuid-42",
+            cluster_id=1,
+            state=WorkerStateEnum.READY,
+            status=WorkerStatus(),
+        )
+        await cache_module.set_cache_by_key(key, worker, ttl=30)
+        assert await global_cache.get(key) is worker
+        gen_before = get_worker_commit_gen(42)
+
+        _invalidate_worker_cache_on_commit(
+            Event(type=EventType.UPDATED, data=worker, id=42)
+        )
+        assert await global_cache.get(key) is None
+        assert get_worker_commit_gen(42) == gen_before + 1
+    finally:
+        await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_locked_cached_skips_store_when_invalidated_during_fetch():
+    """An in-flight cache miss must not write back a stale snapshot after a
+    concurrent invalidation or write-through updates the same key."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class MyService:
+        @locked_cached()
+        async def fetch(self, item_id: int):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+                return "stale"
+            return "fresh"
+
+    svc = MyService()
+    await global_cache.clear()
+    try:
+        task = asyncio.create_task(svc.fetch(7))
+        await started.wait()
+        await delete_cache_by_key(svc.fetch, 7, sync_coordinator=False)
+        release.set()
+
+        assert await task == "stale"
+        key = cache_module.build_cache_key(svc.fetch, 7)
+        assert await global_cache.get(key) is None
+        assert await svc.fetch(7) == "fresh"
+        assert calls == 2
+    finally:
+        await global_cache.clear()
+
+
+def test_is_distributed_cache_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.server.coordinator.local import LocalCoordinator
+
+    monkeypatch.setattr(cache_module, "_coordinator", None)
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(cache_module, "_coordinator", LocalCoordinator())
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(
+        cache_module, "_coordinator", SimpleNamespace(is_distributed=True)
+    )
+    assert cache_module.is_distributed_cache_enabled() is True

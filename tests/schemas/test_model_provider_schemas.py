@@ -1,4 +1,6 @@
+import hashlib
 import typing
+from datetime import datetime, timezone
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -7,10 +9,13 @@ from gpustack.gateway.ai_proxy_types import AIProxyDefaultConfig
 from gpustack.schemas.model_provider import (
     ANTHROPIC_API_VERSION,
     ClaudeConfig,
+    ModelProvider,
     ModelProviderCreate,
     ModelProviderTypeEnum,
+    ModelProviderUpdate,
     OpenAIConfig,
     ProviderConfigType,
+    ProviderModel,
     QwenConfig,
 )
 
@@ -570,3 +575,55 @@ class TestClaudeVersion:
         )
 
         assert spec.claudeVersion == ANTHROPIC_API_VERSION
+
+
+class TestTokenlessProvider:
+    """A provider without any API token is legitimate: a self-hosted service
+    may not require auth, and ping omits the Authorization header for it. So
+    an empty ``api_tokens`` must survive every model the row passes through --
+    in particular the public view used by list / get, where rejecting it takes
+    the whole listing down for as long as that row exists."""
+
+    def _row(self, api_tokens):
+        now = datetime.now(timezone.utc)
+        return ModelProvider(
+            id=1,
+            owner_principal_id=1,
+            name="p",
+            created_at=now,
+            updated_at=now,
+            config=OpenAIConfig(
+                type=ModelProviderTypeEnum.OPENAI,
+                openaiCustomUrl="http://10.0.0.1:8101/v1",
+            ),
+            models=[ProviderModel(name="bge-m3", category="embedding")],
+            api_tokens=api_tokens,
+        )
+
+    def test_public_view_of_a_tokenless_row(self):
+        public = ModelProvider._convert_to_public_class(self._row([]))
+
+        assert public.api_tokens == []
+
+    def test_public_view_of_a_token_bearing_row(self):
+        public = ModelProvider._convert_to_public_class(self._row(["secret"]))
+
+        assert [token.hash for token in public.api_tokens] == [
+            hashlib.sha256(b"secret").hexdigest()
+        ]
+        assert all(token.input is None for token in public.api_tokens)
+
+    @pytest.mark.parametrize(
+        "payload,expected",
+        [
+            pytest.param({}, None, id="omitted-keeps-stored"),
+            pytest.param({"api_tokens": None}, None, id="null-keeps-stored"),
+            pytest.param({"api_tokens": []}, [], id="empty-clears"),
+        ],
+    )
+    def test_request_side_token_semantics(self, payload, expected):
+        update = ModelProviderUpdate.model_validate(
+            {"name": "p", "config": {"type": "openai"}, **payload}
+        )
+
+        assert update.api_tokens == expected

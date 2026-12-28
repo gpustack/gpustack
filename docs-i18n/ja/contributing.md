@@ -8,6 +8,8 @@ GPUStack への貢献に時間を割いていただき、ありがとうござ�
 
 [行動規範](./code-of-conduct.md)を確認し、遵守してください。
 
+モデルの起動設定を追加または更新するには、[デプロイレシピの貢献ガイド](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md)をご覧ください。
+
 ## Issue の報告 { #filing-issues }
 
 不具合や問題が見つかった場合は、まず既存の Issue を検索してください。同じ問題の報告や、対応中の解決策があるかもしれません。

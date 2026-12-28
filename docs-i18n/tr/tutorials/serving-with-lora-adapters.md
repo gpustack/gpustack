@@ -67,7 +67,7 @@ Her iki adaptör de `Qwen/Qwen3-8B`'ı temel model olarak bildirir. Bu kesin bir
 
 ## Adım 2: Bir LoRA Adaptörünü Çağırın { #step-2-invoke-a-lora-adapter }
 
-Dağıtımdan sonra GPUStack, her LoRA bağdaştırıcısı için otomatik olarak `<base-model-name>:<adapter-name>` adlı bir Model Rota oluşturur. Bu eğitimde üç rota elde ediliyor: `qwen3-8b` tabanı, artı `qwen3-8b:devops` ve `qwen3-8b:medical`. Her LoRA rotası, `Model Routes` sayfasında temel modelin kendi Model Rotasının yanında görünür ve kolay tanımlama için `LoRA` rozetiyle etiketlenir.
+Dağıtımdan sonra GPUStack, her LoRA bağdaştırıcısı için otomatik olarak `<base-model-name>:<adapter-name>` adlı bir Model Rota oluşturur. Bu eğitimde üç rota elde ediliyor: `qwen3-8b` tabanı, artı `qwen3-8b:devops` ve `qwen3-8b:medical`. Her LoRA rotası, `Model Routes` sayfasında temel modelin kendi Model Rotasının yanında görünür ve kolay tanımlama için `LoRA` rozetiyle etiketlenir. Her LoRA rotası temel modelin kuruluşuna aittir; `default` dışındaki kuruluşlarda, o kuruluşun diğer Model Rotaları gibi kuruluş önekiyle çağrılır (örneğin `team-a/qwen3-8b:devops`).
 
 ![Ekran görüntüsü: Temel rotayı ve her iki LoRA adaptör rotasını listeleyen Model Rotalar sayfası](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -101,13 +101,17 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 `<your-gpustack-server>`'i sunucu adresinizle ve `<your-api-key>`'i `API Keys` sayfasında oluşturulan API anahtarıyla değiştirin. `"model": "qwen3-8b"` gönderilmesi bunun yerine adaptör uygulanmayan temel modeli hedefler.
 
+!!! note "Önceki bir sürümden yükseltme"
+
+    Yükseltmeden sonra, `default` dışındaki kuruluşlarda bulunan dağıtımların mevcut her LoRA rotası dağıtımın kuruluşuna taşınır ve `<organization-name>/<base-model-name>:<adapter-name>` biçiminde çağrılır (örneğin `team-a/qwen3-8b:devops`); öneksiz `<base-model-name>:<adapter-name>` adı artık bu rotaya ulaşmaz. Rotanın dağıtımı dışında bir hedefi varsa veya dağıtımın kuruluşunda aynı adda bir model rotası zaten varsa, yükseltme rotayı yerinde bırakır ve rotaya öneksiz adıyla ulaşılmaya devam edilir; ikinci durumda `LoRA model route <id> ('<route-name>') keeps its current owner` uyarısını günlüğe yazar. Herhangi bir istemciyi değiştirmeden önce yükseltme günlüğünde bu uyarıyı arayın ve rotanın dağıtımın kuruluşundaki `Model Routes` sayfasında listelendiğini doğrulayın. Yalnızca taşınan rotalar için istemci yapılandırmasını kuruluş önekli adı gönderecek şekilde güncelleyin ve `Allowed models` ile sınırlandırılmış, listesinde öneksiz adı içeren API anahtarlarını gözden geçirin: yükseltme API anahtarlarını değiştirmez, bu nedenle bu adı kuruluş önekli adla değiştirin; aksi takdirde bu anahtarlar adaptöre erişimi kaybeder.
+
 ## 3. Adım: LoRA Adaptörlerini Yönetin { #step-3-manage-lora-adapters }
 
 Dağıtım oluşturulduktan sonra LoRA yapılandırmasını ayarlayabilirsiniz:
 
 - **Bağdaştırıcı ekleyin**: Dağıtılan modeli düzenleyin ve kaydedin. Yeni eklenen bağdaştırıcının takılıp sunulmasından önce zaten `Running` durumunda olan örneklerin yeniden başlatılması gerekir.
 - **Bir bağdaştırıcıyı kaldırın**: Dağıtılan modelden ilgili girişi silin. GPUStack, hiçbir `Running` örneği hala bağdaştırıcıyı kullanmadığında eşleşen Model Rotasını otomatik olarak kaldırır.
-- **Ad çakışmaları**: İki farklı temel model, adları aynı Model Rotasına çözümlenen bağdaştırıcılar eklerse gönderim bir çakışma hatasıyla reddedilir. Kurtarmak için bağdaştırıcılardan birini yeniden adlandırın.
+- **Ad çakışmaları**: Model Rota adları bir kuruluş içinde benzersizdir. Aynı kuruluştaki iki farklı temel model, adları aynı Model Rotasına çözümlenen bağdaştırıcılar eklerse gönderim bir çakışma hatasıyla reddedilir. Kurtarmak için bağdaştırıcılardan birini yeniden adlandırın. Diğer kuruluşlar aynı temel model ve bağdaştırıcı adlarını kullanabilir.
 
 
 ## Arka Uç Uyumluluğu ve Sınırları { #backend-compatibility-limits }

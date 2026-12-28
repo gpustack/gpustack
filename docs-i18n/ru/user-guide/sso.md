@@ -22,6 +22,7 @@ GPUStack поддерживает такие методы аутентифика
 | `--oidc-client-id` | Идентификатор клиента OIDC.                                                                                                                                                      |
 | `--oidc-client-secret` | Секрет клиента OIDC.                                                                                                                                                  |
 | `--oidc-redirect-uri` | URI перенаправления, настроенный в вашем приложении OIDC. Должно быть установлено значение `<server-url>/auth/oidc/callback`.                                                         |
+| `--oidc-pkce` (Необязательно) | Включите PKCE с методом `S256`, если этого требует провайдер. Для совместимости по умолчанию эта опция отключена. Сохраните настройку секрета клиента. |
 | `--external-auth-provider-name` (Необязательно) | Имя провайдера удостоверений, отображаемое на кнопке SSO на странице входа, например, `Okta`. По умолчанию `OIDC`, если не установлено.                                                     |
 | `--external-auth-name` (Необязательно) | Сопоставление информации пользователя OIDC с именем пользователя, например, `preferred_username`. По умолчанию используется утверждение `email`, если оно доступно.                                        |
 | `--external-auth-full-name` (Необязательно) | Сопоставление информации о пользователе OIDC с полным именем пользователя. Можно комбинировать несколько элементов, например `name` или `firstName+lastName`. По умолчанию используется утверждение `name`. |
@@ -37,6 +38,7 @@ GPUSTACK_OIDC_CLIENT_ID="your-client-id"
 GPUSTACK_OIDC_CLIENT_SECRET="your-client-secret"
 GPUSTACK_OIDC_REDIRECT_URI="{your-server-url}/auth/oidc/callback"
 # Optional
+GPUSTACK_OIDC_PKCE=true
 GPUSTACK_EXTERNAL_AUTH_PROVIDER_NAME="Okta"
 GPUSTACK_EXTERNAL_AUTH_NAME="email"
 GPUSTACK_EXTERNAL_AUTH_FULL_NAME="name"

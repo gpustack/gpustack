@@ -265,3 +265,107 @@ async def test_expiry_releases_only_committed_bytes_and_fences_repairs(database)
         assert row.state == 'expired'
         assert row.payload_sha256 is None and row.compressed_bytes == 0
         assert (await session.get(Capacity, 1)).used_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_payload_too_large_preserves_saved_archive_as_partial_and_stops_auto_retry(
+    database,
+):
+    store, sessions, clock = database
+    first = await store.claim(1, 'first')
+    assert await save(store, first, data={'stage': 1}, captured_until=50)
+    async with sessions() as session:
+        saved = await session.get(Payload, 1)
+        saved_hash = saved.payload_sha256
+        saved_bytes = saved.compressed_bytes
+
+    second = await store.claim(1, 'second')
+    assert await store.fail(second, 'archive_payload_too_large', retry_seconds=None)
+
+    clock[0] += 36000
+    assert await store.claim(1, 'third') is None
+
+    async with sessions() as session:
+        row = (
+            await session.exec(select(Payload).options(undefer(Payload.payload)))
+        ).one()
+        assert row.payload_sha256 == saved_hash
+        assert row.compressed_bytes == saved_bytes
+        assert row.captured_until == 50
+        assert row.state == 'partial'
+        assert row.data_coverage == 'partial'
+        assert row.capture_complete is False
+        assert row.sealed is True
+        assert row.repair_requested is False
+        assert row.last_error == 'archive_payload_too_large'
+        assert row.retry_at == storage._TERMINAL_RETRY_AT
+        assert await store.request_repair(session, 1, 'run')
+        await session.commit()
+
+    repair = await store.claim(1, 'manual-repair')
+    assert repair is not None and repair.repair_requested is True
+    assert await store.fail(repair, 'archive_payload_too_large', retry_seconds=None)
+    clock[0] += 36000
+    assert await store.claim(1, 'after-repair-fail') is None
+
+
+@pytest.mark.asyncio
+async def test_payload_too_large_without_saved_data_marks_failed_and_stops_auto_retry(
+    database,
+):
+    store, sessions, clock = database
+    first = await store.claim(1, 'first')
+    assert await store.fail(first, 'archive_payload_too_large', retry_seconds=None)
+
+    clock[0] += 36000
+    assert await store.claim(1, 'second') is None
+
+    async with sessions() as session:
+        row = await session.get(Payload, 1)
+        assert row.payload_sha256 is None
+        assert row.state == 'failed'
+        assert row.data_coverage == 'none'
+        assert row.capture_complete is False
+        assert row.sealed is True
+        assert row.repair_requested is False
+        assert row.last_error == 'archive_payload_too_large'
+        assert row.retry_at == storage._TERMINAL_RETRY_AT
+
+
+@pytest.mark.asyncio
+async def test_terminal_fail_records_stop_even_when_snapshot_seq_advances_in_flight(
+    database,
+):
+    store, sessions, clock = database
+    first = await store.claim(1, 'first')
+    assert await save(store, first, data={'stage': 1}, captured_until=50)
+
+    in_flight = await store.claim(1, 'in-flight')
+    assert in_flight is not None
+
+    # Simulate update_archive_snapshot advancing snapshot_seq while _capture runs.
+    async with sessions() as session:
+        row = await storage.locked_payload(session, 1)
+        row.snapshot_seq += 1
+        await session.commit()
+
+    # Retryable failures still respect _same_capture when snapshot_seq changes.
+    assert not await store.fail(in_flight, 'capture_failed', retry_seconds=60)
+
+    # Non-auto-retryable stop still records the terminal error and releases the lease,
+    # so the caller's finally release() cannot clear _TERMINAL_RETRY_AT.
+    assert await store.fail(in_flight, 'archive_payload_too_large', retry_seconds=None)
+    assert not await store.release(in_flight)
+
+    clock[0] += 36000
+    assert await store.claim(1, 'after-stop') is None
+
+    async with sessions() as session:
+        row = await session.get(Payload, 1)
+        assert row.state == 'partial'
+        assert row.data_coverage == 'partial'
+        assert row.sealed is True
+        assert row.repair_requested is False
+        assert row.last_error == 'archive_payload_too_large'
+        assert row.retry_at == storage._TERMINAL_RETRY_AT
+        assert row.lease_owner is None and row.lease_until == 0

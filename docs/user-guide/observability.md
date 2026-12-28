@@ -105,9 +105,9 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
 
 ## Inference Logs and Traces
 
-Use the `X-GPUStack-Request-Id` response header to look up inference logs and traces. The bundled gateway adds this header when logging or tracing is configured. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
+Use the `X-GPUStack-Request-Id` response header to look up inference logs, traces, and usage records. The bundled gateway always adds this header. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
 
-In native mode (gateway disabled), enabling trace or log export makes GPUStack generate a platform UUID for each inference request. It replaces any client-supplied `X-Request-Id` in the request forwarded downstream and returns the same UUID in the `X-GPUStack-Request-Id` response header. This ID links Worker and engine logs, traces, and usage records. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` and does not generate this platform response header.
+In native mode (gateway disabled), GPUStack always generates a platform UUID for each inference request, returns it in the `X-GPUStack-Request-Id` response header, and records it on usage records. When trace or log export is enabled, it also replaces any client-supplied `X-Request-Id` in the request forwarded downstream so Worker and engine logs, traces, and usage records share the same ID. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` forwarded downstream while still returning `X-GPUStack-Request-Id`.
 
 | Trace destination or setting | Docker | Helm |
 | --- | --- | --- |
@@ -120,7 +120,11 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
-The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+In deployment details, `Request Tracing` shows up to 20 matching platform requests from the last 24 hours initially. Organization owners and platform administrators can view traces for models they can access. Set a time range and filter by instance, HTTP status or minimum request duration. To locate a specific request, paste its exact `X-GPUStack-Request-Id`. For external Tempo, configure `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+
+Select **Load more** to append results using the same filters. Each click makes one search. Results are samples and may omit requests, especially during bursts. A fallback can appear under both models. A stream that disconnects after HTTP 200 can match both **2xx** and **Disconnected**. Open a request to inspect its final outcome, retries and available Router, Prefill and Decode spans. Calls made directly to an instance do not appear in the list.
+
+The API `GET /v2/models/{id}/request-traces` accepts `q` (exact platform request ID), `window` or `start` and `end` (Unix seconds), `instance_id` (platform entry instance), `http_status`, `min_duration_ms` and `page_size` (1–200). When present, pass the fields in `next_query` with the same filters instead of `window`. Deduplicate by `trace_id` and `entry_span_id` as batches can overlap. A true `truncated` flag indicates partial results, either because the search skipped a busy interval or because Tempo did not finish all search jobs. If Tempo reports an incomplete search with no matches, the API returns HTTP 503 so callers can retry.
 
 When using external Tempo, give each GPUStack installation its own Tempo instance or tenant. If multiple installations use one Tempo cluster, configure their ingest and query endpoints to select the tenant assigned to each installation. Model IDs are local to GPUStack, so sharing a tenant can expose requests from another installation with the same model ID.
 
@@ -130,7 +134,9 @@ For standard vLLM and SGLang launches, GPUStack automatically configures enabled
 
 To skip automatic tracing for one deployment’s engines and managed PD Router, set `GPUSTACK_DISABLE_ENGINE_TRACING=1` under **Advanced Options → Environment Variables** on the deployment and restart its instances. Gateway and Worker tracing still follow the global settings. Remove the variable to restore automatic engine tracing on the next launch.
 
-Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With built-in Tempo, Workers forward through the authenticated Server API, which checks workload ownership. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With bundled Tempo, the embedded gateway and the Helm Ingress route `POST /v2/traces/otlp` to the dedicated `trace-ingest` process. It checks Worker credentials and instance assignments in the database, then forwards accepted spans to Tempo. Higress exports its own spans directly to Tempo. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+
+The receiver accepts up to 16 simultaneous uploads and uses at most four database connections. Both the receiver and the main API return HTTP 503 when all upload slots are busy or the four-second upload deadline expires. The receiver also limits its shared Worker credential lookup to two seconds. Monitor `GET /healthz` on the internal receiver port (default `30082`) separately from the Server API. This checks the receiver process, not delivery to Tempo.
 
 If a Worker receives a new API key during registration, restart the running model instances that export traces through that Worker's local proxy so they receive fresh trace credentials. Ordinary Worker restarts with the same API key keep the existing trace credentials valid.
 
@@ -143,6 +149,8 @@ External receiver authentication and network isolation are the operator's respon
 3. Replace `<collector-host>` with a name or address reachable from those containers. Pass the variables with `docker run -e` or under `environment` in your Compose file, then recreate the containers.
 
 Docker runs Tempo and Alloy inside the GPUStack container. Tempo stores its WAL and blocks under `<data_dir>/tempo` and listens on loopback (`127.0.0.1`) by default for both queries and OTLP ingest. Separate Docker Workers automatically forward local Worker and engine spans to the Server's authenticated trace ingest API without exposing port `4317`. Trace files follow the lifecycle of the Server data volume. To change block retention, set `GPUSTACK_BUILTIN_TEMPO_RETENTION` on the Server and recreate its container.
+
+If you load-balance multiple Docker Server replicas within one GPUStack installation, configure `GPUSTACK_TRACE_OTLP_ENDPOINT` and `GPUSTACK_TRACE_QUERY_URL` on each replica to use the same external Tempo instance or tenant. With separate local Tempo stores, replicas can return different trace lists or show entries whose details they cannot retrieve.
 
 Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TLS. Workers use the Server API instead of receiving Tempo client certificates. If Tempo configuration cannot be prepared, container startup fails with an error.
 
@@ -161,11 +169,11 @@ Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TL
 
 The bundled Higress gateway writes JSON access logs by default. To change its format, set `higress-core.meshConfig.accessLogEncoding` and `higress-core.meshConfig.accessLogFormat` in the Helm values.
 
-The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `grafana/tempo` and `grafana/alloy` repository paths.
+The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `gpustack/mirrored-tempo` and `gpustack/mirrored-alloy` repository paths.
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
-Workers and engines use the authenticated Server ingest API. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
+Workers in the same release use the dedicated port on the internal Server service by default. Remote Workers using the Ingress URL upload to `POST /v2/traces/otlp` on that host. The Ingress routes this path to the same receiver, which checks Worker credentials and authentication policies before reserving an upload slot. Keep the receiver port (default `30082`) internal. Clients connecting to the API port directly still use the main process. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
 
 For GitOps deployments, create a Secret in the Server release's namespace and set `tracing.tempo.queryTLSSecretName` to its name. Include `ca.crt`, `server.crt`, `server.key`, `client.crt`, and `client.key`. The server certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`. Use the same CA when renewing the server and client certificates. Create a new Secret and update its name in the Helm values to roll the Tempo and Server Pods with the renewed certificates. Also include `tls.crt` and `tls.key` containing the same client certificate and key as `client.crt` and `client.key`; Higress obtains these through SDS. Restart existing model instances after upgrading to provision their trace credentials.
 
@@ -190,7 +198,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules. Invalid rules can prevent Alloy from exporting logs while GPUStack continues serving requests.
+Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules.
+
+For Docker log export, malformed `GPUSTACK_LOG_REDACT_PATTERNS` makes the prerun step exit before GPUStack services start, so the container does not finish starting. The value must be a valid JSON array whose entries are non-empty strings. The container log reports `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` or identifies an entry as `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression`. Correct the JSON or the identified entry, then recreate the container. This prerun check does not compile non-empty RE2 expressions; an expression that Alloy cannot compile can still stop log export while GPUStack serves requests.
 
 ### Look Up a Request
 
@@ -227,6 +237,23 @@ Manage retention and access in the external platform. If tenant users can query 
 !!! tip "Find PD engine logs"
 
     For SGLang Mooncake, use `request_id` to find both engine logs and `pd_attempt_id` to distinguish dispatch attempts. For vLLM NIXL, find the entry log by `request_id`, then search for its `pd_coordinator_id` across both engine logs. If the entry log lacks that field, narrow the Prefill logs by request time and instance, and copy `pd_coordinator_id` from a confirmed match.
+
+### System Health and Exported Log Queries
+
+Platform administrators can inspect control-plane health and query exported Loki logs directly through GPUStack's REST API, the built-in [Assistant](assistant.md), or the [MCP Server](../integrations/mcp-server.md):
+
+- **Control-plane health** (`GET /v2/system/health`, `inspect_system_health` tool): Returns database probe latency, Event Bus subscriber queue saturation, unhealthy workers and model instances, and whether log export, log querying, tracing, and trace querying are configured. Works without a log query backend.
+- **Exported system logs** (`GET /v2/system/logs`, `query_system_logs` tool): Queries exported logs from Loki with bounded structured filters (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress`, or `gpustack.engine`; minimum `severity` (`ERROR`, `WARNING` or `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; time window up to 24 hours, default `15m`; `limit` up to 100). Credentials found in returned diagnostic text are redacted.
+
+To enable `/v2/system/logs` and `query_system_logs`, configure the Loki base URL on the GPUStack Server:
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) base URL (for example `https://loki.example.com:3100`).
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Optional `Authorization` header value for authenticated HTTPS Loki endpoints.
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`: Optional custom CA bundle path for HTTPS Loki endpoints.
+
+Both `GPUSTACK_LOG_QUERY_AUTHORIZATION` and `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` require an `https://` `GPUSTACK_LOG_QUERY_URL`.
+
+CLI flags override environment variables, which override YAML. If an override changes the Loki scheme, host, or port, set or explicitly clear any inherited authorization header and CA file in the same configuration source. Otherwise the server refuses to start. For authenticated switches, set the URL and credentials together in the environment.
 
 ## Migration from Older Compose Setups
 
@@ -351,6 +378,11 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:model_instance_status              | Gauge | Status of each model instance (with state label).             |
 | gpustack:model_instance_restart_count       | Gauge | Model instance restart count.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Model instance latest restart time as Unix timestamp seconds. |
+| gpustack:server_gc_full_duration_seconds    | Histogram | Duration of full (generation 2) garbage collections in seconds. |
+
+On large clusters, frequent full collections can delay API requests. With server metrics enabled, use `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` to estimate the percentage of time each server spends in full collections. Compare it with request latency and process RSS.
+
+By default, the server keeps Python's GC thresholds. To test less frequent full collections, set [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) on the server and restart it. The `2` in `threshold2` refers to Python's oldest generation. Python checks how many generation 1 collections have run since the last full collection, along with other [GC conditions](https://docs.python.org/3.11/library/gc.html#gc.set_threshold). Workers keep their own thresholds. A higher value can retain unreachable objects longer and increase memory use. It does not limit the duration of a single collection. Remove the variable and restart the server to revert.
 
 ### Event Bus Metrics
 
@@ -365,3 +397,100 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:bus_events_total           | Counter | Cumulative event counts summed across subscribers sharing `topic`+`source`. Extra labels: `kind`, `event_type`.  |
 
 > **Note**: All metrics are labeled with relevant identifiers (cluster, worker, model, instance, user) for fine-grained monitoring and filtering.
+
+## High-Speed Network (InfiniBand / RoCE) Link Health
+
+Linux GPUStack Workers collect per-adapter, per-port InfiniBand and RoCE link health telemetry through the built-in Worker `MetricExporter` on port `10151`. Both the built-in Prometheus stack and external Prometheus scrapers (including Workers in `tunnel` proxy mode) collect these metrics automatically without an external `node_exporter`.
+
+### RDMA Link Health Metrics
+
+#### Port Metadata and Operational State
+
+| Metric Name | Type | Description |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | Metadata series per physical RDMA port. Carries immutable labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) and mutable metadata labels (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`). |
+| `gpustack:worker_rdma_port_state` | Gauge | Operational state code of each physical RDMA port: `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER`. Keyed strictly by immutable labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). |
+
+Cumulative RDMA counters and `gpustack:worker_rdma_port_state` carry only the six immutable port identity labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). Mutable fields (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`) live exclusively on `gpustack:worker_rdma_port_info`. Keeping mutable attributes off counter series ensures that network interface renames, link-rate renegotiations, or worker renames never split cumulative `_total` time series.
+
+#### Cumulative Link-Health and Throughput Counters
+
+Every counter below is keyed strictly by `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)`:
+
+| Metric Name | Type | Unit | Description |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | Cumulative RDMA port link-down transition count. |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | Cumulative RDMA port PCS symbol errors. |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | Cumulative RDMA port FEC corrected bits. |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | Cumulative RDMA port FEC corrected blocks. |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | Cumulative RDMA port FEC uncorrectable blocks. |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | Cumulative RDMA port receive errors. |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | Cumulative RDMA port transmit discards. |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | Cumulative RDMA port excessive buffer overrun errors. |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | Cumulative RoCE notification point CNPs sent. |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | Cumulative RoCE reaction point CNPs handled. |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | Cumulative RDMA port out-of-buffer events. |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes` (`bytes_per_second` in rate queries) | Cumulative RDMA port received bytes. |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes` (`bytes_per_second` in rate queries) | Cumulative RDMA port transmitted bytes. |
+
+Counter collection follows these rules:
+
+- **64-bit counter priority:** GPUStack prioritizes 64-bit vendor `hw_counters/`, extended counters (`counters_ext/`), netdev counters, and Linux Generic Netlink `ethtool` statistics over narrow InfiniBand PMA `counters/` (such as 8-bit `link_downed` or 16-bit `symbol_error`, which saturate at `255` or `65535`).
+- **Distinct FEC series:** `gpustack:worker_rdma_fec_corrected_bits_total`, `gpustack:worker_rdma_fec_corrected_blocks_total`, and `gpustack:worker_rdma_fec_uncorrectable_blocks_total` remain separate metrics. GPUStack never adds corrected bits into corrected blocks.
+- **Byte conversion:** InfiniBand and RoCE `port_rcv_data` and `port_xmit_data` counters report 4-byte words and are multiplied by 4 to export bytes; Ethernet `netdev` fallback counters (`statistics/rx_bytes`, `statistics/tx_bytes`) are exported directly in bytes.
+- **`Unavailable` vs `0` semantics:** When a driver, NIC, or kernel does not expose a counter, or returns a `UINT64_MAX` sentinel, GPUStack omits that metric sample from `/metrics` instead of emitting `0` and marks the counter `Unavailable` in the UI.
+
+### Collection Requirements, Container Notes, and Scope Boundaries
+
+- **Automatic Worker exposure:** The Worker `MetricExporter` (`:10151`) exposes all RDMA port metrics directly for both built-in Prometheus and external Prometheus (including Workers scraped via the `tunnel` forward proxy). Do not deploy `node_exporter` or add host-to-worker relabeling rules.
+- **Physical PCIe adapters only:** GPUStack inspects `/sys/class/infiniband` and retains all physical host PCIe InfiniBand and RoCE ports in every operational state (`DOWN`, `INIT`, `ARMED`, `ACTIVE`, `ACTIVE_DEFER`, `UNKNOWN`) so failed or flapping ports stay visible. SR-IOV virtual functions (`device/physfn`) and virtual software RDMA devices (`rxe`, `siw` lacking a PCI `device` symlink) are excluded.
+- **Containerized Workers:** Linux Workers running with host networking (`--network=host` in Docker or `hostNetwork: true` in Kubernetes) read sysfs counters and query Linux `>= 5.13` Generic Netlink `ethtool` (`ETHTOOL_MSG_FEC_GET`, `ETHTOOL_MSG_STATS_GET`) directly in-process after verifying matching `ifindex` identity in the active network namespace. Neither the `ethtool` CLI binary nor `CAP_NET_ADMIN` is required. When a Worker runs inside an isolated network namespace or on an older kernel where Generic Netlink stats are inaccessible, GPUStack omits unsupported counters and displays `Unavailable` in the UI rather than `0`.
+
+!!! note "Scope boundaries"
+
+    Ascend NPU-onboard firmware RoCE ports (managed outside Linux `/sys/class/infiniband`) and Windows or macOS hosts are out of scope for Linux host HCA link-health collection.
+
+### Prometheus Alerting Rules
+
+Add the following copy-ready `groups:` rule file to your Prometheus configuration to alert on repeated RDMA link drops and newly observed uncorrectable FEC blocks.
+
+Both expressions join against `gpustack:worker_rdma_port_info` on all six immutable port identity labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) using `group_left(worker_name, netdev)`. Joining on the full 6-label port key ensures strictly 1-to-1 matching per physical port and prevents Prometheus many-to-many join errors on multi-port or multi-adapter Workers.
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

@@ -125,11 +125,25 @@ class MetricQueryScope:
         )
         return '{' + ','.join(exact) + '}'
 
-    def guard(self, expression: str, history_seconds: Optional[int] = None) -> str:
+    def guard(
+        self,
+        expression: str,
+        history_seconds: Optional[int] = None,
+        *,
+        latest_scrape_sample: Optional[str] = None,
+    ) -> str:
         config = query_config.get_query_config()
-        success = config.common(
-            'engine_success', selector=self.selector({'status': 'success'})
-        )
+        scrape_labels = {'status': 'success'} if latest_scrape_sample is None else None
+        success = config.common('engine_success', selector=self.selector(scrape_labels))
+        if latest_scrape_sample is not None:
+            # Independent probes can supply samples even when a scrape is partial.
+            # Match the scrape timestamp on the same exporter to exclude older samples.
+            same_scrape = ', '.join(SOURCE_LABELS + ('job', 'instance'))
+            expression = (
+                f'({expression}) and on ({same_scrape}) '
+                f'(timestamp({latest_scrape_sample}) == on ({same_scrape}) '
+                f'group_left max by ({same_scrape}) (timestamp({success})))'
+            )
         selectors = [self.selector()]
         if self.launches:
             selectors = [
@@ -210,7 +224,12 @@ def build_gauge_query(
             start=scope.sample_start,
         )
     return _reduce(
-        scope.guard(raw),
+        scope.guard(
+            raw,
+            latest_scrape_sample=(
+                name + selector if profile == 'conductor_index' else None
+            ),
+        ),
         scope,
         group_by,
         aggregate,

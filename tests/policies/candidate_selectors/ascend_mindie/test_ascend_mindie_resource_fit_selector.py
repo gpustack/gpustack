@@ -5,10 +5,14 @@ from unittest.mock import AsyncMock, patch
 from transformers import PretrainedConfig
 
 from tests.utils.model import new_model
-from gpustack.policies.candidate_selectors import AscendMindIEResourceFitSelector
+from gpustack.policies.candidate_selectors import (
+    AscendMindIEResourceFitSelector,
+    base_candidate_selector,
+)
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
 )
+from gpustack.scheduler.offer_slot import count_offer_slots
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
@@ -18,6 +22,7 @@ from gpustack.schemas.models import (
     GPUSelector,
     SourceEnum,
 )
+from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
     linux_ascend_2_910b_64gx8,
@@ -25,6 +30,49 @@ from tests.fixtures.workers.fixtures import (
     linux_ascend_4_910b_64gx8,
 )
 from tests.utils.scheduler import compare_candidates
+
+
+@pytest.mark.parametrize(
+    "parameters,mode,error,message",
+    [
+        (
+            ["--tensor-parallel-size=3"],
+            "strict",
+            EngineCompatibilityError,
+            "power of 2",
+        ),
+        ([], "strict", EngineCompatibilityError, "power of 2"),
+        (["--tensor-parallel-size=bad"], "strict", ValueError, "invalid int"),
+        (["--npu-memory-fraction=2"], "warn", ValueError, "npu-memory-fraction"),
+        (["--kv-pool-config=bad"], "warn", ValueError, "valid JSON"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_waivable_arguments_raise_compatibility_errors(
+    config, parameters, mode, error, message
+):
+    model = new_model(
+        1,
+        "mindie-validation",
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=parameters,
+        gpu_selector=GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=3),
+        scheduler_validation=mode,
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with (
+        patch.object(
+            base_candidate_selector,
+            "get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=16)),
+        ),
+        pytest.raises(error, match=message) as exc,
+    ):
+        await selector.select_candidates([])
+    assert exc.type is error
 
 
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
@@ -53,7 +101,7 @@ async def test_heterogeneous_heads_parallelism(
         num_attention_heads=12,
         num_key_value_heads=4,
         head_dim=128,
-        vocab_size=32768,
+        vocab_size=32772,
         per_layer_config={1: {"num_attention_heads": 16}},
     )
     with patch(
@@ -64,6 +112,7 @@ async def test_heterogeneous_heads_parallelism(
 
     assert await selector._validate_parallelized() is expected
     if not expected:
+        assert len(selector.get_messages()) == 1
         assert "attention heads (12)" in selector.get_messages()[0]
 
 
@@ -105,6 +154,54 @@ async def test_heterogeneous_heads_reject_invalid_manual_candidate(config):
         assert await selector.select_candidates([worker]) == []
 
     assert "attention heads (12)" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_mindie_replicas_use_disjoint_worker_pairs(config):
+    workers = [
+        linux_ascend_1_910b_64gx8(),
+        linux_ascend_2_910b_64gx8(),
+        linux_ascend_3_910b_64gx8(),
+        linux_ascend_4_910b_64gx8(),
+    ]
+    model = new_model(
+        1,
+        "mindie-tp16",
+        replicas=2,
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=16", "--npu-memory-fraction=0.8"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(16 << 30)},
+        gpu_selector=GPUSelector(
+            gpu_ids=[
+                f"{worker.name}:cann:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+            gpus_per_replica=16,
+        ),
+    )
+
+    def selector(instances):
+        return AscendMindIEResourceFitSelector(
+            config, model, instances, resource_view=ResourceView(instances)
+        )
+
+    with patch.object(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=32)),
+    ):
+        offer = await count_offer_slots(selector, workers, [], limit=2)
+
+    assert offer.unavailable is None
+    assert offer.slots == 2, offer.notes
+    for candidate, pair in zip(offer.placements, (workers[:2], workers[2:])):
+        [subordinate] = candidate.subordinate_workers
+        assert {candidate.worker.id, subordinate.worker_id} == {
+            worker.id for worker in pair
+        }
+        assert candidate.gpu_indexes == subordinate.gpu_indexes == list(range(8))
 
 
 @pytest.mark.parametrize("layer_head_dim", [128, 256])
@@ -1776,7 +1873,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The optimal combination ['ascend_0', 'ascend_1'] provides 102.4 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and devices."""
             ],
@@ -1797,7 +1894,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The optimal combination ['ascend_2', 'ascend_3', 'ascend_1'] provides 76.8 GiB of allocatable VRAM. There are 1 worker that can provide 2 devices, as the workers in the combination, but some devices among them fail to meet requirements.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and devices."""
             ],
@@ -1819,7 +1916,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The largest available worker has 51.2 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 10.24 GiB of allocatable VRAM."""
             ],
         ),
@@ -1920,9 +2017,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 276.48 GiB of allocatable VRAM."""
+- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 0.00 GiB of allocatable VRAM."""
             ],
         ),
         (
@@ -1954,9 +2051,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.1, all GPUs combined need to provide at least 1562.40 GiB of total VRAM and each GPU needs 10% of allocatable VRAM.
+- With --npu-memory-fraction=0.1, all GPUs combined need to provide at least 1562.40 GiB of total VRAM and each GPU needs at least 10% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 8/8 of GPUs meet the VRAM utilization ratio, providing 30.72 GiB of allocatable VRAM."""
+- Selected GPUs have 307.20 GiB allocatable VRAM, 8/8 of GPUs meet the VRAM utilization ratio, providing 51.20 GiB of allocatable VRAM."""
             ],
         ),
         (
@@ -1988,9 +2085,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 276.48 GiB of allocatable VRAM.
+- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 0.00 GiB of allocatable VRAM.
 - Worker ascend_0 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
 - Worker ascend_1 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
 - Worker ascend_2 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
@@ -2452,7 +2549,7 @@ async def test_lora_vram_claim_in_diagnostic_message(config):
 
     expect_msg = [
         "- The model requires approximately 57.01 GiB VRAM and 0.5 GiB RAM.\n"
-        "- With --npu-memory-fraction=0.8, all GPUs combined need to provide at least 71.26 GiB of total VRAM and each GPU needs 80% of allocatable VRAM.\n"
+        "- With --npu-memory-fraction=0.8, all GPUs combined need to provide at least 71.26 GiB of total VRAM and each GPU needs at least 80% of its total VRAM allocatable.\n"
         "- The largest available worker has 51.2 GiB allocatable VRAM, 1/1 of GPUs meet the VRAM utilization ratio, providing 40.96 GiB of allocatable VRAM."
     ]
 

@@ -221,6 +221,49 @@ async def test_model_info_metric_uses_unknown_for_uncategorized_models():
     assert labels["runtime_version"] == "unknown"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, ""])
+async def test_model_info_metric_uses_unknown_when_backend_unset(backend):
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    model = SimpleNamespace(
+        id=10,
+        name="no-backend",
+        backend=backend,
+        backend_version=None,
+        source="huggingface",
+        model_source_key="Qwen/Qwen3-0.6B",
+        categories=[],
+        replicas=0,
+        ready_replicas=0,
+        instances=[],
+        extended_kv_cache=None,
+    )
+
+    with (
+        patch(
+            "gpustack.exporter.exporter.Cluster.all",
+            return_value=[_cluster_with_model(model)],
+        ),
+        patch(
+            "gpustack.exporter.exporter.CacheService.all_by_fields",
+            return_value=[],
+        ),
+    ):
+        metrics = await exporter._collect_metrics(session=SimpleNamespace())
+
+    labels = _sample_labels(metrics, "gpustack:model")
+    assert labels["runtime"] == "unknown"
+    assert labels["runtime_version"] == "unknown"
+
+    exporter._cache_metrics = (metrics, 1e18)
+    registry = CollectorRegistry()
+    registry.register(exporter)
+    rendered = generate_latest(registry).decode("utf-8")
+    assert 'runtime="unknown"' in rendered
+
+
 class _NoopSession:
     async def __aenter__(self):
         return SimpleNamespace()
@@ -419,6 +462,39 @@ def _cache_groups(targets):
         for group in targets
         if group["labels"].get("gpustack_target_type") == "cache-service"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "proxy_mode,address",
+    [
+        (ModelInstanceProxyModeEnum.DIRECT, "10.0.0.5"),
+        (ModelInstanceProxyModeEnum.TUNNEL, "192.168.1.5"),
+    ],
+)
+async def test_worker_scrape_target_survives_management_health_failure(
+    monkeypatch, proxy_mode, address
+):
+    worker = _worker(proxy_mode=proxy_mode)
+    _patch_target_sources(monkeypatch, workers=[worker], services=[])
+    is_proxy = proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+    expected = [
+        {
+            "labels": {"cluster_id": "1", "cluster_name": "default"},
+            "targets": [f"{address}:10151"],
+        }
+    ]
+
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == expected
+    worker.state = WorkerStateEnum.UNREACHABLE
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == expected
+    assert await _metrics_targets(SimpleNamespace(), not is_proxy) == []
+
+    worker.state = WorkerStateEnum.NOT_READY
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == []
+    worker.state = WorkerStateEnum.UNREACHABLE
+    worker.deleted_at = datetime.now(timezone.utc)
+    assert await _metrics_targets(SimpleNamespace(), is_proxy) == []
 
 
 @pytest.mark.asyncio
@@ -1352,3 +1428,108 @@ def test_hybrid_mapping_rejects_unmatched_launch_snapshot(change):
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_exporter_scalar_worker_projection_queries_real_session(monkeypatch):
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+    from gpustack.schemas.workers import Worker, WorkerStatus
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="default",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(
+                Worker(
+                    id=10,
+                    name="worker-10",
+                    hostname="worker-10",
+                    ip="10.0.0.10",
+                    advertise_address="10.0.0.10",
+                    ifname="eth0",
+                    port=10150,
+                    metrics_port=10151,
+                    worker_uuid="uuid-10",
+                    cluster_id=1,
+                    state=WorkerStateEnum.READY,
+                    labels={"env": "bench"},
+                    status=WorkerStatus(),
+                )
+            )
+            await session.commit()
+
+        async with AsyncSession(engine) as session:
+            monkeypatch.setattr(
+                "gpustack.exporter.exporter.CacheService.all_by_fields",
+                AsyncMock(return_value=[]),
+            )
+            monkeypatch.setattr(
+                "gpustack.exporter.exporter.Cluster.all",
+                AsyncMock(
+                    return_value=[
+                        SimpleNamespace(
+                            id=1,
+                            name="default",
+                            provider=ClusterProvider.Docker,
+                            state=ClusterStateEnum.READY,
+                            cluster_models=[],
+                        )
+                    ]
+                ),
+            )
+            exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+            metrics = await exporter._collect_metrics(session)
+            assert _sample_labels(metrics, "gpustack:worker_status") == {
+                "cluster_id": "1",
+                "cluster_name": "default",
+                "worker_id": "10",
+                "worker_name": "worker-10",
+                "state": WorkerStateEnum.READY,
+            }
+            targets = await _metrics_targets(session, is_proxy=False)
+            assert targets == [
+                {
+                    "labels": {"cluster_id": "1", "cluster_name": "default"},
+                    "targets": ["10.0.0.10:10151"],
+                }
+            ]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_metrics_targets_skips_disallowed_worker_addresses(monkeypatch):
+    bad_workers = [
+        _worker(id=1, name="loopback", advertise_address="127.0.0.1"),
+        _worker(
+            id=2, name="injected", advertise_address="127.0.0.1:15000/config_dump#"
+        ),
+        _worker(id=3, name="metadata", advertise_address="169.254.169.254"),
+        _worker(
+            id=4, name="bad-port", advertise_address="10.0.0.8", metrics_port=70000
+        ),
+        _worker(id=5, name="valid", advertise_address="10.0.0.9", metrics_port=10151),
+    ]
+    _patch_target_sources(monkeypatch, bad_workers, services=[])
+
+    targets = await _metrics_targets(SimpleNamespace(), is_proxy=False)
+
+    assert targets == [
+        {
+            "labels": {"cluster_id": "1", "cluster_name": "default"},
+            "targets": ["10.0.0.9:10151"],
+        }
+    ]

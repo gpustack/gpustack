@@ -19,6 +19,7 @@ Run the following command to install and start the GPUStack server using Docker:
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -37,6 +38,8 @@ sudo docker logs -f gpustack
 ```
 
 Once the server is up, open `http://your_host_ip` in a browser to access the GPUStack UI.
+
+The first-login command uses the Docker Compose container name `gpustack-server`. For the `docker run` example above, replace it with `gpustack`. If you chose a different name, use the server container name or ID shown by `docker ps`.
 
 Log in with username `admin` and the default password. Retrieve the initial password with:
 

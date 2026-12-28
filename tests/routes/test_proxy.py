@@ -1,7 +1,14 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import urlencode
+
+import aiohttp
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
+from multidict import CIMultiDict
 
 import gpustack.routes.proxy as proxy_module
 from gpustack.api.auth import get_current_user
@@ -343,3 +350,178 @@ def test_proxy_rule_header_func_variants(monkeypatch):
 
     headers = proxy_rule_header_func(False, {"Authorization": "Bearer x"})
     assert "Authorization" not in headers
+
+
+SHARD_URL = (
+    "https://huggingface.co/org/repo/resolve/main/model-00001-of-00004.safetensors"
+)
+
+
+class FakeUpstreamResponse:
+    """aiohttp.ClientResponse stand-in whose body comes from an async generator."""
+
+    def __init__(self, body):
+        self.status = 200
+        self.headers = CIMultiDict({"Content-Type": "application/octet-stream"})
+        self.content = SimpleNamespace(iter_any=body)
+        self.close = Mock()
+
+    async def read(self):
+        return b"".join([chunk async for chunk in self.content.iter_any()])
+
+
+class FakeRequestContext:
+    """Like aiohttp's request(): awaitable and usable with ``async with``."""
+
+    def __init__(self, outcome):
+        self._outcome = outcome
+
+    async def _result(self):
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+    def __await__(self):
+        return self._result().__await__()
+
+    async def __aenter__(self):
+        return await self._result()
+
+    async def __aexit__(self, *exc_info):
+        self._outcome.close()
+
+
+class FakeClientSession:
+    def __init__(self, outcome):
+        self._outcome = outcome
+        self.close = AsyncMock()
+
+    def request(self, **kwargs):
+        return FakeRequestContext(self._outcome)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
+
+
+def streaming_app(monkeypatch, session: FakeClientSession) -> FastAPI:
+    stub_global_config(monkeypatch, None)
+    monkeypatch.setattr(proxy_module.aiohttp, "ClientSession", lambda **kwargs: session)
+    app = FastAPI()
+    app.include_router(router, prefix="/proxy")
+    app.dependency_overrides[get_current_user] = lambda: make_user(is_admin=True)
+    app.dependency_overrides[get_tenant_context] = lambda: make_tenant_context()
+    return app
+
+
+async def call_proxy(app: FastAPI, send, disconnect: asyncio.Event):
+    request_sent = False
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/proxy",
+        "raw_path": b"/proxy",
+        "root_path": "",
+        "query_string": urlencode({"url": SHARD_URL}).encode(),
+        "headers": [],
+    }
+    await asyncio.wait_for(app(scope, receive, send), 2)
+
+
+@pytest.mark.asyncio
+async def test_proxy_streams_upstream_body_without_buffering(monkeypatch):
+    client_got_first_chunk = asyncio.Event()
+
+    async def body():
+        yield b"first-"
+        # The rest of the shard only arrives once the client holds the first
+        # chunk, so buffering the whole body before responding never finishes.
+        await client_got_first_chunk.wait()
+        yield b"second"
+
+    upstream = FakeUpstreamResponse(body)
+    session = FakeClientSession(upstream)
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+        if message.get("body"):
+            client_got_first_chunk.set()
+
+    await call_proxy(streaming_app(monkeypatch, session), send, asyncio.Event())
+
+    assert messages[0]["status"] == 200
+    assert (b"content-type", b"application/octet-stream") in messages[0]["headers"]
+    assert b"".join(m.get("body", b"") for m in messages[1:]) == b"first-second"
+    upstream.close.assert_called_once()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_closes_upstream_when_client_disconnects(monkeypatch):
+    disconnect = asyncio.Event()
+
+    async def body():
+        yield b"first-"
+        # The upstream never finishes; only the client leaving ends it.
+        await asyncio.Event().wait()
+
+    upstream = FakeUpstreamResponse(body)
+    session = FakeClientSession(upstream)
+
+    async def send(message):
+        if message.get("body"):
+            disconnect.set()
+
+    await call_proxy(streaming_app(monkeypatch, session), send, disconnect)
+
+    upstream.close.assert_called_once()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_upstream_failure_returns_500_and_closes_session(monkeypatch):
+    session = FakeClientSession(aiohttp.ClientConnectionError("refused"))
+    app = streaming_app(monkeypatch, session)
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+    response = await client.get("/proxy", params={"url": SHARD_URL})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to proxy the request."}
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_unencodable_upstream_header_returns_500_and_closes(monkeypatch):
+    async def body():
+        yield b"never-sent"
+
+    upstream = FakeUpstreamResponse(body)
+    # aiohttp decodes header bytes as UTF-8, which Starlette cannot encode
+    # back into a Latin-1 response header.
+    upstream.headers["Content-Disposition"] = 'attachment; filename="模型.bin"'
+    session = FakeClientSession(upstream)
+    app = streaming_app(monkeypatch, session)
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+    response = await client.get("/proxy", params={"url": SHARD_URL})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to proxy the request."}
+    upstream.close.assert_called_once()
+    session.close.assert_awaited_once()

@@ -24,10 +24,20 @@ if [ ! -f "$PROMETHEUS_CONFIG_FILE" ]; then
     exit 1
 fi
 
+# Leave unspecified flags out so Prometheus selects its own retention defaults.
+retention_args=()
+if [[ -n "${GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME:-}" ]]; then
+    retention_args+=("--storage.tsdb.retention.time=$GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME")
+fi
+if [[ -n "${GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE:-}" ]]; then
+    retention_args+=("--storage.tsdb.retention.size=$GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE")
+fi
+
 echo "[INFO] Starting Prometheus."
 exec /usr/local/bin/prometheus \
     --config.file="$PROMETHEUS_CONFIG_FILE" \
     --storage.tsdb.path="$PROMETHEUS_DATA_DIR" \
     --web.listen-address="0.0.0.0:${PROMETHEUS_PORT}" \
     --web.external-url="/prometheus" \
-    --web.route-prefix="/prometheus"
+    --web.route-prefix="/prometheus" \
+    "${retention_args[@]}"

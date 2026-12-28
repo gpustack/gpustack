@@ -9,7 +9,11 @@ from sqlalchemy.exc import SAWarning
 from alembic import context
 
 from gpustack import schemas
-from gpustack.utils.db import patch_pg_version_info
+from gpustack.utils.db import (
+    connect_with_opengauss_auth_hint,
+    disable_mysql_autocommit,
+    patch_pg_version_info,
+)
 from sqlmodel import SQLModel
 
 patch_pg_version_info()
@@ -80,8 +84,9 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
         url=url,
     )
+    disable_mysql_autocommit(connectable)
 
-    with connectable.connect() as connection:
+    with connect_with_opengauss_auth_hint(connectable) as connection:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

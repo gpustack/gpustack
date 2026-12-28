@@ -68,8 +68,36 @@ Settings:
 
 See [Routing with LB Policies](../tutorials/routing-with-lb-policies.md) for an end-to-end example routing between a small and a large model.
 
-Fallback targets (`fallback_status_codes`) are handled by the separate fallback plugin and do not participate in LB candidate selection. A route can combine LB candidate splitting with fallback targets for disaster recovery.
+### Target Groups
 
+Target groups narrow a route's candidate pool per request before weights or policy plugins apply. Each target carries a `groups` list of group names, and the route's LB plugin config defines those groups under `plugins.lb.groups` as an ordered list of `{name, match}` entries:
+
+- `name` — the selector targets join by; lowercase DNS-label style (`a-z`, `0-9`, `-`, starting with a letter, up to 63 characters), unique on the route.
+- `match` — conditions AND-ed together; the first group whose conditions all hold wins, and only the targets listing its name remain candidates. Conditions:
+    - `headers[]` — request header `name` with exactly one of `exact` or `prefix`.
+    - `context_length` — request body length in bytes within `min` / `max`. A bound that cannot be measured never matches, so the request stays on the full pool.
+    - `context_tokens` — the request's **estimated** prompt token count within `min` / `max`: a real tokenizer count of the request text, measured by the gateway's proxy router rather than derived from bytes. Requests the router did not measure match neither bound. Mutually exclusive with `context_length` (the plugin evaluates bytes only and drops the token bounds); needs an LB plugin release that ships the condition and `gpustack-generic-proxy-router` 1.3.0 or later. The router measures by default; there is no gateway setting to turn on.
+    - `has_image` — `true` / `false`: whether the request carries image content parts. `false` is a real condition ("this pool has no vision"), not "unset". Needs the same plugin release as `context_tokens`.
+    - An empty `match` is a catch-all: every request narrows to the group's members.
+
+`match.model` is not supported and is refused with a 422: a route serves one model name, so a group keyed on the requested model has nothing to match on.
+
+A request that matches no group is served by the full candidate pool, grouped or not. A target can belong to several groups. Fallback targets never take part in groups. On an LB route `fallback_status_codes` only marks a target as a fallback-tier candidate — the codes themselves are not consulted; whatever group matched, the tier is entered only once the main tier is exhausted or its budget is spent (see Re-selection Budget).
+
+Names are resolved when the route is rendered: a target listing a name the route does not define stays on the full pool only, and a definition no target references is dropped (with a warning in the server log). Typical uses are pinning a class of traffic (a tenant header, a long-context request) to specific targets while everything else keeps the weighted split.
+
+### Re-selection Budget
+
+When a dispatch fails with a retryable status, the request re-enters the route so the LB plugin can move it to a different candidate. Two budgets bound this, one per tier:
+
+- `plugins.lb.max_reselections`: how many times the request may be moved to another **main-tier** candidate. Unset means the adaptive default: on a route **without** a fallback tier, the main pool is drained on retryable failures — one re-selection per cluster, so a transient failure (a scale-up that registered an instance before its cluster is live, an endpoint dying mid-rollout) is absorbed by a healthy peer instead of surfacing the 503 to the client; on a route **with** a fallback tier, unset means 0: the first failure goes straight to the tier, which is what configuring it asks for.
+- `plugins.lb.fallback_max_reselections`: how many times it may be moved to another **fallback-tier** candidate after the first one. Unset renders 0: the fallback tier's first target is the whole attempt.
+
+They count re-selections, not retries: a cluster is never dispatched twice, so a pool of three clusters stops at three attempts whatever the budget. An explicit `max_reselections: 0` closes main-tier re-selection even on a route without a fallback tier — the first failure reaches the client (or the fallback tier). The two budgets are counted independently -- spending the main budget never decides whether a fallback target is reached. When both are spent the LB plugin answers with its `no_candidate` 503 on the spot, without further redirects.
+
+What counts as retryable depends on the pool. A route without a fallback tier re-enters only on `503` -- the status Envoy produces when the request never reached an engine (cluster not found, connection failure, no healthy upstream). Every other error -- a `400` for an over-long prompt, an engine `500`, a provider `401` or `429` -- reaches the client unchanged after the first attempt. An `503` that comes back from an upstream is not distinguishable from the synthesised one by this matcher, so the pool-draining default is enabled only for pools of GPUStack-managed instances, where a `503` means the engine is unavailable and moving to a healthy peer is the right answer. A provider candidate load-sheds with `503` for real, often with a `Retry-After` hint to honour, so a pool that includes one keeps the opt-in: set `max_reselections` explicitly to drain it. A route with a fallback tier keeps the broader 4xx/5xx trigger, because entering the tier is the answer to those failures too. A single-cluster route installs no redirect policy whatever the budget: there is nowhere to move.
+
+Fallback targets (`fallback_status_codes`) form the fallback tier of the route's LB candidate pool: they take no share of normal traffic and are entered only once the main tier is exhausted or its budget is spent.
 ## Authorize Route Access
 
 1. Go to `Routes` page.

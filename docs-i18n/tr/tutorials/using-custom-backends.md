@@ -97,7 +97,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-`--nnodes`, `--node-rank` ve `--dist-init-addr` dahil SGLang'ın yerel çok düğümlü başlatma argümanlarını destekleyen bir imaj kullanın. Yönetilen yönlendirme için seçilen imajın güvenilir `sglang-router` bağımlılık meta verileri de gerekir.
+`--nnodes`, `--node-rank` ve `--dist-init-addr` dahil SGLang'ın yerel çok düğümlü başlatma argümanlarını destekleyen bir imaj kullanın. Yönetilen yönlendirme için imajda `sglang-router` 0.3.2 bulunmalıdır. GPUStack, bağımlılık meta verileri mevcut olduğunda `sglang-router` sürümünü doğrular ve meta veriler mevcut olmadığında başlatmayı dener.
 
 ## Gelişmiş Yapılandırma { #advanced-configuration }
 
@@ -123,6 +123,8 @@ Bu örnekte:
 - `CACHE_DIR` ve `LOG_LEVEL` arka uç düzeyinde tanımlanır
 - `v1` sürümü, `LOG_LEVEL` değerini `debug` olarak geçersiz kılar
 - Her iki değişkene de komutta `{{VAR_NAME}}` sözdizimi kullanılarak başvurulur
+
+Ortam değişkenlerinin değerleri dağıtıma ait yer tutucular da içerebilir. Örneğin, dağıtım ortamında `TP_SIZE` değişkenini `{{gpu_count}}` olarak ayarlayın ve `run_command` içinde `--tp-size {{TP_SIZE}}` kullanın. İki GPU atanan bir çalışan düğümde komuta `--tp-size 2` iletilir. Bir ortam değişkeninin değeri başka bir ortam değişkenine başvuramaz.
 
 ### Özel Giriş Noktası { #custom-entrypoint }
 

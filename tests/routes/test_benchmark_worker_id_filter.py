@@ -97,4 +97,18 @@ def test_the_route_declares_worker_id():
 
     sig = inspect.signature(route.get_benchmarks)
 
-    assert "worker_id" in sig.parameters
+    assert {"worker_id", "model_id"} <= sig.parameters.keys()
+
+
+@pytest.mark.asyncio
+async def test_model_id_combines_with_worker_filter_for_list_and_watch():
+    fields = await _call(worker_id=7, model_id=42)
+    assert fields == {"worker_id": 7, "model_id": 42}
+    with (
+        patch.object(route, "tenant_list_conditions", return_value=[]),
+        patch.object(route, "tenant_streaming", return_value=iter(())) as watch,
+    ):
+        await route._get_benchmarks(
+            ctx=_ctx(), params=_params(watch=True), worker_id=7, model_id=42
+        )
+    assert watch.call_args.kwargs["fields"] == fields

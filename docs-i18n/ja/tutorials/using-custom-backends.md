@@ -97,7 +97,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-`--nnodes`、`--node-rank`、`--dist-init-addr` など、SGLang のネイティブなマルチノード起動引数に対応したイメージを使用してください。マネージドルーティングには、選択したイメージに対する信頼できる `sglang-router` の依存関係メタデータも必要です。
+`--nnodes`、`--node-rank`、`--dist-init-addr` など、SGLang のネイティブなマルチノード起動引数に対応したイメージを使用してください。マネージドルーティングを使用する場合、イメージに `sglang-router` 0.3.2 を含めてください。GPUStack は依存関係のメタデータが利用可能な場合に `sglang-router` のバージョンを検証し、メタデータが利用できない場合は起動を試みます。
 
 ## 高度な設定 { #advanced-configuration }
 
@@ -123,6 +123,8 @@ version_configs:
 - バックエンドレベルで `CACHE_DIR` と `LOG_LEVEL` を定義します。
 - バージョン `v1` が `LOG_LEVEL` を `debug` に上書きします。
 - コマンド内では両方とも `{{VAR_NAME}}` 構文で参照します。
+
+環境変数の値にもデプロイのプレースホルダーを使用できます。たとえば、デプロイの環境変数 `TP_SIZE` を `{{gpu_count}}` に設定し、`run_command` に `--tp-size {{TP_SIZE}}` を指定します。GPU が 2 枚割り当てられたワーカーでは、コマンドに `--tp-size 2` が渡されます。環境変数の値から他の環境変数を参照することはできません。
 
 ### カスタムエントリーポイント { #custom-entrypoint }
 

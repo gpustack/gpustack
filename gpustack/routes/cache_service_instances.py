@@ -23,6 +23,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceInstancesPublic,
     CacheServiceStateEnum,
 )
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.bus import Event
 from gpustack.server.db import async_session
@@ -106,9 +107,9 @@ async def _assert_instance_visible(
 async def get_cache_service_instances(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
-    cache_service_id: Optional[int] = None,
-    worker_id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
+    cache_service_id: Optional[DatabaseId] = None,
+    worker_id: Optional[DatabaseId] = None,
     state: Optional[CacheServiceStateEnum] = None,
 ):
     fields = {}
@@ -150,9 +151,10 @@ async def get_cache_service_instances(
                 ctx,
                 fields=fields,
                 visibility_filter=filter_func,
-                # The instance's cluster and parent service are bound at
+                # The instance's cluster, worker, and parent service are bound at
                 # creation, and the parent service keeps its owning principal.
                 send_delete_for_previously_delivered=True,
+                route_key=("worker_id", worker_id) if worker_id else None,
                 event_transform=(
                     None
                     if ctx.user is not None and ctx.user.kind == PrincipalType.SYSTEM

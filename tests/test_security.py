@@ -12,12 +12,14 @@ from gpustack.security import (
     JWTManager,
     LEGACY_TOKEN_ACCESS_KEY,
     SECRET_KEY_DIGEST_ALGORITHM,
+    SESSION_ID_MAX_LENGTH,
     gateway_digest,
     generate_access_key,
     generate_secret_key,
     new_secret_key_digest,
     secret_key_digest_eligible,
     secret_key_digest_usable,
+    session_revocation_key,
     verify_hashed_secret,
     verify_secret_key_digest,
 )
@@ -36,7 +38,37 @@ def test_jwt_session_round_trip():
     claims = manager.decode_jwt_token(manager.create_jwt_token("alice"))
 
     assert claims["sub"] == "alice"
+    assert isinstance(claims["sid"], str) and len(claims["sid"]) == 32
     assert "exp" in claims
+
+
+def test_jwt_session_preserves_explicit_sid():
+    manager = JWTManager(secret_key=generate_secret_key())
+
+    token = manager.create_jwt_token(
+        "alice",
+        expires_delta=timedelta(minutes=10),
+        sid="explicit-session-id",
+    )
+    claims = manager.decode_jwt_token(token)
+
+    assert claims["sub"] == "alice"
+    assert claims["sid"] == "explicit-session-id"
+
+
+def test_session_revocation_key_uses_sid_or_bounded_legacy_digest():
+    assert session_revocation_key({"sid": "abc123"}, "raw-token") == "abc123"
+
+    fallback = session_revocation_key({"sub": "alice"}, "raw-token")
+    expected_prefix = "legacy:" + hashlib.sha256(b"raw-token").hexdigest()[:48]
+    assert fallback == expected_prefix
+    assert len(fallback) <= SESSION_ID_MAX_LENGTH
+
+    oversized = session_revocation_key(
+        {"sid": "x" * (SESSION_ID_MAX_LENGTH + 1)}, "raw"
+    )
+    assert oversized.startswith("legacy:")
+    assert len(oversized) <= SESSION_ID_MAX_LENGTH
 
 
 def test_jwt_rejects_expired_token():

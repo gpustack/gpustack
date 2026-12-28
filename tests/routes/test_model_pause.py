@@ -11,11 +11,15 @@ from gpustack.api.tenant import TenantContext
 from gpustack.routes import models as routes
 from gpustack.routes.models import validate_model_in
 from gpustack.schemas.deployment_document import deployment_entry
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
     Model,
     ModelCreate,
     ModelPublic,
     ModelUpdate,
+    DisaggregationSpec,
+    PDRevisionState,
+    RoleSpec,
     GPUSelector,
     GPUTypeSelector,
     LoraListEntry,
@@ -135,6 +139,58 @@ def unavailable_placement(boundary, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('full', [False, True])
+@pytest.mark.parametrize('mode', ['manual', 'disabled_schedule', 'scheduled'])
+@pytest.mark.parametrize(
+    'adapter',
+    [
+        LoraListEntry(
+            lora_name='scheduled:adapter',
+            source='local_path',
+            local_path='/models/base',
+            lora_repo_name='/models/adapter',
+        ),
+        LoraListEntry(lora_name='scheduled:adapter', source='unknown'),
+        None,
+    ],
+    ids=['same-local-path', 'unknown-source', 'no-lora'],
+)
+async def test_stop_preserves_unchanged_legacy_lora(
+    unavailable_placement, full, mode, adapter
+):
+    session, ctx, updates, _, _ = unavailable_placement
+    model = deployment(
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/models/base',
+        replicas=4,
+        scaling_schedule=(
+            None if mode == 'manual' else schedule(enabled=mode == 'scheduled')
+        ),
+        lora_list=[adapter] if adapter else None,
+    )
+    values = {'replicas': 0, 'pd_plan_commit': None}
+    if mode == 'scheduled':
+        values['scaling_schedule'] = schedule(paused=True)
+    if full:
+        values = {**ModelPublic.model_validate(model).model_dump(), **values}
+    else:
+        values |= {
+            'name': model.name,
+            'source': model.source,
+            'local_path': model.local_path,
+        }
+    incoming = ModelUpdate.model_validate(values)
+
+    await routes._apply_model_update(session, ctx, model, incoming)
+
+    assert model.replicas == 0
+    assert model.lora_list == ([adapter] if adapter else None)
+    assert 'pd_plan_commit' not in updates[-1]
+    if mode == 'scheduled':
+        assert model.scaling_schedule.paused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('full', [False, True])
 @pytest.mark.parametrize('placement', ['manual', 'pool'])
 @pytest.mark.parametrize('lora', [False, True])
 @pytest.mark.parametrize('runtime', ['catalog', 'image', 'image_reported_version'])
@@ -206,6 +262,7 @@ async def test_pause_preserves_unavailable_placement(
         'lora_repo',
         'image',
         'backend_version',
+        'pd_plan_commit',
     ],
 )
 async def test_pause_with_configuration_changes_still_validates_placement(
@@ -231,7 +288,11 @@ async def test_pause_with_configuration_changes_still_validates_placement(
             else None
         ),
     )
-    values = {'scaling_schedule': schedule(paused=True), 'replicas': 0}
+    values = {
+        'scaling_schedule': schedule(paused=True),
+        'replicas': 0,
+        'pd_plan_commit': None,
+    }
     if change == 'resume':
         values['scaling_schedule'] = schedule(paused=False)
     elif change == 'baseline':
@@ -248,6 +309,8 @@ async def test_pause_with_configuration_changes_still_validates_placement(
         values['image_name'] = 'vllm/vllm-openai:changed'
     elif change == 'backend_version':
         values['backend_version'] = 'changed-version'
+    elif change == 'pd_plan_commit':
+        values['pd_plan_commit'] = {'preview_token': 'preview'}
     elif change.startswith('lora_'):
         values['lora_list'] = [
             LoraListEntry(
@@ -292,7 +355,7 @@ async def test_pause_and_resume_reuse_put_without_changing_plan_configuration(
     set_time(monkeypatch, 9)
     model = deployment(replicas=4, scaling_schedule=schedule())
     before = deployment_spec(model)
-    latest = object()
+    latest = ModelRevision(id=1, model_id=model.id, revision=1, spec=before)
     monkeypatch.setattr(routes, 'lock_model', AsyncMock(return_value=model))
     monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=latest))
     record = AsyncMock()
@@ -455,6 +518,155 @@ async def test_sparse_pause_update_persists_derived_replicas(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,scheduled,policy,error",
+    [
+        ("dpa", False, "strict", "0.5.22"),
+        ("dpa", True, None, "0.5.22"),
+        ("diffusion", False, None, "0.5.5"),
+        ("diffusion", True, "strict", "0.5.5"),
+        ("pd", False, "strict", "different dtype"),
+        ("legacy", False, "strict", "different context lengths"),
+    ],
+)
+async def test_stop_after_engine_policy_tightens(
+    unavailable_placement, config, monkeypatch, case, scheduled, policy, error
+):
+    session, ctx, updates, _, _ = unavailable_placement
+    pd = case in ("pd", "legacy")
+    model = deployment(
+        backend="vLLM" if pd else "SGLang",
+        replicas=1,
+        scaling_schedule=schedule() if scheduled else None,
+    )
+    if pd:
+        model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+        prefill, decode = "--dtype=float16", "--dtype=bfloat16"
+        if case == "legacy":
+            model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+            prefill, decode = "--max-model-len=4096", "--max-model-len=2048"
+        model.roles = [
+            RoleSpec(name="prefill", backend_parameters=[prefill]),
+            RoleSpec(name="decode", backend_parameters=[decode]),
+        ]
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=1, execution_id="pd"
+        )
+    elif case == "diffusion":
+        model.categories = ["image"]
+        model.backend_version = "0.5.4"
+    else:
+        model.backend_version = "0.5.21"
+        model.backend_parameters = ["--attn-dp-size=2"]
+    latest = ModelRevision(
+        id=1,
+        model_id=model.id,
+        revision=1,
+        spec=deployment_spec(model),
+        plan={"recipe_revision": 1} if pd else None,
+    )
+    monkeypatch.setattr(routes, "lock_model", AsyncMock(return_value=model))
+    monkeypatch.setattr(routes, "ensure_baseline", AsyncMock(return_value=latest))
+    record = AsyncMock(return_value=latest)
+    monkeypatch.setattr(routes, "record_update", record)
+    monkeypatch.setattr(
+        config, "scheduler_validation", None if case == "legacy" else "warn"
+    )
+    warnings = []
+    await validate_model_in(
+        session,
+        edit(model),
+        stored=model,
+        plan_verified=bool(latest.plan),
+        validation_warnings=warnings,
+    )
+    if case != "legacy":
+        assert any(error in warning for warning in warnings)
+    monkeypatch.setattr(config, "scheduler_validation", policy)
+    values = {**ModelPublic.model_validate(model).model_dump(), "replicas": 0}
+    if scheduled:
+        values["scaling_schedule"] = schedule(paused=True)
+    edited = ModelUpdate.model_validate(values)
+    edited.backend_parameters = [*(model.backend_parameters or []), "--tp=2"]
+    with pytest.raises(BadRequestException) as exc:
+        await routes.update_model(session, ctx, model.id, edited)
+    assert error in exc.value.message
+    assert not updates
+    await routes.update_model(
+        session, ctx, model.id, ModelUpdate.model_validate(values)
+    )
+    assert model.replicas == 0
+    if scheduled:
+        assert model.scaling_schedule.paused
+    if latest.plan:
+        assert record.await_args.kwargs["plan"] == latest.plan
+
+    resume = (
+        {"scaling_schedule": schedule(paused=False)} if scheduled else {"replicas": 1}
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await routes.update_model(session, ctx, model.id, edit(model, **resume))
+    assert error in exc.value.message
+    assert model.replicas == 0
+
+
+@pytest.mark.asyncio
+async def test_sparse_pd_stop_preserves_frozen_execution_spec(boundary, monkeypatch):
+    session, ctx, updates = boundary
+    model = deployment(
+        replicas=1,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        pd_revision_state=PDRevisionState(running_revision_id=1, execution_id="pd"),
+    )
+    before = deployment_spec(model)
+    latest = ModelRevision(
+        id=1, model_id=model.id, revision=1, spec=before, plan={"recipe_revision": 1}
+    )
+    monkeypatch.setattr(routes, "lock_model", AsyncMock(return_value=model))
+    monkeypatch.setattr(routes, "ensure_baseline", AsyncMock(return_value=latest))
+    record = AsyncMock(return_value=latest)
+    monkeypatch.setattr(routes, "record_update", record)
+    request = ModelUpdate(
+        name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        replicas=0,
+    )
+    stopped = await routes.update_model(session, ctx, model.id, request)
+
+    assert stopped.replicas == 0
+    assert stopped.distributed_inference_across_workers is False
+    assert deployment_spec(stopped)["disaggregation"] == before["disaggregation"]
+    assert "distributed_inference_across_workers" not in updates[-1]
+    assert record.await_args.kwargs["plan"] == latest.plan
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sparse_update_of_stopped_model_uses_stored_replica_count(
+    unavailable_placement,
+):
+    session, ctx, _, worker, _ = unavailable_placement
+    model = deployment(
+        cluster_id=1,
+        replicas=0,
+        gpu_selector=GPUSelector(gpu_ids=["removed:cuda:0"]),
+    )
+    request = ModelUpdate(
+        name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        description="updated",
+    )
+
+    await routes._apply_model_update(session, ctx, model, request)
+
+    assert model.description == "updated"
+    assert model.replicas == 0
+    worker.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_put_pause_update_authorizes_owner_and_locks_latest_row(
     boundary, monkeypatch
 ):
@@ -499,10 +711,13 @@ async def test_yaml_overwrite_preserves_execution_pause_on_an_enabled_plan(
     boundary, monkeypatch
 ):
     session, _, _ = boundary
-    monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=object()))
+    model = deployment(replicas=0, scaling_schedule=schedule(paused=True))
+    latest = ModelRevision(
+        id=1, model_id=model.id, revision=1, spec=deployment_spec(model)
+    )
+    monkeypatch.setattr(routes, 'ensure_baseline', AsyncMock(return_value=latest))
     monkeypatch.setattr(routes, 'record_update', AsyncMock())
     monkeypatch.setattr(routes, '_own_model_routes', AsyncMock(return_value=[]))
-    model = deployment(replicas=0, scaling_schedule=schedule(paused=True))
     entry = ModelCreate.model_validate(
         {
             **model.model_dump(),

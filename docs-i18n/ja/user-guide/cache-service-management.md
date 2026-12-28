@@ -78,7 +78,7 @@ Setting attention block size to 544 tokens to ensure that attention page size is
 3. `Provider Source` ドロワーで、次の 3 つのソースから選択します。
 
     - `Yaml File`：エディターに内容を貼り付けるか、`Import` をクリックしてファイルを読み込みます。
-    - `URL`：`Source URL` を入力します。Server は保存時と `Update Now` のクリック時に取得します。URL は `http(s)` で、認証情報を含まず、リポジトリのページではなくファイル自体を指す必要があります。ファイルは UTF-8 で、4 MB 以下でなければなりません。
+    - `URL`：`Source URL` を入力します。Server は保存時と `Update Now` のクリック時に取得します。URL は `http(s)` で、認証情報を含まず、リポジトリのページではなくファイル自体を指す必要があります。ファイルは UTF-8 で、16 MiB 以下でなければなりません。
     - `Embedded`：このリリースに含まれるプロバイダーに戻します。
 
 4. `Save` ボタンをクリックします。

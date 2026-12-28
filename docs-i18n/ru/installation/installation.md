@@ -23,6 +23,7 @@ translation_status: translated
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -41,6 +42,8 @@ sudo docker logs -f gpustack
 ```
 
 Как только сервер заработает, откройте `http://your_host_ip` в браузере, чтобы получить доступ к пользовательскому интерфейсу GPUStack.
+
+В команде на экране первого входа указано имя контейнера Docker Compose `gpustack-server`. Если вы использовали пример с `docker run` выше, замените его на `gpustack`. Если вы задали другое имя, используйте имя или идентификатор контейнера сервера из вывода `docker ps`.
 
 Войдите в систему, используя имя пользователя `admin` и пароль по умолчанию. Получите первоначальный пароль с помощью:
 

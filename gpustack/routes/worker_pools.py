@@ -13,8 +13,10 @@ from gpustack.api.tenant import (
     assert_resource_visible,
     tenant_list_conditions,
 )
+from gpustack.server.cluster_load import populate_worker_pool_counts
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.clusters import (
     WorkerPoolPublic,
     WorkerPoolsPublic,
@@ -33,7 +35,7 @@ async def list(
     params: ListParamsDep,
     name: str = None,
     search: str = None,
-    cluster_id: int = None,
+    cluster_id: DatabaseId = None,
 ):
     fuzzy_fields = {}
     if search:
@@ -97,13 +99,14 @@ async def update(
     assert_org_owned_writable(ctx, existing, resource_label="worker pool")
 
     try:
+        await populate_worker_pool_counts(session, existing)
         await WorkerPool.update(existing, session=session, source=input)
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to update worker pool {id}: {e}"
         )
 
-    return await WorkerPool.one_by_id(session, id, options=WORKER_POOL_LOAD_OPTIONS)
+    return existing
 
 
 @router.delete("/{id}")

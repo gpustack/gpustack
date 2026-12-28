@@ -83,6 +83,12 @@ GPUStack 利用 Higress 的能力集成公共 MaaS 服务。在 `Model` - `Provi
 4. 根据需要修改提供商路由的 `Name` 和 `Route Targets`。
 5. 单击 `Save` 按钮。
 
+## 排查上游授权错误 { #diagnose-upstream-authorization-errors }
+
+使用模型提供商的路由返回 HTTP `502 Bad Gateway` 时，故障可能来自上游模型提供商，而不是 GPUStack。例如，AI 网关可能把上游的 HTTP `403` 报告为 `502`，同时保留上游响应正文。
+
+决定是否重试前，请在网关日志中查找 `upstream_auth_error_remapped` 及其 `original_status` 字段。如果原始状态表明请求被上游拒绝授权，请核对提供商凭据、所配置模型的访问权限以及提供商侧的访问限制。连接测试成功并不代表每次推理请求都不会被拒绝。
+
 ## 编辑提供商 { #edit-provider }
 
 1. 进入 `Providers` 页面。

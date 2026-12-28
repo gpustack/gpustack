@@ -1,16 +1,26 @@
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
 
-from gpustack.api.exceptions import BadRequestException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ForbiddenException,
+    InvalidException,
+)
+from gpustack.api.tenant import TenantContext
+from gpustack.routes import benchmarks as benchmark_routes
 from gpustack.routes.benchmarks import (
     MAX_BENCHMARK_RESULT_POINTS,
     _result_to_public,
+    _validate_env,
     get_benchmark_results,
     _validate_load_config,
     apply_progress_invariant,
     order_benchmark_export_fields,
+    validate_and_mutate_benchmark_in,
 )
 from gpustack.schemas.benchmark import (
     DATASET_SEED_MAX,
@@ -20,15 +30,18 @@ from gpustack.schemas.benchmark import (
     BenchmarkCreate,
     BenchmarkFullPublic,
     BenchmarkLoadModeEnum,
+    BenchmarkMetrics,
     BenchmarkPublic,
     BenchmarkResultCreate,
     BenchmarkResultPublic,
     BenchmarkStateEnum,
     BenchmarkStateUpdate,
+    BenchmarkUpdate,
     benchmark_load_axis,
     benchmark_load_mode,
     generate_dataset_seed,
 )
+from gpustack.schemas.principals import OrgRole, PrincipalType
 
 
 def test_generate_dataset_seed_leaves_room_for_per_stage_increment():
@@ -579,5 +592,245 @@ class TestCreateCannotFabricateAConclusion:
     def test_the_config_fields_are_untouched(self):
         # Sanity guard on the split: what the client legitimately configures has to
         # stay on the create body.
-        for field in ("auto_tune", "lower_bound", "max_points", "slo_avg_ttft_ms"):
+        for field in (
+            "auto_tune",
+            "lower_bound",
+            "max_points",
+            "slo_avg_ttft_ms",
+            "env",
+        ):
             assert field in BenchmarkCreate.model_fields
+
+
+class TestBenchmarkEnvSchemaAndValidation:
+    def test_env_inherited_across_benchmark_schemas(self):
+        for schema in (
+            BenchmarkCreate,
+            Benchmark,
+            BenchmarkPublic,
+            BenchmarkFullPublic,
+        ):
+            assert "env" in schema.model_fields
+        assert "env" in Benchmark.__table__.columns
+
+    def test_create_accepts_env_mapping(self):
+        created = _create(
+            env={
+                "PYPI_PACKAGES_INSTALL": "transformers>=4.50.0",
+                "PIP_INDEX_URL": "https://mirror.example/simple",
+            }
+        )
+        assert created.env == {
+            "PYPI_PACKAGES_INSTALL": "transformers>=4.50.0",
+            "PIP_INDEX_URL": "https://mirror.example/simple",
+        }
+        row = Benchmark(**created.model_dump())
+        assert row.env == created.env
+
+    @pytest.mark.parametrize(
+        "bad_key",
+        [
+            "",
+            " ",
+            "   \t",
+            "FOO=BAR",
+            "1ABC",
+            "A B",
+            "FOO\x00BAR",
+            "FOO-BAR",
+            "FOO\n",
+        ],
+    )
+    def test_validate_env_rejects_invalid_posix_keys(self, bad_key):
+        with pytest.raises(InvalidException) as exc:
+            _validate_env({bad_key: "val"})
+        assert "key" in str(exc.value.message).lower()
+
+    @pytest.mark.parametrize(
+        "reserved_key",
+        [
+            "GPUSTACK_TOKEN",
+            "GPUSTACK_INSECURE_TLS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ],
+    )
+    def test_validate_env_rejects_reserved_keys(self, reserved_key):
+        with pytest.raises(InvalidException) as exc:
+            _validate_env({reserved_key: "val"})
+        assert "reserved" in str(exc.value.message).lower()
+
+    def test_validate_env_rejects_nul_in_value(self):
+        with pytest.raises(InvalidException) as exc:
+            _validate_env({"FOO": "bar\x00baz"})
+        assert "nul" in str(exc.value.message).lower()
+
+    def test_validate_env_normalizes_empty_dict_to_none(self):
+        assert _validate_env({}) is None
+        assert _validate_env(None) is None
+
+    def test_validate_env_keeps_valid_dict(self):
+        env = {
+            "A_1": "1",
+            "_FOO": "bar",
+            "PYPI_PACKAGES_INSTALL": "transformers==4.51.0",
+            "EMPTY_VAL": "",
+        }
+        assert _validate_env(env) == env
+
+    @pytest.mark.asyncio
+    async def test_validate_and_mutate_rejects_empty_env_key(self):
+        with pytest.raises(InvalidException):
+            await validate_and_mutate_benchmark_in(
+                session=None,
+                benchmark_in=_create(env={"": "value"}),
+                ctx=None,
+                request=None,
+            )
+
+
+def _benchmark_tenant_ctx(*, principal_id=10, is_admin=False) -> TenantContext:
+    return TenantContext(
+        user=SimpleNamespace(id=100, kind=PrincipalType.USER, is_admin=is_admin),
+        is_platform_admin=is_admin,
+        current_principal_id=principal_id,
+        org_role=OrgRole.OWNER if principal_id is not None and not is_admin else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action",
+    ["update", "delete", "state", "metrics", "results", "retry_archive"],
+)
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        pytest.param(_benchmark_tenant_ctx(principal_id=10), id="org-owner"),
+        pytest.param(
+            _benchmark_tenant_ctx(principal_id=10, is_admin=True), id="admin-act-as"
+        ),
+    ],
+)
+async def test_global_benchmark_mutations_require_platform_admin_all_mode(
+    monkeypatch, action, ctx
+):
+    """Global (owner_principal_id=None) benchmarks cannot be mutated by Org owners or act-as admins."""
+    row = SimpleNamespace(
+        id=1,
+        cluster_id=200,
+        owner_principal_id=None,
+        state=BenchmarkStateEnum.RUNNING,
+        run_id="run-1",
+        update=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    retry_spy = AsyncMock()
+    delete_archive_spy = AsyncMock()
+    monkeypatch.setattr(benchmark_routes, "retry_archive", retry_spy)
+    monkeypatch.setattr(benchmark_routes, "delete_archive", delete_archive_spy)
+
+    with pytest.raises(ForbiddenException):
+        if action == "update":
+            await benchmark_routes.update_benchmark(
+                session, ctx, 1, BenchmarkUpdate(name="renamed")
+            )
+        elif action == "delete":
+            await benchmark_routes.delete_benchmark(session, ctx, 1)
+        elif action == "state":
+            await benchmark_routes.update_benchmark_state(
+                session,
+                ctx,
+                1,
+                BenchmarkStateUpdate(state=BenchmarkStateEnum.STOPPED),
+            )
+        elif action == "metrics":
+            await benchmark_routes.update_benchmark_metrics(
+                session, ctx, 1, BenchmarkMetrics(), run_id="run-1"
+            )
+        elif action == "results":
+            await benchmark_routes.update_benchmark_results(
+                session, ctx, 1, [], run_id="run-1"
+            )
+        else:
+            await benchmark_routes.retry_benchmark_monitoring_archive(
+                session, ctx, 1, run_id="run-1"
+            )
+
+    row.update.assert_not_awaited()
+    row.delete.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    retry_spy.assert_not_awaited()
+    delete_archive_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action",
+    ["update", "delete", "state", "metrics", "results", "retry_archive"],
+)
+async def test_global_benchmark_mutations_allow_platform_admin_all_mode(
+    monkeypatch, action
+):
+    """Platform admin in All mode can mutate Global benchmarks."""
+    row = SimpleNamespace(
+        id=1,
+        cluster_id=200,
+        owner_principal_id=None,
+        state=BenchmarkStateEnum.RUNNING,
+        progress=0,
+        run_id="run-1",
+        update=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    ctx = _benchmark_tenant_ctx(principal_id=None, is_admin=True)
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        benchmark_routes, "verify_benchmark_run", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(benchmark_routes, "update_archive_snapshot", AsyncMock())
+    monkeypatch.setattr(benchmark_routes, "delete_archive", AsyncMock())
+    monkeypatch.setattr(
+        benchmark_routes.BenchmarkResult, "all_by_field", AsyncMock(return_value=[])
+    )
+    retry_spy = AsyncMock(return_value={"status": "queued"})
+    monkeypatch.setattr(benchmark_routes, "retry_archive", retry_spy)
+
+    if action == "update":
+        await benchmark_routes.update_benchmark(
+            session, ctx, 1, BenchmarkUpdate(name="renamed")
+        )
+        row.update.assert_awaited_once()
+    elif action == "delete":
+        await benchmark_routes.delete_benchmark(session, ctx, 1)
+        row.delete.assert_awaited_once()
+        session.commit.assert_awaited_once()
+    elif action == "state":
+        await benchmark_routes.update_benchmark_state(
+            session,
+            ctx,
+            1,
+            BenchmarkStateUpdate(state=BenchmarkStateEnum.STOPPED),
+        )
+        row.update.assert_awaited_once()
+        session.commit.assert_awaited_once()
+    elif action == "metrics":
+        await benchmark_routes.update_benchmark_metrics(
+            session, ctx, 1, BenchmarkMetrics(), run_id="run-1"
+        )
+        row.update.assert_awaited_once()
+    elif action == "results":
+        await benchmark_routes.update_benchmark_results(
+            session, ctx, 1, [], run_id="run-1"
+        )
+        session.commit.assert_awaited_once()
+    else:
+        res = await benchmark_routes.retry_benchmark_monitoring_archive(
+            session, ctx, 1, run_id="run-1"
+        )
+        assert res == {"status": "queued"}
+        retry_spy.assert_awaited_once()

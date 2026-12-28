@@ -18,14 +18,17 @@ def test_observability_image_pins_stay_in_sync():
     assert alloy_dockerfile.group(1) == images.alloy_version
     assert tempo_dockerfile.group(1) == images.tempo_version
 
+    assert "FROM gpustack/mirrored-alloy:${ALLOY_VERSION} AS alloy" in dockerfile
+    assert "FROM gpustack/mirrored-tempo:${TEMPO_VERSION} AS tempo" in dockerfile
+
     alloy_template = (
         REPO_ROOT / "charts" / "gpustack-chart" / "templates" / "alloy.yaml"
     ).read_text()
     tempo_template = (
         REPO_ROOT / "charts" / "gpustack-chart" / "templates" / "tempo.yaml"
     ).read_text()
-    assert f"grafana/alloy:{images.alloy_version}" in alloy_template
-    assert f"grafana/tempo:{images.tempo_version}" in tempo_template
+    assert f"gpustack/mirrored-alloy:{images.alloy_version}" in alloy_template
+    assert f"gpustack/mirrored-tempo:{images.tempo_version}" in tempo_template
 
 
 def test_exported_images_include_observability_workloads():
@@ -35,6 +38,6 @@ def test_exported_images_include_observability_workloads():
     exported = {image.name for image in list_images()}
 
     assert {
-        f"grafana/alloy:{images.alloy_version}",
-        f"grafana/tempo:{images.tempo_version}",
+        f"gpustack/mirrored-alloy:{images.alloy_version}",
+        f"gpustack/mirrored-tempo:{images.tempo_version}",
     } <= exported

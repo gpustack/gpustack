@@ -105,7 +105,7 @@ version_configs:
     run_command: '--model-path "{{model_path}}"'
 ```
 
-镜像需支持 SGLang 原生的多节点启动参数，包括 `--nnodes`、`--node-rank` 和 `--dist-init-addr`。使用托管路由时，所选镜像还需具备可信的 `sglang-router` 依赖元数据。
+镜像需支持 SGLang 原生的多节点启动参数，包括 `--nnodes`、`--node-rank` 和 `--dist-init-addr`。使用托管路由时，镜像需包含 `sglang-router` 0.3.2。GPUStack 在存在依赖元数据时校验 `sglang-router` 版本，无依赖元数据时尝试启动。
 
 ## 高级配置 { #advanced-configuration }
 
@@ -132,6 +132,8 @@ version_configs:
 - 在后端层级定义了 `CACHE_DIR` 和 `LOG_LEVEL`。
 - 版本 `v1` 将 `LOG_LEVEL` 覆盖为 `debug`。
 - 命令通过 `{{VAR_NAME}}` 语法引用这两个变量。
+
+环境变量的值也可以包含部署占位符。例如，在部署环境中将 `TP_SIZE` 设为 `{{gpu_count}}`，并在 `run_command` 中使用 `--tp-size {{TP_SIZE}}`。如果某个 Worker 分配到两张 GPU，命令收到的参数就是 `--tp-size 2`。环境变量的值不能引用其他环境变量。
 
 ### 自定义 Entrypoint { #custom-entrypoint }
 

@@ -1,0 +1,19 @@
+{{- if and .Values.server.enabled .Values.server.usageIngest.enabled }}
+{{- $ingest := .Values.server.usageIngest }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-usage-ingest
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "chart_labels" . | indent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ .Release.Name }}-usage-ingest
+  ports:
+    - name: http
+      protocol: TCP
+      port: {{ $ingest.port }}
+      targetPort: {{ $ingest.port }}
+{{- end }}

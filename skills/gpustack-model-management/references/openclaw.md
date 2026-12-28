@@ -5,12 +5,22 @@ providers, so it can both manage GPUStack models (this skill) and use them as it
 
 ## Install the skill
 
-Copy the skill folder into your OpenClaw workspace:
+Read `/llms.txt` on your GPUStack server to discover the read-only MCP endpoint
+and the skill files. To install the skill in the default OpenClaw workspace,
+replace the example server URL and run these commands. They overwrite existing copies.
 
 ```bash
-mkdir -p ~/.openclaw/workspace/skills
-cp -r skills/gpustack-model-management ~/.openclaw/workspace/skills/
-openclaw skills list    # gpustack-model-management should appear
+export GPUSTACK_URL="https://gpustack.example.com"
+skills_dir="$HOME/.openclaw/workspace/skills"
+name="gpustack-model-management"
+(
+  set -e
+  mkdir -p "$skills_dir/$name/references"
+  for file in SKILL.md references/api.md references/gotchas.md references/openclaw.md; do
+    curl -fsS "$GPUSTACK_URL/skills/$name/$file" -o "$skills_dir/$name/$file"
+  done
+  openclaw skills list
+)
 ```
 
 The skill needs `curl` on the host, and its `GPUSTACK_URL` and `GPUSTACK_API_KEY` environment variables.

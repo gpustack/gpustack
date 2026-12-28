@@ -40,6 +40,7 @@ def _model_payload(**overrides):
         "name": "d3",
         "source": "huggingface",
         "huggingface_repo_id": "vllm-sr/d3-flash",
+        "backend": "vLLM",
     }
     payload.update(overrides)
     return payload

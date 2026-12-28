@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -75,6 +75,7 @@ async def test_inference_key_cannot_read_worker_files(worker_app, tmp_path, head
         ("GET", "/benchmark_logs/8"),
         ("GET", "/files/model-config?path=/private/config.json"),
         ("GET", "/files/model-weight-size?path=/private"),
+        ("GET", "/files/safetensors-tensors?path=/private&marker=.engram."),
         ("POST", "/files/parse-gguf"),
         ("GET", "/cluster-proxy/api/v1/secrets"),
         ("POST", "/cluster-proxy/api/v1/namespaces"),
@@ -282,5 +283,5 @@ async def test_failed_worker_routes_cannot_poison_trace_batch(
     await request_traces._authorize_trace_batch(
         batch.SerializeToString(), "", SimpleNamespace(id=1, cluster_id=3)
     )
-    lookup_instance.assert_awaited_once_with(session, [7])
+    lookup_instance.assert_awaited_once_with(session, [7], options=ANY)
     provider.shutdown()

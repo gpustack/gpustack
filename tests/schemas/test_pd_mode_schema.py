@@ -1,7 +1,9 @@
+import time
+
 import pytest
 from pydantic import ValidationError
 
-from gpustack.schemas.pd_modes import PDMode
+from gpustack.schemas.pd_modes import PDMode, iter_placeholders
 
 
 @pytest.mark.parametrize("default", [None, "", "unknown"])
@@ -73,3 +75,38 @@ def test_store_connector_settings_are_role_specific(provider, role, kv_role):
 
     settings = mode.cache_service_role(provider, role)
     assert (settings.kv_role if settings else None) == kv_role
+
+
+def test_iter_placeholders_extracts_valid_and_malformed_runs_in_linear_time():
+    assert list(
+        iter_placeholders(
+            {
+                "ok": "{{worker.ip}}:{{worker.port}}",
+                "single_brace": "{{a}b}}",
+                "nested_open": "{{prefix{{worker_ip}}",
+                "multiline": "{{a\n{{b}}",
+                "unclosed": "{{no_end",
+                "nested": ["prefix-{{foo}}-suffix"],
+            }
+        )
+    ) == [
+        "{{worker.ip}}",
+        "{{worker.port}}",
+        "{{a}b}}",
+        "{{prefix{{worker_ip}}",
+        "{{b}}",
+        "{{foo}}",
+    ]
+
+    # Repeated unclosed opening braces (single-line and multi-line) scan in linear time.
+    for unclosed in ("{{" * 25_000, "{{a\n" * 25_000 + "}}"):
+        start = time.monotonic()
+        assert list(iter_placeholders(unclosed)) == []
+        assert time.monotonic() - start < 1.0
+
+    # Malformed nested opening delimiters must still be rejected by PDMode validation.
+    with pytest.raises(ValidationError, match="malformed placeholder"):
+        PDMode(
+            name="example",
+            roles={"prefill": {"env": {"HOST": "{{prefix{{worker_ip}}"}}},
+        )

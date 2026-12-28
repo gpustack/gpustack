@@ -1,6 +1,9 @@
+import gzip
 import importlib
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -10,12 +13,33 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.catalog_source import CatalogSource, normalize_catalog_yaml
-from gpustack.schemas.inference_backend_source import InferenceBackendSource
-from gpustack.schemas.runner_source import InferenceRunnerSource
+from gpustack.schemas.catalog_source import (
+    CatalogModelEntry,
+    CatalogSource,
+    normalize_catalog_yaml,
+    reconcile_catalog,
+)
+from gpustack.schemas.custom_recipes import CustomRecipe
+from gpustack.schemas.inference_backend_source import (
+    InferenceBackendSource,
+    normalize_backend_yaml,
+)
+from gpustack.schemas.role_images import active_role_images
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    RouterOverrideEntry,
+    reconcile_router_overrides,
+    role_images_from_router_json,
+)
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    RunnerOverrideEntry,
+)
+from gpustack.server import catalog
+from gpustack.server.catalog_recipes import catalog_source_contents
 from gpustack.server.sources import probe
 from gpustack.server.sources import routes as sources_routes
-from gpustack.schemas.source import SourceTypeEnum
+from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.core import OFFICIAL_SOURCE_NAME, sha256_of
 from gpustack.server.sources.probe import OFFICIAL_DEFAULT_HOURS, refresh_sources
 
@@ -26,6 +50,7 @@ _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _CATALOG_FILE = "model-catalog.yaml"
 _BACKEND_FILE = "community-inference-backends.yaml"
 _RUNNER_FILE = "runner.py.json"
+_ROUTER_FILE = "router.py.json"
 
 # Stands in for the real mirror, so the tests don't ride on its URL. The path
 # segment is deliberately not the real one (a mirror of your own may live at any
@@ -37,7 +62,8 @@ _T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 _HOUR = timedelta(hours=1)
 
 
-def _catalog(*names) -> str:
+def _catalog(*names, source="huggingface") -> str:
+    key = "huggingface_repo_id" if source == "huggingface" else "model_scope_model_id"
     return yaml.safe_dump(
         {
             "model_sets": [
@@ -45,8 +71,8 @@ def _catalog(*names) -> str:
                     "name": name,
                     "specs": [
                         {
-                            "source": "huggingface",
-                            "huggingface_repo_id": f"org/{name}",
+                            "source": source,
+                            key: f"org/{name}",
                             "mode": "standard",
                         }
                     ],
@@ -83,6 +109,26 @@ def _runners(*versions) -> str:
             for version in versions
         ]
     )
+
+
+def _router_entry(version: str) -> dict:
+    return {
+        "service": "vllm-router",
+        "service_version": version,
+        "variant": "",
+        "platform": "linux/amd64",
+        "docker_image": f"vllm/vllm-router:v{version}",
+        "image_manifest_digest": "sha256:" + "a" * 64,
+        "role_image": {
+            "programs": [
+                {
+                    "name": "vLLM Router",
+                    "version": version,
+                    "entrypoint": ["vllm-router"],
+                }
+            ],
+        },
+    }
 
 
 class FakeMirror:
@@ -182,7 +228,7 @@ def release_build(monkeypatch):
 
 @pytest.fixture
 def bootstrap_env():
-    """Set GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES to a raw value (``None``
+    """Set a source environment variable to a raw value (``None``
     unsets it) and re-parse ``envs``, restored for the next test.
 
     Its own context, so restoring the variable before the final re-parse does
@@ -190,8 +236,7 @@ def bootstrap_env():
 
     with pytest.MonkeyPatch.context() as mp:
 
-        def set_raw(raw):
-            name = "GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES"
+        def set_raw(raw, name="GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES"):
             if raw is None:
                 mp.delenv(name, raising=False)
             else:
@@ -223,6 +268,55 @@ def mirror(monkeypatch):
     return fake
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("huggingface", "model-catalog.yaml"),
+        (" ModelScope ", "model-catalog-modelscope.yaml"),
+        ("model_scope", "model-catalog-modelscope.yaml"),
+    ],
+)
+async def test_catalog_source_selects_packaged_and_official_files_without_probes(
+    monkeypatch, bootstrap_env, source, expected
+):
+    bootstrap_env(source, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    check = Mock(return_value=False)
+    monkeypatch.setattr(catalog, "can_access", check)
+    path = Path(catalog.get_builtin_model_catalog_file())
+    assert path.is_file() and path.name == expected
+    kind = next(kind for kind in probe.OFFICIAL_KINDS if kind.name == "catalog")
+    assert await probe.official_filename(kind) == expected
+    check.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "source, reachable, expected",
+    [
+        ("auto", [True], "model-catalog.yaml"),
+        ("", [False, True], "model-catalog-modelscope.yaml"),
+        (None, [False, False], "model-catalog.yaml"),
+        ("invalid", [False, True], "model-catalog-modelscope.yaml"),
+    ],
+)
+def test_automatic_catalog_source(
+    monkeypatch, bootstrap_env, caplog, source, reachable, expected
+):
+    bootstrap_env(source, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    check = Mock(side_effect=reachable)
+    monkeypatch.setattr(catalog, "can_access", check)
+    assert Path(catalog.get_builtin_model_catalog_file()).name == expected
+    assert check.call_count == len(reachable)
+    assert ("GPUSTACK_MODEL_CATALOG_SOURCE" in caplog.text) == (source == "invalid")
+
+
+def test_explicit_catalog_file_takes_precedence(bootstrap_env, tmp_path):
+    bootstrap_env("modelscope", "GPUSTACK_MODEL_CATALOG_SOURCE")
+    path = tmp_path / "catalog.yaml"
+    path.write_text(_catalog("custom"))
+    assert catalog.read_builtin_catalog_text(str(path)) == path.read_text()
+
+
 @pytest_asyncio.fixture
 async def session():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -231,8 +325,13 @@ async def session():
             SQLModel.metadata.create_all,
             tables=[
                 CatalogSource.__table__,
+                CatalogModelEntry.__table__,
+                CustomRecipe.__table__,
                 InferenceBackendSource.__table__,
                 InferenceRunnerSource.__table__,
+                RunnerOverrideEntry.__table__,
+                RouterImageSource.__table__,
+                RouterOverrideEntry.__table__,
             ],
         )
     async with AsyncSession(engine, expire_on_commit=False) as open_session:
@@ -246,6 +345,212 @@ async def _official(session, source_cls):
 
 def _kind(name):
     return next(kind for kind in probe.OFFICIAL_KINDS if kind.name == name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initial, selected",
+    [("huggingface", "model_scope"), ("model_scope", "huggingface")],
+)
+async def test_cached_official_catalog_respects_a_hub_switch(
+    session, mirror, monkeypatch, bootstrap_env, initial, selected
+):
+    async def served():
+        contents = await catalog_source_contents(await CatalogSource.all(session))
+        await reconcile_catalog(session, contents)
+        (card,) = await catalog.get_model_sets(session)
+        (spec,) = await catalog.get_model_set_specs(session, card.id)
+        return card.source_type, spec.source
+
+    monkeypatch.setattr(
+        probe, "get_builtin_model_catalog_file", catalog.get_builtin_model_catalog_file
+    )
+    bootstrap_env(initial, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    filename = Path(catalog.get_builtin_model_catalog_file()).name
+    mirror.repos.pop(_CATALOG_FILE)
+    mirror.repos[filename] = "gpustack/gpustack"
+    mirror.files[filename] = _catalog("Model", source=initial)
+    await refresh_sources(session, now=_T0)
+    assert await served() == (SourceTypeEnum.OFFICIAL, initial)
+    official = await _official(session, CatalogSource)
+    await official.update(session, {"auto_update_hours": 3})
+    cached = official.content
+
+    # The leader restarts with a new packaged catalog before the mirror has it.
+    _forget_process_memos()
+    bootstrap_env(selected, "GPUSTACK_MODEL_CATALOG_SOURCE")
+    await CatalogSource.create(
+        session,
+        CatalogSource(
+            name="builtin",
+            source_type=SourceTypeEnum.BUILTIN,
+            content=normalize_catalog_yaml(_catalog("Model", source=selected)),
+        ),
+    )
+    result = await refresh_sources(session, now=_T0 + _HOUR)
+    assert "catalog" in result.errors
+    assert await served() == (SourceTypeEnum.BUILTIN, selected)
+    assert official.enabled and official.auto_update_hours == 3
+    assert official.content == cached
+
+    filename = Path(catalog.get_builtin_model_catalog_file()).name
+    mirror.repos[filename] = "gpustack/gpustack"
+    mirror.files[filename] = _catalog("Updated", source=selected)
+    result = await refresh_sources(session, now=_T0 + 4 * _HOUR)
+    assert result.changed["catalog"]
+    assert await served() == (SourceTypeEnum.OFFICIAL, selected)
+
+
+@pytest.mark.asyncio
+async def test_only_an_explicit_hub_filters_the_platform_layer(bootstrap_env):
+    builtin = CatalogSource(
+        name="builtin",
+        source_type=SourceTypeEnum.BUILTIN,
+        enabled=False,
+        content=normalize_catalog_yaml(_catalog("B", source="model_scope")),
+    )
+    official = CatalogSource(
+        name="official",
+        source_type=SourceTypeEnum.OFFICIAL,
+        enabled=False,
+        content=normalize_catalog_yaml(_catalog("O")),
+    )
+    custom = CatalogSource(
+        name="custom",
+        source_type=SourceTypeEnum.FILE,
+        content=normalize_catalog_yaml(
+            "include_platform_entries: true\n" + _catalog("C")
+        ),
+    )
+
+    async def merged(source):
+        bootstrap_env(source, "GPUSTACK_MODEL_CATALOG_SOURCE")
+        layers = await catalog_source_contents([builtin, official, custom])
+        return [layer.name for layer in layers]
+
+    assert await merged("auto") == ["official", "custom"]
+    assert await merged("modelscope") == ["builtin", "custom"]
+    assert await merged("huggingface") == ["official", "custom"]
+
+
+@pytest.mark.asyncio
+async def test_router_document_refreshes_independently_from_runner(session, mirror):
+    mirror.repos[_ROUTER_FILE] = "gpustack/runner"
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17")])
+
+    result = await refresh_sources(session, now=_T0)
+    assert result.changed["built-in-backend"] is True
+    assert result.changed["router"] is True
+    assert result.errors == {}
+
+    stored = await _official(session, RouterImageSource)
+    assert stored is not None
+    await reconcile_router_overrides(
+        session, [SourceContent(stored.name, stored.source_type, stored.content)]
+    )
+    catalog = await active_role_images(session)
+    selection = catalog.select("vLLM Router", version="0.1.17")
+    assert selection is not None
+    assert selection.image.platform == "linux/amd64"
+    assert selection.image.image == "vllm/vllm-router:v0.1.17"
+
+    # A custom built-in-backend source masks runner only, NOT official router.
+    await InferenceRunnerSource.create(
+        session,
+        InferenceRunnerSource(
+            name="custom",
+            source_type=SourceTypeEnum.URL,
+            url="https://intranet.example.com/runner.py.json",
+            content=_runners("0.15.0"),
+            enabled=True,
+        ),
+    )
+    mirror.file_requests.clear()
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.18")])
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert "built-in-backend" not in result.changed
+    assert result.changed["router"] is True
+    assert mirror.file_requests == [_ROUTER_FILE]
+
+    mirror.file_requests.clear()
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert result.changed["router"] is False
+    assert mirror.file_requests == []
+
+
+@pytest.mark.asyncio
+async def test_optional_router_absent_from_older_ota_mirror_skips_cleanly(
+    session, mirror
+):
+    """An older self-hosted OTA mirror whose index.yaml does not list
+    router.py.json must not fail the scheduled round, block runner.py.json, or
+    leave an error on router; an explicit manual reload reports the absence."""
+    assert _ROUTER_FILE not in mirror.repos
+
+    result = await refresh_sources(session, now=_T0)
+    assert result.errors == {}
+    assert result.changed == {
+        "catalog": True,
+        "community-backend": True,
+        "built-in-backend": True,
+    }
+    assert "router" not in result.refs
+    assert _ROUTER_FILE not in mirror.file_requests
+
+    router_official = await _official(session, RouterImageSource)
+    assert router_official is not None
+    assert router_official.content is None
+    assert probe.applied_official_ref(_kind("router")) is None
+
+    refresher = probe.SourceRefresher(ota_server_url=_MIRROR_URL)
+    refresher.last_round = probe.RefreshRound(errors={"router": "stale error"})
+    with pytest.raises(ValueError, match="does not publish router.py.json"):
+        await refresher.refresh_kind_now(session, _kind("router"))
+    assert "does not publish router.py.json" in refresher.last_round.errors["router"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_router_row_does_not_hold_back_valid_router_updates(
+    session, mirror
+):
+    mirror.repos[_ROUTER_FILE] = "gpustack/runner"
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17")])
+    await refresh_sources(session, now=_T0)
+    stored = await _official(session, RouterImageSource)
+
+    valid_new = _router_entry("0.1.18")
+    malformed = dict(valid_new, image_manifest_digest="a" * 64)
+    unknown_service = {
+        "service": "future-router",
+        "service_version": "1.0.0",
+        "platform": "linux/amd64",
+        "docker_image": "example/future-router:v1.0.0",
+    }
+    mirror.files[_ROUTER_FILE] = json.dumps(
+        [_router_entry("0.1.17"), malformed, unknown_service]
+    )
+    result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
+    assert result.errors == {}
+    assert {
+        image.release for image in role_images_from_router_json(stored.content).images
+    } == {"0.1.17"}
+    previous = stored.content
+
+    mirror.files[_ROUTER_FILE] = "[]"
+    result = await refresh_sources(session, now=_T0 + 26 * _HOUR)
+    assert "empty catalog" in result.errors["router"]
+    assert stored.content == previous
+
+    mirror.files[_ROUTER_FILE] = json.dumps([_router_entry("0.1.17"), valid_new])
+    result = await refresh_sources(session, now=_T0 + 39 * _HOUR)
+    assert result.errors == {}
+    assert result.changed["router"] is True
+    assert {
+        image.release for image in role_images_from_router_json(stored.content).images
+    } == {
+        "0.1.17",
+        "0.1.18",
+    }
 
 
 @pytest.mark.asyncio
@@ -483,11 +788,13 @@ async def test_a_source_refreshes_only_once_its_cadence_is_due(
 
 
 @pytest.mark.asyncio
-async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
+async def test_a_masked_official_catalog_keeps_refreshing_and_a_user_url_refreshes(
     session, mirror, monkeypatch
 ):
-    """A user URL source masks its OFFICIAL slot (created disabled, never fetched)
-    and refreshes itself when opted in, while the unmasked kinds land as usual.
+    """A user URL source masks its OFFICIAL slot (created disabled) and refreshes
+    itself when opted in, while the unmasked kinds land as usual. The masked
+    catalog slot is still fetched: an admin's catalog can draw on it — beneath
+    one including the platform's entries, or for its recipes.
     """
     stale = normalize_catalog_yaml(_catalog("Stale"))
     await CatalogSource.create(
@@ -510,8 +817,7 @@ async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
     monkeypatch.setattr(probe, "fetch_source_text", fake_fetch)
 
     # The user URL refreshes; the masked kind's slot is created disabled and
-    # never fetched, while the unmasked kinds' slots are created enabled and
-    # fetched.
+    # fetched all the same, as the unmasked kinds' slots are.
     result = await refresh_sources(session, now=_T0)
     assert result.changed["catalog_sources:custom"] is True
     custom = await CatalogSource.one_by_field(session, "name", "custom")
@@ -519,11 +825,40 @@ async def test_a_masked_official_is_not_fetched_and_a_user_url_refreshes(
 
     masked = await _official(session, CatalogSource)
     assert masked.enabled is False
-    assert masked.content is None
-    assert "catalog" not in result.changed
+    assert masked.content == normalize_catalog_yaml(_catalog("Official"))
+    assert result.changed["catalog"] is True
     assert result.changed["built-in-backend"] is True
     assert (await _official(session, InferenceRunnerSource)).enabled is True
-    assert _CATALOG_FILE not in mirror.file_requests
+
+
+@pytest.mark.asyncio
+async def test_an_official_catalog_a_custom_one_replaces_whole_is_not_fetched(
+    session, mirror
+):
+    """A catalog of an admin's own listing recipes of its own, without the
+    platform's entries, never serves the official one: it is not fetched."""
+    own = yaml.safe_load(_catalog("Intranet"))
+    own["recipes"] = [{"name": "org/Intranet", "title": "Intranet"}]
+    content = normalize_catalog_yaml(yaml.safe_dump(own))
+    await CatalogSource.create(
+        session,
+        CatalogSource(
+            name="custom",
+            source_type=SourceTypeEnum.FILE,
+            content=content,
+            content_hash=sha256_of(content),
+            recipe_content=_recipes("Intranet"),
+            recipe_content_hash=sha256_of(_recipes("Intranet")),
+            enabled=True,
+        ),
+    )
+
+    result = await refresh_sources(session, now=_T0)
+
+    assert "catalog" not in result.changed
+    assert "catalog" not in result.errors
+    assert (await _official(session, CatalogSource)).content is None
+    assert result.changed["built-in-backend"] is True
 
 
 @pytest.mark.asyncio
@@ -554,7 +889,12 @@ async def test_an_installation_can_come_up_on_its_embedded_content(
 
     assert not result.changed, "no slot should have been written"
     assert not mirror.file_requests, "not even the index should be fetched"
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         assert (await _official(session, source_cls)).enabled is False
 
     catalog = await _official(session, CatalogSource)
@@ -578,7 +918,12 @@ async def test_a_development_build_configured_off_starts_in_service(
 
     assert result.errors == {}
     assert mirror.index_requests == [_INDEX_URL]
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         assert (await _official(session, source_cls)).enabled is True
 
 
@@ -686,7 +1031,12 @@ async def test_a_slot_the_admin_took_out_of_service_is_left_alone(session, mirro
     makes no request at all, not even for the index.
     """
     await refresh_sources(session, now=_T0)
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         await (await _official(session, source_cls)).update(session, {"enabled": False})
 
     mirror.index_requests.clear()
@@ -717,30 +1067,30 @@ async def test_unmasking_a_kind_refetches_it_even_when_its_sibling_stayed_curren
     session, mirror
 ):
     """The download decision is per kind (its own row's checksum), not per repo:
-    masking catalog while its same-repo sibling (community-backend) refreshes must
-    not starve catalog once it is unmasked and the release has not moved (S1
-    regression).
+    masking community-backend while its same-repo sibling (catalog) refreshes
+    must not starve community-backend once it is unmasked and the release has
+    not moved (S1 regression).
     """
-    custom_text = normalize_catalog_yaml(_catalog("Custom"))
-    custom = await CatalogSource.create(
+    custom_text = normalize_backend_yaml(_backends("custom"))
+    custom = await InferenceBackendSource.create(
         session,
-        CatalogSource(
+        InferenceBackendSource(
             name="custom",
             source_type=SourceTypeEnum.URL,
-            url="https://intranet.example.com/catalog.yaml",
+            url="https://intranet.example.com/backends.yaml",
             content=custom_text,
             content_hash=sha256_of(custom_text),
-            remote_hash=sha256_of(_catalog("Custom")),
+            remote_hash=sha256_of(_backends("custom")),
             enabled=True,
         ),
     )
 
-    # Round 1: catalog masked (never fetched); community-backend (same repo) is
-    # fetched, marking the release applied — but only for community-backend.
+    # Round 1: community-backend masked (never fetched); catalog (same repo) is
+    # fetched, marking the release applied — but only for catalog.
     result = await refresh_sources(session, now=_T0)
-    assert "catalog" not in result.changed
-    assert result.changed["community-backend"] is True
-    assert (await _official(session, CatalogSource)).content is None
+    assert "community-backend" not in result.changed
+    assert result.changed["catalog"] is True
+    assert (await _official(session, InferenceBackendSource)).content is None
 
     # Unmask by dropping the custom source through the config API, which is what
     # unmasks: a round only ever masks, so that it can never overrule an admin
@@ -748,16 +1098,141 @@ async def test_unmasking_a_kind_refetches_it_even_when_its_sibling_stayed_curren
     await sources_routes.delete_source_config(
         session,
         sources_routes.SourceConfigSpec(
-            source_cls=CatalogSource,
-            normalize=normalize_catalog_yaml,
+            source_cls=InferenceBackendSource,
+            normalize=normalize_backend_yaml,
             custom_name=custom.name,
             builtin_name="builtin",
         ),
     )
-    # The OFFICIAL catalog is still empty and the release has not moved.
+    # The OFFICIAL community backends are still empty and the release has not
+    # moved.
     result = await refresh_sources(session, now=_T0 + 13 * _HOUR)
 
-    catalog_official = await _official(session, CatalogSource)
-    assert catalog_official.enabled is True
-    assert result.changed["catalog"] is True  # not starved by the sibling
-    assert catalog_official.content == normalize_catalog_yaml(_catalog("Official"))
+    official = await _official(session, InferenceBackendSource)
+    assert official.enabled is True
+    assert result.changed["community-backend"] is True  # not starved by the sibling
+    assert official.content == normalize_backend_yaml(_backends())
+
+
+_RECIPES_FILE = "model-recipes.yaml"
+
+
+@pytest.mark.asyncio
+async def test_ota_limit_applies_after_http_decompression():
+    raw = b"x" * (probe.MAX_SOURCE_BYTES + 1)
+    compressed = gzip.compress(raw, compresslevel=1)
+
+    def respond(request):
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=httpx.ByteStream(compressed),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="16 MiB limit"):
+            await probe._fetch_raw(client, _MIRROR_URL + _RECIPES_FILE)
+
+
+def _recipes(*names) -> str:
+    return yaml.safe_dump(
+        {"recipes": [{"name": f"org/{name}", "title": name} for name in names]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_recipes_published_beside_the_official_catalog_move_on_their_own(
+    session, mirror
+):
+    """The OTA server publishes the recipe document beside the catalog, with a
+    checksum of its own: when only the recipes move, only they are downloaded."""
+    mirror.repos[_RECIPES_FILE] = "gpustack/gpustack"
+    mirror.files[_RECIPES_FILE] = _recipes("A")
+
+    await refresh_sources(session, now=_T0)
+    official = await _official(session, CatalogSource)
+    assert official.recipe_content == _recipes("A")
+
+    mirror.files[_RECIPES_FILE] = _recipes("A", "B")
+    mirror.file_requests.clear()
+    result = await refresh_sources(session, now=_T0 + OFFICIAL_DEFAULT_HOURS * _HOUR)
+
+    official = await _official(session, CatalogSource)
+    assert official.recipe_content == _recipes("A", "B")
+    assert result.changed["catalog"] is True
+    assert mirror.file_requests == [_RECIPES_FILE]
+
+
+@pytest.mark.asyncio
+async def test_an_ota_server_publishing_no_recipes_leaves_the_packaged_ones(
+    session, mirror
+):
+    await refresh_sources(session, now=_T0)
+    official = await _official(session, CatalogSource)
+    assert official.content is not None
+    assert official.recipe_content is None
+
+
+@pytest.mark.asyncio
+async def test_recipes_the_ota_server_serves_mid_sync_leave_the_catalog_refreshed(
+    session, mirror
+):
+    mirror.repos[_RECIPES_FILE] = "gpustack/gpustack"
+    mirror.files[_RECIPES_FILE] = _recipes("A")
+    mirror.mid_sync.add(_RECIPES_FILE)
+
+    result = await refresh_sources(session, now=_T0)
+
+    official = await _official(session, CatalogSource)
+    assert result.changed["catalog"] is True
+    assert "catalog" not in result.errors
+    assert official.content is not None
+    assert official.recipe_content is None
+    assert result.refs["catalog"].ref == "v1"
+
+    # Once the mirror is whole, the recipes follow on the next round.
+    mirror.mid_sync.clear()
+    await refresh_sources(session, now=_T0 + OFFICIAL_DEFAULT_HOURS * _HOUR)
+    official = await _official(session, CatalogSource)
+    assert official.recipe_content == _recipes("A")
+
+
+@pytest.mark.asyncio
+async def test_a_url_catalog_and_the_recipes_it_lists_are_written_together(
+    session, mirror, monkeypatch
+):
+    stale = normalize_catalog_yaml(_catalog("Stale"))
+    await CatalogSource.create(
+        session,
+        CatalogSource(
+            name="custom",
+            source_type=SourceTypeEnum.URL,
+            url="https://intranet.example.com/catalog.yaml",
+            content=stale,
+            content_hash=sha256_of(stale),
+            enabled=True,
+            auto_update_hours=2,
+        ),
+    )
+    document = yaml.safe_load(_catalog("Intranet"))
+    document["recipes"] = [{"name": "org/A", "title": "A"}]
+
+    async def fake_fetch(url: str) -> str:
+        return yaml.safe_dump(document)
+
+    monkeypatch.setattr(probe, "fetch_source_text", fake_fetch)
+    update = CatalogSource.update
+    written = []
+
+    async def counted(self, session, fields=None, **kwargs):
+        if self.name == "custom":
+            written.append(set(fields))
+        return await update(self, session, fields, **kwargs)
+
+    monkeypatch.setattr(CatalogSource, "update", counted)
+
+    await refresh_sources(session, now=_T0)
+
+    # One write, so one reconcile, never content without its recipes.
+    assert len(written) == 1
+    assert {"content", "recipe_content"} <= written[0]

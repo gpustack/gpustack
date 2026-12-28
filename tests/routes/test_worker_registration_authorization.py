@@ -107,6 +107,64 @@ def test_registration_denies_other_cluster_before_database_access(
 
 
 @pytest.mark.parametrize(
+    "overrides",
+    [
+        {"advertise_address": "127.0.0.1:15000/config_dump#"},
+        {"advertise_address": "127.0.0.1"},
+        {"advertise_address": "::1"},
+        {"advertise_address": "localhost"},
+        {"advertise_address": "169.254.169.254"},
+        {"advertise_address": "::ffff:127.0.0.1"},
+        {"ip": "127.0.0.1"},
+        {"ip": "169.254.169.254"},
+        {"ip": "10.0.0.5:10150/path#"},
+        {"port": 0},
+        {"port": 65536},
+        {"port": True},
+        {"metrics_port": 0},
+        {"metrics_port": -2},
+        {"metrics_port": 65536},
+        {"metrics_port": True},
+    ],
+)
+def test_registration_rejects_disallowed_network_fields(registration, overrides):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    payload = _payload(100, existing=False)
+    payload.update(overrides)
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 422
+    registration.open_session.assert_not_called()
+    registration.persist.assert_not_awaited()
+
+
+def test_registration_accepts_disabled_metrics_port_and_empty_advertise_address(
+    registration,
+):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    registration.get_cluster.return_value = Cluster(
+        id=100,
+        name="cluster-100",
+        provider=ClusterProvider.Docker,
+        state=ClusterStateEnum.READY,
+    )
+    payload = _payload(100, existing=False)
+    payload.update({"metrics_port": -1, "advertise_address": ""})
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["metrics_port"] == -1
+    assert response.json()["advertise_address"] is None
+    registration.persist.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
     "principal_kind,requested_cluster_id,target_cluster_id",
     [
         ("worker", 100, 100),
@@ -629,3 +687,141 @@ def test_registration_repair_binding_obeys_only_assigned_managed_cohort(
     else:
         registration.persist.assert_awaited_once()
         assert registration.persist.await_args.kwargs['to_create_principal'] is not None
+
+
+@pytest.mark.asyncio
+async def test_registration_candidate_lookup_skips_unrelated_workers_and_defers_status():
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.principals import Principal
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            owner = Principal(name="org", kind=PrincipalType.ORG)
+            session.add(owner)
+            await session.commit()
+            await session.refresh(owner)
+
+            c1 = Cluster(
+                name="c1",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=owner.id,
+            )
+            c2 = Cluster(
+                name="c2",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=owner.id,
+            )
+            session.add_all([c1, c2])
+            await session.commit()
+            await session.refresh(c1)
+            await session.refresh(c2)
+
+            rows = [
+                Worker(
+                    name="gpu-node",
+                    hostname="gpu-node",
+                    ip="10.0.0.1",
+                    ifname="eth0",
+                    port=10150,
+                    cluster_id=c2.id,
+                    owner_principal_id=owner.id,
+                    worker_uuid="uuid-other-cluster",
+                    status=WorkerStatus.get_default_status(),
+                ),
+                Worker(
+                    name="gpu-node-1",
+                    hostname="gpu-node-1",
+                    ip="10.0.0.2",
+                    ifname="eth0",
+                    port=10150,
+                    cluster_id=c1.id,
+                    owner_principal_id=owner.id,
+                    worker_uuid="uuid-suffix",
+                    status=WorkerStatus.get_default_status(),
+                ),
+                Worker(
+                    name="unrelated-by-uuid",
+                    hostname="unrelated-1",
+                    ip="10.0.0.3",
+                    ifname="eth0",
+                    port=10150,
+                    cluster_id=c1.id,
+                    owner_principal_id=owner.id,
+                    worker_uuid="uuid-target",
+                    status=WorkerStatus.get_default_status(),
+                ),
+                Worker(
+                    name="completely-unrelated",
+                    hostname="other-host",
+                    ip="10.0.0.4",
+                    ifname="eth0",
+                    port=10150,
+                    cluster_id=c1.id,
+                    owner_principal_id=owner.id,
+                    worker_uuid="uuid-unrelated",
+                    status=WorkerStatus.get_default_status(),
+                ),
+            ]
+            session.add_all(rows)
+            await session.commit()
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            payload = WorkerCreate(
+                name="gpu-node",
+                cluster_id=c1.id,
+                hostname="gpu-node",
+                ip="10.0.0.9",
+                ifname="eth0",
+                port=10150,
+                worker_uuid="uuid-target",
+                status=WorkerStatus.get_default_status(),
+            )
+            candidates = await workers._load_registration_candidate_workers(
+                session, c1.id, payload
+            )
+            assert {w.name for w in candidates} == {
+                "gpu-node",
+                "gpu-node-1",
+                "unrelated-by-uuid",
+            }
+            for w in candidates:
+                assert "status" in sa_inspect(w).unloaded
+
+            # Cross-cluster same-name conflict (gpu-node lives in c2) must
+            # still be caught when registering a new worker in c1.
+            from gpustack.api.exceptions import AlreadyExistsException
+
+            conflict_payload = WorkerCreate(
+                name="gpu-node",
+                cluster_id=c1.id,
+                hostname="gpu-node",
+                ip="10.0.0.10",
+                ifname="eth0",
+                port=10150,
+                worker_uuid="uuid-brand-new",
+                status=WorkerStatus.get_default_status(),
+            )
+            conflict_candidates = await workers._load_registration_candidate_workers(
+                session, c1.id, conflict_payload
+            )
+            assert (
+                workers.get_existing_worker(
+                    c1.id, conflict_payload, conflict_candidates
+                )
+                is None
+            )
+            with pytest.raises(AlreadyExistsException):
+                workers.check_worker_name_conflict(
+                    conflict_payload.name, conflict_candidates, existing_id=None
+                )
+    finally:
+        await engine.dispose()

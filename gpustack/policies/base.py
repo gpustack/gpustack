@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     ModelInstance,
@@ -30,6 +30,28 @@ class ModelInstanceScheduleCandidate:
 
     # for multi-worker distributed scheduling
     subordinate_workers: Optional[List[ModelInstanceSubordinateWorker]] = None
+
+    # Internal model VRAM claim and pretrained config from the resource-fit
+    # selector. Used by evaluation/defaulting to derive remaining per-GPU KV
+    # cache budget without re-fetching metadata or model weight sizes.
+    estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
+    pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
+    # The VRAM the engine can use on each GPU, where it is less than the claim
+    # reserves because other instances share the GPU.
+    usable_vram_per_gpu: Optional[int] = field(default=None, compare=False, repr=False)
+    # Pool-matching GPU indexes observed per worker when scheduling without
+    # explicit gpu_indexes (gpu_type_selector). Used by locked admission to
+    # verify the requested card count still exists in the same pool.
+    eligible_gpu_indexes_by_worker: Optional[Dict[int, List[int]]] = field(
+        default=None, compare=False, repr=False
+    )
+    validation_warnings: List[str] = field(
+        default_factory=list, compare=False, repr=False
+    )
+    planned_ports: Optional[List[int]] = field(default=None, compare=False, repr=False)
+    parallelism: Optional[Dict[str, int]] = field(
+        default=None, compare=False, repr=False
+    )
 
     def to_log_string(self) -> str:
         log_entries = [
@@ -76,12 +98,26 @@ class AllocationResource:
 
 @dataclass
 class Allocatable(AllocationResource):
-    pass
+    cpu_millicores: Optional[int] = None
 
 
 @dataclass
 class Allocated(AllocationResource):
-    pass
+    cpu_millicores: int = 0
+    vram_by_type: Dict[Optional[str], Dict[int, int]] = field(
+        default_factory=dict, compare=False
+    )
+    """``vram`` split by GPU type, since GPUs of different types on one worker can
+    share an index. Claims under ``None`` have no type and count against all."""
+
+    def vram_for(self, gpu_type: Optional[str] = None) -> Dict[int, int]:
+        """Sum the claims per index on GPUs of one type, or of any type."""
+        if not gpu_type or not self.vram_by_type:
+            return dict(self.vram)
+        vram = dict(self.vram_by_type.get(None, {}))
+        for index, claim in self.vram_by_type.get(gpu_type, {}).items():
+            vram[index] = vram.get(index, 0) + claim
+        return vram
 
 
 @dataclass

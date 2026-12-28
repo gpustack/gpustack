@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 2
+  backend_parameters:
+  - --omni
+  - --deploy-config=glm_image.yaml
+  - --trust-remote-code

@@ -1,0 +1,30 @@
+#!/command/with-contenv /bin/bash
+# shellcheck shell=bash
+# shellcheck disable=SC1091,SC1090
+
+SCRIPT_ROOT=/etc/s6-overlay/scripts
+source "$SCRIPT_ROOT/base.sh"
+source "$GPUSTACK_GATEWAY_CONFIG"
+
+set -e
+
+exec 2>&1
+
+# The service parses the same command line as the server, so the gateway
+# token and the database URL are derived exactly as the server derives them.
+# entrypoint.sh persists that command line, one argument per line, at this
+# fixed path regardless of GPUSTACK_RUN_DIR.
+ARGS_FILE="/run/gpustack/args"
+set --
+if [ -s "$ARGS_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -z "$line" ] && continue
+        set -- "$@" "$line"
+    done < "$ARGS_FILE"
+fi
+
+# The server runs the schema migration before it binds the API port; the
+# ingest service only writes to tables that migration has created.
+readinessCheck "GPUStack API server" "$GPUSTACK_API_PORT"
+
+exec gpustack serve-usage "$@"

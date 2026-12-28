@@ -156,7 +156,7 @@ async def test_custom_cpu_only_role_resources_take_priority(
 
 
 @pytest.fixture
-def mindie_metadata():
+def engine_metadata():
     metadata = SimpleNamespace(
         architectures=["Qwen2ForCausalLM"],
         num_hidden_layers=2,
@@ -184,7 +184,7 @@ def mindie_metadata():
 @pytest.mark.parametrize("ram", [None, "0", str(8 * GIB), "invalid", "-1"])
 @pytest.mark.parametrize("vram", [None, str(6 * GIB), "0", "invalid", "-1"])
 async def test_mindie_resource_overrides_are_independent(
-    config, mindie_metadata, ram, vram
+    config, engine_metadata, ram, vram
 ):
     m = deployment(
         BackendEnum.ASCEND_MINDIE,
@@ -213,7 +213,7 @@ async def test_mindie_resource_overrides_are_independent(
 @pytest.mark.parametrize("selection", ["auto", "manual", "manual_replicas"])
 @pytest.mark.parametrize("ram", [8, 128])
 async def test_mindie_ram_only_override_controls_admission(
-    config, mindie_metadata, selection, ram
+    config, engine_metadata, selection, ram
 ):
     worker = linux_ascend_1_910b_64gx8(return_device=1)
     worker.status.memory.total = 64 * GIB
@@ -236,3 +236,803 @@ async def test_mindie_ram_only_override_controls_admission(
     if candidates:
         assert candidates[0].computed_resource_claim.ram == ram * GIB
         assert bool(candidates[0].overcommit) == (ram > 64)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend", [BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.ASCEND_MINDIE]
+)
+@pytest.mark.parametrize("width", [1, 4, 8])
+async def test_automatic_selection_honors_replica_width(
+    config, monkeypatch, engine_metadata, backend, width
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.model import new_model
+
+    worker = (
+        linux_ascend_1_910b_64gx8(return_device=4)
+        if backend == BackendEnum.ASCEND_MINDIE
+        else linux_nvidia_4_4080_16gx4()
+    )
+    model = new_model(
+        1,
+        "model",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=width
+        ),
+    )
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([worker])
+    assert bool(candidates) == (width <= 4)
+    assert all(len(c.gpu_indexes) == width for c in candidates)
+    assert all(c.parallelism == {'tp': width, 'pp': 1, 'dp': 1} for c in candidates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.22-custom", ""])
+@pytest.mark.parametrize(
+    "command,override,parameters,manual,width",
+    [
+        ("--tp-size=2", None, [], False, 2),
+        ("--tp-size=8", None, [], False, None),
+        ("--tp=2", None, [], True, 2),
+        ("--tensor-parallel-size 2", None, ["--tp=1"], False, 1),
+        ("--tp=4", "--tp-size {{WIDTH}}", [], False, 2),
+        ("--tp=4", "--tp-size {{WIDTH}}", [], True, 2),
+        ("--tp={{WIDTH}}", None, [], False, 2),
+        ("--tp=2 --pp-size 2", None, [], False, 4),
+        ("--tp=4 --pp-size 2", None, ["--tp-size 1"], False, 2),
+        ("--tp={{gpu_count}} --pp-size=2", None, ["--tp-size=2"], False, 4),
+        ("--tp={{gpu_count}}", None, [], False, 1),
+        ("--tp={{gpu_count}}", None, [], True, 4),
+        ("--dp=2", None, [], False, 2),
+        ("--data-parallel-size 2", None, [], True, 2),
+        ("--dp-size 2 --tp 2", None, [], False, 4),
+        ("--dp-size 2", None, ["--dp=1"], False, 1),
+        ("--dp=1", None, [], True, 4),
+        ("--dp=2 --enable-dp-attention", None, [], True, 4),
+        ("--dp=2", None, ["--enable-dp-attention"], True, 4),
+        ("--tp=2 --dp=2 --enable-dp-attention", None, [], False, 2),
+        (
+            "--tp=2 --enable-dp-attention",
+            None,
+            ["--dp=2", "--enable-prefill-context-parallel"],
+            False,
+            2,
+        ),
+        ("--tp=2 --attn-dp-size=2", None, ["--dp=2"], False, 4),
+        ("--dp=2 --attn-dp-size=2", None, [], False, 2),
+        ("--chat-template 'text --tp=4'", None, [], False, 1),
+    ],
+)
+async def test_sglang_version_command_sizes_the_actual_placement(
+    config,
+    monkeypatch,
+    engine_metadata,
+    version,
+    command,
+    override,
+    parameters,
+    manual,
+    width,
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        default_version="0.5.22-custom",
+        version_configs=VersionConfigDict(
+            root={
+                "0.5.22-custom": {
+                    "image_name": "example/sglang",
+                    "run_command": '--model-path "{{model_path}}" ' + command,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.CacheServiceInstance.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    monkeypatch.setattr(
+        scheduler.BackendFrameworkFilter,
+        "filter",
+        AsyncMock(return_value=([worker], [])),
+    )
+    model = deployment(
+        BackendEnum.SGLANG,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * GIB), "WIDTH": "2", "gpu_count": "3"},
+        backend_version=version,
+        run_command=override,
+        backend_parameters=parameters,
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)])
+            if manual
+            else None
+        ),
+    )
+    session = AsyncMock()
+    if manual:
+        await evaluator.set_default_spec(session, model, [worker], backend_families={})
+        assert model.gpu_selector.gpus_per_replica == width
+    candidate, messages = await scheduler.find_candidate(
+        session,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    if width is None:
+        assert candidate is None
+    else:
+        assert candidate and len(candidate.gpu_indexes) == width, messages
+    assert model.backend_parameters == parameters
+    assert model.run_command == override
+    assert model.backend_version == version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["--tp-size=2", "--num-gpus 4 --tp-size=2"])
+async def test_sglang_skipped_metadata_keeps_inferred_width_local(
+    config, monkeypatch, engine_metadata, command
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    model = deployment(
+        BackendEnum.SGLANG,
+        {
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(2 * GIB),
+            "GPUSTACK_SKIP_MODEL_EVALUATION": "1",
+        },
+        run_command=command,
+        gpu_selector=GPUSelector(gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)]),
+    )
+    model.categories = []
+    session = AsyncMock()
+    session.in_transaction = lambda: False
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    monkeypatch.setattr(
+        scheduler,
+        "get_diffusers_model_index_with_workers",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=TimeoutError),
+    )
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+
+    await evaluator.set_default_spec(session, model, [worker], backend_families={})
+    valid, messages = await evaluator.evaluate_model_metadata(
+        config, model, [worker], session=session, backend_families={}
+    )
+    assert valid, messages
+    assert model.gpu_selector.gpus_per_replica is None
+    candidate, messages = await scheduler.find_candidate(
+        session,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    if "--num-gpus" in command:
+        assert candidate is None
+        assert "world size" in messages[0]
+    else:
+        assert candidate and len(candidate.gpu_indexes) == 2, messages
+    assert model.gpu_selector.gpus_per_replica is None
+
+
+async def _enqueue_sglang_model(monkeypatch, session, model, *, retry=False):
+    from datetime import datetime, timedelta, timezone
+
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum
+    from tests.utils.model import new_model_instance
+
+    instance = new_model_instance(1, "sglang-0", model.id)
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
+    session.in_transaction = lambda: False
+    session.__aenter__.return_value = session
+    monkeypatch.setattr(scheduler, "async_session", lambda: session)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        scheduler, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(scheduler.ModelInstanceService, "update", AsyncMock())
+    update = AsyncMock()
+    monkeypatch.setattr(scheduler.ModelService, "update", update)
+    engine = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    engine._queue = AsyncMock()
+
+    if retry:
+        await engine._evaluate_instance(instance)
+        assert instance.state == ModelInstanceStateEnum.ANALYZING
+        assert model.gpu_selector.gpus_per_replica is None
+        update.assert_not_awaited()
+        engine._queue.put.assert_not_awaited()
+        instance.updated_at -= timedelta(minutes=4)
+
+    await engine._evaluate_instance(instance)
+
+    assert instance.state == ModelInstanceStateEnum.ANALYZING, instance.state_message
+    engine._queue.put.assert_awaited_once_with(instance)
+    update.assert_awaited_once_with(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enqueue", [False, True])
+@pytest.mark.parametrize(
+    "pipeline,entrypoint,pinned,category,width",
+    [
+        ("FluxPipeline", None, None, "image", 4),
+        ("WanPipeline", None, None, "video", 4),
+        (None, None, None, "llm", 2),
+        (None, "sglang serve --tp-size 2", None, "llm", 2),
+        (None, None, 4, "llm", 4),
+    ],
+)
+async def test_sglang_manual_width_follows_classification(
+    config, monkeypatch, enqueue, pipeline, entrypoint, pinned, category, width
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    command = "--model-path {{model_path}}"
+    if not entrypoint:
+        command += " --num-gpus 4 --tp-size 2"
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                "custom": {
+                    "image_name": "example/sglang",
+                    "entrypoint": entrypoint,
+                    "run_command": command,
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    index = {"_class_name": pipeline, "_diffusers_version": "1"} if pipeline else None
+    monkeypatch.setattr(
+        scheduler,
+        "get_diffusers_model_index_with_workers",
+        AsyncMock(return_value=index),
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(return_value=SimpleNamespace(architectures=["Qwen2ForCausalLM"])),
+    )
+    model = deployment(
+        BackendEnum.SGLANG,
+        id=1,
+        backend_version="custom",
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"worker:cuda:{i}" for i in range(4)], gpus_per_replica=pinned
+        ),
+    )
+    model.categories = []
+    session = AsyncMock()
+    if enqueue:
+        await _enqueue_sglang_model(monkeypatch, session, model)
+    else:
+        await evaluator.set_default_spec(session, model, [], backend_families={})
+        assert model.gpu_selector.gpus_per_replica == pinned
+        valid, messages = await evaluator.evaluate_model_metadata(
+            config, model, [], session=session, backend_families={}
+        )
+        assert valid, messages
+    assert model.categories == [category]
+    assert model.gpu_selector.gpus_per_replica == width
+    assert not model.backend_parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "", "custom"])
+async def test_sglang_explicit_image_uses_only_resolved_entrypoint(
+    monkeypatch, version
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    model = deployment(
+        BackendEnum.SGLANG, backend_version=version, image_name="example/pinned"
+    )
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        default_entrypoint="sglang serve --tp-size=8",
+        version_configs=VersionConfigDict(
+            root={"custom": {"image_name": "example/sglang"}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    view, stages = await scheduler._sglang_placement_model(
+        AsyncMock(), model, BackendEnum.SGLANG
+    )
+    assert stages is None
+    if version:
+        assert view.backend_parameters == ["--tp-size=8"]
+    else:
+        assert view is model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version,width", [("", 1), (None, 2), ("custom", 2)])
+async def test_sglang_family_explicit_image_keeps_version_lookup(
+    monkeypatch, version, width
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    model = deployment("vendor", backend_version=version, image_name="example/pinned")
+    definition = InferenceBackend(
+        backend_name="vendor",
+        backend_family=BackendEnum.SGLANG,
+        is_built_in=False,
+        default_version="custom",
+        default_run_command="--tp=1",
+        version_configs=VersionConfigDict(
+            root={"custom": {"image_name": "example/sglang", "run_command": "--tp=2"}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    view, stages = await scheduler._sglang_placement_model(
+        AsyncMock(), model, BackendEnum.SGLANG
+    )
+    assert stages is None
+    assert view.backend_parameters == [f"--tp-size={width}"]
+    assert model.backend_version == version
+    assert not model.backend_parameters
+
+
+@pytest.fixture
+def sglang_tp2_backend():
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    return InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={"custom": {"image_name": "example/sglang", "run_command": "--tp=2"}}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_sglang_metadata_preserves_catalog_error(
+    config, monkeypatch, sglang_tp2_backend
+):
+    from gpustack.scheduler import evaluator, scheduler
+
+    model = deployment(
+        BackendEnum.SGLANG,
+        backend_version="custom",
+        gpu_selector=GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)]),
+    )
+    model.categories = []
+    lookup = AsyncMock(
+        side_effect=[sglang_tp2_backend, TimeoutError("catalog timeout")]
+    )
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    monkeypatch.setattr(
+        scheduler, "_evaluate_pretrained_config_core", AsyncMock(return_value=False)
+    )
+    session = AsyncMock()
+    await evaluator.set_default_spec(session, model, [], backend_families={})
+    with pytest.raises(ConnectionError) as error:
+        await evaluator.evaluate_model_metadata(
+            config, model, [], session=session, backend_families={}
+        )
+    assert (
+        str(error.value) == "Could not resolve the SGLang backend launch configuration."
+    )
+    assert lookup.await_count == 2
+    assert model.gpu_selector.gpus_per_replica is None
+
+
+@pytest.mark.asyncio
+async def test_sglang_preview_retries_version_lookup(
+    config, monkeypatch, engine_metadata, sglang_tp2_backend
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.model_sets import ModelSpec
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="test/mock",
+        backend=BackendEnum.SGLANG,
+        categories=["llm"],
+        backend_version="custom",
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * GIB)},
+    )
+    session = AsyncMock()
+    session.in_transaction = lambda: False
+    lookup = AsyncMock(side_effect=TimeoutError("catalog unavailable"))
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    monkeypatch.setattr(evaluator, "evaluate_model_limiter", evaluator.AsyncLimiter(10))
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+
+    async def preview():
+        return await evaluator.evaluate_model_with_cache(
+            config, session, model, [worker], [], families_by_owner={}
+        )
+
+    unavailable = await preview()
+    assert unavailable.error and "SGLang" in unavailable.error_message
+    assert not evaluator.evaluate_cache
+    lookup.side_effect = None
+    lookup.return_value = sglang_tp2_backend
+    recovered = await preview()
+    assert recovered.compatible, recovered
+    assert await preview() is recovered
+
+
+@pytest.mark.asyncio
+async def test_sglang_catalog_outage_leaves_manual_width_retryable(
+    monkeypatch, sglang_tp2_backend
+):
+    from gpustack.scheduler import evaluator, scheduler
+
+    model = deployment(
+        BackendEnum.SGLANG,
+        id=1,
+        backend_version="custom",
+        gpu_selector=GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)]),
+    )
+    model.categories = []
+    monkeypatch.setattr(
+        scheduler,
+        "get_diffusers_model_index_with_workers",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(return_value=SimpleNamespace(architectures=["Qwen2ForCausalLM"])),
+    )
+    lookup = AsyncMock(
+        side_effect=[TimeoutError("catalog unavailable"), sglang_tp2_backend]
+    )
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+
+    await _enqueue_sglang_model(monkeypatch, AsyncMock(), model, retry=True)
+    assert lookup.await_count == 2
+    assert model.categories == ["llm"]
+    assert model.gpu_selector.gpus_per_replica == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "catalog_error,entrypoint,parameters,expected",
+    [
+        (
+            RuntimeError("catalog unavailable"),
+            None,
+            [],
+            "Could not resolve the SGLang backend launch configuration.",
+        ),
+        (
+            None,
+            'python "unclosed',
+            [],
+            "Failed to resolve the SGLang backend launch configuration: No closing quotation",
+        ),
+        (
+            None,
+            None,
+            ["--tp-size=0"],
+            f"Failed to initialize {BackendEnum.SGLANG} candidates selector: "
+            "SGLang tp-size and pp-size must be positive.",
+        ),
+    ],
+)
+async def test_sglang_placement_reports_the_failing_step(
+    config, monkeypatch, catalog_error, entrypoint, parameters, expected
+):
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    worker = linux_nvidia_1_4090_24gx1()
+    model = deployment(
+        BackendEnum.SGLANG, backend_version="custom", backend_parameters=parameters
+    )
+    definition = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={"custom": {"image_name": "example/sglang", "entrypoint": entrypoint}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator,
+        "load_backend_definition",
+        AsyncMock(return_value=definition, side_effect=catalog_error),
+    )
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+    )
+    candidate, messages = await scheduler.find_candidate(
+        AsyncMock(),
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate is None
+    assert messages == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mandate,preference,allowed",
+    [
+        (None, "warn", False),
+        ("warn", "strict", False),
+        ("strict", "warn", True),
+        (None, None, True),
+    ],
+)
+async def test_manual_overcommit_without_selector_warnings(
+    config, monkeypatch, engine_metadata, mandate, preference, allowed
+):
+    from gpustack.scheduler.scheduler import find_candidate
+    from gpustack.policies.worker_filters.backend_framework_filter import (
+        BackendFrameworkFilter,
+    )
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    worker = linux_nvidia_1_4090_24gx1()
+    monkeypatch.setattr(
+        BackendFrameworkFilter, "filter", AsyncMock(return_value=([worker], []))
+    )
+    model = deployment(
+        BackendEnum.VLLM,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(40 * GIB)},
+        scheduler_validation=preference,
+        gpu_selector=GPUSelector(gpu_ids=[f"{worker.name}:cuda:0"], gpus_per_replica=1),
+    )
+    candidate, messages = await find_candidate(
+        None,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    if allowed:
+        assert candidate and candidate.overcommit and not candidate.validation_warnings
+    else:
+        assert candidate is None
+        assert "overcommit" in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize(
+    "mode,width,params,expect_tp_error",
+    [
+        ("warn", 3, [], False),
+        ("warn", None, ["--tp=3"], False),
+        ("strict", 3, [], True),
+        ("warn", None, [], True),
+    ],
+)
+async def test_multi_gpu_shortage_reports_only_blocking_tp_errors(
+    config, engine_metadata, backend, mode, width, params, expect_tp_error
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.status.gpu_devices = worker.status.gpu_devices[:3]
+    model = deployment(
+        backend,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(80 * GIB)},
+        scheduler_validation=mode,
+        backend_parameters=params,
+        gpu_selector=(
+            GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=width)
+            if width
+            else None
+        ),
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    assert not await selector.select_candidates([worker])
+    messages = " ".join(selector.get_messages())
+    assert ("divisible" in messages) is expect_tp_error
+    if not expect_tp_error:
+        assert "The largest available worker has" in messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,params,weight,expected",
+    [
+        ("vLLM", [], 36, [2, 2]),
+        ("vLLM", ["--distributed-executor-backend=mp"], 36, []),
+        ("vLLM", ["--tp=2", "--pp=2", "--distributed-executor-backend=mp"], 36, [2, 2]),
+        ("vLLM", ["--tp=2", "--dp=2"], 36, []),
+        ("SGLang", ["--tp=4"], 1, [2, 2]),
+        ("SGLang", ["--tp=2", "--pp-size=2"], 1, [2, 2]),
+        ("SGLang", ["--tp=8"], 1, []),
+    ],
+)
+async def test_multinode_placement_obeys_launch_topology(
+    config, monkeypatch, engine_metadata, backend, params, weight, expected
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_2_4080_16gx2
+    from tests.utils.model import new_model
+
+    workers = [linux_nvidia_2_4080_16gx2(), linux_nvidia_2_4080_16gx2()]
+    workers[1].id += 1
+    workers[1].name += "-other"
+    model = new_model(
+        1,
+        "model",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        backend_parameters=params,
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *a: weight * GIB
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    counts = [
+        len(node.gpu_indexes)
+        for c in candidates
+        for node in [c, *(c.subordinate_workers or [])]
+    ]
+    assert counts == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.SGLANG, BackendEnum.VLLM])
+@pytest.mark.parametrize("width", [-1, 0, 3])
+async def test_manual_width_checks_implicit_tensor_parallelism(
+    config, monkeypatch, engine_metadata, backend, width
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.model import new_model
+
+    worker = linux_nvidia_4_4080_16gx4()
+    model = new_model(
+        1,
+        "manual",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(3)],
+            gpus_per_replica=width,
+        ),
+    )
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    if width < 0:
+        with pytest.raises(ValueError, match="gpus_per_replica must be positive"):
+            build_candidate_selector(config, model, [], resource_view=ResourceView([]))
+        return
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    assert not await selector.select_candidates([worker])
+    assert "divisible" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize("per_node", [2, 4, 8])
+async def test_automatic_multi_worker_width_needs_distribution(
+    config, monkeypatch, engine_metadata, backend, per_node
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import (
+        linux_nvidia_22_H100_80gx8,
+        linux_nvidia_23_H100_80gx8,
+    )
+    from tests.utils.model import new_model
+
+    workers = [linux_nvidia_22_H100_80gx8(), linux_nvidia_23_H100_80gx8()]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:per_node]
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    model = new_model(
+        1,
+        "distributed",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=2 * per_node
+        ),
+    )
+    for distributed in (False, True):
+        model.distributed_inference_across_workers = distributed
+        selector = build_candidate_selector(
+            config, model, [], resource_view=ResourceView([])
+        )
+        candidates = await selector.select_candidates(workers)
+        if not distributed:
+            assert candidates == []
+            continue
+        (candidate,) = candidates
+        (subordinate,) = candidate.subordinate_workers
+        assert len(candidate.gpu_indexes) == len(subordinate.gpu_indexes) == per_node
+        assert candidate.parallelism == {"tp": per_node, "pp": 2, "dp": 1}

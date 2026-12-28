@@ -54,7 +54,11 @@ def test_archive_schema_upgrades_follow_the_existing_head():
     kv_transfer = scripts.get_revision('921586f4a09b')
     archive = scripts.get_revision('f8c4a291bd65')
     assert kv_transfer.down_revision == 'c8d3e6f1a902'
-    assert archive.down_revision == kv_transfer.revision
+    archive_ancestors = {
+        step.revision
+        for step in scripts.iterate_revisions(archive.revision, 'c8d3e6f1a902')
+    }
+    assert kv_transfer.revision in archive_ancestors
     pending = scripts.iterate_revisions(scripts.get_current_head(), 'c8d3e6f1a902')
     assert {kv_transfer.revision, archive.revision} <= {
         step.revision for step in pending

@@ -55,6 +55,7 @@ nav_translations:
   Single Sign-On (SSO) Authentication: シングルサインオン（SSO）認証
   Observability: オブザーバビリティ
   Benchmarking: ベンチマーク
+  Assistant: アシスタント
   Using Models: モデルの利用
   Using Large Language Models: 大規模言語モデルの利用
   Using Vision Language Models: 視覚言語モデルの利用
@@ -66,6 +67,8 @@ nav_translations:
   Tutorials: チュートリアル
   Integrations: 外部ツールとの連携
   Inference APIs: 推論 API
+  MCP Server: MCP サーバー
+  Agent Skills: エージェントスキル
   Integrate with Claude Code: Claude Code との連携
   Integrate with Dify: Dify との連携
   Integrate with RAGFlow: RAGFlow との連携
@@ -94,6 +97,7 @@ nav_translations:
   API Reference: API リファレンス
   CLI Reference: CLI リファレンス
   Start: 起動
+  Environment Info: 環境情報
   Download Tools: ツールのダウンロード
   Reload Config: 設定の再読み込み
   List Images: イメージの一覧表示

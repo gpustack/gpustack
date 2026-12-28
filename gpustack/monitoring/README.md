@@ -71,6 +71,16 @@ the native percentile query to double-count aliases. Identical scrape copies
 still follow the regular transport deduplication rules.
 Unmatched populations or a failed CDF cannot prove a lower bound; the risky
 quantile is missing with an explicit reason, while Avg remains independent.
+
+A quantile whose rank falls inside the first positive bucket is known only to be
+at most that bucket's ceiling. Interpolating there returns a fixed fraction of
+the ceiling, so it is reported as null with `histogram_first_bucket_unresolved`
+and an `upper_bound` (`upper_bounds` in trends). Each quantile is decided
+separately, for every histogram metric including transfer sizes and speeds.
+Ranks in the `le="0"` bucket remain 0, and a rank landing on a cumulative count
+is that bucket's ceiling. Archive captures treat a bound as an observation: a
+repair replaces a saved value with it, while a missing sample keeps the value.
+
 Normal trends below the ceiling need no additional query. Updating an engine's
 bucket schema improves future observations, not the precision of stored history.
 
@@ -286,8 +296,12 @@ provider catalog's version-resolved metric declarations. The version-override
 contract is covered by `test_metrics_for_resolves_version_override` in
 `tests/server/test_cache_provider_catalog.py`.
 
-The Worker fetches `/v2/metrics/config`, with its packaged YAML as a fallback,
-and caches the result for 300 seconds. An administrator's custom configuration
+The Worker fetches `/v2/metrics/config`, caches a successful response for 300
+seconds, and uses its packaged YAML as a fallback. When a refresh fails
+transiently (for example, a 5xx response or a network error), the Worker keeps
+the last successfully fetched configuration and retries after 30 seconds. It
+uses the packaged YAML only before the first successful fetch, on a 404, or when
+the Server returns an empty object. An administrator's custom configuration
 therefore affects normalization for newly collected samples; it does not rewrite
 old Prometheus samples or install a different set of chart queries. The sample
 identity does not currently include a mapping-configuration revision.

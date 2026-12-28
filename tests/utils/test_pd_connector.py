@@ -1,7 +1,10 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from gpustack.utils.model_config import safe_pretrained_config_from_dict
 from gpustack.utils.pd_connector import pd_connector_variant
 
 
@@ -21,6 +24,20 @@ from gpustack.utils.pd_connector import pd_connector_variant
 )
 def test_variant_follows_model_config(config, expected):
     assert pd_connector_variant(config) == expected
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [("GLM-5.3", "standard"), ("GLM-5.3-Flash", "hybrid")],
+)
+def test_connector_agrees_before_and_after_transformers_expands_layer_types(
+    model, expected
+):
+    catalog = Path(__file__).parents[1] / "fixtures" / "model_configs" / "catalog"
+    raw = json.loads((catalog / f"{model}.json").read_text(encoding="utf-8"))
+
+    assert pd_connector_variant(raw) == expected
+    assert pd_connector_variant(safe_pretrained_config_from_dict(raw)) == expected
 
 
 @pytest.mark.parametrize(

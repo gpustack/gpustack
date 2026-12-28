@@ -191,6 +191,7 @@ def _model(replicas: int, schedule: ScalingSchedule) -> ModelCreate:
         name="m",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="x/y",
+        backend=BackendEnum.VLLM.value,
         replicas=replicas,
         scaling_schedule=schedule,
     )
@@ -221,6 +222,7 @@ def test_placement_validated_when_a_window_scales_above_zero():
         name="m",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="x/y",
+        backend=BackendEnum.VLLM.value,
         replicas=0,
     )
     assert _max_intended_replicas(plain) == 0

@@ -9,7 +9,7 @@ import pytest
 from gpustack.api.exceptions import AlreadyExistsException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import models as routes
-from gpustack.schemas.models import Model, ModelUpdate, SourceEnum
+from gpustack.schemas.models import Model, ModelUpdate, RoleSpec, SourceEnum
 
 
 def model(**values):
@@ -61,6 +61,34 @@ def boundary(monkeypatch):
         accessible_cluster_ids=set(),
     )
     return session, ctx, service, name_lookup
+
+
+@pytest.mark.asyncio
+async def test_update_canonicalizes_changed_role_backends(boundary):
+    session, ctx, service, _ = boundary
+    stored = model(
+        roles=[
+            RoleSpec(name='decode', backend='vllm'),
+            RoleSpec(name='prefill', backend='vendor-vllm'),
+        ]
+    )
+    incoming = update(
+        stored,
+        roles=[
+            RoleSpec(name='decode', backend='vllm'),
+            RoleSpec(name='prefill', backend='vllm'),
+            RoleSpec(name='router', backend='sglang'),
+        ],
+    )
+
+    await routes._apply_model_update(session, ctx, stored, incoming)
+
+    saved = service.update.await_args.args[1]
+    assert [role.backend for role in saved.roles] == [
+        'vllm',
+        'vLLM',
+        'SGLang',
+    ]
 
 
 @pytest.mark.asyncio

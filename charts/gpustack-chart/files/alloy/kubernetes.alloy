@@ -106,7 +106,7 @@ loki.process "engine" {
   forward_to = [otelcol.receiver.loki.engine.receiver]
 
   stage.multiline {
-    firstline = `^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2} |(?:\([^)]*\) )?(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)[: ]|\{\s*"|(?:\x1b\[[0-9;]*m)*[0-9]{4}-[0-9]{2}-[0-9]{2} [^\r\n]*Generated vLLM request ID)`
+    firstline = `^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2}[ T]|(?:\([^)]*\) )?(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)[: ]|\{\s*"|(?:\x1b\[[0-9;]*m)*[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?(?:\x1b\[[0-9;]*m)*[ \t]+(?:\x1b\[[0-9;]*m)*[ \t]*(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)(?:\x1b\[[0-9;]*m)*[: ])`
     max_wait_time = "500ms"
   }
 

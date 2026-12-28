@@ -124,6 +124,73 @@ def test_promql_histograms_exclude_idle_cohorts_and_keep_idle_gaps(tmp_path, vie
     assert result.returncode == 0, result.stderr
 
 
+def test_conductor_samples_match_current_scrape_while_other_probe_fails(tmp_path):
+    promtool = os.environ.get('PROMTOOL') or shutil.which('promtool')
+    if not promtool:
+        pytest.skip('promtool is required to evaluate the Conductor queries')
+    module = _queries()
+    scope = module.MetricQueryScope(1, 9, (12,), ('kv-conductor',))
+    health = 'gpustack:kv_conductor_health' + scope.selector()
+    health_query = f'sum({scope.guard(health, latest_scrape_sample=health)})'
+    index_query = module.build_gauge_query(
+        'gpustack:kv_conductor_index_blocks', scope, profile='conductor_index'
+    )
+    labels = (
+        'cluster_id="1",model_id="9",model_instance_id="12",role="kv-conductor",'
+        'restart_count="0",source_kind="kv_conductor",source_name="kv_conductor",'
+        'worker_id="2",job="worker",instance="10.0.0.1:8050"'
+    )
+    inputs = [
+        ('gpustack:kv_conductor_health', labels, '1 1 _ 1'),
+        ('gpustack:kv_conductor_index_blocks', labels, '11 _ 17 19'),
+        ('gpustack:kv_conductor_sampled_at_seconds', labels, '1 _ 30 45'),
+        ('gpustack:model_instance_source_info', labels, '1x3'),
+        (
+            'gpustack:runtime_metrics_scrape_status',
+            labels + ',status="success"',
+            '1 _ _ 1',
+        ),
+        (
+            'gpustack:runtime_metrics_scrape_status',
+            labels + ',status="error"',
+            '_ 1 1 _',
+        ),
+    ]
+    samples = [
+        (health_query, '15s', [{'labels': '{}', 'value': 1}]),
+        (index_query, '15s', []),
+        (health_query, '30s', []),
+        (index_query, '30s', [{'labels': '{role="kv-conductor"}', 'value': 17}]),
+        (health_query, '45s', [{'labels': '{}', 'value': 1}]),
+        (index_query, '45s', [{'labels': '{role="kv-conductor"}', 'value': 19}]),
+    ]
+    fixture = tmp_path / 'conductor.yaml'
+    fixture.write_text(
+        yaml.safe_dump(
+            {
+                'evaluation_interval': '15s',
+                'tests': [
+                    {
+                        'interval': '15s',
+                        'input_series': [
+                            {'series': f'{name}{{{labels}}}', 'values': values}
+                            for name, labels, values in inputs
+                        ],
+                        'promql_expr_test': [
+                            {'expr': query, 'eval_time': at, 'exp_samples': expected}
+                            for query, at, expected in samples
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    result = subprocess.run(
+        [promtool, 'test', 'rules', str(fixture)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_whole_window_summary_preserves_old_epoch_presence():
     module = _queries()
     queries = module.build_histogram_components(

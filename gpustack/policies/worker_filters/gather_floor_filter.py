@@ -73,6 +73,19 @@ class GatherFloorFilter(WorkerFilter):
             for worker_id in member_worker_ids(instance)
         }
         if not anchors:
+            if not self._weight_bearing and self._layer in self._view.layers:
+                inside = {
+                    worker_id
+                    for node in self._view.nodes(self._layer)
+                    if not node.is_unclassified
+                    for worker_id in node.descendant_worker_ids()
+                }
+                kept = [worker for worker in workers if worker.id in inside]
+                if len(kept) != len(workers):
+                    return kept, [
+                        f"Kept {len(kept)}/{len(workers)} workers in classified "
+                        f"{self._layer!r} domains required by this deployment.\n"
+                    ]
             # Nothing placed yet. Either this is the formation -- which does not
             # come through here at all -- or the group is being rebuilt, and in
             # both cases the solver is the one applying the floor.

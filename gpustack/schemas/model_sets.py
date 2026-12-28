@@ -1,11 +1,13 @@
 from datetime import date
 from enum import Enum
-from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gpustack.schemas.models import (
     ModelSource,
     ModelSpecBase,
+    canonical_builtin_backend_name,
+    canonicalize_role_backends,
 )
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.schemas.gpu_filters import GPUFilters
@@ -17,6 +19,17 @@ __all__ = ["GPUFilters"]
 
 class ModelSpec(ModelSpecBase):
     name: Optional[str] = None
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
+
     quantization: Optional[str] = None
     mode: Optional[str] = "standard"
     gpu_filters: Optional[GPUFilters] = None
@@ -75,6 +88,9 @@ class ModelSetPublic(ModelSetBase):
     # packaged built-in catalog, which the UI shows without a badge).
     source_name: Optional[str] = None
     source_type: Optional[SourceTypeEnum] = None
+    # The deployment recipe the set is deployed through. A model only
+    # upstream recipes cover is listed with no id and no specs of its own.
+    recipe_id: Optional[str] = None
 
 
 class ModelSet(ModelSetBase):
@@ -90,3 +106,11 @@ class DraftModel(ModelSource):
 class Catalog(BaseModel):
     model_sets: List[ModelSet]
     draft_models: List[DraftModel]
+    # Deployment recipes a catalog of an admin's own carries, replacing the
+    # platform's. A catalog listing none leaves the platform's serving.
+    recipes: Optional[List[Dict[str, Any]]] = None
+    # A catalog of an admin's own layered over the platform's (the official
+    # one once fetched, else the packaged one) rather than replacing it: its
+    # model sets, draft models and recipes join the platform's by name, its own
+    # winning, and the platform's keep updating.
+    include_platform_entries: bool = False

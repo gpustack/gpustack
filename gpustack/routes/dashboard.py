@@ -1,10 +1,14 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
+import asyncio
 from fastapi import APIRouter, Query
+from sqlalchemy import literal_column
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.common import ItemList
+from gpustack.schemas.common import DatabaseId, ItemList
 from gpustack.schemas.dashboard import (
     CurrentSystemLoad,
     HistorySystemLoad,
@@ -28,9 +32,50 @@ from gpustack.schemas.users import User
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas import Worker, Cluster
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.server.system_load import compute_system_load
+from gpustack.server.system_load import summarize_worker_rows
 
 router = APIRouter()
+
+_DASHBOARD_WORKER_SUMMARY: ContextVar[
+    Optional[
+        Dict[Tuple[Optional[int], Optional[int]], Tuple[int, int, List[SystemLoad]]]
+    ]
+] = ContextVar("_DASHBOARD_WORKER_SUMMARY", default=None)
+
+
+@contextmanager
+def _dashboard_worker_summary_scope() -> Iterator[None]:
+    """Share one raw Worker projection between get_resource_counts and get_system_load."""
+    token = _DASHBOARD_WORKER_SUMMARY.set({})
+    try:
+        yield
+    finally:
+        _DASHBOARD_WORKER_SUMMARY.reset(token)
+
+
+async def _load_dashboard_worker_summary(
+    session: AsyncSession,
+    cluster_id: Optional[int] = None,
+    owner_principal_id: Optional[int] = None,
+) -> Tuple[int, int, List[SystemLoad]]:
+    cache = _DASHBOARD_WORKER_SUMMARY.get()
+    cache_key = (cluster_id, owner_principal_id)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    stmt = select(Worker.cluster_id, Worker.state, literal_column("workers.status"))
+    if cluster_id is not None:
+        stmt = stmt.where(Worker.cluster_id == cluster_id)
+    if owner_principal_id is not None:
+        stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+    rows = (await session.exec(stmt)).all()
+    if len(rows) > 100:
+        summary = await asyncio.to_thread(summarize_worker_rows, rows)
+    else:
+        summary = summarize_worker_rows(rows)
+    if cache is not None:
+        cache[cache_key] = summary
+    return summary
 
 
 def _resolve_dashboard_scope(ctx: TenantContext) -> Optional[int]:
@@ -60,7 +105,7 @@ def _resolve_dashboard_scope(ctx: TenantContext) -> Optional[int]:
 async def dashboard(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     # Cluster visibility grants infrastructure statistics. Model activity
     # requires dashboard permissions and is scoped to the caller's tenant.
@@ -88,10 +133,13 @@ async def dashboard(
         active_models = await get_active_models(session, cluster_id, owner_principal_id)
 
     infrastructure_owner_id = owner_principal_id if cluster_id is None else None
-    resource_counts = await get_resource_counts(
-        session, cluster_id, infrastructure_owner_id
-    )
-    system_load = await get_system_load(session, cluster_id, infrastructure_owner_id)
+    with _dashboard_worker_summary_scope():
+        resource_counts = await get_resource_counts(
+            session, cluster_id, infrastructure_owner_id
+        )
+        system_load = await get_system_load(
+            session, cluster_id, infrastructure_owner_id
+        )
     summary = SystemSummary(
         cluster_id=cluster_id,
         resource_counts=resource_counts,
@@ -108,33 +156,37 @@ async def get_resource_counts(
     cluster_id: Optional[int] = None,
     owner_principal_id: Optional[int] = None,
 ) -> ResourceCounts:
-    fields = {}
     cluster_count = None
-    if cluster_id is not None:
-        fields['cluster_id'] = cluster_id
-    else:
-        cluster_fields = {"deleted_at": None}
+    if cluster_id is None:
+        cluster_stmt = select(func.count(Cluster.id)).where(
+            Cluster.deleted_at.is_(None)
+        )
         if owner_principal_id is not None:
-            cluster_fields["owner_principal_id"] = owner_principal_id
-        clusters = await Cluster.all_by_fields(session, fields=cluster_fields)
-        cluster_count = len(clusters)
+            cluster_stmt = cluster_stmt.where(
+                Cluster.owner_principal_id == owner_principal_id
+            )
+        cluster_count = (await session.exec(cluster_stmt)).one()
+
+    worker_count, gpu_count, _ = await _load_dashboard_worker_summary(
+        session, cluster_id, owner_principal_id
+    )
+
+    model_stmt = select(func.count(Model.id))
+    instance_stmt = select(func.count(ModelInstance.id))
+    if cluster_id is not None:
+        model_stmt = model_stmt.where(Model.cluster_id == cluster_id)
+        instance_stmt = instance_stmt.where(ModelInstance.cluster_id == cluster_id)
     if owner_principal_id is not None:
         # `owner_principal_id` is denormalized onto Worker, Model, and
         # ModelInstance, so the per-org filter is a column equality on
         # each — no joins.
-        fields["owner_principal_id"] = owner_principal_id
-    workers = await Worker.all_by_fields(
-        session,
-        fields=fields,
-    )
-    worker_count = len(workers)
-    gpu_count = 0
-    for worker in workers:
-        gpu_count += len(worker.status.gpu_devices or [])
-    models = await Model.all_by_fields(session, fields=fields)
-    model_count = len(models)
-    model_instances = await ModelInstance.all_by_fields(session, fields=fields)
-    model_instance_count = len(model_instances)
+        model_stmt = model_stmt.where(Model.owner_principal_id == owner_principal_id)
+        instance_stmt = instance_stmt.where(
+            ModelInstance.owner_principal_id == owner_principal_id
+        )
+
+    model_count = (await session.exec(model_stmt)).one()
+    model_instance_count = (await session.exec(instance_stmt)).one()
     return ResourceCounts(
         cluster_count=cluster_count,
         worker_count=worker_count,
@@ -149,13 +201,9 @@ async def get_system_load(
     cluster_id: Optional[int] = None,
     owner_principal_id: Optional[int] = None,
 ) -> SystemLoadSummary:
-    fields = {}
-    if cluster_id is not None:
-        fields['cluster_id'] = cluster_id
-    if owner_principal_id is not None:
-        fields["owner_principal_id"] = owner_principal_id
-    workers = await Worker.all_by_fields(session, fields=fields)
-    current_system_loads = compute_system_load(workers)
+    _, _, current_system_loads = await _load_dashboard_worker_summary(
+        session, cluster_id, owner_principal_id
+    )
     current_system_load = next(
         (load for load in current_system_loads if load.cluster_id == cluster_id),
         SystemLoad(
@@ -710,11 +758,11 @@ async def usage(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(
@@ -736,7 +784,11 @@ async def usage(
         provider_model_names=get_models_by_provider_id(provider_model_names or []),
         owner_principal_id=owner_principal_id,
     )
-    return ItemList[ModelUsage](items=items)
+    # Cluster attribution belongs to the overview contract; keep the legacy
+    # raw-usage payload independent of this storage-only dimension.
+    return ItemList[ModelUsage](items=items).model_dump(
+        mode='json', exclude={'items': {'__all__': {'cluster_id'}}}
+    )
 
 
 @router.get("/usage/stats")
@@ -750,11 +802,11 @@ async def usage_stats(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(

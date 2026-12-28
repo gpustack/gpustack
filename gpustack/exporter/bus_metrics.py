@@ -101,6 +101,11 @@ class BusMetricsCollector(Collector):
 
         for topic, subs in snapshot.items():
             for sub in subs:
+                # A subscriber attached to auxiliary topics (e.g. worker_status)
+                # is accounted once under its primary topic so counters stay
+                # aligned with unsubscribe retirement and never reset on detach.
+                if sub.topic != topic:
+                    continue
                 key = (topic, sub.source or "")
                 qsize = sub.queue.qsize()
                 maxsize = sub.queue.maxsize

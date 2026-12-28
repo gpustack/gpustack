@@ -414,8 +414,9 @@ async def test_a_soft_deleted_route_is_not_resurrected(db):
 
 @pytest.mark.asyncio
 async def test_video_category_updates_only_automatically_created_route(db):
+    # Empty meta isolates category propagation from target context-length sync.
     await db.seed(
-        _model(categories=["video"]),
+        _model(categories=["video"], meta={}),
         _route(categories=["image"]),
         _route(id=2, name="manual", created_model_id=None, categories=["image"]),
         _target(),

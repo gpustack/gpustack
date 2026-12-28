@@ -12,6 +12,10 @@ function build() {
 }
 
 function prepare_dependencies() {
+  if [[ "${SKIP_PREPARE_DEPENDENCIES:-false}" == "true" ]]; then
+    gpustack::log::info "skipping dependency preparation"
+    return
+  fi
   DEPS_ONLY=true bash "${ROOT_DIR}/hack/install.sh"
 }
 

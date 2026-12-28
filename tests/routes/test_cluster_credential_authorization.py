@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -44,10 +44,15 @@ def binding(monkeypatch):
         provider=ClusterProvider.DigitalOcean,
         secret="private-test-secret",
     )
+    exec_result = MagicMock()
+    exec_result.all.return_value = []
+    exec_result.one.return_value = 0
+    session = AsyncMock()
+    session.exec = AsyncMock(return_value=exec_result)
     mocks = SimpleNamespace(
         cluster=cluster,
         credential=credential,
-        session=AsyncMock(),
+        session=session,
         lookup=AsyncMock(return_value=credential),
         create=AsyncMock(return_value=cluster),
         update=AsyncMock(),

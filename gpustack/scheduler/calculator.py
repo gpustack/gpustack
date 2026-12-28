@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import dataclasses
 import json
 from enum import Enum
@@ -8,14 +10,18 @@ import os
 import subprocess
 from dataclasses import dataclass
 import time
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterator
 from dataclasses_json import dataclass_json
 
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.config.config import get_global_config
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
+from gpustack.scheduler.metadata_errors import gguf_parser_error
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -39,9 +45,11 @@ from gpustack.utils.hub import (
     get_pretrained_config,
     get_diffusers_model_index,
     read_repo_file_content,
+    sum_diffusion_component_weight_sizes,
     sum_weight_file_sizes,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 from gpustack.utils import platform
 from gpustack.utils.diffusion import normalize_diffusers_model_index
 
@@ -212,7 +220,26 @@ def _gguf_parser_env(model: Model) -> dict:
     return env
 
 
+def _parse_draft_gpu_layers(value: str) -> int:
+    if value == "auto":
+        return -1
+    if value == "all":
+        return -2
+    return int(value)
+
+
 class NoExitArgumentParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        # Exact options have already matched. An unknown flag such as -cb is
+        # a separate llama.cpp option, not a context size attached to -c.
+        if (
+            option_string.startswith(("-c", "-b"))
+            and len(option_string) > 2
+            and option_string[2].isalpha()
+        ):
+            return []
+        return super()._get_option_tuples(option_string)
+
     def error(self, message):
         raise argparse.ArgumentError(None, message)
 
@@ -221,6 +248,16 @@ class NoExitArgumentParser(argparse.ArgumentParser):
             raise argparse.ArgumentError(None, message or "Unknown error")
         # Ignore exit with status 0 (e.g., --help, --version)
         return
+
+
+def _gguf_parameter_tokens(parameters: Optional[List[str]]) -> List[str]:
+    """Match llama.cpp's long option spelling without changing argument values."""
+    tokens = flatten_to_argv(parameters)
+    for index, token in enumerate(tokens):
+        if token.startswith("--"):
+            key, sep, value = token.partition("=")
+            tokens[index] = key.replace("_", "-") + sep + value
+    return tokens
 
 
 # llama.cpp takes a value for these boolean flags, e.g. "--flash-attn on|off|auto".
@@ -342,6 +379,7 @@ class GGUFParserCommandMutableParameters:
             type=int,
             required=False,
         )
+        parser.add_argument("--kv-unified-per-slot", type=int, default=0)
         parser.add_argument(
             "--rope-freq-base",
             type=float,
@@ -376,8 +414,9 @@ class GGUFParserCommandMutableParameters:
         parser.add_argument(
             "--gpu-layers-draft",
             "--n-gpu-layers-draft",
+            "--spec-draft-ngl",
             "-ngld",
-            type=int,
+            type=_parse_draft_gpu_layers,
             required=False,
         )
         parser.add_argument(
@@ -391,6 +430,13 @@ class GGUFParserCommandMutableParameters:
             "-nkvo",
             action='store_true',
             required=False,
+        )
+        parser.add_argument(
+            "--kv-offload",
+            "-kvo",
+            dest="no_kv_offload",
+            action='store_false',
+            default=False,
         )
         parser.add_argument(
             "--split-mode",
@@ -529,15 +575,19 @@ class GGUFParserCommandMutableParameters:
             # into the flag spelling, so that the parser reads what the user
             # asked for.
             argv, unrecognized = rewrite_value_bool_flags(
-                flatten_to_argv(args), VALUE_TAKING_BOOL_FLAGS
+                _gguf_parameter_tokens(args), VALUE_TAKING_BOOL_FLAGS
             )
             for value in unrecognized:
                 slogger.warning(f"Ignored an unsupported boolean flag value: {value}")
 
-            args_parsed = parser.parse_known_args(args=argv)
+            args_parsed, _ = parser.parse_known_args(args=argv)
+            # llama-server resolves negative parallel counts to the default
+            # before sizing the shared context pool.
+            if args_parsed.parallel_size is not None and args_parsed.parallel_size < 0:
+                args_parsed.parallel_size = None
             for attr_name in [attr.name for attr in dataclasses.fields(self.__class__)]:
                 try:
-                    attr_value = getattr(args_parsed[0], attr_name, None)
+                    attr_value = getattr(args_parsed, attr_name, None)
                     if attr_value is not None:
                         try:
                             setattr(self, attr_name, attr_value)
@@ -549,6 +599,18 @@ class GGUFParserCommandMutableParameters:
                     # If reach here, that means the field is an internal property,
                     # which would not register in the argument parser.
                     pass
+
+            # llama-server sizes the shared pool only when -c is absent.
+            # An explicit -c 0 requests the model's full context.
+            if args_parsed.ctx_size is None and args_parsed.kv_unified_per_slot > 0:
+                self.ctx_size = self.parallel_size * args_parsed.kv_unified_per_slot
+
+            # llama.cpp uses the logical batch (default 2048) for -ub 0,
+            # while gguf-parser ignores zero and defaults to 512.
+            if self.ubatch_size == 0:
+                self.ubatch_size = (
+                    self.batch_size if self.batch_size is not None else 2048
+                )
         except Exception as e:
             slogger.warning(f"Failed to parse mutable parameters: {e}")
 
@@ -668,10 +730,11 @@ async def _try_parse_on_workers(
 
     worker_errors: Dict[str, str] = {}
 
-    async def try_parse_on_worker(worker: Worker) -> Optional[ModelResourceClaim]:
-        """Try to parse GGUF on a single worker."""
-        try:
-            async with WorkerFilesystemClient() as fs_client:
+    async with WorkerFilesystemClient() as fs_client:
+
+        async def try_parse_on_worker(worker: Worker) -> Optional[ModelResourceClaim]:
+            """Try to parse GGUF on a single worker."""
+            try:
                 output_dict = await fs_client.parse_gguf(
                     worker,
                     model,
@@ -691,22 +754,21 @@ async def _try_parse_on_workers(
                     resource_claim_estimate=claim.estimate,
                     resource_architecture=claim.architecture,
                 )
-        except Exception as e:
-            error_msg = str(e)
-            logger.info(
-                f"Failed to parse GGUF on worker {worker.name} for model "
-                f"{model.name}: {error_msg}"
-            )
-            worker_errors[worker.name] = error_msg
-            return None
+            except Exception as e:
+                error_msg = str(e)
+                logger.info(
+                    f"Failed to parse GGUF on worker {worker.name} for model "
+                    f"{model.name}: {error_msg}"
+                )
+                worker_errors[worker.name] = error_msg
+                return None
 
-    # Concurrently try all workers and return the first successful result
-    tasks = [try_parse_on_worker(worker) for worker in workers]
-
-    # Use as_completed to get results as they finish
-    for completed_task in asyncio.as_completed(tasks):
-        result = await completed_task
-        if result:
+        result = await probe_workers_until_first(
+            workers,
+            try_parse_on_worker,
+            lambda r: r is not None,
+        )
+        if result is not None:
             return result
 
     error_items = list(worker_errors.items())
@@ -720,12 +782,46 @@ async def _try_parse_on_workers(
     )
 
 
+_CACHED_PRETRAINED_CONFIG: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
+    "_CACHED_PRETRAINED_CONFIG", default=None
+)
+_PRETRAINED_CONFIGS: ContextVar[Optional[Dict[Any, Any]]] = ContextVar(
+    "_PRETRAINED_CONFIGS", default=None
+)
+
+
+@contextmanager
+def reuse_pretrained_configs(configs: Dict[Any, Any]) -> Iterator[None]:
+    """Share successful model configuration reads during a group placement."""
+    token = _PRETRAINED_CONFIGS.set(configs)
+    try:
+        yield
+    finally:
+        _PRETRAINED_CONFIGS.reset(token)
+
+
+def _pretrained_config_cache_key(model: Model) -> Optional[Tuple[Any, str]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = getattr(model, "local_path", None)
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier)
+
+
 async def get_pretrained_config_with_workers(
     model: Model,
     workers: Optional[List[Worker]] = None,
     trust_remote_code: bool = False,
     *,
     backend_family: Optional[str] = None,
+    allow_missing_worker_config: bool = False,
 ) -> Optional[Any]:
     """
     Unified async entry point for getting pretrained config.
@@ -738,6 +834,7 @@ async def get_pretrained_config_with_workers(
         model: Model to get config for
         workers: Available workers (for LOCAL_PATH)
         trust_remote_code: Legacy option, ignored. Metadata never executes repository code.
+        allow_missing_worker_config: Accept a confirmed absence on every matching worker.
 
     Returns:
         PretrainedConfig object or None
@@ -745,8 +842,20 @@ async def get_pretrained_config_with_workers(
     Raises:
         ValueError: If config is required but cannot be loaded
     """
+    cached = _CACHED_PRETRAINED_CONFIG.get()
+    if (
+        cached is not None
+        and cached[0] == getattr(model, "model_source_key", None)
+        and cached[1] is not None
+    ):
+        return cached[1]
+
     pretrained_config = None
     timeout_in_seconds = 15
+    configs = _PRETRAINED_CONFIGS.get()
+    cache_key = _pretrained_config_cache_key(model)
+    if configs is not None and cache_key and cache_key in configs:
+        return configs[cache_key]
 
     try:
         if model.source == SourceEnum.LOCAL_PATH and not os.path.exists(
@@ -759,6 +868,7 @@ async def get_pretrained_config_with_workers(
                 model,
                 workers,
                 backend_family=backend_family,
+                missing_ok=allow_missing_worker_config,
             )
         else:
             logger.info(f"Trying to get pretrained config from {model.source}")
@@ -766,6 +876,8 @@ async def get_pretrained_config_with_workers(
                 asyncio.to_thread(get_pretrained_config, model),
                 timeout=timeout_in_seconds,
             )
+        if configs is not None and cache_key and pretrained_config is not None:
+            configs[cache_key] = pretrained_config
     except Exception as e:
         if should_fallback_load_config_json(e, model, backend_family=backend_family):
             config_dict = await asyncio.wait_for(
@@ -778,7 +890,10 @@ async def get_pretrained_config_with_workers(
                 timeout=timeout_in_seconds,
             )
             if config_dict:
-                return safe_pretrained_config_from_dict(config_dict)
+                pretrained_config = safe_pretrained_config_from_dict(config_dict)
+                if configs is not None and cache_key and pretrained_config is not None:
+                    configs[cache_key] = pretrained_config
+                return pretrained_config
 
             # If config_dict is None for LOCAL_PATH, provide a clearer error message
             if model.source == SourceEnum.LOCAL_PATH:
@@ -888,20 +1003,20 @@ async def get_diffusers_model_index_with_workers(
                 timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
             )
         return normalize_diffusers_model_index(data)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         logger.warning(
-            "Timed out inspecting Diffusers metadata for model %s (%s)",
+            "Timed out inspecting Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
-    except Exception:
+    except Exception as e:
         logger.warning(
-            "Could not inspect Diffusers metadata for model %s (%s)",
+            "Could not inspect Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
 
@@ -944,31 +1059,6 @@ async def read_local_path_file_from_workers(  # noqa: C901
     worker_errors: Dict[str, str] = {}
     missing_workers = set()
 
-    async def try_read_from_worker(worker: Worker) -> Optional[Dict[str, Any]]:
-        """Try to read file from a single worker."""
-        try:
-            async with WorkerFilesystemClient() as filesystem_client:
-                logger.info(f"Trying to read {file_path} from worker {worker.name}")
-                content = await filesystem_client.read_model_config(
-                    worker, fp, missing_ok=missing_ok
-                )
-                if content or (missing_ok and content is not None):
-                    logger.info(
-                        f"Successfully read {file_path} from worker {worker.name}"
-                    )
-                    return content
-                if missing_ok:
-                    missing_workers.add(id(worker))
-                worker_errors[worker.name] = "file not found or empty"
-                return None
-        except Exception as e:
-            error_msg = str(e)
-            logger.info(
-                f"Failed to read {file_path} from worker {worker.name}: {error_msg}"
-            )
-            worker_errors[worker.name] = error_msg
-            return None
-
     # Step 1: Apply filters to reduce broadcast scope
     filtered_workers = workers
     filter_messages = []
@@ -996,7 +1086,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
         for msg in filter_messages:
             logger.info(f"Worker filtering for {file_path} read: {msg}")
 
-    # Step 2: Broadcast to filtered workers
+    # Step 2: Probe filtered workers in bounded batches with early stop
     if not filtered_workers:
         if filter_messages:
             shown = filter_messages[:3]
@@ -1014,23 +1104,42 @@ async def read_local_path_file_from_workers(  # noqa: C901
         )
 
     logger.info(
-        f"Broadcasting {file_path} read request to {len(filtered_workers)} filtered workers "
+        f"Probing {file_path} across {len(filtered_workers)} filtered workers "
         f"(reduced from {len(workers)} total workers)"
     )
-    tasks = [
-        asyncio.create_task(try_read_from_worker(worker)) for worker in filtered_workers
-    ]
-    try:
-        for completed_task in asyncio.as_completed(tasks):
-            result = await completed_task
-            if result or (missing_ok and result is not None):
-                return result
-    finally:
-        pending = [t for t in tasks if not t.done()]
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+    async with WorkerFilesystemClient() as filesystem_client:
+
+        async def try_read_from_worker(worker: Worker) -> Optional[Dict[str, Any]]:
+            """Try to read file from a single worker."""
+            try:
+                logger.info(f"Trying to read {file_path} from worker {worker.name}")
+                content = await filesystem_client.read_model_config(
+                    worker, fp, missing_ok=missing_ok
+                )
+                if content or (missing_ok and content is not None):
+                    logger.info(
+                        f"Successfully read {file_path} from worker {worker.name}"
+                    )
+                    return content
+                if missing_ok:
+                    missing_workers.add(id(worker))
+                worker_errors[worker.name] = "file not found or empty"
+                return None
+            except Exception as e:
+                error_msg = str(e)
+                logger.info(
+                    f"Failed to read {file_path} from worker {worker.name}: {error_msg}"
+                )
+                worker_errors[worker.name] = error_msg
+                return None
+
+        result = await probe_workers_until_first(
+            filtered_workers,
+            try_read_from_worker,
+            lambda r: bool(r) or (missing_ok and r is not None),
+        )
+        if result or (missing_ok and result is not None):
+            return result
 
     if missing_ok and len(missing_workers) == len(filtered_workers):
         return None
@@ -1051,6 +1160,7 @@ async def get_pretrained_config_from_workers(
     workers: List[Worker],
     *,
     backend_family: Optional[str] = None,
+    missing_ok: bool = False,
 ) -> Optional[Any]:
     """
     Get pretrained config from remote workers for LOCAL_PATH models.
@@ -1058,6 +1168,7 @@ async def get_pretrained_config_from_workers(
     Args:
         model: Model with source LOCAL_PATH
         workers: List of workers to query
+        missing_ok: Return None if every matching worker reports a missing config.
 
     Returns:
         PretrainedConfig object if successful
@@ -1066,8 +1177,14 @@ async def get_pretrained_config_from_workers(
         ValueError: If config.json cannot be read from any worker.
     """
     config_dict = await read_local_path_file_from_workers(
-        model, "config.json", workers, backend_family=backend_family
+        model,
+        "config.json",
+        workers,
+        backend_family=backend_family,
+        missing_ok=missing_ok,
     )
+    if missing_ok and config_dict is None:
+        return None
 
     return safe_pretrained_config_from_dict(config_dict)
 
@@ -1198,9 +1315,7 @@ async def calculate_gguf_model_resource_claim(
     env = _gguf_parser_env(model)
     try:
         start_time = time.time()
-        logger.trace(
-            f"Running parser for model {model.name} with command: {' '.join(map(str, command))}"
-        )
+        logger.trace("Running GGUF parser for model %s", model.name)
 
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -1243,15 +1358,12 @@ async def calculate_gguf_model_resource_claim(
             resource_architecture=claim.architecture,
         )
     except subprocess.CalledProcessError as e:
-        logger.error(
-            f"Failed to execute {command}, error: {e}, "
-            + f"stderr: {e.stderr.decode()}, "
-            + f"stdout: {e.stdout.decode()}"
-        )
-        raise Exception(e.stderr.decode() if stderr else e.stdout.decode()) from e
+        # Parser output can contain signed URLs and private network addresses.
+        logger.error("GGUF parser exited with status %s", e.returncode)
+        raise gguf_parser_error(e.stderr or e.stdout or b"") from None
     except Exception as e:
         raise Exception(
-            f"Failed to parse the output of {command}, error: {e}",
+            f"Failed to parse the output of the GGUF parser, error: {e}",
         )
 
 
@@ -1311,13 +1423,14 @@ async def _gguf_parser_command_args_from_source(model: Model, **kwargs) -> List[
                     model.source,
                     global_config.huggingface_token,
                     cache_expiration,
+                    required_filename=file_name,
                 ),
                 timeout=fetch_file_timeout_in_seconds,
             )
             repo_files = [file.get("name", "") for file in repo_file_infos]
             model_filename = filter_filename(file_name, repo_files)
             if len(model_filename) == 0:
-                raise ValueError(f"File {model_filename} not found in {repo_id}")
+                raise ValueError(f"File {file_name} not found in {repo_id}")
 
             args.extend([file_arg, model_filename[0]])
 
@@ -1411,7 +1524,8 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
     Logic:
     1. Read model_index.json to get pipeline components
     2. Scan subdirectories defined in pipeline
-    3. Sum up weight files (.safetensors, .bin, .pt, .pth)
+    3. Sum up the weight files the pipeline loads, see
+       sum_diffusion_component_weight_sizes
 
     Args:
         path: Directory path containing model_index.json
@@ -1431,8 +1545,6 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
     if not os.path.isdir(path):
         raise NotADirectoryError(f"The specified path '{path}' is not a directory.")
 
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
-
     # Read pipeline definition
     pipeline_data = read_model_index_json(path)
 
@@ -1449,7 +1561,23 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
 
     # Scan each component directory
     for component_dir in component_dirs:
-        component_path = os.path.join(path, component_dir)
+        try:
+            component_path = str(
+                resolve_safe_path(
+                    component_dir,
+                    base_dir=path,
+                    reject_absolute_relative=True,
+                    reject_dotdot_segments=True,
+                    allow_base_itself=False,
+                )
+            )
+        except PathSecurityError:
+            logger.warning(
+                "Skipping invalid diffusion component path %r in %s",
+                component_dir,
+                path,
+            )
+            continue
 
         if not os.path.isdir(component_path):
             continue
@@ -1457,9 +1585,11 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
         # Scan files in component directory
         try:
             with os.scandir(component_path) as entries:
-                for entry in entries:
-                    if entry.is_file() and entry.name.endswith(weight_file_extensions):
-                        total_size += entry.stat().st_size
+                total_size += sum_diffusion_component_weight_sizes(
+                    (entry.name, entry.stat().st_size)
+                    for entry in entries
+                    if entry.is_file()
+                )
         except PermissionError:
             logger.error(f"Permission denied scanning directory: {component_path}")
             raise

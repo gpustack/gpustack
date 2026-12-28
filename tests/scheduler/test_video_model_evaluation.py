@@ -166,7 +166,8 @@ async def test_metadata_failure_without_a_model_id_keeps_its_diagnostic(
     with pytest.raises(ConnectionError, match="hub unavailable"):
         await calculator.get_diffusers_model_index_with_workers(model)
     assert "org/model" in caplog.text
-    assert "hub unavailable" in caplog.text
+    assert "ConnectionError" in caplog.text
+    assert "hub unavailable" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -189,7 +190,7 @@ async def test_stale_video_metadata_is_reported_without_skipping_model_evaluatio
     monkeypatch.setattr(scheduler, "get_pretrained_config_with_workers", config)
     monkeypatch.setattr(scheduler, "detect_model_type", lambda _: CategoryEnum.IMAGE)
     monkeypatch.setattr(scheduler, "get_model_meta", lambda _: None)
-    monkeypatch.setattr(scheduler, "_pd_layout_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(scheduler, "pd_layout_config", AsyncMock(return_value=None))
     monkeypatch.setattr(scheduler, "environment_pairing_factors", lambda *a, **k: [])
     monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
     monkeypatch.setattr(

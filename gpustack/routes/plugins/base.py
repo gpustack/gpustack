@@ -82,8 +82,11 @@ class RouteReconcileContext:
     session: AsyncSession
     model_route: ModelRoute
     ingress_name: str
-    """Bare mcp-handler style name (``ai-route-route-<id>.internal``);
-    also the Istio route name an EnvoyFilter matches exactly."""
+    """Bare mcp-handler style name (``ai-route-route-<id>.internal``).
+    Its namespace-qualified form (``<namespace>/<name>`` when the route
+    lives outside the gateway namespace) is the Istio route name an
+    EnvoyFilter matches; the bare form names the filter CR and rides the
+    re-entry marker."""
 
     event_is_delete: bool
     extensions_api: Any

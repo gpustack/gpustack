@@ -82,7 +82,7 @@ Seçilebilen sağlayıcılar bu sürümle gelenleri ve yüklü uzantıların ekl
 3. `Provider Source` çekmecesinde üç kaynaktan birini seçin:
 
     - `Yaml File`: içeriği düzenleyiciye yapıştırın veya içine bir dosya yüklemek için `Import`'e tıklayın.
-    - `URL`: `Source URL`'i doldurun. Sunucu, kaydettiğinizde ve `Update Now`'e tıkladığınızda onu getirir. `http(s)` olmalı, kimlik bilgileri taşımamalı, depo sayfası yerine dosyanın kendisine işaret etmeli, UTF-8 olmalı ve 4 MB'tan büyük olmamalıdır.
+    - `URL`: `Source URL`'i doldurun. Sunucu, kaydettiğinizde ve `Update Now`'e tıkladığınızda onu getirir. `http(s)` olmalı, kimlik bilgileri taşımamalı, depo sayfası yerine dosyanın kendisine işaret etmeli, UTF-8 olmalı ve 16 MiB'tan büyük olmamalıdır.
     - `Embedded`: bu sürümün taşıdığı sağlayıcılara geri dönün.
 
 4. `Save` düğmesine tıklayın.

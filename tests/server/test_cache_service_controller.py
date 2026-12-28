@@ -1762,6 +1762,131 @@ async def test_concurrent_reconciles_of_one_service_take_turns(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_instance_delete_reconcile_waits_for_the_service_turn(monkeypatch):
+    """The replacement pass an instance deletion triggers is one of the
+    drivers the per-service turn serializes: while another pass holds the
+    service, the deletion's pass waits instead of reading the same gap."""
+    service = _service()
+    controller = CacheServiceController(MagicMock())
+    held = asyncio.Event()
+    release = asyncio.Event()
+    running = 0
+    overlapped = False
+    reconciles = 0
+
+    async def reconcile(session, reconciled):
+        nonlocal running, overlapped, reconciles
+        reconciles += 1
+        running += 1
+        overlapped = overlapped or running > 1
+        held.set()
+        await release.wait()
+        running -= 1
+
+    async def events(**kwargs):
+        yield Event(type=EventType.DELETED, data=_instance(cache_service_id=service.id))
+
+    monkeypatch.setattr(cache_service_controller, "async_session", _FakeSessionCtx)
+    monkeypatch.setattr(
+        cache_service_controller.CacheService,
+        "one_by_id",
+        AsyncMock(return_value=service),
+    )
+    monkeypatch.setattr(
+        cache_service_controller.CacheServiceInstance, "subscribe", events
+    )
+    monkeypatch.setattr(controller, "_reconcile_service", reconcile)
+    refresh = AsyncMock()
+    monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
+
+    service_pass = asyncio.create_task(controller._reconcile_service_by_id(service.id))
+    await held.wait()
+    watch = asyncio.create_task(controller._watch_instances())
+    # Let the deletion event reach the service while the first pass holds it.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(service_pass, watch), timeout=5)
+
+    assert reconciles == 2, "the deletion still triggers its own pass"
+    assert overlapped is False
+    refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [
+        Event(type=EventType.DELETED, data=_instance()),
+        Event(
+            type=EventType.UPDATED,
+            data=_instance(state=CacheServiceStateEnum.RUNNING),
+            changed_fields={
+                "state": (CacheServiceStateEnum.STARTING, CacheServiceStateEnum.RUNNING)
+            },
+        ),
+    ],
+    ids=["deleted", "state-changed"],
+)
+async def test_instance_event_refresh_reads_after_its_reconcile(monkeypatch, event):
+    """An instance event that re-runs the service's reconcile refreshes the
+    attached snapshots in a session opened after that pass: the pass commits
+    in a session of its own, and a transaction begun before it would keep a
+    REPEATABLE READ snapshot (MySQL/OceanBase) that predates its writes."""
+    service = _service()
+    log = []
+
+    class _LoggedSessionCtx:
+        async def __aenter__(self):
+            session = MagicMock()
+            log.append(("open", session))
+            return session
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def reconcile(session, reconciled):
+        log.append(("reconcile", session))
+
+    async def refresh(session, refreshed):
+        log.append(("refresh", session))
+
+    async def events(**kwargs):
+        yield event
+
+    provider = SimpleNamespace(components={"store": object()})
+    monkeypatch.setattr(
+        cache_service_controller, "get_cache_provider", _fake_lookup(provider)
+    )
+    monkeypatch.setattr(cache_service_controller, "async_session", _LoggedSessionCtx)
+    monkeypatch.setattr(
+        cache_service_controller.CacheService,
+        "one_by_id",
+        AsyncMock(return_value=service),
+    )
+    monkeypatch.setattr(
+        cache_service_controller.CacheServiceInstance, "subscribe", events
+    )
+    controller = CacheServiceController(MagicMock())
+    monkeypatch.setattr(controller, "_reconcile_service", reconcile)
+    monkeypatch.setattr(controller, "_sync_service_aggregate", AsyncMock())
+    monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
+
+    await controller._watch_instances()
+
+    steps = [step for step, _ in log]
+    assert steps.count("reconcile") == 1
+    assert steps.count("refresh") == 1
+    refresh_session = log[steps.index("refresh")][1]
+    opened_at = next(
+        index
+        for index, (step, session) in enumerate(log)
+        if step == "open" and session is refresh_session
+    )
+    assert opened_at > steps.index("reconcile")
+
+
+@pytest.mark.asyncio
 async def test_a_pool_smaller_than_asked_for_says_so(monkeypatch):
     """A component takes one worker per replica, so a cluster with fewer
     matching workers runs a smaller pool. It serves — and the service
@@ -1903,3 +2028,33 @@ async def test_worker_without_cluster_wakes_resync_only_on_delete(monkeypatch, k
     await controller._watch_workers()
     assert controller._resync_requested.is_set() == (kind == EventType.DELETED)
     reconcile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_driver_stops_the_other_drivers():
+    controller = CacheServiceController(MagicMock())
+    stopped = []
+
+    def runs_until_cancelled(name):
+        async def driver():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(name)
+
+        return driver
+
+    async def fails():
+        await asyncio.sleep(0)
+        raise OSError("database unavailable")
+
+    controller._watch_cache_services = fails
+    controller._watch_workers = runs_until_cancelled("workers")
+    controller._watch_instances = runs_until_cancelled("instances")
+    controller._resync_loop = runs_until_cancelled("resync")
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await asyncio.wait_for(controller.start(), timeout=2)
+
+    assert raised.group_contains(OSError)
+    assert sorted(stopped) == ["instances", "resync", "workers"]

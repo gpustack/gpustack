@@ -78,7 +78,7 @@ spec:
         runAsNonRoot: true
       containers:
         - name: alloy
-          image: {{ printf "%s/grafana/alloy:v1.22.0" (include "gpustack.hub" .) | quote }}
+          image: {{ printf "%s/gpustack/mirrored-alloy:v1.22.0" (include "gpustack.hub" .) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - run

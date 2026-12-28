@@ -173,6 +173,36 @@ server:
     size: 100Gi
   apiPort: 30080
   metricsPort: 10161
+  usageIngest:
+    # Run the gateway's usage-report ingest service (`gpustack serve-usage`)
+    # as its own Deployment. Usage accounting then runs on its own core
+    # instead of the server pod's event loop, which under high request rates
+    # is what makes the server's probes time out and the pod restart (the
+    # gpustack/gpustack#6979 failure mode on Kubernetes). The server points
+    # the gateway's token-usage plugin at this Service instead of its own API
+    # port; the API server keeps the endpoint as a fallback.
+    #
+    # Off by default: the existing behaviour, where reports go to the API
+    # port, is unchanged unless this is set.
+    enabled: false
+    replicas: 1
+    port: 30081
+    # Files the ingest pod may need that the image does not carry, e.g. a CA
+    # bundle for an external database: `extraVolumes` as for the server pod,
+    # `extraVolumeMounts` where to mount them. The server's TLS settings do
+    # not reach this pod -- it serves plain HTTP -- so its own mounts are not
+    # needed here.
+    extraVolumes: []
+    extraVolumeMounts: []
+    # The service parses reports and writes them to the database every few
+    # seconds; it carries no request path. Sized for that, not for inference.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1024Mi
   # Shared initial admin password across server replicas. Creates a Secret so
   # every replica bootstraps the same admin password behind the load balancer.
   # Only needed for multi-replica (HA) setups; single-node installs generate a
@@ -224,8 +254,12 @@ server:
   # to disable a probe. The server only starts serving HTTP after DB migrations
   # and init complete, so the startupProbe (up to ~300s here) guards the
   # slow-start window before livenessProbe takes over — increase its
-  # `failureThreshold` for slow/remote databases. Ports refer to the container's
-  # named `http` port.
+  # `failureThreshold` for slow/remote databases. `/readyz` answers 503 while the
+  # server cannot reach the database, which takes the pod out of the Services
+  # without restarting it; `/healthz` never checks the database, so a database
+  # outage does not restart every replica. Keep the readiness `timeoutSeconds` at
+  # 2 or more: the database check itself takes up to 1.5s. Ports refer to the
+  # container's named `http` port.
   startupProbe:
     httpGet:
       path: /healthz
@@ -307,6 +341,12 @@ higress-core:
     ingressClass: higress
     # GPUStack manages its own plugin server; disable the built-in one
     enablePluginServer: false
+    # GPUStack configures routes through Ingress resources.
+    enableGatewayAPI: false
+    o11y:
+      promtail:
+        image:
+          repository: higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail
     # `hub` is inherited from the top-level `global.hub` via Helm's
     # global-values propagation. Override here only when higress images
     # live in a different registry than the rest of GPUStack.
@@ -349,9 +389,26 @@ higress-core:
   pilot:
     hub: ""
     image: gpustack/mirrored-higress-pilot
+  pluginServer:
+    hub: higress-registry.cn-hangzhou.cr.aliyuncs.com
 higressPlugins:
   # Number of higress-plugins deployment replicas.
   replicas: 1
+  # Pod resources of the plugin server. When a gateway pod starts it downloads
+  # every wasm module it references from this server, one request per
+  # reference, all at once; the limits below carry that burst for the default
+  # two gateway replicas. Scale the limits -- or `replicas`, which spreads the
+  # downloads -- with `higress-core.gateway.replicas`. An under-sized limit
+  # does not merely slow the start: the gateway agent abandons a fetch after
+  # 15s and does not retry, leaving that gateway pod unready until it is
+  # restarted.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 2000m
+      memory: 1024Mi
   image:
     # Leave empty to run the plugin server on the gpustack server image
     # (`{global.hub}/{image.repository}:{image.tag}`), which bundles
@@ -378,14 +435,17 @@ worker:
   # cluster to schedule workers for multiple runtimes side-by-side.
   # Controls per-DaemonSet driver volume mounts and runtimeClassName.
   # Supported values (per entry):
-  #   nvidia    - NVIDIA GPU; sets runtimeClassName to "nvidia"
-  #   mthreads  - Moore Threads GPU; sets runtimeClassName to "mthreads"
+  #   nvidia    - NVIDIA GPU; uses global.manufacturers.nvidia.runtimeName (default "nvidia")
+  #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
   #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and /usr/local/Ascend/ascend-toolkit
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex
+  #   intel     - Intel XPU (Arc / Battlemage); uses operator device plugin by
+  #               default (Auto), falling back to ZE_AFFINITY_MASK (see `intel`)
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
+  #   denglin   - Denglin GPU; uses global.manufacturers.denglin.runtimeName (default "dlrt")
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK
   #
   # A CPU worker DaemonSet (`<release>-worker`) is rendered alongside these
@@ -408,6 +468,21 @@ worker:
   # schedule onto GPU nodes.
   gpuVendors:
     - nvidia
+  # Settings of the `intel` vendor DaemonSet.
+  intel:
+    # Replaces the class-scoped NFD GPU label (`feature.node.kubernetes.io/pci-03_8086.present`)
+    # and suppresses the bundled Intel NodeFeatureRule (for clusters using their
+    # own NFD labels such as `intel.feature.node.kubernetes.io/gpu: "true"`).
+    nodeSelector: {}
+    # How model Pods get their Intel cards (`GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY`).
+    #   "" (empty, default) - leave the choice to the runtime (`Auto`): uses the
+    #          operator's device plugin (KDP) when the cluster advertises Intel
+    #          `.shared` resources (operator >= 0.13.0), and falls back to `Env`
+    #          otherwise.
+    #   Auto, KDP - let the runtime inject through the device plugin.
+    #   Env  - privileged Pods that pick cards with ZE_AFFINITY_MASK. Use only when
+    #          no operator/device plugin manages Intel cards on the node.
+    injectionPolicy: ""
   # Render the CPU worker DaemonSet (`<release>-worker`), which uses the
   # nodeSelector `feature.gpustack.ai/acceleratable: "false"` to schedule onto
   # non-acceleratable (CPU-only) nodes and carries no vendor-specific volume
@@ -429,6 +504,38 @@ worker:
   nodeSelector: {}
   port: 10150
   metricsPort: 10151
+  # Worker pod probes. Each is rendered verbatim when non-empty; set to null/{}
+  # to disable a probe. A worker checks the server version and registers before
+  # it starts serving HTTP, so the startupProbe (up to ~300s here) guards the
+  # slow-start window before readiness and liveness take over — increase its
+  # `failureThreshold` for workers that are slow to register. The readiness and
+  # liveness timeouts leave headroom for a worker whose API is busy under load.
+  # Ports refer to the container's named `api` port.
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /readyz
+      port: api
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+    successThreshold: 1
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: api
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+    successThreshold: 1
   environmentConfig: {}
   # Host path for worker data directory.
   dataDir: /var/lib/gpustack

@@ -52,7 +52,13 @@ from gpustack.schemas.principals import (
     PrincipalType,
     platform_principal_id,
 )
-from gpustack.server.services import ModelService, ModelInstanceService, WorkerService
+from gpustack.server.cache import delete_cache_by_key
+from gpustack.server.services import (
+    ModelInstanceService,
+    ModelRouteService,
+    ModelService,
+    WorkerService,
+)
 from gpustack.server.bus import EventType, event_bus
 from tests.utils.model import new_model_instance_workload
 
@@ -155,6 +161,10 @@ async def test_delete_model_removes_the_route_it_created(session):
 @pytest.mark.asyncio
 async def test_delete_model_keeps_a_created_route_other_targets_still_use(session):
     model = await _model_with_created_route(session, "shared")
+    route = await _route(session, "shared")
+    route_service = ModelRouteService(session)
+    await delete_cache_by_key(route_service.get_live_target_model_ids, route.id)
+    assert await route_service.get_live_target_model_ids(route.id) == [model.id]
     other = await Model.create(
         session,
         source=Model(
@@ -164,7 +174,6 @@ async def test_delete_model_keeps_a_created_route_other_targets_still_use(sessio
             owner_principal_id=ORG_ID,
         ),
     )
-    route = await _route(session, "shared")
     await ModelRouteTarget.create(
         session,
         source=ModelRouteTarget(
@@ -183,6 +192,8 @@ async def test_delete_model_keeps_a_created_route_other_targets_still_use(sessio
     assert kept is not None and kept.created_model_id == model.id
     remaining = await ModelRouteTarget.all_by_fields(session, {"route_name": "shared"})
     assert [target.model_id for target in remaining] == [other.id]
+    assert await route_service.get_live_target_model_ids(route.id) == [other.id]
+    await delete_cache_by_key(route_service.get_live_target_model_ids, route.id)
 
 
 @pytest.mark.asyncio
@@ -875,6 +886,71 @@ async def test_commit_payload_includes_later_changes_to_loaded_related_rows(
         topic: item for topic, item in (call.args for call in published.await_args_list)
     }
     assert notifications["modelroute"].data.route_targets[0].name == "renamed"
+
+
+@pytest.mark.asyncio
+async def test_sequential_updates_in_one_transaction_snapshot_linearly(
+    session, monkeypatch
+):
+    """Updating N rows across N flushes in one transaction must stay O(N) in
+    commit-event snapshots (never O(N^2)), and a single-flush batch_update
+    takes exactly N snapshots."""
+    from gpustack.mixins import active_record as ar
+
+    model = await _model_with_created_route(session, "linear-snapshots")
+    n = 20
+    created_ids = []
+    for idx in range(n):
+        inst = await ModelInstance.create(
+            session,
+            ModelInstance(
+                name=f"linear-inst-{idx}",
+                model_id=model.id,
+                model_name=model.name,
+                owner_principal_id=ORG_ID,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/repo",
+                worker_id=1,
+                cluster_id=1,
+                gpu_indexes=[0],
+                state=ModelInstanceStateEnum.RUNNING,
+            ),
+        )
+        created_ids.append(inst.id)
+    await asyncio.sleep(0)
+
+    published = AsyncMock()
+    monkeypatch.setattr(event_bus, "publish", published)
+
+    snapshot_calls = 0
+    original_snapshot = ar.CommitEvent.snapshot
+
+    def counting_snapshot(self):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot(self)
+
+    monkeypatch.setattr(ar.CommitEvent, "snapshot", counting_snapshot)
+
+    # Sequential per-row flushes in a single transaction stay <= 2N snapshots.
+    instances = await ModelInstance.all_by_ids(session, created_ids)
+    for idx, inst in enumerate(instances):
+        await inst.update(session, {"state_message": f"seq-{idx}"}, auto_commit=False)
+    await session.commit()
+    await asyncio.sleep(0)
+    assert snapshot_calls <= 2 * n
+    assert published.await_count == n
+
+    # Single-flush batch_update takes exactly N snapshots.
+    snapshot_calls = 0
+    published.reset_mock()
+    instances = await ModelInstance.all_by_ids(session, created_ids)
+    for idx, inst in enumerate(instances):
+        inst.state_message = f"batch-{idx}"
+    await ModelInstance.batch_update(session, instances)
+    await asyncio.sleep(0)
+    assert snapshot_calls == n
+    assert published.await_count == n
 
 
 @pytest.mark.asyncio

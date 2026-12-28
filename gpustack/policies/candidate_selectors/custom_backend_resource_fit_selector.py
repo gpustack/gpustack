@@ -1,6 +1,5 @@
 import logging
-import shlex
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -15,12 +14,17 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     group_workers_by_gpu_type,
     estimate_model_vram,
     get_ram_claim_from_model_env,
+    sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.schemas.models import (
     ModelInstance,
@@ -30,7 +34,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.config import Config
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import find_last_parameter, flatten_to_argv, safe_split
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -87,6 +91,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         backend_family: Optional[str] = None,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
+        cpu_millicores: Optional[int] = None,
     ):
         super().__init__(
             cfg,
@@ -119,6 +124,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # model that has already been projected. None means "nothing declared",
         # and the router floor applies.
         self._declared_ram_claim = ram_claim
+        self._cpu_millicores = cpu_millicores
 
         # None when the model declares no such parameter, which is the case
         # this must not disturb: a custom backend that is neither vLLM nor
@@ -140,10 +146,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         command = getattr(self._model, "run_command", None)
         if command:
             try:
-                tokens.extend(shlex.split(command))
+                tokens.extend(safe_split(command))
             except ValueError:
                 pass
-        tokens.extend(self._model.backend_parameters or [])
+        tokens.extend(flatten_to_argv(self._model.backend_parameters))
         return tokens
 
     def _find_whole_card_fraction(self) -> Optional[float]:
@@ -169,7 +175,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # first; they predate `find_last_parameter` and changing them would
         # move placement for deployments that already run.)
         raw = find_last_parameter(
-            self._declared_arguments(), list(_WHOLE_CARD_FRACTION_PARAMETERS)
+            self._declared_arguments(),
+            list(_WHOLE_CARD_FRACTION_PARAMETERS),
+            tokenized=True,
         )
         if raw is None:
             return None
@@ -269,9 +277,12 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         if declared_ram is not None:
             self._ram_claim = declared_ram
 
-        logger.info(
-            f"Calculated resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         # Default message (VRAM/RAM claims)
@@ -298,8 +309,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 self.find_single_worker_multi_gpu_candidates,
             ]
 
-            # Add CPU-only candidates if supported
-            if self._model.cpu_offloading:
+            # Add CPU-only candidates if supported and no GPU label selector is set
+            if self._model.cpu_offloading and not (
+                self._model.gpu_selector and self._model.gpu_selector.label_selector
+            ):
                 candidate_functions.append(self._find_cpu_only_candidates)
 
         for candidate_func in candidate_functions:
@@ -330,13 +343,146 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         ):
             return True
 
+        if (
+            not self._cpu_only
+            and self._model.gpu_selector
+            and self._model.gpu_selector.label_selector
+            and candidate_func == self._find_cpu_only_candidates
+        ):
+            return True
+
+        if self._gpu_count and not self._selected_gpu_workers:
+            if (
+                self._gpu_count > 1
+                and candidate_func == self.find_single_worker_single_gpu_candidates
+            ):
+                return True
+            if (
+                self._gpu_count == 1
+                and candidate_func == self.find_single_worker_multi_gpu_candidates
+            ):
+                return True
+
         return False
+
+    def _find_manual_candidates_with_fraction(
+        self, workers: List[Worker]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Evaluate manual GPU selection directly against final fraction+weight claims."""
+        if (
+            self._model.gpu_selector
+            and self._model.gpu_selector.gpu_ids
+            and self._gpu_count == len(self._model.gpu_selector.gpu_ids)
+            and len(self._selected_gpu_indexes_by_gpu_type_and_worker.keys()) > 1
+        ):
+            self._event_collector.add(
+                EventLevelEnum.ERROR,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        "Deployment with heterogeneous GPU types is not supported, "
+                        "please select GPUs of the same type or update GPUs per replica."
+                    )
+                ),
+            )
+            return []
+
+        selected_workers_by_gpu_type = sort_selected_workers_by_gpu_type_and_resource(
+            workers,
+            self._selected_gpu_indexes_by_gpu_type_and_worker,
+            self.get_worker_allocatable_resource,
+        )
+        non_overcommit: List[ModelInstanceScheduleCandidate] = []
+        overcommit: List[tuple] = []
+        fraction = self._whole_card_fraction or 0.0
+
+        for gpu_type, workers_of_type in selected_workers_by_gpu_type.items():
+            for worker in workers_of_type:
+                devices = list(worker.status.gpu_devices or [])
+                slot_count = self._gpu_count if self._gpu_count > 0 else len(devices)
+                if len(devices) < slot_count or slot_count <= 0:
+                    continue
+                allocatable = self._resource_view.allocatable(worker, gpu_type)
+                vram_per_gpu = self._vram_claim // slot_count
+                device_entries = []
+                for dev in devices:
+                    total = getattr(getattr(dev, "memory", None), "total", None) or 0
+                    claim = max(int(total * fraction), vram_per_gpu)
+                    avail = allocatable.vram.get(dev.index, 0)
+                    device_entries.append((dev, claim, avail, max(0, claim - avail)))
+
+                if slot_count == 1:
+                    combos = [[entry] for entry in device_entries]
+                else:
+                    # Prefer devices with zero deficit and largest headroom.
+                    ordered = sorted(
+                        device_entries,
+                        key=lambda e: (e[3], -(e[2] - e[1])),
+                    )
+                    combos = [ordered[:slot_count]]
+
+                for combo in combos:
+                    combo_sorted = sorted(combo, key=lambda e: e[0].index)
+                    vram_claims = {e[0].index: e[1] for e in combo_sorted}
+                    deficit = sum(e[3] for e in combo_sorted)
+                    ram_ok = allocatable.ram >= self._ram_claim
+                    self._reserved_vram = max(
+                        self._reserved_vram, sum(vram_claims.values())
+                    )
+                    candidate = ModelInstanceScheduleCandidate(
+                        worker=worker,
+                        gpu_type=gpu_type,
+                        gpu_indexes=[e[0].index for e in combo_sorted],
+                        computed_resource_claim=ComputedResourceClaim(
+                            ram=self._ram_claim,
+                            vram=vram_claims,
+                            vram_utilization=fraction,
+                        ),
+                        overcommit=(deficit > 0 or not ram_ok),
+                    )
+                    if not candidate.overcommit:
+                        non_overcommit.append(candidate)
+                    else:
+                        overcommit.append((deficit, candidate))
+
+        if non_overcommit:
+            return non_overcommit
+        if self._model.replicas > 1:
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        f"Found {len(overcommit)} candidate, manual scheduling for "
+                        "multi-replica model instances does not allow overcommit."
+                    )
+                ),
+            )
+            return []
+        if overcommit:
+            overcommit.sort(key=lambda item: item[0])
+            best = overcommit[0][1]
+            best.overcommit = True
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                EVENT_ACTION_MANUAL_MULTI,
+                str(
+                    ListMessageBuilder(
+                        f"Selected GPUs {best.gpu_indexes} on worker {best.worker.name} "
+                        "do not have enough allocatable VRAM/RAM."
+                    )
+                ),
+            )
+            return [best]
+        return []
 
     def find_manual_gpu_selection_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
         # Single worker scenarios
         if self._selected_gpu_workers and len(self._selected_gpu_workers) == 1:
+            if self._whole_card_fraction is not None:
+                return self._find_manual_candidates_with_fraction(workers)
             request = RequestEstimateUsage(
                 ram=self._ram_claim,
                 vram=self._vram_claim,
@@ -424,14 +570,21 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         largest_worker_vram = 0
         largest_worker_gpu_count = 0
 
+        target_gpu_count = (
+            self._gpu_count
+            if self._gpu_count and not self._selected_gpu_workers
+            else None
+        )
+        min_gpus = target_gpu_count if target_gpu_count is not None else 2
+
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
             for worker in workers_of_type:
                 if not worker.status or not worker.status.gpu_devices:
                     continue
 
-                if len(worker.status.gpu_devices) < 2:
-                    continue  # Need at least 2 GPUs for multi-GPU
+                if len(worker.status.gpu_devices) < min_gpus:
+                    continue  # Need at least min_gpus for multi-GPU
 
                 allocatable = self._resource_view.allocatable(worker, gpu_type)
 
@@ -458,6 +611,25 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     available_gpus.append((gpu_index, available_vram))
                     total_available_vram += available_vram
 
+                selected_gpus = (
+                    sorted(available_gpus, key=lambda item: item[1], reverse=True)[
+                        :target_gpu_count
+                    ]
+                    if target_gpu_count is not None
+                    else available_gpus
+                )
+                considered_vram = (
+                    sum(vram for _, vram in selected_gpus)
+                    if target_gpu_count is not None
+                    else total_available_vram
+                )
+                considered_gpu_count = len(selected_gpus)
+                if self._whole_card_fraction is None:
+                    selected_gpus = self._gpus_holding_even_share(
+                        selected_gpus, fixed_count=target_gpu_count is not None
+                    )
+                selected_vram = sum(vram for _, vram in selected_gpus)
+
                 # Per card, not the weights split across them: the fraction is
                 # what each engine rank seizes on the card it runs on, so a
                 # four-way split does not make it a quarter each. Without a
@@ -465,17 +637,17 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 # weights are split as they always were -- booking the whole
                 # estimate on every card would reserve it N times over.
                 required_vram = (
-                    sum(claim_by_index.values())
+                    sum(claim_by_index[idx] for idx, _ in selected_gpus)
                     if self._whole_card_fraction is not None
                     else self._vram_claim
                 )
 
                 # Check if total VRAM is sufficient
-                if total_available_vram >= required_vram and len(available_gpus) >= 2:
+                if selected_vram >= required_vram and len(selected_gpus) >= min_gpus:
                     # Check RAM requirement
                     if allocatable.ram >= self._ram_claim:
                         # Distribute VRAM evenly across GPUs
-                        gpu_indexes = [gpu[0] for gpu in available_gpus]
+                        gpu_indexes = [gpu[0] for gpu in selected_gpus]
                         vram_per_gpu = self._vram_claim // len(gpu_indexes)
                         vram_distribution = {
                             idx: max(vram_per_gpu, claim_by_index.get(idx, 0))
@@ -490,9 +662,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                         )
                         candidates.append(candidate)
                 # Track largest worker VRAM for diagnostics
-                if total_available_vram > largest_worker_vram:
-                    largest_worker_vram = total_available_vram
-                    largest_worker_gpu_count = len(available_gpus)
+                if considered_vram > largest_worker_vram:
+                    largest_worker_vram = considered_vram
+                    largest_worker_gpu_count = considered_gpu_count
 
         if not candidates and largest_worker_gpu_count >= 2:
             # Only emit the multi-GPU diagnostic when at least one worker with
@@ -509,6 +681,36 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
             )
         return candidates
 
+    def _gpus_holding_even_share(
+        self, gpus: List[Tuple[int, int]], fixed_count: bool
+    ) -> List[Tuple[int, int]]:
+        """The cards to split the weights over evenly, each with room for its share.
+
+        Without a declared fraction the weights are divided evenly across the
+        cards, so every card has to hold its own share; enough memory in total
+        is not enough. With a fixed card count the share is fixed too, and one
+        card short of it rules the set out. Otherwise the cards with the least
+        room are dropped until the rest each hold the larger share, which keeps
+        the widest set that fits.
+
+        Args:
+            gpus: (GPU index, allocatable VRAM) pairs, in placement order.
+            fixed_count: Whether the number of cards was requested.
+        Returns:
+            The cards that hold their share, in the given order, or an empty
+            list when no set of them does.
+        """
+        if not gpus:
+            return []
+        ranked = sorted(gpus, key=lambda item: item[1], reverse=True)
+        counts = [len(ranked)] if fixed_count else range(len(ranked), 0, -1)
+        for count in counts:
+            share = self._vram_claim // count
+            if ranked[count - 1][1] >= share:
+                kept = {index for index, _ in ranked[:count]}
+                return [gpu for gpu in gpus if gpu[0] in kept]
+        return []
+
     def _find_cpu_only_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -516,9 +718,20 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         Find candidates for CPU-only inference.
         """
         candidates = []
+        cpu_refusals = []
 
         for worker in workers:
             allocatable = self._resource_view.allocatable(worker)
+            cpu = allocatable.cpu_millicores
+            if self._cpu_millicores is not None and (
+                cpu is None or cpu < self._cpu_millicores
+            ):
+                capacity = "unavailable" if cpu is None else f"{cpu}m available"
+                cpu_refusals.append(
+                    f"Worker {worker.name}: CPU capacity {capacity}; "
+                    f"the Router needs {self._cpu_millicores}m.\n"
+                )
+                continue
 
             # Check if worker has enough RAM for CPU inference
             if allocatable.ram >= self._ram_claim:
@@ -535,6 +748,18 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     str(event_msg),
                 )
 
+        if cpu_refusals:
+            cpu_refusals = (
+                cpu_refusals
+                if len(cpu_refusals) <= 5
+                else [
+                    *cpu_refusals[:5],
+                    f"{len(cpu_refusals) - 5} more CPU refusals.\n",
+                ]
+            )
+            logger.debug("Router CPU refusals: %s", "".join(cpu_refusals).rstrip())
+            self._set_messages()
+            self._messages.extend(cpu_refusals)
         return candidates
 
     def _create_single_gpu_candidate(
@@ -590,6 +815,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         computed_resource_claim = ComputedResourceClaim(
             ram=self._ram_claim,
             vram={},  # No VRAM for CPU-only
+            cpu_millicores=self._cpu_millicores,
         )
 
         return ModelInstanceScheduleCandidate(

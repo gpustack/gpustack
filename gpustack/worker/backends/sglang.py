@@ -1,5 +1,6 @@
 import logging
 import os
+from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum
@@ -25,9 +26,7 @@ from gpustack.observability.tracing import (
     set_engine_trace_service_name,
 )
 from gpustack.scheduler.model_registry import is_multimodal_model
-from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
-    BackendEnum,
     get_engine_version,
     LoraListEntry,
     ModelInstance,
@@ -36,24 +35,33 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
-    SpeculativeAlgorithmEnum,
+    SGLANG_NATIVE_ROUTER_VERSION,
     is_image_or_video_model,
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
     backend_version_in_range,
     find_bool_parameter,
+    find_last_parameter,
     find_parameter,
     extend_args_no_exist,
-    format_backend_parameters,
+    engine_version_schedules_by_priority,
+    extend_sglang_priority_scheduling_arguments,
+    request_priority_injection_enabled,
+    sglang_command_parallelism,
 )
+from gpustack.utils.context_length import split_command_arguments
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.inference_backend import versioned_run_command
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
+    SGLANG_SMG_METRICS_BAND,
     SGLangPortBindings,
     SGLangPortLayout,
     cp_uses_attention_tcp,
     sglang_port_layout_for_instance,
 )
+from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.backends.base import (
@@ -63,27 +71,82 @@ from gpustack.worker.backends.base import (
     read_lora_max_rank,
 )
 
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
+    explicit_sglang_runner,
+    sglang_algorithm_name,
     get_model_instance_workloads,
+    is_native_sglang_version,
     sglang_policy_parameters,
     sglang_smg_mode,
     sglang_parallelism,
+    uses_native_sglang_router,
     validate_sglang_dpa_version,
+    validate_sglang_diffusion_version,
 )
+
+
+def normalize_sglang_smg_router_version(
+    router_version: Optional[str],
+    *,
+    package: Optional[str] = None,
+) -> Optional[str]:
+    """Check package metadata or a resolved Engine component's Router version."""
+    if package is None:
+        if router_version in (None, SGLANG_NATIVE_ROUTER_VERSION):
+            return router_version
+        package = "sglang-router"
+    expected = SGLANG_NATIVE_ROUTER_VERSION if package == "sgl-router" else "0.3.2"
+    public: Optional[str] = None
+    if isinstance(router_version, str):
+        try:
+            public = Version(router_version).public
+        except InvalidVersion:
+            public = None
+    if public != expected:
+        raise ValueError(
+            f"SGLang SMG requires {package} {expected}, but the selected image "
+            f"declares {router_version!r}"
+        )
+    return public
+
+
+def resolve_sglang_smg_router_version(
+    dependencies: Optional[Dict[str, str]],
+    *,
+    native_if_unprobed: bool = False,
+) -> Optional[str]:
+    """Prefer measured dependencies and use the Runner version only when unprobed."""
+    if dependencies is None:
+        return SGLANG_NATIVE_ROUTER_VERSION if native_if_unprobed else None
+    if is_native_sglang_version(dependencies.get("sglang")):
+        # The native binary is bundled by the SGLang image and may not have
+        # Python package metadata. Honor a measured version when available.
+        return normalize_sglang_smg_router_version(
+            dependencies.get("sgl-router", SGLANG_NATIVE_ROUTER_VERSION),
+            package="sgl-router",
+        )
+    if "sglang-router" not in dependencies or dependencies["sglang-router"] is None:
+        raise ValueError(
+            "SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            "metadata does not include sglang-router"
+        )
+    return normalize_sglang_smg_router_version(
+        dependencies["sglang-router"], package="sglang-router"
+    )
 
 
 def split_sglang_smg_parameters(
     parameters: Optional[List[str]],
-    dependencies: Optional[Dict[str, str]],
+    router_version: Optional[str],
     *,
     tokenized: bool = False,
 ) -> Tuple[List[str], str]:
-    """Use only the policy capabilities of the selected Engine image's SMG wheel."""
-    if not dependencies or dependencies.get("sglang-router") != "0.3.2":
-        raise ValueError(
-            "SGLang SMG requires trusted sglang-router 0.3.2 image metadata"
-        )
-    engine, policy, _ = sglang_policy_parameters(parameters, tokenized=tokenized)
+    """Split policy flags for the supported SMG command and reject known mismatches."""
+    version = normalize_sglang_smg_router_version(router_version)
+    engine, policy, _ = sglang_policy_parameters(
+        parameters, tokenized=tokenized, native=version == SGLANG_NATIVE_ROUTER_VERSION
+    )
     return engine, policy
 
 
@@ -94,8 +157,45 @@ def build_sglang_smg_workload(
     component: ModelInstanceComponent,
     worker_ip: str,
     engine_url: str,
+    *,
+    router_version: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> WorkloadPlan:
     """Build a CPU SMG plan without preparing Engine files, devices or commands."""
+    args = [
+        "--host",
+        worker_ip,
+        "--port",
+        str(component.api_port),
+        "--worker-urls",
+        engine_url,
+        "--dp-aware",
+    ]
+    ports = [ContainerPort(internal=component.api_port)]
+    if router_version == SGLANG_NATIVE_ROUTER_VERSION:
+        if not model_name or component.metrics_port is not None:
+            raise ValueError(
+                "Native sgl-router requires a model name and shared metrics"
+            )
+        command = ["sgl-router"]
+        args.extend(
+            [f"--model-id={model_name}", "--no-tokenizer", "--dp-rank-policy", policy]
+        )
+    else:
+        if component.metrics_port is None:
+            raise ValueError("sglang-router requires a separate metrics port")
+        command = ["python3", "-m", "sglang_router.launch_router"]
+        args.extend(
+            [
+                "--policy",
+                policy,
+                "--prometheus-host",
+                worker_ip,
+                "--prometheus-port",
+                str(component.metrics_port),
+            ]
+        )
+        ports.append(ContainerPort(internal=component.metrics_port))
     resources = ContainerResources()
     resources["cpu"], resources["memory"] = (
         ROUTER_DEFAULT_CPU,
@@ -111,34 +211,14 @@ def build_sglang_smg_workload(
                 image=image,
                 profile=ContainerProfileEnum.RUN,
                 restart_policy=ContainerRestartPolicyEnum.NEVER,
-                execution=ContainerExecution(
-                    command=["python3", "-m", "sglang_router.launch_router"],
-                    args=[
-                        "--host",
-                        worker_ip,
-                        "--port",
-                        str(component.api_port),
-                        "--worker-urls",
-                        engine_url,
-                        "--dp-aware",
-                        "--policy",
-                        policy,
-                        "--prometheus-host",
-                        worker_ip,
-                        "--prometheus-port",
-                        str(component.metrics_port),
-                    ],
-                ),
+                execution=ContainerExecution(command=command, args=args),
                 envs=[
                     ContainerEnv(name="TORCH_DEVICE_BACKEND_AUTOLOAD", value="0"),
                     ContainerEnv(name="ASCEND_VISIBLE_DEVICES", value="void"),
                     ContainerEnv(name="NVIDIA_VISIBLE_DEVICES", value="void"),
                 ],
                 resources=resources,
-                ports=[
-                    ContainerPort(internal=component.api_port),
-                    ContainerPort(internal=component.metrics_port),
-                ],
+                ports=ports,
             )
         ],
     )
@@ -201,6 +281,7 @@ class SGLangServer(InferenceServer):
     """
 
     is_diffusion = False
+    _smg_router_version: Optional[str] = None
 
     def start(self):
         try:
@@ -252,10 +333,12 @@ class SGLangServer(InferenceServer):
             )
         if not managed and self._model.disaggregation is None:
             _, _, policy_requested = sglang_policy_parameters(
-                self._model.backend_parameters
+                self._model.backend_parameters, native=None
             )
             if policy_requested:
-                raise ValueError("--policy requires a managed paired SMG component")
+                raise ValueError(
+                    "--policy and --dp-rank-policy require a managed paired SMG component"
+                )
 
         deployment_metadata = self._get_deployment_metadata()
 
@@ -270,21 +353,40 @@ class SGLangServer(InferenceServer):
         if not image:
             raise ValueError("Can't find compatible SGLang image")
 
-        validate_sglang_dpa_version(self._model, backend_family=self._backend_family)
+        validation = EngineValidation.for_launch(self._model_instance)
+        validate_sglang_dpa_version(
+            self._model,
+            backend_family=self._backend_family,
+            validation=validation,
+            distributed=deployment_metadata.distributed,
+        )
+        for message in validation.warnings:
+            logger.warning("Instance %s: %s", self._model_instance.name, message)
 
         if managed:
-            self._smg_image_dependencies = dict(self._resolved_image_dependencies or {})
+            dependencies = self._resolved_image_dependencies
+            if dependencies is None and (runner := explicit_sglang_runner(self._model)):
+                dependencies = runner.dependencies
+            self._smg_router_version = resolve_sglang_smg_router_version(
+                dependencies,
+                native_if_unprobed=uses_native_sglang_router(self._model),
+            )
+            if dependencies is None:
+                logger.warning(
+                    "No dependency metadata for SGLang image %s; attempting "
+                    "managed SMG startup assuming %s compatibility",
+                    image,
+                    (
+                        f"sgl-router {SGLANG_NATIVE_ROUTER_VERSION}"
+                        if self._smg_router_version == SGLANG_NATIVE_ROUTER_VERSION
+                        else "sglang-router 0.3.2"
+                    ),
+                )
             split_sglang_smg_parameters(
-                self._model.backend_parameters, self._smg_image_dependencies
+                self._model.backend_parameters, self._smg_router_version
             )
 
-        command = ["sglang", "serve"]
-        if self.inference_backend:
-            entrypoint = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
-            if entrypoint:
-                command = entrypoint
+        command = self._get_configured_entrypoint(["sglang", "serve"])
 
         command_script = self._get_serving_command_script(env)
 
@@ -303,15 +405,7 @@ class SGLangServer(InferenceServer):
                 env=env,
             )
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(injected) or None,
-            )
-        except Exception as e:
-            logger.warning(
-                f"Failed to persist injected backend parameters for {self._model_instance.name}: {e}"
-            )
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -331,19 +425,12 @@ class SGLangServer(InferenceServer):
         env: Dict[str, str],
         image: str,
     ):
-        engine_version = get_engine_version(self._model) if self.is_diffusion else None
-        if (
-            engine_version is not None
-            and not is_built_in_backend_custom_version(
-                BackendEnum.SGLANG,
-                self._model.backend_version,
-                self._model.image_name,
-            )
-            and version_in_range(engine_version, "<0.5.5") is True
-        ):
-            raise ValueError(
-                "SGLang versions <= 0.5.5 do not support Diffusion models."
-            )
+        if self.is_diffusion:
+            instance = getattr(self, "_model_instance", None)
+            validation = EngineValidation.for_launch(instance)
+            validate_sglang_diffusion_version(self._model, validation)
+            for message in validation.warnings:
+                logger.warning("Instance %s: %s", instance.name, message)
 
         command, command_args = self._override_entrypoint(
             command, command_args, command_script
@@ -382,6 +469,13 @@ class SGLangServer(InferenceServer):
             mounts=mounts,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
+
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
 
         logger.info(f"Creating SGLang container workload: {deployment_metadata.name}")
         logger.info(
@@ -389,6 +483,8 @@ class SGLangServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args) if command_args else ''}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -396,8 +492,8 @@ class SGLangServer(InferenceServer):
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=[run_container],
             run_as_user=container_config.user,
             run_as_group=container_config.group,
@@ -405,7 +501,9 @@ class SGLangServer(InferenceServer):
         if get_model_instance_workloads(self._model_instance) is not None:
             self._prepare_component_workloads(workload_plan, image)
         else:
-            create_workload(self._transform_workload_plan(workload_plan))
+            transformed = self._transform_workload_plan(workload_plan)
+            self._record_workload_env(workload_plan)
+            create_workload(transformed)
 
         logger.info(f"Prepared SGLang container workload: {deployment_metadata.name}")
 
@@ -421,13 +519,17 @@ class SGLangServer(InferenceServer):
         callback = getattr(self, "_workload_plan_callback", None)
         if not callable(callback):
             raise ValueError("Managed SGLang requires the parent preparation channel")
+        router_version = normalize_sglang_smg_router_version(self._smg_router_version)
         _, policy = split_sglang_smg_parameters(
-            self._model.backend_parameters, self._smg_image_dependencies
+            self._model.backend_parameters, router_version
         )
         mi, worker = self._model_instance, self._worker
         primary = mi.worker_id == worker.id
         dp_size, _, _ = sglang_parallelism(self._model.backend_parameters)
         bands = mi.named_ports or {}
+        native = router_version == SGLANG_NATIVE_ROUTER_VERSION
+        # Auto placement can reserve ports before the Runner has been selected.
+        layout = replace(layout, native_router=native)
         required = tuple(name for name, _, _ in layout.port_requests())
         if any(name not in bands for name in required):
             raise ValueError("SGLang component ports have not been reserved")
@@ -452,16 +554,17 @@ class SGLangServer(InferenceServer):
                     api_port=mi.port if primary else None,
                     dp_size=dp_size if primary else None,
                     image=image,
-                    router_version=self._smg_image_dependencies["sglang-router"],
+                    router_version=router_version,
                 ),
             )
         ]
         plans = [self._transform_workload_plan(engine_plan)]
+        self._record_workload_env(engine_plan)
         if primary:
             component = ModelInstanceComponent(
                 kind="sglang_smg",
                 api_port=bands["_sglang_smg_api"].base,
-                metrics_port=bands["_sglang_smg_metrics"].base,
+                metrics_port=None if native else bands[SGLANG_SMG_METRICS_BAND].base,
             )
             name = f"{mi.name}-r{mi.restart_count or 0}-smg-a0"
             smg = self._smg_workload_plan(name, image, policy, component)
@@ -485,6 +588,8 @@ class SGLangServer(InferenceServer):
             component,
             self._worker.ip,
             f"http://{self._model_instance.worker_ip}:{self._model_instance.port}",
+            router_version=self._smg_router_version,
+            model_name=self._model_instance.model_name,
         )
 
     def _get_configured_env(self, is_distributed: bool) -> Dict[str, str]:
@@ -534,6 +639,33 @@ class SGLangServer(InferenceServer):
 
         return env
 
+    def _uses_local_tp_template(self) -> bool:
+        """Distinguish Worker-local TP from an equally sized literal TP."""
+        command = self._model.run_command
+        if not command:
+            command, _ = versioned_run_command(
+                self.inference_backend,
+                self._model.backend_version,
+                family_backend=self._uses_backend_family(),
+            )
+        if not command or "{{" not in command:
+            return False
+        # An environment expansion may supply a later TP override. Keep
+        # allocation variables symbolic until the effective TP is known.
+        variables = {**self._family_backend_env(), **(self._model.env or {})}
+        for name in deployment_variables():
+            variables[name] = "{{" + name + "}}"
+        command = render(command, variables, context="run command")
+        # An env placeholder can supply the local TP value or the whole flag.
+        if "{{gpu_count}}" not in command:
+            return False
+        tp = find_last_parameter(
+            split_command_arguments(command),
+            ["tp", "tp-size", "tensor-parallel-size"],
+            tokenized=True,
+        )
+        return tp == "{{gpu_count}}"
+
     def _build_command_args(
         self,
         port: int,
@@ -562,18 +694,18 @@ class SGLangServer(InferenceServer):
             default_arguments
         )
 
-        specified_max_model_len = find_parameter(
-            self._model.backend_parameters,
-            ["context-length"],
-        )
-        if specified_max_model_len is None:
-            derived_max_model_len = self._derive_max_model_len()
-            if derived_max_model_len and derived_max_model_len > 8192:
-                arguments.extend(["--context-length", "8192"])
-
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
-            self._model.backend_parameters, self._model_instance, is_distributed
+            self._model.backend_parameters,
+            self._model_instance,
+            is_distributed,
+            launch_args=[*(entrypoint or []), *arguments],
+            local_tp_template=(
+                is_distributed
+                and not uses_default_command
+                and not getattr(self._model_instance, "role", None)
+                and self._uses_local_tp_template()
+            ),
         )
         arguments.extend(auto_parallelism_arguments)
 
@@ -633,6 +765,18 @@ class SGLangServer(InferenceServer):
             self._model.backend_parameters,
         )
 
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the flag itself.
+        if request_priority_injection_enabled(self._model) and (
+            # An engine from before the flag would not start with it.
+            engine_version_schedules_by_priority(
+                "sglang", get_engine_version(self._model)
+            )
+        ):
+            extend_sglang_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
+
         # Add platform-specific parameters before user params so they appear in injected slice.
         if is_ascend(self._get_selected_gpu_devices()):
             # See https://github.com/sgl-project/sglang/pull/7722.
@@ -654,7 +798,7 @@ class SGLangServer(InferenceServer):
         user_backend_parameters = self._flatten_backend_param()
         if get_model_instance_workloads(self._model_instance) is not None:
             user_backend_parameters, _ = split_sglang_smg_parameters(
-                user_backend_parameters, self._smg_image_dependencies, tokenized=True
+                user_backend_parameters, self._smg_router_version, tokenized=True
             )
         if (
             env is not None
@@ -672,8 +816,14 @@ class SGLangServer(InferenceServer):
             arguments,
             ("--host", self._worker.ip),
             ("--port", str(port)),
-            ("--served-model-name", self._model_instance.model_name),
         )
+        if not any(arg.partition("=")[0] == "--served-model-name" for arg in arguments):
+            name = self._model_instance.model_name
+            # A deployment without an automatic route can have a flag-like name.
+            if name.startswith("-"):
+                arguments.append(f"--served-model-name={name}")
+            else:
+                arguments.extend(["--served-model-name", name])
 
         self._port_layout(arguments).validate_runtime_port_demand(
             self._model_instance, arguments
@@ -936,16 +1086,8 @@ class SGLangServer(InferenceServer):
         if not speculative_config or not speculative_config.enabled:
             return []
 
-        sglang_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "EAGLE3",
-            SpeculativeAlgorithmEnum.MTP: "EAGLE",  # SGLang uses "EAGLE" for MTP
-            SpeculativeAlgorithmEnum.NGRAM: "NGRAM",
-        }
-
         arguments = []
-        method = sglang_speculative_algorithm_mapping.get(
-            speculative_config.algorithm, None
-        )
+        method = sglang_algorithm_name(speculative_config.algorithm)
         if method:
             arguments.extend(
                 [
@@ -1008,7 +1150,13 @@ class SGLangServer(InferenceServer):
             topk = find_parameter(
                 self._model.backend_parameters, ["speculative-eagle-topk"]
             )
-            if num_steps is None and topk is None:
+            # The defaults are the EAGLE family's; another algorithm, e.g.
+            # DFLASH, takes SGLang's own or what the parameters set.
+            if (
+                num_steps is None
+                and topk is None
+                and method in _SPECULATIVE_STEP_ALGORITHMS
+            ):
                 default_steps, default_topk = self._get_default_speculative_steps_topk()
                 arguments.extend(
                     [
@@ -1042,6 +1190,11 @@ class SGLangServer(InferenceServer):
             return (5, 4)
 
 
+# The algorithms GPUStack gives SGLang's default steps and top-k when the
+# parameters set neither.
+_SPECULATIVE_STEP_ALGORITHMS = ("EAGLE", "EAGLE3", "NGRAM")
+
+
 def _supports_ngram_match_window(backend_version: Optional[str]) -> bool:
     """Whether SGLang still has the n-gram match-window flags (removed in 0.5.10).
 
@@ -1061,6 +1214,9 @@ def get_auto_parallelism_arguments(
     backend_parameters: List[str],
     model_instance: ModelInstance,
     is_distributed: bool,
+    *,
+    launch_args: Optional[List[str]] = None,
+    local_tp_template: bool = False,
 ) -> List[str]:
     """
     Get auto parallelism arguments for SGLang based on GPU configuration.
@@ -1084,9 +1240,22 @@ def get_auto_parallelism_arguments(
     if parallelism is not None:
         return []
 
+    # A command declaring only DPA still needs TP inferred from the allocation.
+    declared = {}
+    if launch_args and not getattr(model_instance, "role", None):
+        declared = sglang_command_parallelism(launch_args, backend_parameters)
     if is_distributed:
-        # distributed across multiple workers
         tp, pp = cal_distributed_parallelism_arguments(model_instance)
+        # A template using {{gpu_count}} names only the local TP group.
+        # Preserve the inferred stages across nodes for that layout.
+        if declared == {"tp-size": tp} or (
+            local_tp_template
+            and declared == {"tp-size": tp, "pp-size": 1}
+            and pp == 1 + len(model_instance.distributed_servers.subordinate_workers)
+        ):
+            return ["--pp-size", str(pp)]
+        if declared:
+            return []
         return [
             "--tp-size",
             str(tp),
@@ -1094,11 +1263,9 @@ def get_auto_parallelism_arguments(
             str(pp),
         ]
 
-    # Check if tensor parallelism is already specified
-    if model_instance.gpu_indexes and len(model_instance.gpu_indexes) > 1:
-        gpu_count = len(model_instance.gpu_indexes)
-        if gpu_count > 1:
-            arguments.extend(["--tp-size", str(gpu_count)])
+    gpu_count = len(model_instance.gpu_indexes or [])
+    if not declared and gpu_count > 1:
+        arguments.extend(["--tp-size", str(gpu_count)])
 
     return arguments
 

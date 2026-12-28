@@ -186,6 +186,20 @@ async def test_a_service_that_never_named_a_version_pins_only_the_default(servic
 
 
 @pytest.mark.asyncio
+async def test_a_service_with_no_version_and_a_pinned_service_sort_safely(services):
+    """Unpinned (None) and explicitly pinned services for the same provider
+    coexist without failing key ordering during catalog write validation."""
+    services(
+        _FakeService("deferred-cache", "Demo", None),
+        _FakeService("pinned-cache", "Demo", "v1"),
+    )
+    await _reject_taking_away_a_provider_in_use(
+        _FakeSession([]),
+        _contents(_document(_provider("Demo", "v1"))),
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_document_keeping_what_is_in_use_passes(services):
     services(_FakeService("shared-cache", "Demo", "v1"))
     await _reject_taking_away_a_provider_in_use(

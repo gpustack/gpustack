@@ -16,8 +16,8 @@ from gpustack.schemas.models import (
     find_role,
 )
 from gpustack.server.cluster_accelerators import cluster_vendors
-from gpustack.server.pd_mode_catalog import get_pd_mode
-from gpustack.server.pd_mode_resolver import resolve_pd_mode
+from gpustack.server.pd.mode_catalog import get_pd_mode
+from gpustack.server.pd.mode_resolver import resolve_pd_mode
 from gpustack.validation.pd.common import (
     effective_model_spec,
     model_field,

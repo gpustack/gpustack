@@ -86,3 +86,75 @@ time GPUSTACK_RUNTIME_LOG_LEVEL=debug GPUSTACK_RUNTIME_LOG_EXCEPTION=1 gpustack-
 ```bash
 gpustack-runtime inspect <model instance name>
 ```
+
+## トンネル Worker が同じアドレスで再登録後に到達不能のままになる { #tunnel-worker-stays-unreachable-after-re-registering-on-the-same-address }
+
+[トンネルプロキシモード](user-guide/cluster-management.md#tunnel-mode-worker-behind-a-firewall-or-nat)の Worker が、同じマシンで同じ `--worker-ip` を使って削除・再登録された後、次のメッセージとともに `Not Ready` と表示されます：
+
+```text
+Server cannot access the worker's health check endpoint at http://<advertise_address>:<port>/healthz.
+Please verify the port requirements in the documentation
+```
+
+ハートビートは正常で、Worker は server が再起動するまでこの状態のままになります。
+
+server のログには、数秒ごとに `gpustack.websocket_proxy.message_server` ロガー上で原因が出力されます：
+
+```text
+[Server] Rejecting client <worker-uuid> claiming CIDRs owned by another client: <ip>/32 (owner <other-worker-uuid>)
+```
+
+各アドレスを同時に提供できるトンネルは 1 つです。前の Worker がまだ `<ip>` のクレームを保持しています。原因はどちらかです。レコードが削除されたときにプロセスが動き続けていたか、トンネルが半開状態（NAT の背後で切断されたのに server が気づかなかった）で切断が一度も報告されなかったかです。`owner` id はそのクレームを保持する Worker の `worker_uuid` です。server が複数あるクラスターでは、その Worker が接続している server で次の手順を実行してください。
+
+1. `worker_uuid` で所有者を特定します。まだ一覧にあれば UI で削除します。Worker を削除するとすべての server でトンネルが解放され、プロセスがまだ動いていればそのトンネルも閉じられます。
+2. 所有者が一覧になければ、そのトンネルは半開状態です。トンネルの生存チェックを持つ server は、トンネルが読み取りタイムアウトを超えて無音になると回収します。そうでない場合は server を再起動してください。
+3. 拒否されていた Worker は自力で再接続し `Ready` になります。Worker の再起動は不要です。
+
+他の理由による拒否は別の文言で記録され、意味も異なります：
+
+```text
+[Server] Rejecting client <worker-uuid> with invalid claims: [...]
+[Server] Rejecting client <worker-uuid> claiming CIDRs outside its addresses: [...]
+[Server] Rejecting client <worker-uuid>: its worker is no longer registered
+```
+
+前の 2 つは、Worker が提供を許可されていないアドレスやソケットパスを通知しているもので、誤った `--worker-ip` や改変されたクライアントを示します。3 つ目はレコードが削除された Worker です。そのプロセスは再登録されるまで再接続を繰り返し、拒否され続けます。
+
+これらのメッセージより前のリリースでは、上記すべてが `Rejecting client <worker-uuid> with out-of-policy claims: [...]` として記録され、所有者は示されません。その場合は server を再起動して古いクレームを消去するか、別の `--worker-ip` で Worker を再登録してください。
+
+## Kubernetes クラスターの設定を保存できない { #kubernetes-cluster-settings-cannot-be-saved }
+
+`Kubernetes` クラスターのいずれかの項目を編集すると、次のエラーで失敗します：
+
+```text
+The first k8s_options.volumeMounts entry is reserved for the gpustack data dir (/var/lib/gpustack) and is required. Send back the entry the cluster already carries, or omit k8s_options entirely to leave the stored options unchanged.
+```
+
+Kubernetes クラスターの最初の `volumeMounts` エントリーは予約された gpustack データディレクトリであり、送信されるすべての `k8s_options` がこれを含める必要があります — [Volume Mounts](user-guide/cluster-management.md#kubernetes-cluster-options) を参照してください。このクラスターにはそのエントリーが保存されていないため、送り返すものがありません。`GET /v2/clusters/<id>` は応答から `k8s_options` を省くか、`volumeMounts` を含まない `k8s_options` を返します。設定フォームは保存のたびに `k8s_options` オブジェクトを付加するため、どの編集も拒否されます。受け入れられるのは `k8s_options` をまったく含まない `PUT` だけです。
+
+この問題は、既定クラスターがサーバー自身によって Kubernetes クラスターとして作成され（Helm チャートは `GPUSTACK_DEFAULT_CLUSTER_KUBERNETES=true` を設定します）、そのエントリーを起動時に作成するリリースより前のインストールで発生します。古いクラスターを修復するバックフィルは既定クラスターの作成前に実行されるため、この行を見ることはなく、一度スタンプされると再実行されません。空のオプションはアップグレード後も残ります。サービングには影響しません。ワーカーのマニフェストは引き続きデータディレクトリ付きで生成され、チャートが管理するワーカーはボリュームをチャートから取得します。ブロックされるのは設定の保存だけです。
+
+保存済みの行を API で修復します。まずクラスターを読み取ってください。`PUT` は `k8s_options` を丸ごと置き換えるため、保持している他のキー（`namespace`、`gpuInstanceOptions` など）はペイロードにマージする必要があり、`name` はクラスターの現在の名前と一致する必要があります。
+
+```bash
+# Read the cluster.
+curl -s http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+
+# Send it back with the reserved entry in the first slot.
+curl -X PUT http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>" -H "Content-Type: application/json" \
+  -d '{
+    "name": "<current cluster name>",
+    "k8s_options": {
+      "volumeMounts": [{
+        "name": "gpustack-data-dir",
+        "mountPath": "/var/lib/gpustack",
+        "readOnly": false,
+        "volumeSource": {"hostPath": {"path": "/var/lib/gpustack", "type": "DirectoryOrCreate"}}
+      }]
+    }
+  }'
+```
+
+検証が拒否するのは*空の* `volumeMounts` です。エントリーがストレージに既に存在することを要求するわけではないため、このリクエストで書き込まれます。その後 `GET` はエントリーを返し、設定フォームの往復は検証を通過し、保存が再びできるようになります。再起動は不要です。このエントリーを作成するリリースで作成されたクラスターが、この状態になることはありません。

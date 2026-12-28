@@ -28,11 +28,13 @@ from gpustack.schemas.model_routes import TargetStateEnum
 from gpustack.schemas.principals import Principal
 from gpustack.schemas.models import (
     DegradationReasonEnum,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
     ModelStateEnum,
+    PDRevisionState,
     RoleSpec,
     RoleStatus,
     SourceEnum,
@@ -109,7 +111,9 @@ async def _sync(model, instances):
         ),
         patch("gpustack.server.controllers.ModelService", service),
     ):
-        changed = await sync_model_status(MagicMock(), model)
+        changed = await sync_model_status(
+            MagicMock(get=AsyncMock(return_value=model), commit=AsyncMock()), model
+        )
     return changed, update
 
 
@@ -492,7 +496,8 @@ async def db_session():
         # The status owner resolves the model's workload namespace from
         # its owner Principal, so the round-trip needs that table too.
         await conn.run_sync(Principal.__table__.create)
-    async with AsyncSession(engine) as session:
+    # Production sessions keep loaded attributes across commits (`db.py`).
+    async with AsyncSession(engine, expire_on_commit=False) as session:
         yield session
     await engine.dispose()
 
@@ -521,6 +526,83 @@ async def test_status_round_trips_through_the_database(db_session):
 
     # Second pass over an unchanged world: nothing to write.
     assert await sync_model_status(db_session, reloaded) is False
+
+
+@pytest.mark.asyncio
+async def test_status_pass_preserves_restart_saved_during_router_io(
+    db_session, monkeypatch
+):
+    db_session.add(
+        _model(
+            replicas=0,
+            roles=_pd_roles(),
+            pd_revision_state=PDRevisionState(
+                target_revision_id=12, execution_id="old"
+            ),
+        )
+    )
+    await db_session.commit()
+    model = await Model.one_by_id(db_session, 1)
+    restart_time = datetime.now(timezone.utc)
+    new_binding = PDRevisionState(target_revision_id=13, execution_id="new")
+    monkeypatch.setattr(
+        controllers, "load_pd_execution_model", AsyncMock(return_value=model)
+    )
+
+    async def save_restart(*_args):
+        async with AsyncSession(db_session.bind) as writer:
+            live = await Model.one_by_id(writer, 1)
+            live.replicas = 1
+            live.restarting_since = restart_time
+            live.pd_revision_state = new_binding
+            await writer.commit()
+
+    monkeypatch.setattr(controllers, "_reconcile_router_membership", save_restart)
+    updated = await sync_model_status(db_session, model)
+    reloaded = await Model.one_by_id(db_session, 1, refresh=True)
+
+    assert reloaded.pd_revision_state == new_binding
+    assert reloaded.restarting_since == restart_time
+    assert not updated
+
+
+@pytest.mark.asyncio
+async def test_unversioned_pd_status_pass_ends_its_transaction_and_rechecks_intent(
+    db_session, monkeypatch
+):
+    db_session.add(
+        _model(
+            replicas=1,
+            roles=_pd_roles(),
+            disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        )
+    )
+    await db_session.commit()
+    model = await Model.one_by_id(db_session, 1)
+    assert model.pd_revision_state is None and model.restarting_since is None
+    before = (model.state, model.role_status)
+    monkeypatch.setattr(
+        controllers, "load_pd_execution_model", AsyncMock(return_value=model)
+    )
+    open_during_io = []
+
+    async def stop_during_router_io(*_args):
+        open_during_io.append(db_session.in_transaction())
+        async with AsyncSession(db_session.bind) as writer:
+            live = await Model.one_by_id(writer, 1)
+            live.replicas = 0
+            await writer.commit()
+
+    monkeypatch.setattr(
+        controllers, "_reconcile_router_membership", stop_during_router_io
+    )
+    updated = await sync_model_status(db_session, model)
+    reloaded = await Model.one_by_id(db_session, 1, refresh=True)
+
+    assert open_during_io == [False]
+    assert not updated
+    assert reloaded.replicas == 0
+    assert (reloaded.state, reloaded.role_status) == before
 
 
 @pytest.mark.asyncio
@@ -1273,8 +1355,9 @@ async def test_the_window_opening_and_closing_both_publish():
 
 
 @pytest.mark.asyncio
-async def test_membership_refresh_reason_is_visible_in_model_status():
-    from gpustack.server import pd_membership
+@pytest.mark.parametrize("prefill_ready", [True, False])
+async def test_membership_refresh_reason_waits_for_router_dependencies(prefill_ready):
+    from gpustack.server.pd import membership as pd_membership
 
     model = _model(roles=_pd_roles(prefill=1))
     reason = "router membership changed; rebuilding router"
@@ -1285,9 +1368,86 @@ async def test_membership_refresh_reason_is_visible_in_model_status():
         with patch(
             "gpustack.server.controllers._reconcile_router_membership", AsyncMock()
         ):
-            await _sync(model, _members({"prefill": 1, "decode": 1, "router": 1}))
+            prefill_state = (
+                ModelInstanceStateEnum.RUNNING
+                if prefill_ready
+                else ModelInstanceStateEnum.ERROR
+            )
+            await _sync(
+                model,
+                [
+                    _instance(1, prefill_state, role="prefill"),
+                    _instance(2, role="decode"),
+                ],
+            )
         assert model.state == ModelStateEnum.PARTIAL
-        assert reason in model.state_message
+        if prefill_ready:
+            assert reason in model.state_message
+        else:
+            assert model.state_message == "roles not ready: prefill, router"
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "binding,live_restart,runtime_restart,replace",
+    [
+        ("v1", True, True, True),
+        ("v1", False, False, False),
+        ("bound", True, False, False),
+        ("bound", False, True, True),
+        ("superseded", True, True, False),
+    ],
+)
+async def test_unreadable_router_recovery_respects_its_execution_binding(
+    binding, live_restart, runtime_restart, replace
+):
+    from gpustack.server.pd import membership as pd_membership
+
+    model = _model(
+        roles=_pd_roles(prefill=1),
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        restart_on_error=live_restart,
+    )
+    members = _members({"prefill": 1, "decode": 1, "router": 1})
+    for member in members:
+        member.group_id = "1-current"
+    if binding in ("bound", "superseded"):
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=11,
+            target_revision_id=12 if binding == "superseded" else None,
+            execution_id="new" if binding == "superseded" else "current",
+        )
+        for member in members:
+            member.pd_revision_id = 11
+
+    runtime = model.model_copy(update={"restart_on_error": runtime_restart})
+    outcome = pd_membership.MembershipOutcome(
+        ok=False, reason="membership read failed", unreadable=True
+    )
+    for _ in range(pd_membership.RESTART_AFTER_UNREADABLE_PASSES):
+        pd_membership.record(model.id, outcome)
+    try:
+        with (
+            patch.object(controllers, "_reconcile_router_membership", AsyncMock()),
+            patch.object(
+                controllers, "load_pd_execution_model", AsyncMock(return_value=runtime)
+            ),
+            patch.object(
+                controllers, "model_members_stale", AsyncMock(return_value=False)
+            ),
+            patch.object(
+                controllers.ModelInstanceService, "delete", AsyncMock()
+            ) as delete,
+            patch.object(controllers, "reconcile_route_target_states", AsyncMock()),
+        ):
+            await _sync(model, members)
+        if replace:
+            delete.assert_awaited_once_with(members[-1])
+        else:
+            delete.assert_not_awaited()
+        assert pd_membership.should_restart_router(model.id) is not replace
     finally:
         pd_membership.forget(model.id)
 
@@ -1414,3 +1574,65 @@ async def test_hybrid_readiness_requires_all_tasks_and_actual_apis(
         )
     else:
         service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sync_model_status_degrades_on_pd_plan_conflict(monkeypatch):
+    from gpustack.api.exceptions import ConflictException
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        PDModeEnum,
+        PDRevisionState,
+    )
+    from gpustack.server.pd import membership as pd_membership
+
+    model = _model(
+        replicas=1,
+        roles=_pd_roles(prefill=1, decode=1),
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        pd_revision_state=PDRevisionState(
+            running_revision_id=10, execution_id="exec-1"
+        ),
+    )
+    instances = _members({"prefill": 1, "decode": 1, "router": 1})
+    for instance in instances:
+        instance.group_id = "1-exec-1"
+    instances[0].pd_revision_id = 10
+    instances[1].pd_revision_id = 11
+    instances[2].pd_revision_id = 10
+
+    reconcile = AsyncMock()
+    monkeypatch.setattr(controllers, "_reconcile_router_membership", reconcile)
+    monkeypatch.setattr(
+        controllers, "model_members_stale", AsyncMock(return_value=False)
+    )
+    try:
+        await _sync(model, instances)
+        reconcile.assert_not_awaited()
+        assert model.ready_replicas == 3
+        assert model.state == ModelStateEnum.PARTIAL
+        assert "conflicting revision bindings" in (model.state_message or "")
+
+        session = MagicMock()
+        monkeypatch.setattr(
+            ModelInstance, "all_by_field", AsyncMock(return_value=instances)
+        )
+        assert await controllers._router_membership_due(session, model) is None
+
+        # Also verify unavailable bound plan degrades cleanly rather than raising.
+        instances[1].pd_revision_id = 10
+        monkeypatch.setattr(
+            controllers,
+            "load_pd_execution_model",
+            AsyncMock(
+                side_effect=ConflictException(
+                    message="The bound PD plan is unavailable"
+                )
+            ),
+        )
+        await _sync(model, instances)
+        assert model.state == ModelStateEnum.PARTIAL
+        assert "The bound PD plan is unavailable" in (model.state_message or "")
+        assert await controllers._router_membership_due(session, model) is None
+    finally:
+        pd_membership.forget(model.id)

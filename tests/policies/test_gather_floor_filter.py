@@ -106,6 +106,17 @@ async def test_the_router_does_not_anchor_the_group():
 
 
 @pytest.mark.asyncio
+async def test_router_only_floor_keeps_workers_in_classified_domains():
+    workers = [*WORKERS, _worker(4)]
+    floor = GatherFloorFilter(RACK_LAYER, 'g1', [], _view(workers))
+
+    kept, messages = await floor.filter(workers)
+
+    assert [worker.id for worker in kept] == [1, 2, 3]
+    assert RACK_LAYER in messages[0]
+
+
+@pytest.mark.asyncio
 async def test_members_already_spread_are_not_forced_back():
     """Deliberately not a refusal. The floor is already broken — by a
     rescheduled member, or a topology edited underneath a running group — and

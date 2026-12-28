@@ -28,12 +28,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Coroutine, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING
 
-from fastapi import FastAPI, Request
-
-from gpustack.config.config import Config
-
 if TYPE_CHECKING:
+    from fastapi import FastAPI, Request
+
     from gpustack.api.exceptions import HTTPException
+    from gpustack.config.config import Config
     from gpustack.server.coordinator import Coordinator
     from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -136,8 +135,8 @@ class PluginContext:
     name: str
     """Entry-point name of the owning plugin."""
 
-    app: FastAPI
-    cfg: Config
+    app: "FastAPI"
+    cfg: "Config"
 
     plugin_cls: Optional[type] = None
     """The plugin class this context was created for. Core plumbing —
@@ -200,7 +199,7 @@ class Plugin:
     # Legacy shape only — the preferred shape overrides build_coordinator.
     coordinator: Optional["Coordinator"] = None
 
-    def __init__(self, app: FastAPI, cfg: Config) -> None:
+    def __init__(self, app: "FastAPI", cfg: "Config") -> None:
         pass
 
     def async_tasks(self) -> List[Coroutine[Any, Any, Any]]:
@@ -234,10 +233,10 @@ class Plugin:
 
     @classmethod
     def setup(cls, ctx: "PluginContext") -> None:
-        """One-shot wiring during ``create_app``, after core routes are
-        registered: mount the plugin's own routers, mutate ``app``, and
-        construct the plugin's shared components into ``ctx.set`` so
-        later hooks reuse the same objects.
+        """One-shot wiring during app creation. On the main API, core
+        routes are already registered. Mount the plugin's routers, mutate
+        ``app``, and store shared components with ``ctx.set`` so later
+        hooks reuse the same objects.
 
         Runs before a coordinator exists — ``ctx.coordinator`` is still
         ``None`` here; anything leadership-aware belongs in
@@ -342,7 +341,12 @@ class Plugin:
     ) -> None:
         """Apply a policy at the moment a request authenticates.
 
-        Called once when authentication settles — at the end of
+        Local and SSO logins call this hook only after resolving an active
+        user, before group sync or session issuance. Failed credential
+        checks during login do not trigger it. SSO callbacks translate
+        policy errors into the usual login failure redirect.
+
+        For request authentication, the hook runs at the end of
         ``authenticate_request``, and on the inference gateway path of
         ``authenticate_gateway_asserted_identity``, for identities the
         gateway verified itself — on success and on failure alike. On
@@ -357,14 +361,23 @@ class Plugin:
         exception the request will fail with; exceptions from the hook are
         only logged, never masking the real auth error.
 
+        The dedicated trace receiver invokes this hook for Worker uploads.
+        It runs ``setup`` before registering its routes and keeps plugin
+        middleware and policy state. Plugin routes and lifespan wrappers
+        stay on the main API. The receiver has no coordinator,
+        ``async_tasks`` or ``leader_async_tasks``. It bypasses core's
+        ``locked_cached`` for this hook because it cannot receive policy
+        invalidations. Plugins with their own caches must also check for
+        changes through the supplied session.
+
         The hook may only reject: it has no return value, because letting
         it rewrite ``user`` / ``api_key`` would be an
         identity-escalation surface. It sees the auth lookup's
         short-lived ``session`` (query your own tables through it, but
         do not keep it), runs on every request that presents credentials
-        or carries a gateway-asserted identity, and must stay cheap —
-        cache parsed rules in the context store instead of querying per
-        call. Static shape only: a legacy instance's same-named method is
+        or carries a gateway-asserted identity, and must stay cheap.
+        Cache parsed rules only while their freshness is guaranteed.
+        Static shape only: a legacy instance's same-named method is
         not dispatched to. WebSocket-scope authenticators hold no
         ``Request`` and stay hook-free by design. Default: no policy.
         """

@@ -43,9 +43,13 @@ from gpustack.api.tenant import (
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import Event, event_field
+from gpustack.server.cluster_load import (
+    populate_cluster_summary_counts,
+    populate_clusters_summary_and_load,
+)
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
-from gpustack.server.worker_request import stream_to_worker
+from gpustack.server.worker_request import get_worker_http_clients, stream_to_worker
 from gpustack.schemas.clusters import (
     ClusterListParams,
     ClusterUpdate,
@@ -74,7 +78,7 @@ from gpustack.schemas.clusters import (
 )
 from gpustack.schemas.cluster_access import ClusterAccess
 from gpustack.schemas.gpu_instances import GPUInstance
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.principals import (
     OrgRole,
     PrincipalType,
@@ -114,6 +118,8 @@ CLUSTER_LOAD_OPTIONS = [
     selectinload(Cluster.cluster_workers),
     selectinload(Cluster.cluster_models),
 ]
+
+_CLUSTER_SUMMARY_SORT_FIELDS = frozenset({"workers", "ready_workers", "gpus", "models"})
 
 router = APIRouter()
 
@@ -291,7 +297,6 @@ async def get_clusters(
             session=session,
             fields=fields,
             fuzzy_fields=fuzzy_fields,
-            options=CLUSTER_LOAD_OPTIONS,
             extra_conditions=extra_conditions,
         )
 
@@ -310,6 +315,7 @@ async def get_clusters(
             )
 
         if params.page < 1 or params.perPage < 1:
+            await populate_clusters_summary_and_load(session, items)
             # Return all items.
             pagination = Pagination(
                 page=1,
@@ -321,17 +327,23 @@ async def get_clusters(
 
         # sort in memory
         order_by = params.order_by
+        needs_summary_for_sort = any(
+            field in _CLUSTER_SUMMARY_SORT_FIELDS or field.startswith("load.")
+            for field, _ in (order_by or [])
+        )
+        if needs_summary_for_sort:
+            await populate_clusters_summary_and_load(session, items)
+
         if order_by:
-            for field, direction in reversed(order_by):
-                items.sort(
-                    key=_make_sort_key(field),
-                    reverse=direction == "desc",
-                )
+            items = _sort_clusters(items, order_by)
 
         # Paginate results.
         start = (params.page - 1) * params.perPage
         end = start + params.perPage
         paginated_items = items[start:end]
+
+        if not needs_summary_for_sort:
+            await populate_clusters_summary_and_load(session, paginated_items)
 
         count = len(items)
         total_page = math.ceil(count / params.perPage)
@@ -347,17 +359,46 @@ async def get_clusters(
         )
 
 
+def _sort_clusters(items: list, order_by: list) -> list:
+    sorted_items = list(items)
+    for field, direction in reversed(order_by):
+        reverse = direction == "desc"
+        non_null = []
+        nulls = []
+        for item in sorted_items:
+            if _resolve_sort_value(item, field) is not None:
+                non_null.append(item)
+            else:
+                nulls.append(item)
+        non_null.sort(
+            key=_make_sort_key(field),
+            reverse=reverse,
+        )
+        sorted_items = non_null + nulls
+    return sorted_items
+
+
+def _resolve_sort_value(obj: Any, field: str) -> Any:
+    current = obj
+    for part in field.split("."):
+        if current is None:
+            return None
+        current = getattr(current, part, None)
+    return current
+
+
 def _make_sort_key(field: str) -> Callable[[Any], tuple]:
     """
     Returns a key function for sorting objects by a given field.
     Handles:
       - None values (placed at the end regardless of sort direction),
       - Enum instances (uses .value for comparison),
+      - Dotted nested paths (e.g. ``load.gpu_utilization``),
       - Other types (str, int, float, datetime, etc.) as long as they are comparable.
     """
 
     def key_func(obj: Any) -> tuple:
-        val = getattr(obj, field, None)
+        val = _resolve_sort_value(obj, field)
         if val is None:
             # (1, None) ensures None is sorted after non-None values
             return (1, None)
@@ -374,12 +415,9 @@ def _make_sort_key(field: str) -> Callable[[Any], tuple]:
 
 @router.get("/{id}", response_model=ClusterPublic, response_model_exclude_none=True)
 async def get_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
-    cluster = await Cluster.one_by_id(
-        session,
-        id,
-        options=CLUSTER_LOAD_OPTIONS,
-    )
+    cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
+    await populate_clusters_summary_and_load(session, [cluster])
     return cluster
 
 
@@ -1012,15 +1050,12 @@ async def update_cluster(
     await check_topology_layers_not_stranded(session, cluster, input)
 
     try:
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(session=session, source=input)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update cluster: {e}")
 
-    return await Cluster.one_by_id(
-        session,
-        id,
-        options=CLUSTER_LOAD_OPTIONS,
-    )
+    return cluster
 
 
 async def check_topology_layers_not_stranded(
@@ -1079,13 +1114,12 @@ async def check_topology_layers_not_stranded(
 
 @router.delete("/{id}")
 async def delete_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
+    from sqlmodel import select
+
     existing = await Cluster.one_by_id(
         session,
         id,
         options=[
-            selectinload(Cluster.cluster_workers),
-            selectinload(Cluster.cluster_models),
-            selectinload(Cluster.cluster_model_instances),
             # ``cluster_worker_pools`` and ``system_principal`` are
             # ``cascade="delete"`` relationships declared ``lazy="noload"``.
             # ``ActiveRecordMixin._handle_cascade_delete`` reads them off the
@@ -1106,18 +1140,27 @@ async def delete_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
     if not existing or existing.deleted_at is not None:
         raise NotFoundException(message=f"cluster {id} not found")
     assert_cluster_writable(ctx, existing)
-    # check for workers, if any are present, prevent deletion
-    if len(existing.cluster_workers) > 0:
+    # Use existence checks instead of eager-loading all workers/models/instances.
+    has_workers = (
+        await session.exec(select(Worker.id).where(Worker.cluster_id == id).limit(1))
+    ).first()
+    if has_workers is not None:
         raise ConflictException(
             message=f"cluster {existing.name}(id: {id}) has workers, cannot be deleted"
         )
-    # check for models, if any are present, prevent deletion
-    if len(existing.cluster_models) > 0:
+    has_models = (
+        await session.exec(select(Model.id).where(Model.cluster_id == id).limit(1))
+    ).first()
+    if has_models is not None:
         raise ConflictException(
             message=f"cluster {existing.name}(id: {id}) has models, cannot be deleted"
         )
-    # check for model instances, if any are present, prevent deletion
-    if len(existing.cluster_model_instances) > 0:
+    has_instances = (
+        await session.exec(
+            select(ModelInstance.id).where(ModelInstance.cluster_id == id).limit(1)
+        )
+    ).first()
+    if has_instances is not None:
         raise ConflictException(
             message=f"cluster {existing.name}(id: {id}) has model instances, cannot be deleted"
         )
@@ -1153,12 +1196,14 @@ async def set_default_cluster(session: SessionDep, ctx: TenantContextDep, id: in
         )
         for dc in existing_defaults:
             if dc.id != cluster.id:
+                await populate_cluster_summary_counts(session, dc)
                 await dc.update(
                     session=session,
                     source={"is_default": False},
                     auto_commit=False,
                 )
         # Set this cluster as the Org's default.
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(
             session=session,
             source={"is_default": True},
@@ -1416,6 +1461,7 @@ _CLUSTER_PROXY_REQUEST_HEADER_SKIP = {
     "x-forwarded-host",
     "x-forwarded-port",
     "x-forwarded-proto",
+    "x-gpustack-gateway-hop",
 }
 
 
@@ -1581,13 +1627,14 @@ async def cluster_apiserver_proxy(
     # indefinitely. Connect timeout still bounds the upstream connect step.
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
 
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return StreamingResponseWithStatusCode(
         stream_to_worker(
             worker=worker,
             method=request.method,
             path=f"cluster-proxy/{path}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params=params,
             data=body,
             headers=headers,

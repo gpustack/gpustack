@@ -76,13 +76,10 @@ async def test_batch_allocation_reads_cache_claims_once_and_preserves_model_cach
 ):
     models = Allocated(ram=10, vram={0: 20})
 
-    async def model_allocated(worker_id):
-        if worker_id == 3:
-            raise RuntimeError("model allocation unavailable")
-        return models
-
     monkeypatch.setattr(
-        worker_allocated_cache, "_get_model_worker_allocated", model_allocated
+        worker_allocated_cache,
+        "_get_model_workers_allocated",
+        AsyncMock(return_value={1: models, 2: models}),
     )
 
     @asynccontextmanager
@@ -124,6 +121,14 @@ async def test_watch_and_list_share_one_reservation_read(monkeypatch, ram):
         AsyncMock(return_value=Allocated(ram=10, vram={0: 20})),
     )
 
+    monkeypatch.setattr(
+        worker_allocated_cache,
+        "_get_model_workers_allocated",
+        AsyncMock(
+            return_value={i: Allocated(ram=10, vram={0: 20}) for i in range(1, 201)}
+        ),
+    )
+
     @asynccontextmanager
     async def session():
         yield object()
@@ -159,9 +164,9 @@ async def test_gpu_allocation_never_reads_cache_reservations(monkeypatch):
     monkeypatch.setattr(CacheServiceInstance, "all_by_fields", rows)
     monkeypatch.setattr(worker_allocated_cache, "async_session", rows)
     for _ in range(8):
-        vram = await worker_allocated_cache.get_worker_vram_allocated(1)
-        assert vram == {0: 20}
-        vram[0] = 99
+        allocated = await worker_allocated_cache.get_worker_model_allocated(1)
+        assert allocated == models
+        allocated.vram[0] = 99
     assert models.vram == {0: 20}
     rows.assert_not_called()
 
@@ -182,8 +187,8 @@ async def test_instance_service_invalidates_reservations_only_after_successful_w
 ):
     monkeypatch.setattr(
         worker_allocated_cache,
-        "_get_model_worker_allocated",
-        AsyncMock(return_value=Allocated(ram=10, vram={})),
+        "_get_model_workers_allocated",
+        AsyncMock(return_value={i: Allocated(ram=10, vram={}) for i in (1, 2)}),
     )
 
     @asynccontextmanager

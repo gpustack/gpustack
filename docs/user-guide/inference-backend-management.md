@@ -35,7 +35,7 @@ The Built-in and Community lists are updated over the air, without upgrading GPU
 
 ## Compatible Engine { #compatible-engine }
 
-Set **Compatible Engine** (`backend_family` in YAML and JSON) on a custom or community backend to use the corresponding built-in engine's compatibility checks, scheduling, and startup behavior. Use the case-sensitive values `vLLM` or `SGLang`, or leave the field unspecified (`null`). The declaration applies to every version of the backend. GPUStack still selects the backend by its own name and uses its configured versions, images, commands, and environment. Built-in backends have a fixed engine.
+Set **Compatible Engine** (`backend_family` in YAML and JSON) on a custom or community backend to use the corresponding built-in engine's compatibility checks, scheduling, and startup behavior. Use the case-sensitive values `vLLM` or `SGLang`, or leave the field unspecified (`null`). The declaration applies to every version of the backend. GPUStack still selects the backend by its own name and uses its configured versions, images, commands, and environment. Built-in backends have a fixed engine. The gateway resolves the deployment's engine from the same declaration, so request-priority delivery and the translation of multimodal embeddings and rerank payloads follow the declared family.
 
 Each configured image must support the engine's startup arguments, distributed runtime, and readiness checks. OpenAI API compatibility alone is insufficient. The family declaration does not establish that the image includes Ray, SGLang Model Gateway (SMG), or a KV cache connector. Use compatible Server, Worker, and UI versions when enabling the feature.
 

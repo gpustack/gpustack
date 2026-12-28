@@ -1,3 +1,4 @@
+import http.client
 import logging
 from typing import Optional
 import requests
@@ -9,9 +10,15 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic
 
 from gpustack.schemas.models import BackendEnum
-
+from gpustack.worker.kv_conductor_metrics import (
+    kv_conductor_health_metrics,
+    parse_kv_conductor_workers,
+)
 
 logger = logging.getLogger(__name__)
+
+_CONDUCTOR_WORKERS_MAX_BYTES = 1024 * 1024
+_CONDUCTOR_PROBES = ("/health", "/workers")
 
 OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text"
 
@@ -89,8 +96,8 @@ class Client:
         self._executor = None
         self._inflight = {}
 
-    def fetch_metrics_from_endpoint(self, endpoint):
-        url = f"http://{endpoint}/metrics"
+    def fetch_metrics_from_endpoint(self, endpoint, path="/metrics"):
+        url = f"http://{endpoint}{path}"
 
         logger.trace(f"Fetching metrics from {url}")
 
@@ -164,14 +171,95 @@ class Client:
             future.cancel()
         return results
 
-    def fetch_metrics_from_endpoints(self, endpoints, max_workers=16):
-        results = self._fetch_batch(
-            endpoints, self.fetch_metrics_from_endpoint, max_workers
-        )
+    def fetch_metrics_from_endpoints(
+        self, endpoints, max_workers=16, *, conductors=None, motor_routers=()
+    ):
+        # The batch shares one latency budget across both native protocols.
+        endpoints = tuple(endpoints)
+        conductors = conductors or {}
+        if conductors or motor_routers:
+
+            def fetch_probe(probe):
+                if isinstance(probe, tuple):
+                    endpoint, path = probe
+                    return self._fetch_kv_conductor_probe(
+                        endpoint, path, conductors[endpoint]
+                    )
+                if probe in motor_routers:
+                    return self.fetch_metrics_from_endpoint(
+                        probe, "/metrics?type=motor"
+                    )
+                return self.fetch_metrics_from_endpoint(probe)
+
+            probes = [
+                probe
+                for endpoint in endpoints
+                for probe in (
+                    [(endpoint, path) for path in _CONDUCTOR_PROBES]
+                    if endpoint in conductors
+                    else [endpoint]
+                )
+            ]
+            results = self._fetch_batch(probes, fetch_probe, max_workers)
+        else:
+            results = self._fetch_batch(
+                endpoints, self.fetch_metrics_from_endpoint, max_workers
+            )
         return {
-            endpoint: results.get(endpoint, MetricsScrapeResult(status="error"))
+            endpoint: (
+                self._merge_kv_conductor_probes(endpoint, results)
+                if endpoint in conductors
+                else results.get(endpoint, MetricsScrapeResult(status="error"))
+            )
             for endpoint in endpoints
         }
+
+    def _fetch_kv_conductor_probe(
+        self, endpoint: str, path: str, model_name: str
+    ) -> MetricsScrapeResult:
+        host, port = endpoint.rsplit(":", 1)
+        host = host.strip("[]")
+        conn = http.client.HTTPConnection(host, int(port), timeout=self.config.timeout)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            if path == "/health":
+                healthy = response.status == 200 and response.read(3) == b"OK"
+                return MetricsScrapeResult(
+                    kv_conductor_health_metrics(healthy), status="success"
+                )
+            if response.status != 200:
+                return MetricsScrapeResult(status="error")
+            body = response.read(_CONDUCTOR_WORKERS_MAX_BYTES + 1)
+            if len(body) > _CONDUCTOR_WORKERS_MAX_BYTES:
+                return MetricsScrapeResult(status="parse_error")
+            return MetricsScrapeResult(
+                parse_kv_conductor_workers(body, model_name), status="success"
+            )
+        except (OSError, http.client.HTTPException):
+            if path == "/health":
+                return MetricsScrapeResult(
+                    kv_conductor_health_metrics(False), status="error"
+                )
+            return MetricsScrapeResult(status="error")
+        except (ValueError, RecursionError):
+            return MetricsScrapeResult(status="parse_error")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _merge_kv_conductor_probes(endpoint, results):
+        metrics = {}
+        status = "success"
+        for path in _CONDUCTOR_PROBES:
+            result = results.get((endpoint, path))
+            if result is not None:
+                metrics.update(result)
+                if result.status == "parse_error":
+                    status = "parse_error"
+            if status == "success" and (result is None or result.status != "success"):
+                status = "error"
+        return MetricsScrapeResult(metrics, status=status)
 
     def fetch_runtime_versions(self, endpoints):
         def fetch_version(endpoint):

@@ -2,6 +2,8 @@ import asyncio
 import logging
 import threading
 from collections import defaultdict
+from contextlib import aclosing
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -16,18 +18,23 @@ from gpustack.schemas.models import (
     ServeLogOptionsResponse,
 )
 from gpustack.worker.logs import (
+    LOG_RESTART_HEADER,
     LogOptions,
     LogOptionsDep,
+    LogRestartCount,
     line_window_generator,
     log_generator,
+    log_round_unavailable,
     plan_line_window,
     plan_source_window,
+    select_log_restart,
     source_window_generator,
     tail_log_generator,
 )
 from gpustack.worker.log_sources import (
     ContainerLogSource,
     DownloadLogSource,
+    LogSource,
     MainLogSource,
     extract_restart_count,
     get_all_log_files,
@@ -119,6 +126,7 @@ def restart_entries_from_main_log_files(
         )
         entries.append(
             ModelInstanceLogRestartEntry(
+                restart_count=rc,
                 previous=i > 0,
                 started_at=started_at,
                 containers=containers,
@@ -198,108 +206,85 @@ async def _group_log_generator(paths: List[str], options: LogOptions):
     """Every line of one source's files in order, following only the last."""
     for index, log_path in enumerate(paths):
         is_last = index == len(paths) - 1
-        file_options = LogOptions(
-            tail=-1, follow=options.follow and is_last, stop_event=options.stop_event
-        )
-        async for line in log_generator(log_path, file_options):
-            yield line
+        file_options = replace(options, tail=-1, follow=options.follow and is_last)
+        async with aclosing(log_generator(log_path, file_options)) as lines:
+            async for line in lines:
+                yield line
 
 
-async def merged_log_generator(  # noqa: C901
+async def merged_log_generator(
     log_path_groups: List[List[str]],
     options: LogOptions,
     stop_event: Optional[asyncio.Event] = None,
+    *,
+    container_source: Optional[ContainerLogSource] = None,
+    pending_source: Optional[LogSource] = None,
 ):
-    """Merge multiple log sources and yield lines as they become available.
+    """Merge ordered file groups, following only the last file of each group.
 
-    Args:
-        log_path_groups: One group of file paths per source, in reading order.
-            A group is read start to finish and only its last file is followed,
-            since a source's earlier files are complete -- a capped log's
-            shards are one such group. Groups themselves are read concurrently.
-        options: Log options (tail, follow)
-        stop_event: Event to signal stopping
-
-    Yields:
-        Log lines from all sources in the order they become available
+    The container monitor can add one missing preparation group. Keep one
+    outstanding read per group so a slow client cannot queue an entire log.
     """
-    if not log_path_groups:
-        return
+    stop_event = stop_event or options.stop_event or asyncio.Event()
+    options = replace(
+        options,
+        stop_event=stop_event,
+        drain_on_stop=container_source is not None and options.follow,
+    )
+    reads = {}
 
-    queues: List[asyncio.Queue] = []
+    def start_reader(paths):
+        if options.tail > 0:
+            lines = tail_log_generator([Path(p) for p in paths], options)
+        else:
+            lines = _group_log_generator(paths, options)
+        reads[asyncio.create_task(anext(lines))] = lines
 
-    async def read_to_queue(queue: asyncio.Queue, paths: List[str], opts: LogOptions):
-        try:
-            if opts.tail > 0:
-                lines = tail_log_generator([Path(p) for p in paths], opts)
-            else:
-                lines = _group_log_generator(paths, opts)
-            async for line in lines:
-                if stop_event and stop_event.is_set():
-                    return
-                await queue.put(("data", line))
-        except Exception as e:
-            logger.error(f"Error reading logs {paths}: {e}")
-            await queue.put(("error", str(e)))
-        finally:
-            await queue.put(None)  # Signal end of this source
-
-    # Create tasks for all log generators
-    tasks = []
     for paths in log_path_groups:
-        queue = asyncio.Queue()
-        queues.append(queue)
-        task = asyncio.create_task(read_to_queue(queue, paths, options))
-        tasks.append(task)
+        start_reader(paths)
 
-    get_tasks = {}
-    for q in queues:
-        task = asyncio.create_task(q.get())
-        get_tasks[task] = q
-
-    # Yield lines as they become available from any source
-    active_count = len(queues)
-    try:
-        while active_count > 0:
-            if stop_event and stop_event.is_set():
-                break
-
-            # Wait for any queue to have data
-            # (with timeout to check stop_event periodically)
-            done, _ = await asyncio.wait(
-                get_tasks.keys(),
-                return_when=asyncio.FIRST_COMPLETED,
-                timeout=0.5,
+    monitor = None
+    if container_source is not None and options.follow:
+        monitor = asyncio.create_task(
+            monitor_container_content(
+                container_source, stop_event, pending_source=pending_source
             )
-
-            # Check stop_event after timeout
-            if stop_event and stop_event.is_set():
-                break
-
-            for future in done:
-                queue = get_tasks.pop(future)
+        )
+    try:
+        while reads:
+            tasks = list(reads)
+            if monitor is not None:
+                tasks.append(monitor)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if monitor in done:
+                done.remove(monitor)
+                files = monitor.result()
+                monitor = None
+                if files:
+                    start_reader([str(path) for path in files])
+                    if not stop_event.is_set():
+                        monitor = asyncio.create_task(
+                            monitor_container_content(container_source, stop_event)
+                        )
+            for task in done:
+                lines = reads.pop(task)
                 try:
-                    result = future.result()
-                except asyncio.CancelledError:
+                    chunk = task.result()
+                except StopAsyncIteration:
                     continue
-                if result is None:
-                    active_count -= 1
-                else:
-                    msg_type, content = result
-                    if msg_type == "data":
-                        yield content
-                    # error type is logged in read_to_queue, continue streaming
-                    # Only recreate the task for the completed queue
-                    new_task = asyncio.create_task(queue.get())
-                    get_tasks[new_task] = queue
+                except Exception as exc:
+                    logger.error(f"Error reading logs: {exc}")
+                    continue
+                reads[asyncio.create_task(anext(lines))] = lines
+                yield chunk
     finally:
-        # Cancel all background tasks to prevent leaks when the generator
-        # is closed early (e.g. client disconnect).
-        all_tasks = list(tasks) + list(get_tasks.keys())
-        for t in all_tasks:
-            if not t.done():
-                t.cancel()
-        await asyncio.gather(*all_tasks, return_exceptions=True)
+        tasks = list(reads)
+        if monitor is not None:
+            tasks.append(monitor)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(lines.aclose() for lines in reads.values()))
 
 
 # TODO: Use a shared workload lifecycle signal to end follow when deployment
@@ -313,15 +298,10 @@ async def combined_log_generator(
     container_name: Optional[str] = None,
     restart_count: Optional[int] = None,
 ):
-    """Unified log streaming from three file sources.
+    """Merge eligible download and startup logs, then read the selected container.
 
-    Reads logs in order:
-    1) Download logs (if exists)
-    2) Historical main logs (all restart_count files)
-    3) Container logs (from persisted files)
-
-    When container_name is specified, only sidecar container logs are streamed
-    (download and main logs are skipped).
+    A live request can discover a late preparation file until the container
+    starts producing output. Named sidecars read only their own archive.
 
     Args:
         log_dir: Directory containing log files (Path or str)
@@ -330,6 +310,7 @@ async def combined_log_generator(
         options: Log options (tail, follow)
         model_instance_name: Model instance name (unused, kept for API compatibility)
         container_name: If specified, stream only this sidecar container's logs.
+        restart_count: Fixed round supplied by the Server, or resolved locally.
     """
     log_dir = Path(log_dir)
 
@@ -337,6 +318,8 @@ async def combined_log_generator(
         restart_count = await resolve_restart_count(
             log_dir, model_instance_id, options.previous
         )
+    # A selected round can start immediately with either preparation stream.
+    wait_for_files = options.follow and restart_count is None
 
     # When a specific sidecar container is requested, stream only its logs.
     # "default" means the main container — fall through to the normal path.
@@ -361,47 +344,38 @@ async def combined_log_generator(
 
     # Download log
     download_files = await download_source.wait_for_files_if_needed(
-        follow=options.follow
+        follow=wait_for_files
     )
     if download_files:
         log_path_groups.append([str(download_files[0])])
         has_any_logs = True
 
     # Main logs
-    main_log_files = await main_source.wait_for_files_if_needed(follow=options.follow)
+    main_log_files = await main_source.wait_for_files_if_needed(follow=wait_for_files)
     if main_log_files:
         log_path_groups.append([str(f) for f in main_log_files])
         has_any_logs = True
 
     # Stream download + main logs (merged)
     if log_path_groups:
-        stop_event = asyncio.Event()
-        monitor_task = None
+        live = options.follow and not await container_source.has_content()
+        pending_source = None
+        if live and restart_count is not None:
+            if not main_log_files:
+                pending_source = main_source
+            elif download_log_path and not download_files:
+                pending_source = download_source
 
-        container_has_content = await container_source.has_content()
-        if not container_has_content and options.follow:
-            monitor_task = asyncio.create_task(
-                monitor_container_content(container_source, stop_event)
+        async with aclosing(
+            merged_log_generator(
+                log_path_groups,
+                options if live else LogOptions(),
+                container_source=container_source,
+                pending_source=pending_source,
             )
-
-        merge_options = (
-            LogOptions(tail=-1, follow=False)
-            if container_has_content or not options.follow
-            else options
-        )
-
-        try:
-            async for line in merged_log_generator(
-                log_path_groups, merge_options, stop_event
-            ):
+        ) as merged:
+            async for line in merged:
                 yield line
-        finally:
-            if monitor_task and not monitor_task.done():
-                monitor_task.cancel()
-                try:
-                    await monitor_task
-                except asyncio.CancelledError:
-                    pass
 
     # Container logs
     container_log_files = await container_source.wait_for_files_if_needed(
@@ -438,9 +412,9 @@ def _source_restart_start_times(sources):
 
 @router.get("/serveLogOptions/{id}", response_model=ServeLogOptionsResponse)
 async def get_serve_log_options(
-    request: Request, id: int, current_restart_count: Optional[int] = None
+    request: Request, id: int, current_restart_count: LogRestartCount = None
 ):
-    """List restart_count values for which main serve log files exist locally."""
+    """List current and previous sources, or local startup logs for legacy callers."""
     log_dir = request.app.state.config.log_dir
     serve_log_dir = Path(log_dir) / "serve"
     if current_restart_count is not None:
@@ -461,6 +435,7 @@ async def get_serve_log_options(
             if selected:
                 restarts.append(
                     ModelInstanceLogRestartEntry(
+                        restart_count=current_restart_count - int(previous),
                         previous=previous,
                         started_at=started_by_restart.get(
                             current_restart_count - int(previous)
@@ -480,7 +455,21 @@ async def get_serve_log_options(
         restarts = await asyncio.to_thread(
             restart_entries_from_main_log_files, files, container_names_by_restart
         )
-    return ServeLogOptionsResponse(restarts=restarts)
+    return ServeLogOptionsResponse(
+        current_restart_count=current_restart_count, restarts=restarts
+    )
+
+
+def _check_log_files(paths: List[Path], historical: bool, check_readiness: bool):
+    """Check the selected stream, including all of its shards and eligible inputs."""
+    for path in paths:
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            continue
+        if size or historical or not check_readiness:
+            return
+    raise log_round_unavailable(historical)
 
 
 @router.get("/serveLogs/{id}")
@@ -489,14 +478,19 @@ async def get_serve_logs(
     id: int,
     log_options: LogOptionsDep,
     model_instance_name: str = Query(default=""),
-    model_file_id: Optional[int] = Query(default=None),
-    container_name: Optional[str] = Query(default=None),
+    model_file_id: Optional[int] = None,
+    container_name: Optional[str] = None,
     source: Optional[str] = None,
-    current_restart_count: Optional[int] = None,
+    current_restart_count: LogRestartCount = None,
+    restart_count: LogRestartCount = None,
+    check_log_readiness: bool = False,
 ):
     log_dir = request.app.state.config.log_dir
     serve_log_dir = Path(log_dir) / "serve"
 
+    target = select_log_restart(
+        current_restart_count, restart_count, log_options.previous, source
+    )
     if source is not None:
         if current_restart_count is None:
             raise BadRequestException(message="source requires current_restart_count")
@@ -512,57 +506,62 @@ async def get_serve_logs(
             current_restart_count,
             log_options,
             model_file_id,
+            check_log_readiness=check_log_readiness,
         )
     download_log_path = ""
     # Use model file ID for shared download logs if provided
-    if model_file_id is not None:
+    historical = log_options.previous or target != current_restart_count
+    if (
+        model_file_id is not None
+        and not historical
+        and container_name in (None, "default")
+    ):
         download_log_path = str(
             serve_log_dir / f"model_file_{model_file_id}.download.log"
         )
 
-    selected = {}
-    if current_restart_count is not None:
-        target = current_restart_count - int(log_options.previous)
-        entries = await asyncio.to_thread(instance_log_files, serve_log_dir, id)
-        has_round = bool(stream_log_files(entries, target, container_name))
-        has_download = (
-            not log_options.previous
-            and container_name in (None, 'default')
-            and download_log_path
-            and await asyncio.to_thread(Path(download_log_path).is_file)
-        )
-        if target < 0 or not (has_round or has_download):
-            raise NotFoundException(message='Requested round logs are unavailable')
-        selected['restart_count'] = target
-    if (
-        current_restart_count is None
-        and log_options.previous
-        and await resolve_restart_count(serve_log_dir, id, True) is None
-    ):
-        raise NotFoundException(message="Previous logs are unavailable")
+    if target is None and log_options.previous:
+        target = await resolve_restart_count(serve_log_dir, id, True)
+        if target is None:
+            raise log_round_unavailable(True, "Previous logs are unavailable")
 
     if log_options.offset is not None:
-        return await serve_log_line_range(
+        response = await serve_log_line_range(
             serve_log_dir,
             id,
             download_log_path,
             log_options,
             container_name,
-            **selected,
+            restart_count=target,
+            current_restart_count=current_restart_count,
+            check_log_readiness=check_log_readiness,
         )
-
-    return StreamingResponse(
-        combined_log_generator(
-            serve_log_dir,
-            id,
-            download_log_path,
-            log_options,
-            model_instance_name,
-            container_name=container_name,
-            **selected,
-        ),
-        media_type="application/octet-stream",
-    )
+    else:
+        if target is not None:
+            paths = await serve_log_paths(serve_log_dir, id, target, container_name)
+            if download_log_path:
+                paths.append(Path(download_log_path))
+            await asyncio.to_thread(
+                _check_log_files, paths, historical, check_log_readiness
+            )
+        # Both a relative previous selection and a pinned past round are finite.
+        if historical and log_options.follow:
+            log_options = replace(log_options, follow=False)
+        response = StreamingResponse(
+            combined_log_generator(
+                serve_log_dir,
+                id,
+                download_log_path,
+                log_options,
+                model_instance_name,
+                container_name=container_name,
+                restart_count=target,
+            ),
+            media_type="application/octet-stream",
+        )
+    if restart_count is not None:
+        response.headers[LOG_RESTART_HEADER] = str(target)
+    return response
 
 
 async def serve_log_line_range(
@@ -572,6 +571,8 @@ async def serve_log_line_range(
     options: LogOptions,
     container_name: Optional[str] = None,
     restart_count: Optional[int] = None,
+    current_restart_count: Optional[int] = None,
+    check_log_readiness: bool = False,
 ) -> StreamingResponse:
     """Serve one page of a restart's log, addressed by line number.
 
@@ -614,6 +615,15 @@ async def serve_log_line_range(
         options.offset,
         options.limit,
     )
+    # Indexing tolerates disappearing files. Distinguish a removed stream from
+    # an existing empty archive without treating a cursor at EOF as missing.
+    if current_restart_count is not None and not window.total_lines:
+        await asyncio.to_thread(
+            _check_log_files,
+            paths,
+            restart_count != current_restart_count,
+            check_log_readiness,
+        )
     headers = {
         "X-Log-Offset": str(window.offset),
         "X-Log-Line-Count": str(window.line_count),
@@ -668,28 +678,36 @@ async def get_benchmark_logs(
 
 
 async def _serve_source(
-    request, directory, instance_id, selector, restart, options, model_file_id=None
+    request,
+    directory,
+    instance_id,
+    selector,
+    restart,
+    options,
+    model_file_id=None,
+    *,
+    check_log_readiness=False,
 ):
     """Resolve the same source for window planning, streaming and downloads."""
     worker_id = request.app.state.serve_manager._worker_id
 
     def refresh():
-        resolved = resolve_log_source(
-            directory, instance_id, worker_id, restart, selector
+        return resolve_log_source(
+            directory, instance_id, worker_id, restart, selector, model_file_id
         )
-        if (
-            resolved.descriptor.kind == 'preparation'
-            and not resolved.descriptor.previous
-            and isinstance(model_file_id, int)
-        ):
-            download = directory / f'model_file_{model_file_id}.download.log'
-            if download.is_file():
-                resolved.paths.insert(0, download)
-        return resolved
 
     try:
         resolved = await asyncio.to_thread(refresh)
     except ValueError as exc:
+        # A manifest can identify a stream even when its archive has no files.
+        sources = await asyncio.to_thread(
+            list_log_sources, directory, instance_id, worker_id, restart
+        )
+        for source in sources:
+            if source.descriptor.id == selector:
+                raise log_round_unavailable(
+                    source.descriptor.previous, "Log source is unavailable"
+                ) from exc
         raise NotFoundException(message="Log source is unavailable") from exc
     if options.offset is not None and (options.follow or options.tail > 0):
         raise BadRequestException(
@@ -707,12 +725,19 @@ async def _serve_source(
         )
     except OSError as exc:
         cancelled.set()
-        raise NotFoundException(
-            message="Log source expired while reading; refresh and retry"
+        raise log_round_unavailable(
+            resolved.descriptor.previous,
+            message="Log source expired while reading; refresh and retry",
         ) from exc
     except BaseException:
         cancelled.set()
         raise
+    if (
+        check_log_readiness
+        and not resolved.descriptor.previous
+        and not window.byte_count
+    ):
+        raise log_round_unavailable(historical=False)
     headers = {
         "X-Log-Offset": str(window.offset),
         "X-Log-Line-Count": str(

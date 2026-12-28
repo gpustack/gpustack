@@ -9,7 +9,7 @@ from typing import List, Dict
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.envs import MIGRATION_DATA_DIR, DATA_MIGRATION
-from gpustack.logging import setup_logging
+from gpustack.logging import check_log_redact_patterns, setup_logging
 from gpustack.gateway.embedded_config import prepare_gateway_config
 from gpustack.observability.alloy import prepare_log_collection
 from gpustack.observability.tempo import prepare_builtin_tempo
@@ -31,6 +31,9 @@ from gpustack.utils.s6_services import (
     observability_services,
     log_collection_services,
     trace_storage_services,
+    trace_ingest_services,
+    usage_ingest_services,
+    gpustack_stop_services,
     all_services,
     gpustack_service_name,
 )
@@ -63,6 +66,9 @@ def run(args: argparse.Namespace):
             "Starting pre-run checks and setup s6-overlay configuration for GPUStack..."
         )
         s6_base_path = args.s6_base_path or "/etc/s6-overlay/s6-rc.d"
+        if cfg.log_otlp_endpoint and not cfg.log_pod_release:
+            # Fail before startup: invalid patterns would stop all log shipping.
+            check_log_redact_patterns()
         logs_active = prepare_log_collection(cfg)
         tempo_active = prepare_builtin_tempo(cfg)
         enabled_services = determine_enabled_services(
@@ -86,6 +92,11 @@ def run(args: argparse.Namespace):
         if cfg.gateway_mode == GatewayModeEnum.embedded:
             prepare_gateway_config(
                 cfg, prepare_env("GPUSTACK_GATEWAY_CONFIG", "gateway")
+            )
+        elif cfg.use_trace_ingest_service():
+            # The s6 receiver waits for migrations before it parses the CLI.
+            prepare_env("GPUSTACK_GATEWAY_CONFIG", "gateway").write_text(
+                f"GPUSTACK_API_PORT={cfg.get_api_port()}\n"
             )
         if use_builtin_grafana(cfg):
             prepare_observability_config(cfg)
@@ -126,6 +137,16 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
     # when gateway is disabled, api port is not required
     if not gateway_disabled:
         ports[cfg.api_port] = gpustack_service_name
+
+    # After the direct assignments above, which do not check for conflicts,
+    # so an ingest port equal to the API port is rejected here instead of
+    # leaving the ingest service to fail on every bind. Only the embedded
+    # gateway's sibling process binds a port on this host.
+    if cfg.gateway_mode == GatewayModeEnum.embedded and cfg.usage_ingest_enabled():
+        usage_ingest_services.set_ports(cfg, ports)
+
+    if cfg.use_trace_ingest_service():
+        trace_ingest_services.set_ports(cfg, ports)
 
     if cfg.use_builtin_tempo():
         trace_storage_services.set_ports(cfg, ports)
@@ -169,7 +190,14 @@ def check_ports_availability(cfg: Config, *services: str):
                 port_field.upper(),
             )
             continue
-        logger.error(f"Port {port} required for service '{service}' is not available.")
+        message = f"Port {port} required for service '{service}' is not available."
+        if service in trace_ingest_services.services:
+            # Worker credentials must not be sent to an unrelated listener.
+            message += (
+                " Set GPUSTACK_TRACE_INGEST_PORT to an available port"
+                " or set GPUSTACK_DISABLE_TRACING=true."
+            )
+        logger.error(message)
         should_fail = True
     if should_fail:
         raise Exception("One or more required ports are not available.")
@@ -396,16 +424,24 @@ def determine_enabled_services(
     cfg: Config, logs_active: bool = False, tempo_active: bool = False
 ) -> List[str]:
     services = []
-    # embedded database
-    if cfg.database_url is None and cfg.server_role() in [
+    is_server = cfg.server_role() in [
         Config.ServerRole.SERVER,
         Config.ServerRole.BOTH,
-    ]:
+    ]
+    # embedded database
+    if cfg.database_url is None and is_server:
         services.extend(postgres_services.all_services())
+    if is_server:
+        services.extend(gpustack_stop_services.all_services())
 
     # gateway services
     if cfg.gateway_mode == GatewayModeEnum.embedded:
         services.extend(gateway_services.all_services())
+        # The embedded gateway's usage reports go to a sibling process that
+        # this container starts; elsewhere the ingest service is deployed
+        # separately and named by usage_ingest_address.
+        if cfg.usage_ingest_enabled():
+            services.extend(usage_ingest_services.all_services())
 
     # embedded observability
     if use_builtin_grafana(cfg):
@@ -414,6 +450,8 @@ def determine_enabled_services(
         services.extend(log_collection_services.all_services())
     if tempo_active:
         services.extend(trace_storage_services.all_services())
+    if cfg.use_trace_ingest_service():
+        services.extend(trace_ingest_services.all_services())
 
     return services
 
@@ -482,6 +520,69 @@ def prepare_s6_overlay(
     create_s6_services(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))
     )
+    set_ingest_postgres_dependencies(s6_base_path, enabled_services)
+    set_gateway_usage_ingest_dependency(s6_base_path, enabled_services)
+    set_gpustack_stop_dependencies(s6_base_path, enabled_services)
+
+
+def set_ingest_postgres_dependencies(s6_base_path: Path, enabled_services: List[str]):
+    """Make ingest services start after, and stop before, the bundled PostgreSQL.
+
+    s6 stops a service before its dependencies, so the dependency keeps the
+    database up while the ingest service drains its last flush. A dependency
+    on a service that is not enabled would start it, so the marker is added
+    and removed here rather than shipped in the image: with an external
+    database there is no PostgreSQL service to depend on.
+    """
+    for name in ("usage-ingest", "trace-ingest"):
+        marker = s6_base_path / name / "dependencies.d" / "postgres"
+        if name in enabled_services and "postgres" in enabled_services:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+
+
+def set_gateway_usage_ingest_dependency(
+    s6_base_path: Path, enabled_services: List[str]
+):
+    """Make gateway stop before usage-ingest when both run in this container.
+
+    s6 stops a service before its dependencies, so the dependency keeps
+    usage-ingest (and transitively the bundled PostgreSQL) running while Envoy
+    drains and flushes its final usage reports. A dependency on a disabled
+    service would start it, so the marker is added and removed dynamically.
+    """
+    marker = s6_base_path / "gateway" / "dependencies.d" / "usage-ingest"
+    if {"gateway", "usage-ingest"} <= set(enabled_services):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def set_gpustack_stop_dependencies(s6_base_path: Path, enabled_services: List[str]):
+    """Order gpustack-stop after gateway and before bundled PostgreSQL.
+
+    In s6-rc teardown, gpustack-stop stops the gpustack start CMD process after
+    gateway drains (in parallel with usage-ingest) and before bundled
+    PostgreSQL stops when enabled, so in-process usage buffers flush cleanly
+    against both bundled and external databases.
+    """
+    enabled = set(enabled_services)
+    postgres_marker = s6_base_path / "gpustack-stop" / "dependencies.d" / "postgres"
+    if {"gpustack-stop", "postgres"} <= enabled:
+        postgres_marker.parent.mkdir(parents=True, exist_ok=True)
+        postgres_marker.touch()
+    else:
+        postgres_marker.unlink(missing_ok=True)
+
+    gateway_marker = s6_base_path / "gateway" / "dependencies.d" / "gpustack-stop"
+    if {"gateway", "gpustack-stop"} <= enabled:
+        gateway_marker.parent.mkdir(parents=True, exist_ok=True)
+        gateway_marker.touch()
+    else:
+        gateway_marker.unlink(missing_ok=True)
 
 
 def prepare_env(env_name: str, scope: str, env_file_name: str = ".env") -> Path:

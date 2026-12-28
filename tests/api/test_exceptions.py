@@ -17,6 +17,13 @@ from gpustack.api.exceptions import (
     NotFoundException,
 )
 from gpustack.api.middlewares import RequestTimeMiddleware
+from gpustack.schemas.users import (
+    UpdatePassword,
+    UserCreate,
+    UserSelfUpdate,
+    UserUpdate,
+)
+from gpustack.security import PASSWORD_MIN_LENGTH
 
 
 @pytest.mark.asyncio
@@ -283,3 +290,43 @@ def test_openai_exception_preserves_catch_type_without_changing_other_instances(
     assert upstream.log_level == logging.WARNING
     with pytest.raises(error_type):
         raise upstream
+
+
+# Satisfies every character class and is one character short, so the length
+# rule is what rejects it.
+SHORT_PASSWORD = ("Zq9!" + "k" * PASSWORD_MIN_LENGTH)[: PASSWORD_MIN_LENGTH - 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dto, field",
+    [
+        (UserCreate, "password"),
+        (UserUpdate, "password"),
+        (UserSelfUpdate, "password"),
+        (UpdatePassword, "new_password"),
+    ],
+)
+async def test_validation_error_response_omits_the_submitted_password(dto, field):
+    # A client that logs error bodies must not end up logging the password, so
+    # the 422 names the field and the rule but never echoes the value.
+    app = FastAPI()
+    register_handlers(app)
+
+    async def set_password(body: dto):
+        return {}
+
+    app.post("/password")(set_password)
+
+    payload = {"username": "alice", "current_password": "whatever"}
+    payload[field] = SHORT_PASSWORD
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post("/password", json=payload)
+
+    assert response.status_code == 422
+    message = response.json()["message"]
+    assert f"('body', '{field}')" in message
+    assert f"at least {PASSWORD_MIN_LENGTH} characters" in message
+    assert SHORT_PASSWORD not in response.text

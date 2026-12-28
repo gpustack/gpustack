@@ -1,8 +1,10 @@
 import asyncio
 from datetime import datetime
 from typing import (
+    Any,
     Awaitable,
     Callable,
+    Dict,
     List,
     NamedTuple,
     Optional,
@@ -60,6 +62,8 @@ class SourceConfigSpec(NamedTuple):
       baseline is in-code)
     - ``official_name``: the platform's remote row
     - ``allowed_types``: what a client may configure
+    - ``derived_fields``: columns a document brings beside its content — the
+      recipes a catalog of an admin's own lists inline
 
     Both baselines are masked while a custom source is set — a custom document
     replaces them outright.
@@ -75,6 +79,9 @@ class SourceConfigSpec(NamedTuple):
         SourceTypeEnum.URL,
     )
     pre_write_check: Optional[PreWriteCheck] = None
+    derived_fields: Optional[Callable[[Optional[str]], Awaitable[Dict[str, Any]]]] = (
+        None
+    )
 
 
 class CustomSourceState(BaseModel):
@@ -97,8 +104,9 @@ class OfficialSourceState(BaseModel):
     beside it."""
 
     auto_update_hours: int
-    # Derived, not a setting: false while a custom document replaces the slot, or
-    # while remote content is off altogether.
+    # Derived, not a setting: false while a custom document is configured, or
+    # while remote content is off altogether. A custom catalog including the
+    # platform's entries still draws on the slot, which keeps refreshing.
     enabled: bool
     updated_at: Optional[datetime] = None
     content_hash: Optional[str] = None
@@ -628,12 +636,21 @@ async def update_source_config(  # noqa: C901
             raw,
             strict=custom_in.source_type == SourceTypeEnum.FILE,
         )
+        derived = (
+            await spec.derived_fields(content)
+            if spec.derived_fields is not None
+            else {}
+        )
     except ValueError as e:
         raise BadRequestException(message=f"Invalid source content: {e}")
 
     content_hash = sha256_of(content)
     custom = await spec.source_cls.one_by_field(session, "name", spec.custom_name)
-    changed = custom is None or custom.content_hash != content_hash
+    changed = (
+        custom is None
+        or custom.content_hash != content_hash
+        or any(getattr(custom, key) != value for key, value in derived.items())
+    )
     # The configuration can move without the content moving (FILE→equivalent URL).
     reconfigured = custom is not None and (
         custom.source_type != custom_in.source_type
@@ -663,6 +680,7 @@ async def update_source_config(  # noqa: C901
             "url": custom_in.url,
             "enabled": True,
             "auto_update_hours": custom_in.auto_update_hours,
+            **derived,
         }
         if custom is not None:
             await custom.update(session, update)
@@ -757,16 +775,25 @@ async def reload_source_config(
         # does with it — a fast return still means current.
         record_refresh_attempt(spec.source_cls, spec.custom_name)
         remote_hash = sha256_of(raw)
-        if remote_hash == custom.remote_hash:
-            return await _write_result(session, spec, changed=False)
         # Lenient: only a URL source reaches here, and its background refresh
         # takes the same document.
-        content = await asyncio.to_thread(spec.normalize, raw)
+        content = (
+            custom.content
+            if remote_hash == custom.remote_hash
+            else await asyncio.to_thread(spec.normalize, raw)
+        )
+        derived = (
+            await spec.derived_fields(content)
+            if spec.derived_fields is not None
+            else {}
+        )
     except ValueError as e:
         raise BadRequestException(message=f"Invalid source content: {e}")
 
     content_hash = sha256_of(content)
-    if content_hash == custom.content_hash:
+    if content_hash == custom.content_hash and all(
+        getattr(custom, key) == value for key, value in derived.items()
+    ):
         # Moved, but normalizes to the same text: writing would cost a pointless
         # reconcile.
         return await _write_result(session, spec, changed=False)
@@ -786,6 +813,7 @@ async def reload_source_config(
             "content": content,
             "content_hash": content_hash,
             "remote_hash": remote_hash,
+            **derived,
         },
     )
     return await _write_result(session, spec, changed=True)

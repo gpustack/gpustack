@@ -29,10 +29,10 @@ async def test_batch_save_commits_once_and_invalidates_each_worker(monkeypatch):
     assert publish.call_count == 2
     invalidate_all.assert_awaited_once()
     assert invalidate_worker.await_args_list == [
-        call(service.get_by_id, 1, sync_coordinator=False),
+        call(service.get_by_id, 1, sync_coordinator=True),
         call(service.get_by_name, "w1", sync_coordinator=False),
         call(service.get_by_cluster_id_name, 10, "w1", sync_coordinator=False),
-        call(service.get_by_id, 2, sync_coordinator=False),
+        call(service.get_by_id, 2, sync_coordinator=True),
         call(service.get_by_name, "w2", sync_coordinator=False),
         call(service.get_by_cluster_id_name, 20, "w2", sync_coordinator=False),
     ]

@@ -95,6 +95,60 @@ async def test_db_backed_catalog_accessors():
 
 
 @pytest.mark.asyncio
+async def test_whether_the_catalog_is_on_modelscope_is_read_once_per_change(
+    monkeypatch,
+):
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all, tables=[CatalogModelEntry.__table__]
+        )
+    monkeypatch.setattr(catalog, "_on_modelscope", {})
+    to_model_set = catalog._entry_to_model_set
+    parsed = []
+
+    def counted(entry):
+        parsed.append(entry.name)
+        return to_model_set(entry)
+
+    monkeypatch.setattr(catalog, "_entry_to_model_set", counted)
+    modelscope = {
+        "model_sets": [
+            {
+                "name": "Qwen3",
+                "specs": [
+                    {
+                        "source": "model_scope",
+                        "model_scope_model_id": "Qwen/Qwen3-8B",
+                        "mode": "standard",
+                    }
+                ],
+            }
+        ],
+        "draft_models": CATALOG["draft_models"],
+    }
+
+    async with AsyncSession(engine) as session:
+
+        async def serve(document):
+            content = normalize_catalog_yaml(yaml.safe_dump(document))
+            await reconcile_catalog(
+                session, [SourceContent("file-a", SourceTypeEnum.FILE, content)]
+            )
+
+        await serve(CATALOG)
+        assert await catalog.catalog_on_modelscope(session) is False
+        assert await catalog.catalog_on_modelscope(session) is False
+        assert sorted(parsed) == ["Llama", "Qwen3"]
+
+        await serve(modelscope)
+        assert await catalog.catalog_on_modelscope(session) is True
+        assert sorted(parsed) == ["Llama", "Qwen3", "Qwen3"]
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_default_recipe_filters_source_before_selecting_mode(monkeypatch):
     def spec(repo, mode, parameters, gpu_filters=None):
         return dict(

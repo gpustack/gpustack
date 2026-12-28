@@ -60,10 +60,12 @@ Bir `Kubernetes` kümesi oluştururken veya düzenlerken, `Basic Configuration` 
 `Advanced` ayarları aşağıdaki Kubernetes dağıtım seçeneklerini ortaya çıkarır:
 
 - `Namespace` — kümenin bildirimlerinin işlendiği Kubernetes ad alanı. `gpustack-system` kullanmak için boş bırakın.
-- `Volume Mounts` — her çalışan bölmesine ekstra hacimler monte edilir. Her binek için bir `Volume Name`, `Container Path` ve `Read Only` bayrağı belirtin, ardından bir `Source Type` seçin:
+- `Volume Mounts` — her çalışan bölmesine monte edilen hacimler. İlk giriş gpustack veri dizini için ayrılmıştır ve sunucuya aittir; diğer tüm girişler sizindir ve her biri için bir `Volume Name`, `Container Path` ve `Read Only` bayrağı belirtip bir `Source Type` seçersiniz:
     - `Host Path` — düğümde `Path Type` olan bir yol (örneğin `Directory`, `Directory (create if not exists)`, `File`, `Socket`, `Character Device`, `Block Device`).
     - `Persistent Volume Claim (PVC)` — mevcut bir `PVC Name`, isteğe bağlı olarak salt okunur.
     - `ConfigMap` — a `ConfigMap Name`, isteğe bağlı olarak isteğe bağlı olarak işaretlenir.
+
+    Ayrılmış giriş her zaman ilk sıradadır, her zaman `gpustack-data-dir` adını taşır, her zaman `/var/lib/gpustack` konumuna yazılabilir olarak monte edilir ve her zaman bir `Host Path` ile desteklenir — arayüz bu alanları kilitli tutar ve yalnızca düğümdeki yolu düzenlenebilir bırakır, sunucu ise her kaydetmede bunları yeniden yazar. Kaldırılamaz, sırası değiştirilemez ve başka bir kaynak türü verilemez. API üzerinden gönderilen bir `k8s_options` bunu o yuvada taşımak zorundadır: taşımayan istek tamamlanmak yerine reddedilir, çünkü `k8s_options` kayıtlı seçeneklerin tamamını değiştirir ve bu girişi içermeyen bir yük genellikle aynı anda `Namespace` ve `GPU Service` ayarlarını da düşürür. Bir güncellemede `k8s_options` alanını hiç göndermemek, «kayıtlı seçenekleri olduğu gibi bırak» demektir. Kayıtlı seçeneklerinde böyle bir giriş bulunmayan bir küme, [Kubernetes Küme Ayarları Kaydedilemiyor](../troubleshooting.md#kubernetes-cluster-settings-cannot-be-saved) bölümünde anlatıldığı gibi onarılır.
 - `Image Credentials` — GPUStack görüntülerini özel bir kayıt defterinden çekmek için kullanılan görüntü çekme sırları. Her giriş için bir `Registry`, `Username` ve `Password` belirtin.
 - `Node Selector` — bu kümenin GPUStack iş yüklerini, etiketleri eşleşen düğümlerle sınırlar. Grafiğin `global.nodeSelector`'si olarak iletilir ve her bir bileşen buna geri döner, böylece çalışan DaemonSets'e ve operatöre ve onu onurlandıran operatör sürümünden operatörün dağıttığı bileşenlere (Kueue, Node Feature Discovery'nin kontrol düzlemi, CSI denetleyicileri) ulaşır. İki tür iş yükü bilerek dışarıda bırakıldı: Hizmet verdikleri düğümleri kapsaması gerekenler (Node Feature Discovery'nin etiketleyicisi, CSI düğüm eklentileri), çünkü bunları sınırlamak diğer tüm düğümleri etiketsiz bırakacaktır - çalışanların kendilerinin seçtiği etiketler dahil - ve sürüm ortaya çıkmadan önce çalışan ve bu nedenle sürümün kendisinin uygulayacağı bir etiketi bekleyemeyen grafiğin yükleme kancaları. Çalışan bir DaemonSet, bunların yanı sıra GPU satıcı etiketini de korur; bir düğümün her ikisiyle de eşleşmesi gerekir.
 - `Default Container Registry` — bu küme için GPUStack görüntülerini çözümlemek için kullanılan varsayılan kayıt defteri. Ayarlanmadığında sunucu varsayılanına geri döner (yer tutucu `docker.io`).
@@ -366,3 +368,9 @@ Etkinleştirmek için çalışanın `proxy_mode`'ını `tunnel` olarak ayarlayı
 ```yaml
 proxy_mode: tunnel
 ```
+
+Çalışanın bir HTTP ileri vekil sunucusuna ihtiyacı varsa `--server-url` değerini GPUStack sunucusunun adresi (örneğin `https://gpustack.example.com`) olarak bırakın ve çalışanın ortamında `HTTPS_PROXY=http://proxy.example.com:3128` ayarını yapın. Vekil sunucusu, sunucunun HTTPS portuna `CONNECT` isteklerine izin vermelidir.
+
+Hem `wss://` hem de `ws://` tünelleri çalışanın ortam değişkenlerinde tanımlanan HTTP veya HTTPS vekil sunucularını destekler. Çalışan, `wss://` için sırasıyla `WSS_PROXY` ve `HTTPS_PROXY` değişkenlerini, `ws://` içinse `WS_PROXY`, `HTTPS_PROXY` ve `HTTP_PROXY` değişkenlerini kontrol eder. Sistemin vekil sunucu ayarlarını, `SOCKS_PROXY` değişkenini ve SOCKS URL’lerini yok sayar.
+
+Vekil sunucusunu yalnızca indirmeler için kullanıyorsanız tünelin doğrudan bağlanmaya devam etmesi için **yükseltmeden önce** sunucunun ana makine adını veya IP adresini `NO_PROXY` listesine ekleyin. `10.0.0.0/8` gibi IPv4 CIDR aralıkları yalnızca `--server-url` içinde açıkça bir IP adresi belirtildiğinde geçerlidir.

@@ -640,3 +640,28 @@ def test_build_or_validation_failure_preserves_previous_bilingual_site(
         )
 
     assert file_contents(destination) == previous
+
+
+def test_prepare_language_copy_privacy_cache_isolates_parallel_stages(
+    source_tree, tmp_path
+):
+    shared_cache = source_tree / ".cache/plugin/privacy"
+    shared_cache.mkdir(parents=True)
+    (shared_cache / "seeded.js").write_text("console.log('seeded');")
+
+    stage = tmp_path / "stage-zh"
+    builder.prepare_language(
+        source_tree,
+        stage,
+        "zh",
+        offline=True,
+        stamp="2026-10-19 (abc1234)",
+        copy_privacy_cache=True,
+    )
+
+    stage_cache = stage / ".cache/plugin/privacy"
+    assert stage_cache.is_dir()
+    assert not stage_cache.is_symlink()
+    assert (stage_cache / "seeded.js").read_text() == "console.log('seeded');"
+    (stage_cache / "extra.js").write_text("isolated")
+    assert not (shared_cache / "extra.js").exists()

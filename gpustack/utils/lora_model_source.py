@@ -1,12 +1,14 @@
 """Build ModelSource rows for LoRA adapters from Model.lora_list entries."""
 
 import logging
-from typing import List
+import posixpath
+from typing import List, Optional
 
 from gpustack.schemas.models import (
     LoraListEntry,
     Model,
     ModelSource,
+    ModelSpecBase,
     SourceEnum,
 )
 
@@ -65,7 +67,33 @@ def lora_entry_to_model_source(entry: LoraListEntry) -> ModelSource:
     raise ValueError(f"Unsupported LoRA source: {src}")
 
 
-def normalized_lora_list(model: Model) -> List[LoraListEntry]:
+def normalize_local_path(path: Optional[str]) -> Optional[str]:
+    """Normalize a worker's POSIX path without resolving it on the server."""
+    return posixpath.normpath(path) if path else None
+
+
+def lora_source_matches_base_model(adapter: ModelSource, base: ModelSource) -> bool:
+    """Check whether two sources can resolve to the same artifact."""
+    if adapter.model_source_index == base.model_source_index:
+        return True
+    if adapter.source != base.source:
+        return False
+    if adapter.source == SourceEnum.LOCAL_PATH:
+        path = normalize_local_path(adapter.local_path)
+        return path is not None and path == normalize_local_path(base.local_path)
+    if adapter.model_source_key != base.model_source_key:
+        return False
+    # An omitted or empty remote file selection both resolve the repository.
+    if adapter.source == SourceEnum.HUGGING_FACE:
+        return (adapter.huggingface_filename or None) == (
+            base.huggingface_filename or None
+        )
+    return (adapter.model_scope_file_path or None) == (
+        base.model_scope_file_path or None
+    )
+
+
+def normalized_lora_list(model: ModelSpecBase) -> List[LoraListEntry]:
     raw = model.lora_list
     if not raw:
         return []

@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import FastAPI
 from multidict import CIMultiDict
-from starlette.middleware.base import BaseHTTPMiddleware
 
 from gpustack.api import exceptions
 from gpustack.api.auth import worker_proxy_auth
@@ -23,11 +22,17 @@ def worker(client):
     app.state.http_client = client
     app.state.http_client_no_proxy = client
 
-    async def route(request, call_next):
-        request.state.x_target_port = "12345"
-        return await proxy.set_port_from_model_name(request, call_next)
+    class _StaticPortMiddleware:
+        def __init__(self, inner):
+            self._inner = inner
 
-    app.add_middleware(BaseHTTPMiddleware, dispatch=route)
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope.setdefault("state", {})["x_target_port"] = "12345"
+            await self._inner(scope, receive, send)
+
+    app.add_middleware(proxy.WorkerProxyRoutingMiddleware)
+    app.add_middleware(_StaticPortMiddleware)
     return app
 
 

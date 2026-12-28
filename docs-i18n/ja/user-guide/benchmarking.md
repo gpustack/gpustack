@@ -35,6 +35,8 @@ GPUStack は、実行中のモデルインスタンスを対象にベンチマ�
 2. 表示するベンチマークを探します。
 3. ベンチマーク名をクリックして、結果と構成のスナップショットを表示します。
 
+PD ベンチマーク中に Prefill または Decode エンジンのログに `/v1/chat/completions/render` の HTTP 403 が記録された場合は、元の `/v1/chat/completions` リクエストの結果を個別に確認してください。詳しくは「[レンダリングリクエストの HTTP 403](pd-disaggregation.md#http-403-on-render-requests)」を参照してください。
+
 ## 保存された監視データ { #saved-monitoring }
 
 GPUStack は新しいベンチマークの監視データを Server のデータベースに保存します。既定では組み込み PostgreSQL を使用し、`--database-url` で接続先を指定できます。デプロイのリソースを削除した後も、**Stages and Monitoring** でベンチマーク全体や測定段階ごとの保存済みグラフを表示できます。元のメトリクスに欠測がある場合、アーカイブは一部のみを含むことがあります。アーカイブされたハードウェアの詳細を閲覧できるユーザーには、保存状態とともに圧縮後のサイズが表示されます。ベンチマークの結果はアーカイブの有無にかかわらず表示できます。
@@ -48,6 +50,12 @@ GPUStack は新しいベンチマークの監視データを Server のデータ
 保存するたびに、圧縮済みアーカイブを 1 つのデータベース文で書き込みます。MySQL 互換データベースを使う場合は、有効な `max_allowed_packet` を確認し、SQL エンコードとメタデータの領域を確保できるよう `--benchmark-archive-max-run-bytes` をパケット上限より小さく設定してください。[MySQL のパケット制限](https://dev.mysql.com/doc/refman/8.0/en/packet-too-large.html) · [OceanBase のパケット制限](https://en.oceanbase.com/docs/common-oceanbase-database-10000000003681766)
 
 確定済みアーカイブを再修復するには、前回の試行が終了してから少なくともアーカイブの保存間隔（既定で 60 秒）が経過する必要があります。
+
+## ベンチマーク設定の再利用 { #reuse-a-benchmark-configuration }
+
+最大 20 件のベンチマーク ID の JSON 配列（例 `[12, 13]`）を `POST /v2/benchmarks/export-config` に送信すると、設定の JSON 配列が返ります。`source` には参照用に元の対象名が記録されます。エクスポート時に機密キーが除外され、URL 内の認証情報がマスクされます。共有や実行の前に `env` を確認し、必要な認証情報を移行先で設定してください。
+
+各設定に一意の `name` を付け、移行先のクラスター ID を使って `{"model_name": "new-model", "cluster_id": 3}` のように `target` を追加します。モデル名の代わりに移行先の `model_id` を使ったり、`model_instance_name` を指定したり、ルートモードで `route_name` を追加したりできます。単一の設定または最大 20 件の配列を `POST /v2/benchmarks/import-config` に送信します。すべての設定の検証後に実行が作成されます。合成データセットの固定シードは維持され、`dataset_seed_random` が `true` の場合は新しいシードが生成されます。
 
 ## ベンチマーク結果のエクスポート { #export-benchmark-results }
 

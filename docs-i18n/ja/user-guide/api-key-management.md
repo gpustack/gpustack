@@ -52,6 +52,47 @@ GPUStack は API キーによる認証に対応しています。各 GPUStack �
 
     変更は 1 分以内に有効になります。
 
+## リクエスト優先度 { #request-priority }
+
+リクエストは**推論リクエスト優先度**を持ちます。-100 から 100 までの値で、大きいほど緊急、0 が基準、負の値は基準より下です。レイテンシに敏感な呼び出し元や業務上重要な呼び出し元を、同じモデルを共有するバックグラウンド処理より前に並べることができます。値は**リクエスト優先度クラス**（`urgent`、`elevated`、`baseline`、`deferred`、または管理者が追加したもの）の値であり、どのクラスを指定できるかは所有者のポリシーで決まります（[ユーザー管理](user-management.md#request-priority) を参照）。
+
+- ユーザーのクラスとポリシーはプラットフォーム管理者が設定します。
+- API キーは、キー自身の作成・更新 API で独自のクラス（`request_priority_class_id`）を持てます。所有者が指定できるのはポリシーの範囲内のみです。`FIXED` では指定できず、それ以外ではユーザーのクラス以下のみ指定できます。キーを編集する者は誰でも（プラットフォーム管理者を含む）この線に従います。キーをより高くするには、ユーザーを引き上げてください。この上限は実行時にも成り立ちます: キーのクラスが所有者より上にある場合（後に所有者が下げられた、またはクラスの値が変わった場合）は、所有者のクラスで実行されます。
+- クラスを持たないキーはユーザーのクラスで実行されます。`CEILING` の場合は `baseline` で実行されます。
+- キーのクラスはキーとともに `request_priority_class_id` として返されます。`null` は継承を意味します。
+- ユーザーにクラスが設定されていない場合、リクエストはこれまでどおりエンジン自身の基準でスケジュールされます。
+
+優先度は vLLM と SGLang のデプロイに適用され、デプロイが `request_priority_mode` でオンにした場合にのみ有効です。コンソールでは 1 つのスイッチ（オフ／オン）として表示され、オンは `AUTO` として保存されます。
+
+- `OFF`（既定）：ゲートウェイはリクエストの優先度に手を触れません。変換は行われず、リクエスト本文の `priority` はそのままエンジンに届き、エンジンはデプロイの指定どおりに起動します。
+- `AUTO`：ゲートウェイはリクエストの優先度を呼び出し元自身の優先度で上書きし、GPUStack はデプロイのすべての vLLM / SGLang エンジンを優先度スケジューリング付きで起動します。vLLM は `--scheduling-policy priority`（vLLM 0.9.2 以降）、SGLang は `--enable-priority-scheduling`（SGLang 0.5.3 以降）です。デプロイ自身が指定したポリシーは保持されます（vLLM に `--scheduling-policy fcfs` を渡した場合は fcfs で動作）。その場合、そのエンジンでは優先度が効かず、GPUStack はデプロイ名を含む警告を記録します。ゲートウェイは各エンジンが優先度を読む方向に従い、`--schedule-low-priority-values-first` で起動した SGLang も含みます。
+- `INCREASE` / `DECREASE`：エンジンに従うのではなく方向を明示する点だけが異なる、同じ上書きです。API 向けです。エンジンがその方向で優先度を読まない場合は拒否されます。
+
+`OFF` 以外のモードでは、デプロイのすべてのエンジンが vLLM か SGLang である必要があります。他のバックエンドは優先度を無視します。優先度スケジューリングのフラグより前のエンジンバージョン（0.9.2 未満の vLLM、0.5.3 未満の SGLang）はフラグなしで起動され、優先度も与えられません。
+
+オン／オフを切り替えると、実行中のデプロイのインスタンスが再起動します。オンにすると GPUStack が各エンジンを優先度スケジューリングで起動し、同じ変更でゲートウェイも再構成されます。
+
+すでに稼働中のデプロイは、インスタンスを再起動するまで以前のスケジューリングのまま動作します。パラメーターを追加した後はインスタンスを再起動してください。
+
+優先度が決めるのは、待機中のリクエストがスケジューリングされる順序だけです。モデルへのアクセス権を与えるものではなく、エンジン自身のスケジューラーの動作を超えて実行中のリクエストを横取りすることもありません。
+
+```bash
+# Give a user the class `elevated` and let their keys choose up to it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority_class_id": 2, "request_priority_policy": "DECREASE_ONLY"}'
+
+# Give one of their API keys a class of its own, below the owner's.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": 4}'
+
+# Clear it; the key goes back to inheriting.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": null}'
+```
+
 ## API キーの削除 { #delete-api-key }
 
 1. `Access Control` > `API Keys` ページに移動します。

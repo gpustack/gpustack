@@ -214,7 +214,8 @@ declare "logs" {
     log_conditions {
       context = "log"
       conditions = [
-        `not (IsMatch(log.body, "^([[][0-9]{4}-[0-9]{2}-[0-9]{2} |([(][^)]*[)] )?(TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)[: ]|[{][[:space:]]*\")") or (log.attributes["role"] == "router" and IsMatch(log.body, "Generated vLLM request ID")))`,
+        `not IsMatch(log.body, "^(?:\\[[0-9]{4}-[0-9]{2}-[0-9]{2}[ T]|(?:\\([^)]*\\) )?(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)[: ]|\\{\\s*\"|(?:\\x1b\\[[0-9;]*m)*[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?(?:\\x1b\\[[0-9;]*m)*[ \\t]+(?:\\x1b\\[[0-9;]*m)*[ \\t]*(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)(?:\\x1b\\[[0-9;]*m)*[: ])")`,
+        `log.attributes["role"] == "router" and IsMatch(log.body, "(Prefill|Decode) request payload:")`,
       ]
     }
 
@@ -248,7 +249,7 @@ declare "logs" {
         `merge_maps(log.attributes, ExtractPatterns(log.body, "^(?:\\([^)]*\\) )?INFO\\s+[^\\r\\n]*?\\sAdded request (?P<engine_request_id>[A-Za-z0-9_.:-]{1,256})\\.(?:\\r?\\n|$)"), "upsert") where IsMatch(log.body, "Added request ")`,
         `merge_maps(log.attributes, ExtractPatterns(log.attributes["engine_request_id"], "^(?:[0-9]+_)?(?:[A-Za-z]+-)?(?P<request_id>[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:-[0-9a-fA-F]{8})?$"), "upsert") where IsString(log.attributes["engine_request_id"])`,
         string.format(`merge_maps(log.attributes, ExtractPatterns(log.body, "^(?:\\([^)]*\\) )?INFO\\s+[^\\r\\n]*?\\sAdded request (?P<engine_request_id>(?:[0-9]+_)?(?:chatcmpl-|cmpl-)?%s(?:_[0-9]+)?(?:-[0-9a-fA-F]{8})?)\\.(?:\\r?\\n|$)"), "upsert") where (log.attributes["role"] == "prefill" or log.attributes["role"] == "decode") and IsMatch(log.body, "___prefill_addr_")`, vllm_pd.ids.coordinator_id_pattern),
-        string.format(`merge_maps(log.attributes, ExtractPatterns(log.body, "^(?:\\x1b\\[[0-9;]*m)*[0-9]{4}-[0-9]{2}-[0-9]{2} [^\\r\\n]*vllm_router_rs::routers::http::vllm_pd_router[^\\r\\n]*Generated vLLM request ID(?: for P2P coordination)?: %s(?:\\x1b\\[[0-9;]*m)*(?:\\r?\\n|$)"), "upsert") where log.attributes["role"] == "router" and IsMatch(log.body, "Generated vLLM request ID")`, vllm_pd.ids.coordinator_id_pattern),
+        string.format(`merge_maps(log.attributes, ExtractPatterns(log.body, "^(?:\\x1b\\[[0-9;]*m)*[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][^\\r\\n]*vllm_router_rs::routers::http::vllm_pd_router[^\\r\\n]*Generated vLLM request ID(?: for P2P coordination)?: %s(?:\\x1b\\[[0-9;]*m)*(?:\\r?\\n|$)"), "upsert") where log.attributes["role"] == "router" and IsMatch(log.body, "Generated vLLM request ID")`, vllm_pd.ids.coordinator_id_pattern),
         `set(log.cache["sglang_request"], IsMatch(log.body, "\"event\"[[:space:]]*:[[:space:]]*\"request[.](received([.]openai)?|finished)\""))`,
         `set(log.cache["engine_json"], ExtractPatterns(log.body, "^(?:\\[[^\\r\\n\\]]+\\] )?(?P<engine_json>\\{[^\\r\\n]+\\})")["engine_json"]) where log.cache["sglang_request"] == true`,
         // ParseJSON converts numbers to float64. Keep the full bootstrap room ID.

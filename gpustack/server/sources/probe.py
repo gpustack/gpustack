@@ -17,7 +17,17 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Type
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Type,
+)
 
 import httpx
 import yaml
@@ -32,8 +42,22 @@ from gpustack.schemas.inference_backend_source import (
     InferenceBackendSource,
     normalize_backend_yaml,
 )
-from gpustack.schemas.runner_source import InferenceRunnerSource, normalize_runner_json
+from gpustack.schemas.runner_source import (
+    InferenceRunnerSource,
+    normalize_runner_json,
+)
+from gpustack.schemas.router_source import (
+    RouterImageSource,
+    normalize_router_json,
+)
 from gpustack.server.catalog import get_builtin_model_catalog_file
+from gpustack.server.catalog_recipes import (
+    RECIPES_FILENAME,
+    draws_on_platform,
+    inline_recipe_fields,
+    load_recipe_document,
+    recipe_fields,
+)
 from gpustack.server.db import async_session
 from gpustack.server.update_check import is_dev_version
 
@@ -86,6 +110,13 @@ class OfficialKind(NamedTuple):
     - ``repo``: the source repo it is published from
     - ``filename``: the file beside the index (catalog swaps in its ModelScope
       variant — see ``official_filename``)
+    - ``derived_fields``: columns a document brings beside its content — the
+      recipes a catalog of an admin's own lists inline
+    - ``companion``: a document the OTA server publishes beside this one and
+      the row keeps with it — the recipes beside the catalog
+    - ``optional``: whether an OTA server index that omits ``filename`` (e.g.
+      an older self-hosted OTA mirror) skips cleanly instead of recording an
+      error
     """
 
     name: str
@@ -93,6 +124,11 @@ class OfficialKind(NamedTuple):
     normalize: Callable[[str], str]
     repo: str
     filename: str
+    optional: bool = False
+    derived_fields: Optional[Callable[[Optional[str]], Awaitable[Dict[str, Any]]]] = (
+        None
+    )
+    companion: Optional[str] = None
 
 
 class OfficialRef(BaseModel):
@@ -113,6 +149,8 @@ OFFICIAL_KINDS = (
         normalize_catalog_yaml,
         "gpustack/gpustack",
         "model-catalog.yaml",
+        derived_fields=inline_recipe_fields,
+        companion=RECIPES_FILENAME,
     ),
     OfficialKind(
         "community-backend",
@@ -127,6 +165,14 @@ OFFICIAL_KINDS = (
         normalize_runner_json,
         "gpustack/runner",
         "runner.py.json",
+    ),
+    OfficialKind(
+        "router",
+        RouterImageSource,
+        normalize_router_json,
+        "gpustack/runner",
+        "router.py.json",
+        optional=True,
     ),
 )
 
@@ -307,7 +353,7 @@ async def _fetch_raw(client: httpx.AsyncClient, url: str) -> str:
                 if total > MAX_SOURCE_BYTES:
                     raise ValueError(
                         f"document exceeds the "
-                        f"{MAX_SOURCE_BYTES // (1024 * 1024)} MB limit"
+                        f"{MAX_SOURCE_BYTES // (1024 * 1024)} MiB limit"
                     )
                 chunks.append(chunk)
     except (httpx.HTTPError, httpx.InvalidURL) as e:
@@ -341,22 +387,37 @@ async def _apply_raw(
     source: SourceMixin,
     raw: str,
     revalidate: bool,
+    derive: bool = False,
 ) -> bool:
     """Normalize and store ``raw`` on ``source``; True if the row was written.
     Two fast returns: the raw document hasn't moved (skip normalizing), or it
     normalizes to the stored text (writing would cost a pointless reconcile).
+
+    With ``derive``, what the document brings beside it (``derived_fields``)
+    is read again whether or not it moved, and written with it in one update:
+    each write is a reconcile, and the two would be out of step between them.
     """
+    fields: Dict[str, Any] = {}
     remote_hash = sha256_of(raw)
-    if not revalidate and source.remote_hash == remote_hash:
+    if revalidate or source.remote_hash != remote_hash:
+        content = await asyncio.to_thread(kind.normalize, raw)
+        content_hash = sha256_of(content)
+        if source.content_hash != content_hash:
+            fields = {
+                "content": content,
+                "content_hash": content_hash,
+                "remote_hash": remote_hash,
+            }
+    if derive and kind.derived_fields is not None:
+        derived = await kind.derived_fields(fields.get("content", source.content))
+        fields.update(
+            (key, value)
+            for key, value in derived.items()
+            if getattr(source, key) != value
+        )
+    if not fields:
         return False
-    content = await asyncio.to_thread(kind.normalize, raw)
-    content_hash = sha256_of(content)
-    if source.content_hash == content_hash:
-        return False
-    await source.update(
-        session,
-        {"content": content, "content_hash": content_hash, "remote_hash": remote_hash},
-    )
+    await source.update(session, fields)
     return True
 
 
@@ -367,7 +428,8 @@ async def _due_official_rows(
 
     The mask is re-asserted every round, so a concurrent config write cannot leave
     OFFICIAL and a custom source both enabled. A slot that is not serving — masked,
-    or turned off by the admin — is left out.
+    or turned off by the admin — is left out, but for a masked catalog slot,
+    which an admin's catalog can still draw on.
     """
     due: List[Tuple[OfficialKind, SourceMixin]] = []
     # Left unset, a development build starts on its embedded content: what it
@@ -389,7 +451,15 @@ async def _due_official_rows(
         # source must never both reach the merge.
         if masked and source.enabled:
             await source.update(session, {"enabled": False})
-        if masked or not source.enabled:
+        # A masked catalog slot still serves an admin's catalog: beneath one
+        # that includes the platform's entries, and with its recipes beside
+        # one that lists none. So it keeps updating while remote content is,
+        # and only then: one the admin's replaces whole is never served.
+        if not source.enabled and not (
+            masked
+            and kind.companion is not None
+            and await draws_on_platform(await kind.source_cls.all(session))
+        ):
             continue
         key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
         # ``auto_update_hours`` gates whether this refreshes at all, so it is
@@ -409,12 +479,23 @@ async def _apply_official_kind(
     index: Dict[str, Any],
     revalidate: bool,
     ota_server_url: Optional[str] = None,
-) -> Tuple[bool, OfficialRef]:
+    *,
+    allow_missing_optional: bool = True,
+) -> Tuple[bool, Optional[OfficialRef]]:
     """Bring one kind up to what the OTA server publishes: whether the row was written,
-    and the ref its content is now at. ``ValueError`` when the OTA server does not
-    publish this kind's file, or serves one its index does not describe."""
+    and the ref its content is now at (or ``None`` when an ``optional`` kind is
+    absent from the OTA server's index and ``allow_missing_optional`` is true).
+    ``ValueError`` when the OTA server does not publish the kind's file, or serves
+    one its index does not describe."""
     filename = await official_filename(kind)
-    published = (index.get("files") or {}).get(filename) or {}
+    files = index.get("files") or {}
+    if allow_missing_optional and kind.optional and filename not in files:
+        logger.debug(
+            f"OTA server index does not publish optional {filename}; "
+            f"skipping official {kind.name} refresh."
+        )
+        return False, None
+    published = files.get(filename) or {}
     ref, remote_hash = published.get("ref"), published.get("sha256")
     if not ref or not remote_hash:
         raise ValueError(f"the OTA server does not publish {filename}")
@@ -425,17 +506,71 @@ async def _apply_official_kind(
         ref_kind=published.get("ref_kind") or REF_KIND_RELEASE,
         filename=filename,
     )
-    # Unchanged checksum → this kind is current, no download.
-    if not revalidate and source.remote_hash == remote_hash:
-        return False, official_ref
-    raw = await _fetch_raw(client, _ota_url(filename, ota_server_url))
-    # A mismatch means the index and the document disagree, so the ref would
-    # misreport what is stored; wait for a consistent round instead.
-    if sha256_of(raw) != remote_hash:
-        raise ValueError(
-            f"{filename} does not match the sha256 the OTA server publishes"
-        )
-    return await _apply_raw(session, kind, source, raw, revalidate), official_ref
+    changed = False
+    # Unchanged checksum → this document is current, no download. What it names
+    # beside it is published on its own, so it is still checked below.
+    if revalidate or source.remote_hash != remote_hash:
+        raw = await _fetch_raw(client, _ota_url(filename, ota_server_url))
+        # A mismatch means the index and the document disagree, so the ref
+        # would misreport what is stored; wait for a consistent round instead.
+        if sha256_of(raw) != remote_hash:
+            raise ValueError(
+                f"{filename} does not match the sha256 the OTA server publishes"
+            )
+        changed = await _apply_raw(session, kind, source, raw, revalidate)
+    if kind.companion is not None:
+        # The catalog above is already written: a companion document that
+        # fails costs only itself, and the checksum it leaves as it was has
+        # it fetched again on a later round.
+        try:
+            changed |= await _apply_official_recipes(
+                session,
+                client,
+                kind.companion,
+                source,
+                index,
+                revalidate,
+                ota_server_url,
+            )
+        except Exception as e:
+            logger.warning(f"Source refresh rejected official {kind.companion}: {e}")
+    return changed, official_ref
+
+
+async def _apply_official_recipes(
+    session: AsyncSession,
+    client: httpx.AsyncClient,
+    filename: str,
+    source: SourceMixin,
+    index: Dict[str, Any],
+    revalidate: bool,
+    ota_server_url: Optional[str] = None,
+) -> bool:
+    """Bring the recipe document published beside the official catalog up to
+    what the OTA server publishes; True if the row was written. Checked like
+    the catalog itself — downloaded only when its checksum in the index moves,
+    and only kept when it matches — so the recipes update on their own. An OTA
+    server publishing none leaves the official catalog without recipes, and the
+    packaged ones serving.
+    """
+    published = (index.get("files") or {}).get(filename) or {}
+    remote_hash = published.get("sha256")
+    if not remote_hash:
+        fields = recipe_fields(None)
+    else:
+        if not revalidate and source.recipe_remote_hash == remote_hash:
+            return False
+        raw = await _fetch_raw(client, _ota_url(filename, ota_server_url))
+        if sha256_of(raw) != remote_hash:
+            raise ValueError(
+                f"{filename} does not match the sha256 the OTA server publishes"
+            )
+        await asyncio.to_thread(load_recipe_document, raw)
+        fields = recipe_fields(raw, remote=True)
+    if source.recipe_content_hash == fields["recipe_content_hash"]:
+        return False
+    await source.update(session, fields)
+    return True
 
 
 async def _refresh_official(
@@ -469,9 +604,13 @@ async def _refresh_official(
     for kind, source in due:
         key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
         try:
-            result.changed[kind.name], official_ref = await _apply_official_kind(
+            changed, official_ref = await _apply_official_kind(
                 session, client, kind, source, index, revalidate, ota_server_url
             )
+            if official_ref is None:
+                _last_refresh_attempt[key] = now
+                continue
+            result.changed[kind.name] = changed
             result.refs[kind.name] = official_ref
             _applied_ref[key] = official_ref
             _last_refresh_attempt[key] = now
@@ -507,7 +646,7 @@ async def _refresh_user_urls(
             try:
                 raw = await fetch_source_text(source.url)
                 result.changed[label] = await _apply_raw(
-                    session, kind, source, raw, revalidate
+                    session, kind, source, raw, revalidate, derive=True
                 )
                 # Record on success only, so a failed fetch retries next tick.
                 _last_refresh_attempt[key] = now
@@ -555,7 +694,7 @@ async def refresh_official_kind(
     session: AsyncSession,
     kind: OfficialKind,
     ota_server_url: Optional[str] = None,
-) -> Tuple[bool, OfficialRef]:
+) -> Tuple[bool, Optional[OfficialRef]]:
     """Bring one kind's OFFICIAL slot up to what the OTA server publishes, now:
     whether the row was written, and the ref its content is at.
 
@@ -590,10 +729,12 @@ async def refresh_official_kind(
             index,
             revalidate=False,
             ota_server_url=ota_server_url,
+            allow_missing_optional=False,
         )
 
     key = _source_key(kind.source_cls, OFFICIAL_SOURCE_NAME)
-    _applied_ref[key] = official_ref
+    if official_ref is not None:
+        _applied_ref[key] = official_ref
     _last_refresh_attempt[key] = datetime.now(timezone.utc)
     return changed, official_ref
 
@@ -642,7 +783,8 @@ class SourceRefresher:
                     session, kind, self.ota_server_url
                 )
             scoped.changed[kind.name] = changed
-            scoped.refs[kind.name] = ref
+            if ref is not None:
+                scoped.refs[kind.name] = ref
             return changed
         except ValueError as e:
             scoped.errors[kind.name] = str(e)

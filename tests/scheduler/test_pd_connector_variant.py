@@ -201,7 +201,7 @@ def test_layout_recovery_keeps_the_groups_conservative_connector(recovered_confi
     "override", ["bad-json", "model_type=qwen3", "[1]", "null", "1"]
 )
 def test_unreadable_layout_overrides_use_the_catalog_fallback(override):
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     model = _model()
     model.backend_parameters = ["--hf-overrides", override]

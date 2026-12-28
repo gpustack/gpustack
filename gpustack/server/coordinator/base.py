@@ -14,6 +14,7 @@ import json
 import logging
 
 from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ class Event:
 
         # For SQLModel objects
         if hasattr(self.data, "id"):
-            return getattr(self.data, "id")
+            return self.data.id
 
         # For plain dict
         if isinstance(self.data, dict):
@@ -128,7 +129,7 @@ class Event:
         if self.data is not None:
             if hasattr(self.data, "id"):
                 # SQLModel object - only get ID
-                data = {"id": getattr(self.data, 'id')}
+                data = {"id": self.data.id}
             elif isinstance(self.data, dict):
                 data = {"id": self.data.get("id")} if "id" in self.data else self.data
             else:
@@ -155,6 +156,35 @@ class Event:
 
 def encode_watch_event(event: Event) -> str:
     """Serialize one public watch frame without receiver-local metadata."""
+    data = event.data
+    if isinstance(data, BaseModel):
+        try:
+            data_json = data.model_dump_json(by_alias=True)
+        except (TypeError, ValueError):
+            data_json = json.dumps(jsonable_encoder(data), separators=(",", ":"))
+        changed_json = (
+            json.dumps(jsonable_encoder(event.changed_fields), separators=(",", ":"))
+            if event.changed_fields
+            else "{}"
+        )
+        try:
+            id_json = json.dumps(event.id, separators=(",", ":"))
+        except TypeError:
+            id_json = json.dumps(jsonable_encoder(event.id), separators=(",", ":"))
+        return (
+            f'{{"type":{event.type.value},"data":{data_json},'
+            f'"changed_fields":{changed_json},"id":{id_json}}}\n\n'
+        )
+    if isinstance(data, dict) and not event.changed_fields:
+        try:
+            data_json = json.dumps(data, separators=(",", ":"))
+            id_json = json.dumps(event.id, separators=(",", ":"))
+            return (
+                f'{{"type":{event.type.value},"data":{data_json},'
+                f'"changed_fields":{{}},"id":{id_json}}}\n\n'
+            )
+        except TypeError:
+            pass
     payload = jsonable_encoder(event, exclude={"changes_unknown"})
     return json.dumps(payload, separators=(",", ":")) + "\n\n"
 

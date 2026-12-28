@@ -11,6 +11,7 @@ tests below pin both that gating and the behavior when it is on.
 """
 
 import asyncio
+import dataclasses
 from typing import List, Optional, Tuple, Union
 
 import pytest
@@ -253,6 +254,18 @@ class TestLegitimateSilence:
             [(SLOW_GENERATION, JSON_HEAD), (0, b"12345")], policy()
         )
         assert client.body == JSON_HEAD + b"12345"
+
+    @pytest.mark.asyncio
+    async def test_zero_idle_budget_leaves_only_the_total_timeout(self):
+        """An engine can stay silent while it generates a long tool-call
+        argument; a disabled inter-chunk budget must let that pause through."""
+        client, remote = await _relay(
+            [(0, SSE_HEAD), (0, b"data: one\n\n"), (SLOW_GENERATION, b"data: two\n\n")],
+            dataclasses.replace(policy(), idle_timeout=0),
+        )
+
+        assert client.body == SSE_HEAD + b"data: one\n\ndata: two\n\n"
+        assert remote.timeouts[-1] > SLOW_GENERATION
 
     @pytest.mark.asyncio
     async def test_idle_log_stream_is_not_terminated(self):

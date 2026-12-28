@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=../schema.json
+- backend: SGLang
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 2
+  backend_parameters:
+  - --tp-size=2
+  - --device=npu
+  - --dtype=bfloat16
+  - --attention-backend=ascend

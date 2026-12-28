@@ -4,11 +4,17 @@ translation_status: translated
 
 # Vektör Gömme Deneme Alanı { #embedding-playground }
 
-Vektör Gömme Deneme Alanı, modelin metni vektör temsillerine dönüştürme yeteneğini test etmenizi sağlar. Birden fazla giriş metnini deneyebilir, vektör temsillerini görselleştirebilir ve API entegrasyonu için kod örneklerini inceleyebilirsiniz.
+Vektör Gömme Deneme Alanı, modelin metni—veya çok modlu modeller için metin ve görselleri—vektör temsillerine dönüştürme yeteneğini test etmenizi sağlar. Birden fazla girişi deneyebilir, vektör temsillerini görselleştirebilir ve API entegrasyonu için kod örneklerini inceleyebilirsiniz.
 
 ## Metin Ekleme { #add-text }
 
 En az iki metin girişi ekleyin ve vektör temsilleri üretmek için `Submit` düğmesine tıklayın.
+
+## Görsel Girişi { #image-input }
+
+Çok modlu vektör gömme modelleri için dosya yükleyerek, panodan yapıştırarak veya görsel URL'si girerek her girişe en fazla bir görsel ekleyebilirsiniz (`PNG`, `JPG`, `JPEG` veya `WEBP`, en fazla `1 MB`).
+
+Herhangi bir giriş görsel içerdiğinde Deneme Alanı, [Çok Modlu Vektör Gömmeleri](../../integrations/inference-apis.md#multimodal-embeddings) bölümünde açıklanan toplu `messages` biçimini gönderir (vLLM `>= 0.24.0` veya GPUStack ağ geçidi üzerinden SGLang gerekir).
 
 ## Toplu Metin Girişi { #batch-input-text }
 

@@ -1,9 +1,9 @@
 """The LB route plugin — the base routing capability.
 
-Storage rides the route's own rows: the policy section in
-``ModelRoute.meta["lb"]`` and the per-target knob
-(``max_running_requests``) as a first-class
-``model_route_targets`` column.
+Storage rides the route's own rows: the policy section (health, reject
+and the group definitions) in ``ModelRoute.meta["lb"]`` and the
+per-target knobs (``max_running_requests`` and the group membership
+``groups``) as first-class ``model_route_targets`` columns.
 
 Gateway presence: two WasmPlugin CRs from the ``gpustack-lb`` module —
 the context role replaces ``gpustack-model-mapper`` in place, the

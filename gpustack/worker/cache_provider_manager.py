@@ -61,6 +61,7 @@ class CacheProviderManager:
         # read of the catalog.
         self._loaded_at: Optional[float] = None
         self._last_refresh: float = 0.0
+        self._etag: Optional[str] = None
 
     @property
     def loaded(self) -> bool:
@@ -138,17 +139,22 @@ class CacheProviderManager:
             ):
                 return RefreshOutcome.THROTTLED
             self._last_refresh = time.monotonic()
+            etag = self._etag if self._loaded else None
         try:
-            providers = self._fetch()
+            providers, new_etag = self._fetch(etag=etag)
         except Exception as e:
             logger.error(f"Failed to read the cache provider catalog: {e}")
             return RefreshOutcome.FAILED
         with _cache_lock:
-            self._providers = {
-                provider.name.lower(): provider for provider in providers
-            }
-            self._loaded = True
-            self._loaded_at = time.monotonic()
+            if providers is not None:
+                self._providers = {
+                    provider.name.lower(): provider for provider in providers
+                }
+                self._loaded = True
+                self._etag = new_etag
+                self._loaded_at = time.monotonic()
+            elif self._etag == etag:
+                self._loaded_at = time.monotonic()
         logger.debug(
             f"Cache provider catalog refreshed: "
             f"{', '.join(sorted(self._providers)) or 'no providers'}"
@@ -159,17 +165,31 @@ class CacheProviderManager:
         """The periodic pass. Unthrottled: its own cadence is the throttle."""
         self.refresh(force=True)
 
-    def _fetch(self) -> List[CacheProvider]:
+    def _fetch(
+        self, etag: Optional[str] = None
+    ) -> Tuple[Optional[List[CacheProvider]], Optional[str]]:
         # page=0 asks the route for every provider in one response: a catalog
         # is a handful of declarations, and paging through it would only add
         # round trips.
+        kwargs: Dict[str, object] = {"params": {"page": 0}}
+        if etag:
+            kwargs["headers"] = {"If-None-Match": etag}
         response = (
             self._clientset_getter()
             .http_client.get_httpx_client()
-            .get("/cache-providers", params={"page": 0})
+            .get("/cache-providers", **kwargs)
         )
+        headers = getattr(response, "headers", None)
+        response_etag = (
+            (headers.get("etag") or headers.get("ETag"))
+            if headers is not None
+            else None
+        )
+        if getattr(response, "status_code", 200) == 304:
+            return None, response_etag or etag
         response.raise_for_status()
         payload = response.json() or {}
-        return [
-            CacheProvider.model_validate(item) for item in payload.get("items") or []
-        ]
+        return (
+            [CacheProvider.model_validate(item) for item in payload.get("items") or []],
+            response_etag,
+        )

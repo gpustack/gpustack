@@ -2,6 +2,10 @@
 
 name: Pack
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   actions: read
   contents: write
@@ -152,23 +156,18 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
+      - name: Check Disk Space
+        id: disk-space
+        run: |
+          AVAIL_GB=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          echo "Available root disk space: ${AVAIL_GB}G"
+          echo "need_cleanup=$([[ ${AVAIL_GB} -lt 50 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Maximize Docker Build Space
+        if: ${{ steps.disk-space.outputs.need_cleanup == 'true' }}
         uses: gpustack/.github/.github/actions/maximize-docker-build-space@main
         with:
           deep-clean: true
           root-reserve-mb: 20480
-      - name: Setup BuildX Cache
-        id: setup-buildx-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.cache
-          key: cache-mount-${{ matrix.arch }}-${{ hashFiles('uv.lock') }}
-      - name: Restore BuildX Cache
-        uses: reproducible-containers/buildkit-cache-dance@v3
-        with:
-          cache-dir: ${{ github.workspace }}/.cache
-          dockerfile: ${{ github.workspace }}/pack/Dockerfile
-          skip-extraction: ${{ steps.setup-buildx-cache.outputs.cache-hit }}
       - name: Setup BuildX
         id: setup-buildx
         uses: docker/setup-buildx-action@v3
@@ -177,6 +176,21 @@ jobs:
             network=host
             env.BUILDKIT_STEP_LOG_MAX_SIZE=-1
             env.BUILDKIT_STEP_LOG_MAX_SPEED=-1
+      - name: Setup BuildX Cache
+        id: setup-buildx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache
+          key: cache-mount-v2-${{ matrix.arch }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            cache-mount-v2-${{ matrix.arch }}-
+      - name: Restore BuildX Cache
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          builder: ${{ steps.setup-buildx.outputs.name }}
+          cache-dir: ${{ github.workspace }}/.cache
+          dockerfile: ${{ github.workspace }}/pack/Dockerfile
+          skip-extraction: ${{ steps.setup-buildx-cache.outputs.cache-hit }}
       - name: Login DockerHub
         if: ${{ github.event_name != 'pull_request' }}
         uses: docker/login-action@v3
@@ -193,8 +207,8 @@ jobs:
           ulimit: |
             nofile=65536:65536
           shm-size: 16G
-          provenance: true
-          sbom: true
+          provenance: ${{ github.event_name != 'pull_request' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
           file: ${{ github.workspace }}/pack/Dockerfile
           context: ${{ github.workspace }}
           platforms: ${{ matrix.platform }}
@@ -209,7 +223,7 @@ jobs:
           cache-from: |
             type=registry,ref=${{ matrix.arch == 'amd64' && needs.metadata.outputs.cache_from_amd64 || needs.metadata.outputs.cache_from_arm64 }}
           cache-to: |
-            ${{ github.event_name != 'pull_request' && format('type=registry,mode=max,compression=gzip,ref={0},ignore-error=true', matrix.arch == 'amd64' && needs.metadata.outputs.cache_to_amd64 || needs.metadata.outputs.cache_to_arm64) || '' }}
+            ${{ github.event_name != 'pull_request' && format('type=registry,mode=max,compression=zstd,oci-mediatypes=true,ref={0},ignore-error=true', matrix.arch == 'amd64' && needs.metadata.outputs.cache_to_amd64 || needs.metadata.outputs.cache_to_arm64) || '' }}
       - name: Export Digest
         if: ${{ github.event_name != 'pull_request' }}
         run: |
@@ -297,9 +311,9 @@ jobs:
           #
           #   refs/tags/vX.Y.Z        -> chart=X.Y.Z         appVersion=X.Y.Z       image.tag=vX.Y.Z
           #   refs/tags/vX.Y.Zrc<N>   -> chart=X.Y.Z-rc<N>   appVersion=X.Y.Zrc<N>  image.tag=vX.Y.Zrc<N>
-          #   refs/heads/main         -> chart=0.0.0-dev.<sha>     appVersion=dev          image.tag=dev-<sha>
-          #   refs/heads/vN.M-dev     -> chart=N.M.0-dev.<sha>     appVersion=vN.M-dev     image.tag=vN.M-dev-<sha>
-          #   workflow_dispatch       -> chart=0.0.0-manual.<sha>  appVersion=dev          image.tag=dev-<sha>
+          #   refs/heads/main         -> chart=0.0.0-dev.g<sha>    appVersion=dev          image.tag=dev-<sha>
+          #   refs/heads/vN.M-dev     -> chart=N.M.0-dev.g<sha>    appVersion=vN.M-dev     image.tag=vN.M-dev-<sha>
+          #   workflow_dispatch       -> chart=0.0.0-manual.g<sha> appVersion=dev          image.tag=dev-<sha>
           #
           # Release tags follow PEP 440 (e.g. 2.2.0rc1), but a Helm chart `version`
           # must be SemVer-2 compliant, where the pre-release segment is separated
@@ -308,6 +322,11 @@ jobs:
           # the image tag keep the raw PEP 440 string so they match the published
           # wheel and Docker image. An optional trailing suffix on the tag is
           # preserved verbatim on all three values.
+          #
+          # Dev builds embed the short sha in the pre-release segment with a `g`
+          # prefix (git-describe style). SemVer-2 forbids leading zeros in purely
+          # numeric pre-release identifiers, so a sha that happens to be all digits
+          # with a leading zero (e.g. 0099553) would otherwise be rejected by helm.
           set -euo pipefail
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
           REF="${GITHUB_REF}"
@@ -322,19 +341,19 @@ jobs:
               VERSION="${RAW}"
             fi
           elif [[ "${REF}" == refs/heads/main ]]; then
-            VERSION="0.0.0-dev.${SHORT_SHA}"
+            VERSION="0.0.0-dev.g${SHORT_SHA}"
             APP_VERSION="dev"
             IMAGE_TAG="dev-${SHORT_SHA}"
           elif [[ "${REF}" =~ ^refs/heads/v([0-9]+)\.([0-9]+)-dev$ ]]; then
             MAJ="${BASH_REMATCH[1]}"
             MIN="${BASH_REMATCH[2]}"
-            VERSION="${MAJ}.${MIN}.0-dev.${SHORT_SHA}"
+            VERSION="${MAJ}.${MIN}.0-dev.g${SHORT_SHA}"
             APP_VERSION="v${MAJ}.${MIN}-dev"
             IMAGE_TAG="v${MAJ}.${MIN}-dev-${SHORT_SHA}"
           else
             # workflow_dispatch from an unexpected ref — publish as a dev build
             # tied to the sha so the artifact is still uniquely addressable.
-            VERSION="0.0.0-manual.${SHORT_SHA}"
+            VERSION="0.0.0-manual.g${SHORT_SHA}"
             APP_VERSION="dev"
             IMAGE_TAG="dev-${SHORT_SHA}"
           fi

@@ -31,11 +31,6 @@ _GVK = [
 ]
 
 
-async def reconcile_gpustack_operator_subscription():
-    """Watch Cluster and Worker events and keep the operator gateway in sync."""
-    await OperatorSubscriptionReconciler().start()
-
-
 class OperatorSubscriptionReconciler:
     """Keeps the operator gateway subscribed to exactly the reachable clusters.
 

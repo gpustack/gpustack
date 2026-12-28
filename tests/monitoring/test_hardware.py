@@ -909,3 +909,629 @@ async def test_all_devices_without_prometheus_keeps_named_gaps_and_real_snapshot
     assert metric.series[0].dimensions.device_id == result.devices[0].id
     assert metric.summaries[0].value is None
     assert calls == []
+
+
+def _rdma_ports():
+    from gpustack.monitoring.hardware import RDMAPortTarget
+
+    return [
+        RDMAPortTarget(
+            adapter='mlx5_0',
+            port='1',
+            link_layer='InfiniBand',
+            supported_counters=frozenset(
+                {
+                    'link_down',
+                    'fec_corrected_bits',
+                    'fec_uncorrectable_blocks',
+                    'rx_bytes',
+                }
+            ),
+        ),
+        RDMAPortTarget(
+            adapter='mlx5_1',
+            port='1',
+            link_layer='Ethernet',
+            supported_counters=frozenset(
+                {
+                    'link_down',
+                    'fec_corrected_blocks',
+                    'fec_uncorrectable_blocks',
+                    'rx_bytes',
+                }
+            ),
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rdma_collection_uses_single_vector_queries_and_marks_unsupported_pre_query(
+    monkeypatch,
+):
+    from gpustack.monitoring import hardware
+
+    worker = _worker(owner=17)
+    ports = _rdma_ports()
+    instant_calls = []
+    range_calls = []
+
+    async def fake_instant(client, url, expr, at):
+        instant_calls.append(expr)
+        base = {
+            'worker_id': '7',
+            'worker_uuid': 'server-worker',
+            'owner_principal_id': '17',
+        }
+        if 'worker_rdma_port_state' in expr:
+            return [
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '4'],
+                },
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'value': [at, '1'],
+                },
+                {
+                    'metric': {
+                        **base,
+                        'owner_principal_id': '99',
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '6'],
+                },
+            ]
+        if 'worker_rdma_link_down_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '0'],
+                },
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'value': [at, '3'],
+                },
+            ]
+        if 'worker_rdma_fec_corrected_bits_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '180'],
+                },
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'value': [at, '999'],
+                },
+            ]
+        if 'worker_rdma_fec_uncorrectable_blocks_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '2'],
+                }
+            ]
+        return []
+
+    async def fake_range(client, url, expr, start, end, step):
+        range_calls.append(expr)
+        base = {
+            'worker_id': '7',
+            'worker_uuid': 'server-worker',
+            'owner_principal_id': '17',
+        }
+        if 'worker_rdma_fec_uncorrectable_blocks_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'values': [[start, '0'], [end, '0.01']],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', fake_instant)
+    monkeypatch.setattr(hardware.prometheus_query, 'query_range', fake_range)
+
+    metrics = await hardware.collect_rdma_metrics(
+        worker,
+        ports,
+        start=1000,
+        end=4600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        range_keys={'rdma_fec_uncorrectable_blocks'},
+    )
+
+    # Unsupported counters are never queried in Prometheus.
+    for key in (
+        'rdma_pcs_symbol_errors',
+        'rdma_port_rcv_errors',
+        'rdma_port_xmit_discards',
+        'rdma_excessive_buffer_overrun_errors',
+        'rdma_np_cnp_sent',
+        'rdma_rp_cnp_handled',
+        'rdma_out_of_buffer',
+        'rdma_tx_bytes',
+    ):
+        assert metrics[key].status == 'unsupported'
+        assert metrics[key].reason == 'metric_not_provided'
+        assert metrics[key].kind == 'counter'
+        assert metrics[key].supported_statistics == ['rate']
+        assert metrics[key].summaries == []
+        assert metrics[key].series == []
+
+    # Exactly 1 worker-scoped instant query per supported family (6 supported families).
+    assert len(instant_calls) == 6
+    assert len(range_calls) == 1
+    for expr in instant_calls + range_calls:
+        assert ' or ' not in expr
+        assert 'adapter=' not in expr
+        assert 'port=' not in expr
+        assert 'link_layer=' not in expr
+        assert 'worker_id="7"' in expr
+        assert 'worker_uuid="server-worker"' in expr
+        assert 'owner_principal_id="17"' in expr
+
+    assert '[3600s]' in next(
+        expr for expr in instant_calls if 'worker_rdma_link_down_total' in expr
+    )
+    assert 'rate(' in range_calls[0] and '[75s]' in range_calls[0]
+
+    # Port state gauge retains both ACTIVE (4) and DOWN (1) ports.
+    port_state = metrics['rdma_port_state']
+    assert port_state.kind == 'gauge'
+    assert port_state.status == 'available'
+    assert port_state.reason is None
+    assert [(s.dimensions.adapter, s.value) for s in port_state.summaries] == [
+        ('mlx5_0', 4.0),
+        ('mlx5_1', 1.0),
+    ]
+
+    # Link-down counter distinguishes real 0 from positive increase.
+    link_down = metrics['rdma_link_down']
+    assert link_down.status == 'available'
+    assert link_down.reason is None
+    assert [
+        (s.dimensions.adapter, s.statistic, s.sample_count, s.value)
+        for s in link_down.summaries
+    ] == [
+        ('mlx5_0', 'rate', 0.0, 0.0),
+        ('mlx5_1', 'rate', 3.0, pytest.approx(3.0 / 3600)),
+    ]
+    assert link_down.series == []
+
+    # Mixed support: mlx5_0 is populated; unsupported mlx5_1 is omitted (never 0).
+    fec_bits = metrics['rdma_fec_corrected_bits']
+    assert fec_bits.status == 'available'
+    assert fec_bits.reason == 'partial_metric_data'
+    assert len(fec_bits.summaries) == 1
+    assert fec_bits.summaries[0].dimensions.adapter == 'mlx5_0'
+    assert fec_bits.summaries[0].sample_count == 180.0
+    assert fec_bits.summaries[0].value == pytest.approx(180.0 / 3600)
+
+    # Supported port without samples gets value=None (no_data), not 0.
+    uncorr = metrics['rdma_fec_uncorrectable_blocks']
+    assert uncorr.status == 'available'
+    assert uncorr.reason == 'partial_metric_data'
+    assert [
+        (s.dimensions.adapter, s.sample_count, s.value) for s in uncorr.summaries
+    ] == [
+        ('mlx5_0', 2.0, pytest.approx(2.0 / 3600)),
+        ('mlx5_1', None, None),
+    ]
+    assert len(uncorr.series) == 2
+    assert uncorr.series[0].points == [(1000.0, 0.0), (4600.0, 0.01)]
+    assert uncorr.series[1].points == []
+
+
+@pytest.mark.asyncio
+async def test_rdma_collection_encodes_global_worker_and_rejects_unresolved_identity(
+    monkeypatch,
+):
+    from gpustack.monitoring import hardware
+
+    ports = [
+        hardware.RDMAPortTarget(
+            adapter='mlx5_0',
+            port='1',
+            link_layer='InfiniBand',
+            supported_counters=frozenset({'link_down'}),
+        )
+    ]
+    calls = []
+
+    async def fake_instant(client, url, expr, at):
+        calls.append(expr)
+        return [
+            {
+                'metric': {
+                    'worker_id': '7',
+                    'worker_uuid': 'server-worker',
+                    'owner_principal_id': '',
+                    'adapter': 'mlx5_0',
+                    'port': '1',
+                    'link_layer': 'InfiniBand',
+                },
+                'value': [at, '1'],
+            }
+        ]
+
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', fake_instant)
+    monkeypatch.setattr(
+        hardware.prometheus_query, 'query_range', AsyncMock(return_value=[])
+    )
+
+    global_worker = _worker(owner=None)
+    metrics = await hardware.collect_rdma_metrics(
+        global_worker,
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        keys=('rdma_port_state', 'rdma_link_down'),
+        range_keys=frozenset(),
+    )
+    assert len(calls) == 2
+    assert all('owner_principal_id=""' in expr for expr in calls)
+    assert metrics['rdma_link_down'].status == 'available'
+    assert metrics['rdma_link_down'].summaries[0].sample_count == 1.0
+
+    # Unresolved worker identity skips Prometheus completely.
+    calls.clear()
+    unresolved = _worker(owner=17)
+    unresolved.worker_uuid = ''
+    blocked = await hardware.collect_rdma_metrics(
+        unresolved,
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        keys=('rdma_port_state', 'rdma_link_down'),
+        range_keys=frozenset(),
+    )
+    assert calls == []
+    assert blocked['rdma_port_state'].status == 'unsupported'
+    assert blocked['rdma_port_state'].reason == 'source_identity_unresolved'
+    assert blocked['rdma_link_down'].status == 'unsupported'
+    assert blocked['rdma_link_down'].reason == 'source_identity_unresolved'
+
+
+@pytest.mark.asyncio
+async def test_rdma_collection_short_circuits_empty_ports_and_unavailable_prometheus(
+    monkeypatch,
+):
+    from gpustack.monitoring import hardware
+
+    instant = AsyncMock(return_value=[])
+    ranged = AsyncMock(return_value=[])
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', instant)
+    monkeypatch.setattr(hardware.prometheus_query, 'query_range', ranged)
+
+    empty = await hardware.collect_rdma_metrics(
+        _worker(),
+        [],
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+    )
+    assert all(
+        m.status == 'not_applicable' and m.reason == 'role_not_applicable'
+        for m in empty.values()
+    )
+    assert instant.await_count == 0 and ranged.await_count == 0
+
+    ports = [
+        hardware.RDMAPortTarget(
+            adapter='mlx5_0',
+            port='1',
+            link_layer='InfiniBand',
+            supported_counters=frozenset({'link_down'}),
+        )
+    ]
+    offline = await hardware.collect_rdma_metrics(
+        _worker(),
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url=None,
+        keys=('rdma_port_state', 'rdma_link_down', 'rdma_pcs_symbol_errors'),
+        range_keys=frozenset(),
+    )
+    assert offline['rdma_port_state'].status == 'query_error'
+    assert offline['rdma_port_state'].reason == 'prometheus_unavailable'
+    assert offline['rdma_link_down'].status == 'query_error'
+    assert offline['rdma_link_down'].reason == 'prometheus_unavailable'
+    assert offline['rdma_pcs_symbol_errors'].status == 'unsupported'
+    assert offline['rdma_pcs_symbol_errors'].reason == 'metric_not_provided'
+    assert instant.await_count == 0 and ranged.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_rdma_collection_isolates_failures_cancels_peer_and_enforces_deadline(
+    monkeypatch, caplog
+):
+    from gpustack.monitoring import hardware
+
+    ports = [
+        hardware.RDMAPortTarget(
+            adapter='mlx5_0',
+            port='1',
+            link_layer='InfiniBand',
+            supported_counters=frozenset({'link_down', 'rx_bytes'}),
+        )
+    ]
+    cancelled = asyncio.Event()
+    secret = 'https://secret-user:secret-pass@prom.internal'
+
+    async def fake_range(client, url, expr, start, end, step):
+        if 'worker_rdma_link_down_total' in expr:
+            await asyncio.sleep(0)
+            raise ValueError(secret)
+        return []
+
+    async def fake_instant(client, url, expr, at):
+        if 'worker_rdma_link_down_total' in expr:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return [
+            {
+                'metric': {
+                    'worker_id': '7',
+                    'worker_uuid': 'server-worker',
+                    'owner_principal_id': '17',
+                    'adapter': 'mlx5_0',
+                    'port': '1',
+                    'link_layer': 'InfiniBand',
+                },
+                'value': [at, '1200'],
+            }
+        ]
+
+    monkeypatch.setattr(hardware.prometheus_query, 'query_range', fake_range)
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', fake_instant)
+
+    result = await hardware.collect_rdma_metrics(
+        _worker(),
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        keys=('rdma_link_down', 'rdma_rx_bytes'),
+    )
+    assert cancelled.is_set()
+    assert result['rdma_link_down'].status == 'query_error'
+    assert result['rdma_link_down'].reason == 'query_failed'
+    assert result['rdma_rx_bytes'].status == 'available'
+    assert result['rdma_rx_bytes'].summaries[0].sample_count == 1200.0
+    assert secret not in caplog.text
+
+    # Timeout deadline bounds slow queries cleanly.
+    async def never_finishes(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', never_finishes)
+    monkeypatch.setattr(hardware.prometheus_query, 'query_range', never_finishes)
+    timed_out = await hardware.collect_rdma_metrics(
+        _worker(),
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        keys=('rdma_link_down',),
+        range_keys=frozenset(),
+        timeout_seconds=0.02,
+    )
+    assert timed_out['rdma_link_down'].status == 'query_error'
+    assert timed_out['rdma_link_down'].reason == 'query_failed'
+
+
+def test_hardware_rdma_query_builders_enforce_kind_and_window():
+    from gpustack.monitoring import hardware
+
+    labels = {
+        'worker_id': '7',
+        'worker_uuid': 'server-worker',
+        'owner_principal_id': '',
+    }
+    gauge = hardware.build_hardware_gauge_query(
+        'rdma_port_state', labels, not_before=1000
+    )
+    assert 'gpustack:worker_rdma_port_state{' in gauge
+    assert 'timestamp(gpustack:worker_rdma_port_state{' in gauge
+    assert '>= 1000' in gauge
+
+    increase = hardware.build_hardware_counter_increase_query(
+        'rdma_link_down', labels, 3600
+    )
+    assert (
+        increase == 'increase(gpustack:worker_rdma_link_down_total{'
+        'worker_id="7",worker_uuid="server-worker",owner_principal_id=""'
+        '}[3600s])'
+    )
+    rate = hardware.build_hardware_counter_rate_query('rdma_link_down', labels, 75)
+    assert rate.startswith('rate(gpustack:worker_rdma_link_down_total{')
+    assert rate.endswith('[75s])')
+    window_rate = hardware.build_hardware_counter_window_rate_query(
+        'rdma_link_down', labels, 3600
+    )
+    assert window_rate == f'({increase}) / 3600'
+
+    with pytest.raises(ValueError):
+        hardware.build_hardware_gauge_query('rdma_link_down', labels)
+    with pytest.raises(ValueError):
+        hardware.build_hardware_counter_increase_query('rdma_port_state', labels, 60)
+    with pytest.raises(ValueError):
+        hardware.build_hardware_counter_rate_query('rdma_link_down', labels, 0)
+    with pytest.raises(ValueError):
+        hardware.build_hardware_counter_increase_query('unknown_metric', labels, 60)
+
+
+@pytest.mark.asyncio
+async def test_rdma_collection_marks_stale_history_and_filters_out_of_bound_states(
+    monkeypatch,
+):
+    from gpustack.monitoring import hardware
+
+    ports = [
+        hardware.RDMAPortTarget(
+            adapter='mlx5_0',
+            port=1,
+            link_layer='InfiniBand',
+            supported_counters=['link_down'],
+        )
+    ]
+    row_labels = {
+        'worker_id': '7',
+        'worker_uuid': 'server-worker',
+        'owner_principal_id': '17',
+        'adapter': 'mlx5_0',
+        'port': '1',
+        'link_layer': 'InfiniBand',
+    }
+
+    async def fake_instant(client, url, expr, at):
+        if 'worker_rdma_port_state' in expr:
+            return [{'metric': row_labels, 'value': [at, '9']}]
+        return []
+
+    async def fake_range(client, url, expr, start, end, step):
+        if 'worker_rdma_link_down_total' in expr:
+            return [{'metric': row_labels, 'values': [[start, '0.02'], [end, '0.0']]}]
+        return []
+
+    monkeypatch.setattr(hardware.prometheus_query, 'query_instant', fake_instant)
+    monkeypatch.setattr(hardware.prometheus_query, 'query_range', fake_range)
+
+    result = await hardware.collect_rdma_metrics(
+        _worker(),
+        ports,
+        start=1000,
+        end=1600,
+        step=15,
+        client=object(),
+        url='http://prom',
+        keys=('rdma_port_state', 'rdma_link_down'),
+    )
+    assert result['rdma_port_state'].status == 'no_data'
+    assert result['rdma_port_state'].summaries[0].value is None
+    assert result['rdma_link_down'].status == 'stale'
+    assert result['rdma_link_down'].reason == 'no_recent_samples'
+    assert result['rdma_link_down'].summaries[0].value is None
+    assert result['rdma_link_down'].summaries[0].sample_count is None
+    assert result['rdma_link_down'].series[0].points == [(1000.0, 0.02), (1600.0, 0.0)]
+
+
+def test_hardware_query_builders_enforce_owner_qualification_and_valid_inputs():
+    from gpustack.monitoring import hardware
+
+    valid = {
+        'worker_id': '7',
+        'worker_uuid': 'server-worker',
+        'owner_principal_id': '',
+    }
+    with pytest.raises(ValueError):
+        hardware.build_hardware_counter_increase_query('rdma_link_down', {}, 60)
+    with pytest.raises(ValueError):
+        hardware.build_hardware_gauge_query(
+            'rdma_port_state',
+            {'worker_id': '7', 'worker_uuid': 'server-worker'},
+        )
+    with pytest.raises(ValueError):
+        hardware.build_hardware_counter_rate_query(
+            'rdma_link_down',
+            {**valid, 'bad-label': 'x'},
+            60,
+        )
+    with pytest.raises(ValueError):
+        hardware.build_hardware_gauge_query(
+            'rdma_port_state', valid, not_before=float('nan')
+        )
+
+
+@pytest.mark.asyncio
+async def test_collect_rdma_metrics_validates_step_and_rate_window_upfront():
+    from gpustack.monitoring import hardware
+
+    ports = [
+        hardware.RDMAPortTarget(
+            adapter='mlx5_0',
+            port=1,
+            link_layer='InfiniBand',
+            supported_counters=['link_down'],
+        )
+    ]
+    with pytest.raises(ValueError):
+        await hardware.collect_rdma_metrics(
+            _worker(),
+            ports,
+            start=1000,
+            end=1600,
+            step=0,
+            url='http://prom',
+        )
+    with pytest.raises(ValueError):
+        await hardware.collect_rdma_metrics(
+            _worker(),
+            ports,
+            start=1000,
+            end=1600,
+            step=15,
+            rate_window_seconds=0,
+            url='http://prom',
+        )

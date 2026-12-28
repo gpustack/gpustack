@@ -18,8 +18,8 @@ database; the two halves meet at :func:`ext_auth_spec`.
 
 The CR is a **hybrid** resource: the static base (endpoint, timeouts, signing
 key) comes from ``cfg`` and is rewritten at every startup, while ``local_auth``
-and the per-route rules come from the database and must survive that
-rewrite -- see :func:`ext_auth_init_spec_diff`.
+and the flattened route policy lists come from the database and must survive
+that rewrite -- see :func:`ext_auth_init_spec_diff`.
 """
 
 import logging
@@ -109,8 +109,9 @@ class ExtAuthOverride(BaseModel):
     not turn into a general-purpose way to write that CR. Everything left
     undeclared is refused, which is what keeps these out of reach:
 
-    * ``access_policy`` -- declaring it here makes *every* route public; it is
-      only meaningful on a match rule, one route at a time;
+    * ``access_policy`` -- declaring it here makes *every* route public; the
+      flattened policy lists name each route's policy by which id list it is
+      in;
     * ``route_match_regexes`` -- the gate deciding which routes this plugin
       touches at all, so widening it reaches other tenants on a shared gateway;
     * ``local_auth.keys`` / ``refs`` -- the authentication table itself;
@@ -212,8 +213,8 @@ def route_match_regexes(cfg: Config) -> List[str]:
     Checked against Envoy's ``route_name`` before anything else, which is what
     keeps everything in ``defaultConfig`` off routes this deployment does not
     own -- other tenants' included, on a shared gateway. It cannot be left to
-    the rule matcher: that falls back to the global config when no rule
-    matches, so "no rule matched" and "not ours" are indistinguishable there.
+    the route matcher: that falls back to the global config when no id is
+    listed, so "no route matched" and "not ours" are indistinguishable there.
 
     Anchored explicitly. The plugin does not anchor patterns for you, and an
     unanchored prefix would match a route that merely contains it somewhere.
@@ -224,58 +225,55 @@ def route_match_regexes(cfg: Config) -> List[str]:
     return [f"^{re.escape(model_route_prefix(cfg))}"]
 
 
-def route_match_rules(
-    route_rules: Optional[List[Tuple[List[str], str]]] = None,
-) -> Optional[List[WasmPluginMatchRule]]:
-    """One CR match rule per route the gateway may act on, keyed by ingress.
+def route_policy_lists(
+    cfg: Config,
+    public_route_ids: Optional[List[int]] = None,
+    authed_route_ids: Optional[List[int]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """One ``defaultConfig._rules_`` entry naming the routes by id.
 
-    A rule exists to tell the plugin one route's policy, and only the policies
-    it can act on are ever passed here. A route with any other policy takes the
-    global config, never sees an ``access_policy``, and so keeps authorizing
-    per request. The catch-all that used to occupy ``defaultConfig._rules_`` is
-    gone -- ``route_match_regexes`` covers it, and a hand-written ``_rules_``
-    could not coexist with these rules anyway, since the Higress controller
-    overwrites it wholesale once ``matchRules`` is non-empty.
+    A single flattened entry replaces the per-route ``matchRules`` this used to
+    render. ``_match_route_prefix_`` is the bare route-name prefix every
+    gpustack inference route carries; the plugin matches it with
+    ``strings.HasPrefix``, so it is neither anchored nor ``re.escape``d --
+    unlike :func:`route_match_regexes`, which is a Go regexp. The two id lists
+    name the routes whose policy the gateway may reproduce: the plugin parses
+    the id back out of the route name (``ai-route-route-<id>.internal`` and its
+    ``.fallback`` twin) and skips locally only when that id is listed. Anything
+    absent goes to the server, which makes truncation fail closed: a route the
+    budget leaves out loses its skip, never its authorization check.
 
-    The policy is written verbatim rather than mapped: the plugin's own
-    constants are ``AccessPolicyEnum``'s wire values, so a mapping here would
-    be a second place for the two to drift. A value the plugin does not
-    recognise falls through to the authorization call, which is what makes
-    passing one through safe rather than merely untidy.
+    The ids are written as strings because that is the wire shape the plugin
+    reads. An empty group is omitted rather than rendered as ``[]``, and both
+    groups empty yields ``None`` rather than a list carrying only the prefix.
+    The difference is not cosmetic. Some API servers store this field through a
+    typed decoder that omits an empty array, so a CR written with
+    ``_rules_: []`` reads back with no ``_rules_`` at all -- while
+    ``ensure_wasm_plugin`` compares with ``exclude_none=True``, which drops
+    ``None`` but keeps ``[]``. The two then never compare equal, and a
+    deployment with no such routes rewrites this CR on every reconcile tick:
+    an xDS push, and a wasm VM rebuilt on every gateway pod, every 30 seconds,
+    forever. Rendering the empty case as absent makes both sides agree
+    whichever way the store normalizes it.
 
-    Each rule lists both the main and the ``.fallback`` ingress. The fallback
-    trip is a fresh pass over the whole filter chain against a rewritten
-    request; listing only the main name would drop it to the global config
-    mid-request, at the exact moment ``ai-proxy`` has replaced the credential
-    it would then need.
+    Removal still propagates: going from one entry to none leaves the live CR
+    holding a ``_rules_`` this returns nothing for, which is a difference, and
+    the replace that follows carries no such key -- so the entry is gone from
+    the CR. Only "empty here, empty there" is collapsed.
 
-    ``access_policy`` belongs here and nowhere else: in ``defaultConfig`` it
-    would declare every route's policy to be one route's. The plugin drops the
-    field there rather than trusting the reconciler not to write it.
-
-    No rule at all yields ``None`` rather than ``[]``, and the difference is
-    not cosmetic. Some API servers store this field through a typed decoder
-    that omits an empty array, so a CR written with ``matchRules: []`` reads
-    back with no ``matchRules`` at all -- while ``ensure_wasm_plugin`` compares
-    with ``exclude_none=True``, which drops ``None`` but keeps ``[]``. The two
-    then never compare equal, and a deployment with no such routes rewrites
-    this CR on every reconcile tick: an xDS push, and a wasm VM rebuilt on
-    every gateway pod, every 30 seconds, forever. Rendering the empty case as
-    absent makes both sides agree whichever way the store normalizes it.
-
-    Removal still propagates: going from one rule to none leaves the live CR
-    holding a ``matchRules`` this returns nothing for, which is a difference,
-    and the replace that follows carries no such field -- so the rule is gone
-    from the CR. Only "empty here, empty there" is collapsed.
+    ``matchRules`` must stay empty for this to work at all: the Higress
+    controller overwrites ``defaultConfig._rules_`` wholesale whenever
+    ``matchRules`` is non-empty, so a leftover per-route rule would silently
+    discard the flattened entry and leave the plugin with no route ids.
     """
-    rules = [
-        WasmPluginMatchRule(
-            ingress=list(ingress_names),
-            config={"access_policy": policy},
-        )
-        for ingress_names, policy in route_rules or []
-    ]
-    return rules or None
+    entry: Dict[str, Any] = {"_match_route_prefix_": [model_route_prefix(cfg)]}
+    if public_route_ids:
+        entry["public_routes"] = [str(route_id) for route_id in public_route_ids]
+    if authed_route_ids:
+        entry["authed_routes"] = [str(route_id) for route_id in authed_route_ids]
+    if "public_routes" not in entry and "authed_routes" not in entry:
+        return None
+    return [entry]
 
 
 def ext_auth_default_config(
@@ -432,16 +430,24 @@ def ext_auth_spec(
     registry: McpBridgeRegistry,
     keys: Optional[Dict[str, Any]] = None,
     refs: Optional[Dict[str, Any]] = None,
-    route_rules: Optional[List[Tuple[List[str], str]]] = None,
+    public_route_ids: Optional[List[int]] = None,
+    authed_route_ids: Optional[List[int]] = None,
 ) -> WasmPluginSpec:
+    default_config = ext_auth_default_config(
+        cfg=cfg,
+        registry=registry,
+        keys=keys,
+        refs=refs,
+    )
+    route_policies = route_policy_lists(cfg, public_route_ids, authed_route_ids)
+    if route_policies is not None:
+        default_config["_rules_"] = route_policies
     return WasmPluginSpec(
-        defaultConfig=ext_auth_default_config(
-            cfg=cfg,
-            registry=registry,
-            keys=keys,
-            refs=refs,
-        ),
-        matchRules=route_match_rules(route_rules),
+        defaultConfig=default_config,
+        # Always empty: the Higress controller overwrites defaultConfig._rules_
+        # wholesale once matchRules is non-empty, and the flattened entry is
+        # what carries every route the gateway may skip locally.
+        matchRules=None,
         defaultConfigDisable=False,
         # Unchanged from the upstream plugin, and the exposure it carries is a
         # real one: a module Envoy cannot load means this filter is absent, and
@@ -468,12 +474,13 @@ def ext_auth_spec(
 
 
 def _rule_access_policy(rule: Any) -> Any:
-    """The access policy on a match rule, whichever shape it arrived in.
+    """The access policy on a legacy match rule, whichever shape it arrived in.
 
     Reading the CR back yields parsed ``WasmPluginMatchRule`` objects, but this
     accepts a plain dict too: the alternative is silently dropping every rule
     on a restart if that ever stops being true, which would quietly put every
-    route the gateway was serving locally back on a live server.
+    route the gateway was serving locally back on a live server. Only a CR
+    written before the flattened rendering carries these.
     """
     config = rule.config if isinstance(rule, WasmPluginMatchRule) else None
     if config is None and isinstance(rule, dict):
@@ -483,14 +490,26 @@ def _rule_access_policy(rule: Any) -> Any:
 
 def _database_owned_parts(
     current_spec: Optional[WasmPluginSpec],
-) -> Tuple[Dict[str, Any], Dict[str, Any], List[WasmPluginMatchRule]]:
-    """``(keys, refs, policy_rules)`` as they currently stand in the CR.
+) -> Tuple[
+    Dict[str, Any],
+    Dict[str, Any],
+    List[WasmPluginMatchRule],
+    List[Dict[str, Any]],
+]:
+    """``(keys, refs, legacy_match_rules, route_policies)`` as the CR holds them.
 
     Everything the reconciler owns, read back off the live spec so a restart
     does not blank it out. Anything unrecognizable is treated as absent: the
     reconciler recomputes the whole set within one interval anyway, so the
     cost of guessing wrong here is bounded, while raising would leave the CR
     permanently unreconciled.
+
+    ``legacy_match_rules`` are the per-route ``matchRules`` a CR written before
+    the flattened rendering carries; they are read so the restart window keeps
+    the local skips until the first reconcile replaces them. ``route_policies``
+    are the flattened ``_rules_`` entries. Only an entry naming
+    ``public_routes`` / ``authed_routes`` counts as the reconciler's own -- a
+    hand-written entry or one written for a different matcher is left alone.
     """
     default_config = getattr(current_spec, "defaultConfig", None) or {}
     local_auth = default_config.get("local_auth")
@@ -502,17 +521,26 @@ def _database_owned_parts(
         refs = (
             local_auth.get("refs") if isinstance(local_auth.get("refs"), dict) else {}
         )
-    rules = getattr(current_spec, "matchRules", None)
-    policy_rules = [
+    legacy = getattr(current_spec, "matchRules", None)
+    legacy_match_rules = [
         rule
-        for rule in (rules if isinstance(rules, list) else [])
+        for rule in (legacy if isinstance(legacy, list) else [])
         # A rule this reconciler owns is exactly one naming an access policy.
         # Nothing else has any business being in here, but filtering on the
         # field rather than taking the list wholesale means a rule somebody
         # added by hand cannot ride along through a restart.
         if _rule_access_policy(rule)
     ]
-    return keys, refs, policy_rules
+    rules = default_config.get("_rules_")
+    route_policies = [
+        rule
+        for rule in (rules if isinstance(rules, list) else [])
+        # Only a flattened entry is this reconciler's. Anything else in here is
+        # somebody else's matcher and must not be republished as ours.
+        if isinstance(rule, dict)
+        and ("public_routes" in rule or "authed_routes" in rule)
+    ]
+    return keys, refs, legacy_match_rules, route_policies
 
 
 def _without_unrestricted(table: Dict[str, Any]) -> Dict[str, Any]:
@@ -541,10 +569,16 @@ def ext_auth_init_spec_diff(
     Runs on every server start, when the reconciler has not produced anything
     yet. Dropping the key tables here would be safe but wasteful -- every key
     would fall back to asking the server until the first reconcile -- and
-    dropping the rules would take every route the gateway serves locally back
-    onto the server for the same window. Both come back on their own; carrying
-    them over just avoids the gap, and avoids two CR writes (and two xDS
-    pushes) per restart.
+    dropping the route policy lists would take every route the gateway serves
+    locally back onto the server for the same window. Both come back on their
+    own; carrying them over just avoids the gap, and avoids two CR writes (and
+    two xDS pushes) per restart.
+
+    A CR written before the flattened rendering still carries per-route
+    ``matchRules`` instead of ``_rules_``. Those are carried over too, so the
+    restart window keeps the local skips; the first reconcile replaces them
+    with the flattened entry and clears ``matchRules``, which has to be empty
+    for ``_rules_`` to survive the Higress controller.
 
     ``unrestricted`` is the exception, and is stripped from every entry carried
     over. What is carried here is a *stale* copy of the database, and this
@@ -567,17 +601,28 @@ def ext_auth_init_spec_diff(
     """
     if current_spec is None:
         return expected_spec
-    keys, refs, policy_rules = _database_owned_parts(current_spec)
+    keys, refs, legacy_match_rules, route_policies = _database_owned_parts(current_spec)
     default_config = dict(expected_spec.defaultConfig or {})
     local_auth = dict(default_config.get("local_auth") or {})
     local_auth["keys"] = _without_unrestricted(keys)
     local_auth["refs"] = _without_unrestricted(refs)
     default_config["local_auth"] = local_auth
+    if route_policies:
+        default_config["_rules_"] = route_policies
     return expected_spec.model_copy(
-        # ``or None`` for the same reason :func:`route_match_rules` ends that
-        # way: an empty array here is what a store that omits one turns into a
-        # permanent difference.
-        update={"defaultConfig": default_config, "matchRules": policy_rules or None}
+        update={
+            "defaultConfig": default_config,
+            # Once a flattened entry is present the legacy rules have to go:
+            # the Higress controller overwrites _rules_ wholesale while
+            # matchRules is non-empty. A CR that predates the flattened
+            # rendering has no such entry, and keeps its rules for the restart
+            # window.
+            #
+            # ``or None`` for the same reason :func:`route_policy_lists` ends
+            # that way: an empty array here is what a store that omits one
+            # turns into a permanent difference.
+            "matchRules": None if route_policies else legacy_match_rules or None,
+        }
     )
 
 
@@ -585,7 +630,8 @@ def ext_auth_reconcile_spec_diff(
     current_spec: Optional[WasmPluginSpec],
     keys: Dict[str, Any],
     refs: Dict[str, Any],
-    route_rules: List[Tuple[List[str], str]],
+    public_route_ids: List[int],
+    authed_route_ids: List[int],
     cfg: Config,
     registry: McpBridgeRegistry,
 ) -> WasmPluginSpec:
@@ -606,7 +652,11 @@ def ext_auth_reconcile_spec_diff(
     recomputation from the database every time, and a merge could only ever
     resurrect a key that the recomputation decided to drop -- which is the one
     failure this design cannot tolerate, since a stale ``keys`` entry is a
-    revoked credential still being let through locally.
+    revoked credential still being let through locally. The route policy lists
+    are replaced the same way, and ``matchRules`` is cleared on the same write:
+    the Higress controller overwrites ``defaultConfig._rules_`` wholesale while
+    ``matchRules`` is non-empty, so leaving a legacy per-route rule there would
+    silently discard the flattened entry.
     """
     # Mutated in place, where the startup diff returns a ``model_copy``. Safe
     # because ``ensure_wasm_plugin`` hands each diff a deepcopy of the live
@@ -624,7 +674,8 @@ def ext_auth_reconcile_spec_diff(
             registry=registry,
             keys=keys,
             refs=refs,
-            route_rules=route_rules,
+            public_route_ids=public_route_ids,
+            authed_route_ids=authed_route_ids,
         )
     default_config = dict(current_spec.defaultConfig or {})
     # Anything unrecognizable is treated as absent, as in _database_owned_parts:
@@ -638,9 +689,16 @@ def ext_auth_reconcile_spec_diff(
     default_config["local_auth"] = local_auth
     # Rewritten alongside the rules even though it is part of the static base:
     # the two have to agree, and a CR whose gate went missing would carry
-    # policy rules for routes the plugin then ignores entirely. Deriving it
+    # policy lists for routes the plugin then ignores entirely. Deriving it
     # from cfg makes writing it here idempotent.
     default_config["route_match_regexes"] = route_match_regexes(cfg)
+    route_policies = route_policy_lists(cfg, public_route_ids, authed_route_ids)
+    if route_policies is None:
+        default_config.pop("_rules_", None)
+    else:
+        default_config["_rules_"] = route_policies
     current_spec.defaultConfig = default_config
-    current_spec.matchRules = route_match_rules(route_rules)
+    # Always empty: the Higress controller overwrites _rules_ wholesale while
+    # matchRules is non-empty, and _rules_ is where every route id now lives.
+    current_spec.matchRules = None
     return current_spec

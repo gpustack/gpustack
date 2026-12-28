@@ -1060,6 +1060,43 @@ def test_start_instance_custom_version_without_declared_versions():
     assert update.call_args[1]["state"] != CacheServiceStateEnum.ERROR
 
 
+def test_start_instance_omitted_version_picks_runtime_compatible_default(monkeypatch):
+    """When an existing service row has no pinned provider_version and the
+    global default_version only serves another accelerator family, the worker
+    picks the newest version supporting its own runtime."""
+    manager, clientset = _build_manager(worker_id=1)
+    monkeypatch.setattr(manager, "_detect_runtime", lambda: ("cuda", "13.2", None))
+    cache_service = _new_cache_service(
+        provider_version=None,
+        config=CacheServiceConfig(fields={"ram_size": 8}),
+    )
+    provider = _new_provider(
+        runner_dependency="lmcache",
+        default_version="0.5.9",
+        versions={
+            "0.5.7": CacheProviderVersionConfig(
+                runtime_images={
+                    "cuda": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                    "cpu": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                },
+                run_command="lmcache server --host {{host}} --port {{port}}",
+            ),
+            "0.5.9": CacheProviderVersionConfig(
+                runtime_images={
+                    "cann-910b": {"9.3": "gpustack/runner:cann9.3-910b-vllm0.34.0"},
+                },
+                run_command="lmcache server --host {{host}} --port {{port}}",
+            ),
+        },
+    )
+
+    create, update = _run_start(manager, clientset, cache_service, provider)
+
+    container = create.call_args[0][0].containers[0]
+    assert container.image == "gpustack/runner:cuda13.2-vllm0.35.0"
+    assert update.call_args[1]["state"] != CacheServiceStateEnum.ERROR
+
+
 def test_start_instance_renders_fs_l2_adapter():
     """A single L2 storage entry renders as one flag carrying the adapter
     JSON, with the backend key as "type" and booleans as JSON booleans."""
@@ -3039,3 +3076,172 @@ def test_unhealthy_container_recovery_does_not_wait_for_a_quiet_log_writer(resta
     else:
         delete.assert_not_called()
         assert update.call_args.kwargs["state"] == CacheServiceStateEnum.ERROR
+
+
+# ---------------------------------------------------------------------------
+# RDMA declaration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ram_size": 8, "transport": "rdma"},
+        {"ram_size": 8, "protocol": "rdma"},
+        {"ram_size": 8, "transport": " RDMA "},
+    ],
+)
+def test_start_instance_enables_rdma_for_rdma_transport_or_protocol(fields):
+    manager, clientset = _build_manager(worker_id=1)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields=fields)),
+        _new_provider(),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is True
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"ram_size": 8, "transport": "tcp"},
+        {"ram_size": 8},
+    ],
+)
+def test_start_instance_omits_rdma_for_non_rdma_transport(fields):
+    manager, clientset = _build_manager(worker_id=1)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields=fields)),
+        _new_provider(),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is False
+
+
+@pytest.mark.parametrize(
+    "component,gpu_access,expected_rdma",
+    [
+        ("store", False, True),
+        ("master", False, False),
+        ("coordinator", False, False),
+        ("coordinator", True, True),
+    ],
+)
+def test_start_instance_rdma_component_excludes_cpu_control_plane(
+    component, gpu_access, expected_rdma
+):
+    manager, clientset = _build_manager(worker_id=1)
+    components = {
+        "master": CacheProviderComponent(
+            topology="replicas",
+            attach_endpoint=True,
+            gpu_access=gpu_access if component == "master" else False,
+            run_command="cache-master --port {{port}}",
+        ),
+    }
+    if component != "master":
+        components[component] = CacheProviderComponent(
+            topology="replicas",
+            gpu_access=gpu_access,
+            run_command="cache-component --port {{port}}",
+        )
+    provider = _new_provider(components=components)
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(
+            config=CacheServiceConfig(fields={"ram_size": 8, "transport": "rdma"})
+        ),
+        provider,
+        instance=_new_instance(component=component),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is expected_rdma
+
+
+@pytest.mark.parametrize(
+    "component,gpu_access,expected_rdma",
+    [
+        ("server", True, True),
+        ("coordinator", False, False),
+    ],
+)
+def test_start_instance_enables_rdma_for_p2p_gpu_components_only(
+    component, gpu_access, expected_rdma
+):
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        fields=[
+            CacheProviderField(name="ram_size", type="number", required=True),
+            CacheProviderField(name="enable_p2p", type="boolean", default=False),
+        ],
+        components={
+            "coordinator": CacheProviderComponent(
+                topology="replicas",
+                gpu_access=False,
+                run_command="lmcache coordinator --port {{port}}",
+            ),
+            "server": CacheProviderComponent(
+                topology="replicas",
+                attach_endpoint=True,
+                gpu_access=gpu_access if component == "server" else True,
+                run_command="lmcache server --port {{port}}",
+            ),
+        },
+    )
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(
+            config=CacheServiceConfig(fields={"ram_size": 8, "enable_p2p": True})
+        ),
+        provider,
+        instance=_new_instance(component=component),
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is expected_rdma
+
+
+def test_start_instance_resolves_provider_default_rdma_transport():
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        fields=[
+            CacheProviderField(name="ram_size", type="number", required=True),
+            CacheProviderField(name="transport", type="string", default="rdma"),
+        ],
+    )
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(config=CacheServiceConfig(fields={"ram_size": 8})),
+        provider,
+    )
+
+    container = create.call_args[0][0].containers[0]
+    assert getattr(container, "rdma", False) is True
+
+
+@pytest.mark.asyncio
+async def test_watch_cache_service_instances_scopes_to_worker_id():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    manager, clientset = _build_manager(worker_id=42)
+    clientset.cache_service_instances.awatch = AsyncMock(
+        side_effect=asyncio.CancelledError
+    )
+
+    await manager.watch_cache_service_instances_event()
+
+    clientset.cache_service_instances.awatch.assert_awaited_once_with(
+        callback=manager._handle_cache_service_instance_event,
+        params={"worker_id": 42},
+    )

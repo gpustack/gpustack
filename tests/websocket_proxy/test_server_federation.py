@@ -12,39 +12,14 @@ Tests:
 import asyncio
 import pytest
 import uuid
-import uvicorn
-from fastapi import FastAPI
 
-from gpustack.websocket_proxy.message_server import MessageServerHandler, router
+from gpustack.websocket_proxy.message_server import MessageServerHandler
 from gpustack.websocket_proxy.message_client import MessageClient
 from gpustack.websocket_proxy.authenticator import create_authenticator
-
-
-def get_free_port(host: str = "127.0.0.1") -> int:
-    """Get a free port on the host"""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
-
-
-async def start_server(message_handler: MessageServerHandler, host: str, port: int):
-    """Start WebSocket server using uvicorn"""
-    app = FastAPI()
-    app.state.message_server_handler = message_handler
-    app.include_router(router)
-
-    # Get actual port if port=0 (dynamic allocation)
-    actual_port = get_free_port(host) if port == 0 else port
-
-    config = uvicorn.Config(app, host=host, port=actual_port, log_level="error")
-    server = uvicorn.Server(config)
-    server_task = asyncio.create_task(server.serve())
-
-    await asyncio.sleep(0.5)  # Wait for server to start
-
-    return server, server_task, actual_port
+from tests.websocket_proxy.server_helper import (
+    start_websocket_server as start_server,
+    stop_websocket_server as stop_server,
+)
 
 
 class TestServerFederation:
@@ -71,8 +46,8 @@ class TestServerFederation:
         )
 
         # Start both servers
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Server1 connects to Server2 as a peer
@@ -88,16 +63,10 @@ class TestServerFederation:
             assert handler1.peers[server2_id].server_id == server2_id
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_client_registration_broadcast(self):
@@ -118,8 +87,8 @@ class TestServerFederation:
             proxy_port=0,
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Connect servers as peers
@@ -157,16 +126,10 @@ class TestServerFederation:
                 pass
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_peer_sends_existing_clients_on_connect(self):
@@ -187,8 +150,8 @@ class TestServerFederation:
             proxy_port=0,
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # First, connect a client to Server2 (before Server1 connects)
@@ -224,24 +187,10 @@ class TestServerFederation:
                 pass
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_remove_peer(self):
@@ -262,8 +211,8 @@ class TestServerFederation:
             proxy_port=0,
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Connect servers as peers
@@ -284,16 +233,10 @@ class TestServerFederation:
             await asyncio.sleep(0.5)
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_bidirectional_peer_connection(self):
@@ -314,8 +257,8 @@ class TestServerFederation:
             proxy_port=0,
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Server1 connects to Server2
@@ -333,16 +276,10 @@ class TestServerFederation:
             assert server1_id in handler2.serving_peers  # server1 connected to server2
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_clients_removed_when_peer_disconnects(self):
@@ -371,8 +308,8 @@ class TestServerFederation:
             proxy_port=0,
         )
 
-        _, task1, _ = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, _ = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Step 1: Server1 connects to Server2 as peer
@@ -414,16 +351,10 @@ class TestServerFederation:
                 pass
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
 
 class TestServerFederationWithAuth:
@@ -451,8 +382,8 @@ class TestServerFederationWithAuth:
             authenticator=create_authenticator(secret),
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Server1 connects to Server2
@@ -465,16 +396,10 @@ class TestServerFederationWithAuth:
             assert server1_id in handler2.serving_peers
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_peer_connection_fails_with_wrong_secret(self):
@@ -497,8 +422,8 @@ class TestServerFederationWithAuth:
             authenticator=create_authenticator("secret-b"),
         )
 
-        _, task1, _ = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, _ = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Server1 tries to connect to Server2 with different secret
@@ -509,16 +434,10 @@ class TestServerFederationWithAuth:
             assert "403" in str(e) or "Authentication failed" in str(e)
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
     @pytest.mark.asyncio
     async def test_peer_connection_with_noop_authenticator(self):
@@ -541,8 +460,8 @@ class TestServerFederationWithAuth:
             # No authenticator - uses default NoOpAuthenticator
         )
 
-        _, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
-        _, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
+        server1, task1, port1 = await start_server(handler1, "127.0.0.1", 0)
+        server2, task2, port2 = await start_server(handler2, "127.0.0.1", 0)
 
         try:
             # Server1 connects to Server2
@@ -554,16 +473,10 @@ class TestServerFederationWithAuth:
             assert server1_id in handler2.serving_peers
 
         finally:
-            task1.cancel()
-            task2.cancel()
-            try:
-                await task1
-            except asyncio.CancelledError:
-                pass
-            try:
-                await task2
-            except asyncio.CancelledError:
-                pass
+            await asyncio.gather(
+                stop_server(server1, task1),
+                stop_server(server2, task2),
+            )
 
 
 if __name__ == "__main__":

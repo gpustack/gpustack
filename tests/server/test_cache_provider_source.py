@@ -742,6 +742,57 @@ def test_naming_families_without_a_derived_line_is_refused():
         )
 
 
+def test_runner_dependency_versions_filters_incompatible_package_lines():
+    """Runner images carrying a package outside runner_dependency_versions are
+    excluded from the derived release line, and declaring the range without
+    runner_dependency is refused."""
+    runners = [
+        _FakeRunner(
+            "cann",
+            "9.2",
+            "repo:cann9.2-910b-legacy",
+            {"pool-engine": "0.4.4"},
+            backend_variant="910b",
+        ),
+        _FakeRunner(
+            "cann",
+            "9.3",
+            "repo:cann9.3-910b",
+            {"pool-engine": "0.5.9"},
+            backend_variant="910b",
+        ),
+        _FakeRunner("cuda", "13.2", "repo:cuda13.2", {"pool-engine": "0.5.7"}),
+    ]
+    provider = CacheProvider(
+        name="Pool",
+        runner_dependency="pool-engine",
+        runner_frameworks=["cuda", "cann"],
+        runner_dependency_versions=">=0.5.2",
+    )
+
+    derived = with_runner_versions([provider], runners)[0]
+    assert set(derived.versions) == {"0.5.7", "0.5.9"}
+    assert derived.default_version == "0.5.9"
+    assert derived.default_version_for_runtimes([("cuda", None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([("cann", "910b")]) == "0.5.9"
+    assert (
+        derived.default_version_for_runtimes([("cann", "910b"), (CPU_BACKEND, None)])
+        == "0.5.9"
+    )
+    assert derived.default_version_for_runtimes([(CPU_BACKEND, None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([(None, None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([("", None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([("cann", "950")]) == "0.5.9"
+
+    with pytest.raises(ValidationError, match="runner_dependency_versions"):
+        CacheProvider(
+            name="Pool",
+            runner_dependency_versions=">=0.5.2",
+            default_image="vendor/pool:{{version}}",
+            versions={"1.0": {}},
+        )
+
+
 def test_a_runner_source_in_service_keeps_the_derived_release_line():
     """Override rows stand in for the packaged catalog whole, so what a
     provider derives has to survive the round trip through them — and every

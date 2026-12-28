@@ -56,6 +56,47 @@ GPUStack, API anahtarlarını kullanarak kimlik doğrulamayı destekler. Her GPU
 
     Değişiklikler bir dakika içinde geçerli olacaktır.
 
+## İstek Önceliği { #request-priority }
+
+Bir istek bir **çıkarım istek önceliği** taşır: -100 ile 100 arasında, büyük değer daha acil, 0 temel düzey ve negatif değer altı olan bir değer. Gecikmeye duyarlı veya iş açısından kritik çağıranların aynı modeli paylaşan arka plan işlerinin önüne geçmesini sağlar. Değer, bir **istek öncelik sınıfının** değeridir (`urgent`, `elevated`, `baseline`, `deferred` veya yöneticinin eklediği bir sınıf) ve hangi sınıfı kimin adlayabileceğine sahibin ilkesi karar verir (bkz. [Kullanıcı Yönetimi](user-management.md#request-priority)).
+
+- Kullanıcının sınıfı ve ilkesi bir platform yöneticisi tarafından ayarlanır.
+- Bir API anahtarı, kendi oluşturma ve güncelleme API'si üzerinden ayarlanan `request_priority_class_id` ile kendi sınıfını taşıyabilir. Sahip, yalnızca ilkesi içinde bir sınıf adlayabilir: `FIXED` altında hiçbir zaman, aksi halde yalnızca kullanıcının sınıfı veya altı. Anahtarı kim düzenlerse düzenlesin (platform yöneticisi dahil) bu sınıra bağlıdır; anahtarı daha yukarı koymak için kullanıcıyı yükseltin. Sınır çalışma zamanında da geçerlidir: sınıfı sahibininkinin üzerinde olan bir anahtar (sahip sonradan düşürülmüş veya sınıfın değeri değişmiş olabilir) sahibin sınıfında çalışır.
+- Sınıfı olmayan bir anahtar kullanıcının sınıfıyla, `CEILING` altında ise `baseline` ile çalışır.
+- Anahtarın sınıfı anahtarla birlikte `request_priority_class_id` olarak döner; `null` anahtarın miras aldığı anlamına gelir.
+- Kullanıcı için sınıf yapılandırılmamışsa istek, daha önce olduğu gibi motorun kendi temel düzeyinde planlanır.
+
+Öncelik, vLLM ve SGLang dağıtımlarına uygulanır ve yalnızca dağıtımın `request_priority_mode` ile açıldığı yerde geçerlidir. Konsolda tek bir anahtar olarak sunulur — kapalı veya açık; açık, `AUTO` olarak saklanır.
+
+- `OFF` (varsayılan): ağ geçidi isteğin önceliğine dokunmaz. Hiçbir şey çevrilmez, istek gövdesindeki `priority` olduğu gibi motora ulaşır ve motor dağıtımın belirttiği şekilde başlatılır.
+- `AUTO`: ağ geçidi isteğin önceliğini çağıranın kendi önceliğiyle üzerine yazar ve GPUStack dağıtımın her vLLM / SGLang motorunu öncelik planlaması açık olarak başlatır: vLLM için `--scheduling-policy priority` (vLLM 0.9.2 ve üzeri), SGLang için `--enable-priority-scheduling` (SGLang 0.5.3 ve üzeri). Dağıtımın kendisinin ayarladığı politika korunur — `--scheduling-policy fcfs` verilmiş bir vLLM onunla çalışır — ve bu durumda öncelik o motorda etkisiz kalır; GPUStack dağıtımı adıyla bir uyarı kaydeder. Ağ geçidi, her motorun önceliği okuduğu yönü izler; `--schedule-low-priority-values-first` ile başlatılan bir SGLang dahil.
+- `INCREASE` / `DECREASE`: yönü izlemek yerine açıkça belirten aynı üzerine yazma; API içindir. Motorun önceliği o şekilde okumadığı yerde reddedilir.
+
+`OFF` dışındaki her mod, dağıtımın her motorunun vLLM veya SGLang olmasını gerektirir. Diğer arka uçlar önceliği yok sayar. Öncelik zamanlaması bayrağından önce çıkmış bir motor sürümü (0.9.2'den eski vLLM, 0.5.3'ten eski SGLang) bayrak olmadan başlatılır ve öncelik de almaz.
+
+Modun açılması veya kapatılması, çalışan bir dağıtımın örneklerini yeniden başlatır: mod açıkken GPUStack her motoru öncelik zamanlamasıyla başlatır ve aynı değişiklikle ağ geçidini yeniden yapılandırır.
+
+Zaten çalışan bir dağıtım, örnekleri yeniden başlatılana kadar önceki planlamasıyla çalışmaya devam eder; bu nedenle parametreyi ekledikten sonra örnekleri yeniden başlatın.
+
+Öncelik yalnızca bekleyen isteklerin planlanma sırasını belirler. Modele erişim izni vermez ve motorun kendi zamanlayıcısının ötesinde çalışmakta olan istekleri ön kesmez.
+
+```bash
+# Give a user the class `elevated` and let their keys choose up to it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority_class_id": 2, "request_priority_policy": "DECREASE_ONLY"}'
+
+# Give one of their API keys a class of its own, below the owner's.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": 4}'
+
+# Clear it; the key goes back to inheriting.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": null}'
+```
+
 ## API Anahtarını Sil { #delete-api-key }
 
 1. `Access Control` > `API Keys` sayfasına gidin.

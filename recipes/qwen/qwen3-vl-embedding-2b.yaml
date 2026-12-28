@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --runner=pooling
+  - --max-model-len=32768
+  - --enforce-eager

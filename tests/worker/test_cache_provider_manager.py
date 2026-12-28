@@ -229,3 +229,116 @@ def test_the_periodic_pass_refreshes_whatever_the_throttle_says():
 
     assert len(http.calls) == 2
     assert provider_manager.get("Added") is not None
+
+
+def test_etag_304_preserves_catalog_and_refreshes_authoritative_timestamp(monkeypatch):
+    class _ETagResponse:
+        def __init__(self, status_code=200, items=None, etag=None):
+            self.status_code = status_code
+            self._items = items or []
+            self.headers = {"ETag": etag} if etag else {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            if self.status_code == 304:
+                raise AssertionError("304 response must not parse JSON body")
+            return {"items": self._items}
+
+    class _ETagClient:
+        def __init__(self):
+            self.responses = []
+            self.calls = []
+
+        def get(self, path, params=None, headers=None):
+            self.calls.append({"path": path, "params": params, "headers": headers})
+            return self.responses.pop(0)
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(
+        manager_module.time, "monotonic", lambda: clock["now"], raising=False
+    )
+
+    http = _ETagClient()
+    provider_manager = CacheProviderManager(lambda: _ClientSet(http))
+    http.responses.append(
+        _ETagResponse(200, [_declaration("Demo", "v1")], etag='"rev-1"')
+    )
+    provider_manager.sync()
+    assert http.calls[0]["headers"] is None
+    assert provider_manager.get("Demo").default_version == "v1"
+
+    clock["now"] += 60.0
+    http.responses.append(_ETagResponse(304, etag='"rev-1"'))
+    outcome = provider_manager.refresh(force=True)
+    assert outcome is manager_module.RefreshOutcome.FETCHED
+    assert http.calls[1]["headers"] == {"If-None-Match": '"rev-1"'}
+    assert provider_manager.get("Demo").default_version == "v1"
+
+    # A 304 counts as a fresh authoritative read for subsequent throttled misses.
+    clock["now"] += 5.0
+    provider, authoritative = provider_manager.lookup("Missing")
+    assert provider is None and authoritative is True
+
+    # A catalog update returns 200 with a new ETag and replaces cached providers.
+    clock["now"] += 60.0
+    http.responses.append(
+        _ETagResponse(200, [_declaration("Demo", "v2")], etag='"rev-2"')
+    )
+    provider_manager.sync()
+    assert http.calls[2]["headers"] == {"If-None-Match": '"rev-1"'}
+    assert provider_manager.get("Demo").default_version == "v2"
+
+
+def test_304_does_not_pair_newer_etag_with_older_catalog_after_concurrent_200():
+    class _Response304:
+        status_code = 304
+        headers = {"ETag": '"rev-2"'}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            raise AssertionError("304 response must not parse JSON body")
+
+    class _Response200:
+        def __init__(self, items, etag):
+            self.status_code = 200
+            self._items = items
+            self.headers = {"ETag": etag}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"items": self._items}
+
+    http = _HttpxClient()
+    provider_manager = CacheProviderManager(lambda: _ClientSet(http))
+
+    # Seed catalog at rev-2.
+    def _seed(path, params=None, headers=None):
+        return _Response200([_declaration("Demo", "v2")], '"rev-2"')
+
+    http.get = _seed
+    provider_manager.sync()
+    assert provider_manager._etag == '"rev-2"'
+
+    # Simulate an in-flight 304 for rev-2 while a delayed 200 overwrites state with rev-1.
+    def _racy_304(path, params=None, headers=None):
+        with manager_module._cache_lock:
+            provider_manager._providers = {
+                "demo": manager_module.CacheProvider.model_validate(
+                    _declaration("Demo", "v1")
+                )
+            }
+            provider_manager._etag = '"rev-1"'
+        return _Response304()
+
+    http.get = _racy_304
+    provider_manager.refresh(force=True)
+    # The 304 must not restore rev-2 onto the v1 catalog.
+    assert provider_manager.get("Demo").default_version == "v1"
+    assert provider_manager._etag == '"rev-1"'

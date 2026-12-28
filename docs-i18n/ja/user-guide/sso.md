@@ -18,6 +18,7 @@ OIDC の構成には、次の CLI フラグを使用できます。
 | `--oidc-client-id` | OIDC クライアント ID。 |
 | `--oidc-client-secret` | OIDC クライアントシークレット。 |
 | `--oidc-redirect-uri` | OIDC アプリケーションに設定したリダイレクト URI。`<server-url>/auth/oidc/callback` に設定する必要があります。 |
+| `--oidc-pkce`（任意） | プロバイダーが PKCE を要求する場合は、`S256` 方式の PKCE を有効にします。互換性のため、デフォルトでは無効です。クライアントシークレットの設定はそのままにしてください。 |
 | `--external-auth-provider-name`（任意） | ログインページの SSO ボタンに表示する ID プロバイダー名（`Okta` など）。未設定時は `OIDC` です。 |
 | `--external-auth-name`（任意） | OIDC ユーザー情報からユーザー名へのマッピング（`preferred_username` など）。既定では、存在する場合は `email` クレームを使用します。 |
 | `--external-auth-full-name`（任意） | OIDC ユーザー情報から氏名へのマッピング。`name` や `firstName+lastName` のように複数の要素を組み合わせられます。既定では `name` クレームを使用します。 |
@@ -33,6 +34,7 @@ GPUSTACK_OIDC_CLIENT_ID="your-client-id"
 GPUSTACK_OIDC_CLIENT_SECRET="your-client-secret"
 GPUSTACK_OIDC_REDIRECT_URI="{your-server-url}/auth/oidc/callback"
 # Optional
+GPUSTACK_OIDC_PKCE=true
 GPUSTACK_EXTERNAL_AUTH_PROVIDER_NAME="Okta"
 GPUSTACK_EXTERNAL_AUTH_NAME="email"
 GPUSTACK_EXTERNAL_AUTH_FULL_NAME="name"

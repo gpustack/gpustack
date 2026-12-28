@@ -29,7 +29,16 @@ from typing import (
 import yaml
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
-from .models import Model, ModelCreate, ModelPublic, ScalingSchedule
+from .models import (
+    Model,
+    ModelCreate,
+    ModelPublic,
+    ModelSource,
+    PDPlanCommit,
+    ScalingSchedule,
+    default_backend,
+)
+from .pd_mode_resolution import PDDeploymentResolution
 from .source import unknown_keys
 
 # Fields the server derives or that bind a row to one environment. Dropped on
@@ -48,6 +57,7 @@ SERVER_MANAGED_FIELDS = frozenset(
         "owner_principal_id",
         "access_policy",
         "revision_history_limit",
+        "pd_plan_commit",
     }
 )
 
@@ -169,7 +179,11 @@ def deployment_entry(
     model: Model, enable_model_route: bool, cluster_name: Optional[str]
 ) -> Dict[str, Any]:
     """One document entry for a stored deployment."""
+    # Export and preview the same effective backend a legacy import resolves,
+    # so an untouched backup never asks to overwrite a running deployment.
     data = model.model_dump(mode="json")
+    if not model.backend:
+        data["backend"] = default_backend(model).value
     if model.scaling_schedule and model.scaling_schedule.enabled:
         data["replicas"] = model.scaling_schedule.baseline_replicas
     return _entry_projection(
@@ -282,6 +296,8 @@ class DeploymentImportRequest(BaseModel):
     entry: one that disagrees with the row moves the deployment there, under
     the same stopped-deployment gate as the rest of an overwrite."""
     dry_run: bool = False
+    versioned_pd: bool = False
+    pd_plan_commits: Dict[str, PDPlanCommit] = {}
     """Plan only, write nothing."""
     overwrite: List[str] = []
     """Deployments the caller agreed to replace, by name. An entry that would
@@ -332,6 +348,7 @@ class DeploymentPlanEntry(BaseModel):
     in front of them to edit."""
     changes: List[DeploymentChange] = []
     """Populated for an overwrite; what replacing the row would alter."""
+    pd_preview: Optional[PDDeploymentResolution] = None
     errors: List[str] = []
     """Unlabelled: the entry they belong to is named right here."""
 
@@ -367,10 +384,57 @@ class LoadedEntry(NamedTuple):
     because it is the document's field rather than ``ModelCreate``'s: the
     route resolves the name against the caller's Org, which parsing cannot
     reach."""
+    raw_backend: Optional[str] = None
+    """Backend spelling from the document before canonicalization."""
+    raw_role_backends: Optional[Dict[str, Any]] = None
+    """Role backend spellings from the document, keyed by role name."""
 
     @property
     def label(self) -> str:
         return entry_label(self.index, self.name)
+
+
+def _raw_backend_fields(raw: Dict[str, Any]) -> tuple[Optional[str], Dict[str, Any]]:
+    raw_backend = raw.get("backend")
+    if not isinstance(raw_backend, str):
+        raw_backend = None
+    raw_role_backends: Dict[str, Any] = {}
+    raw_roles = raw.get("roles")
+    if isinstance(raw_roles, list):
+        raw_role_backends = {
+            item["name"]: item.get("backend")
+            for item in raw_roles
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+    return raw_backend, raw_role_backends
+
+
+def preserve_unchanged_import_backends(
+    entry: ModelCreate,
+    *,
+    raw_backend: Optional[str],
+    raw_role_backends: Optional[Dict[str, Any]],
+    stored: Optional[Model],
+) -> None:
+    """Keep stored backend spellings for unchanged values unless enabling PD."""
+    if stored is None:
+        return
+    # A new PD plan must use the same canonical engine names for preview,
+    # role validation and persistence, including roles that inherit the backend.
+    if stored.disaggregation is None and entry.disaggregation is not None:
+        return
+    if raw_backend and raw_backend == stored.backend:
+        entry.backend = stored.backend
+    if raw_role_backends and entry.roles and stored.roles:
+        stored_backends = {role.name: role.backend for role in stored.roles}
+        for role in entry.roles:
+            raw_backend_for_role = raw_role_backends.get(role.name)
+            stored_backend = stored_backends.get(role.name)
+            if (
+                isinstance(raw_backend_for_role, str)
+                and raw_backend_for_role == stored_backend
+            ):
+                role.backend = stored_backend
 
 
 def _validation_error_line(error: Dict[str, Any]) -> str:
@@ -495,6 +559,10 @@ def load_deployments(text: str) -> List[LoadedEntry]:
         if unknown:
             errors.append(f"unknown field(s): {', '.join(unknown)}")
         try:
+            # Older exports could leave backend unset. Resolve only those
+            # spellings, then apply the full create validation to the entry.
+            if spec.get("backend") in (None, ""):
+                spec["backend"] = default_backend(ModelSource.model_validate(spec))
             entry = ModelCreate.model_validate(spec)
         except ValidationError as e:
             errors.extend(_validation_error_line(error) for error in e.errors())
@@ -510,7 +578,16 @@ def load_deployments(text: str) -> List[LoadedEntry]:
             )
             continue
         first_index_by_name[entry.name] = index
+        raw_backend, raw_role_backends = _raw_backend_fields(raw)
         loaded.append(
-            LoadedEntry(index, entry.name, entry, errors, cluster_name=cluster_name)
+            LoadedEntry(
+                index,
+                entry.name,
+                entry,
+                errors,
+                cluster_name=cluster_name,
+                raw_backend=raw_backend,
+                raw_role_backends=raw_role_backends,
+            )
         )
     return loaded

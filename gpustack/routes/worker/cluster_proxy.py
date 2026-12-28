@@ -44,6 +44,7 @@ _REQUEST_HEADER_SKIP = {
     "x-forwarded-host",
     "x-forwarded-port",
     "x-forwarded-proto",
+    "x-gpustack-gateway-hop",
 }
 _RESPONSE_HEADER_SKIP = {
     "transfer-encoding",

@@ -30,7 +30,11 @@ def captured(monkeypatch):
 
     async def fake_create(session, source, update=None, auto_commit=True):
         source.id = 1
+        state["created"] = source
         return source
+
+    async def fake_default_class(session):
+        return SimpleNamespace(id=3, name="baseline").__class__(id=3)
 
     async def fake_set_password(
         session, user_id, password, require_password_change=False, auto_commit=True
@@ -44,6 +48,11 @@ def captured(monkeypatch):
 
     monkeypatch.setattr(User, "first_by_fields", fake_first_by_fields)
     monkeypatch.setattr(User, "create", fake_create)
+    # The classes are seeded before the bootstrap user; the default is read
+    # through the same lookup the user routes use.
+    monkeypatch.setattr(
+        server_mod, "default_request_priority_class", fake_default_class
+    )
     monkeypatch.setattr(server_mod, "set_password", fake_set_password)
     monkeypatch.setattr(server_mod, "provision_bootstrap_admin_orgs", fake_provision)
     return state
@@ -73,6 +82,9 @@ async def test_reads_password_from_existing_file(tmp_path, captured):
     assert captured["require_password_change"] is True
     # The mounted / existing file is used as-is, never rewritten.
     assert file.read_text() == "from-secret\n"
+    # Given the default class, as a user created through the API is, so the
+    # administrator's own keys may choose one under a policy.
+    assert captured["created"].request_priority_class_id == 3
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from gpustack.policies.base import Allocated
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import clusters, workers
 from gpustack.schemas.clusters import (
@@ -23,6 +24,8 @@ from gpustack.schemas.workers import (
     WorkerUpdate,
 )
 from gpustack.server.services import WorkerService
+
+NO_CLAIMS = Allocated(ram=0, vram={})
 
 
 def _worker(**fields):
@@ -188,12 +191,14 @@ def test_worker_status_keeps_the_startup_value_separate_from_the_admin_override(
 
 @pytest.mark.asyncio
 async def test_worker_get_reads_cluster_default_for_its_own_identity(monkeypatch):
+    from gpustack.server.services import ClusterService, WorkerService
+
     worker = _worker(kv_transfer_ifname="ens5f0")
     cluster = Cluster(name="cluster", id=7, worker_config=_cluster_config("mlx5_2:1"))
-    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker))
     lookup_cluster = AsyncMock(return_value=cluster)
-    monkeypatch.setattr(Cluster, "one_by_id", lookup_cluster)
-    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=(0, {})))
+    monkeypatch.setattr(ClusterService, "get_by_id", lookup_cluster)
+    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=NO_CLAIMS))
     user = SimpleNamespace(kind=PrincipalType.SYSTEM, worker=worker)
     ctx = TenantContext(
         user=user,
@@ -204,17 +209,56 @@ async def test_worker_get_reads_cluster_default_for_its_own_identity(monkeypatch
         scoped_cluster_owner_id=10,
     )
 
-    public = await workers.get_worker(user, ctx, None, worker.id)
+    import json
 
-    assert public.kv_transfer_ifname == "ens5f0"
-    assert public.cluster_kv_transfer_ifname == "mlx5_2:1"
-    lookup_cluster.assert_awaited_once_with(None, worker.cluster_id)
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+
+    assert public["kv_transfer_ifname"] == "ens5f0"
+    assert public["cluster_kv_transfer_ifname"] == "mlx5_2:1"
+    lookup_cluster.assert_awaited_once_with(worker.cluster_id)
 
     cluster.worker_config = _cluster_config("ib0")
-    public = await workers.get_worker(user, ctx, None, worker.id)
-    assert public.cluster_kv_transfer_ifname == "ib0"
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+    assert public["cluster_kv_transfer_ifname"] == "ib0"
 
     user.worker = _worker(id=2)
-    public = await workers.get_worker(user, ctx, None, worker.id)
-    assert public.cluster_kv_transfer_ifname is None
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+    assert public.get("cluster_kv_transfer_ifname") is None
     assert lookup_cluster.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_get_wire_format_matches_jsonable_encoder(monkeypatch):
+    import json
+    from fastapi.encoders import jsonable_encoder
+    from gpustack.schemas.workers import GPUDeviceInfo
+    from gpustack.server.services import WorkerService
+
+    worker = _worker(
+        status={
+            "gpu_devices": [
+                GPUDeviceInfo(index=0, name="Mock GPU", vendor="nvidia").model_dump()
+            ]
+        }
+    )
+    monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=NO_CLAIMS))
+    user = SimpleNamespace(kind=PrincipalType.USER, worker=None)
+    ctx = TenantContext(
+        user=user,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+
+    resp = await workers.get_worker(user, ctx, worker.id)
+    actual = json.loads(resp.body)
+    expected = jsonable_encoder(workers.to_worker_public(worker, False, NO_CLAIMS))
+    assert actual == expected
+    assert "me" in actual
+    assert "provision_progress" in actual
+    assert "labels" in actual["status"]["gpu_devices"][0]
+    assert "maintenance" in actual["status"]["gpu_devices"][0]

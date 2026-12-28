@@ -40,16 +40,22 @@ _GENERATED_SECRET_KEY_RE = re.compile(f"^[0-9a-f]{{{GENERATED_SECRET_KEY_BYTES *
 #
 #   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*_+.])[a-zA-Z\d!@#$%^&*_+.]{6,64}$/
 #
-# The length bound and the allowlist of permitted characters in that regex are
-# the UI's own. A client may be stricter than the server; the server is the
-# authority, and NIST SP 800-63B argues against capping length or restricting
-# the alphabet there.
+# The upper length bound and the allowlist of permitted characters in that
+# regex are the UI's own; the lower bound is enforced here as well, as
+# ``PASSWORD_MIN_LENGTH``. A client may be stricter than the server; the server
+# is the authority, and NIST SP 800-63B argues against capping length or
+# restricting the alphabet there.
 #
 # Both the validator and ``generate_secure_password`` read this, and they have
 # to agree: ``gpustack reset-admin-password`` submits a generated password
 # through the regular UserUpdate path, so anything the generator can emit that
 # the validator would reject turns that command into a 422.
 PASSWORD_SPECIAL_CHARACTERS = "!@#$%^&*_+."
+
+# The shortest password the API accepts, matching the lower bound of the UI's
+# check above. There is no matching maximum: argon2 hashes the whole string, and
+# NIST SP 800-63B asks for long passwords to be accepted.
+PASSWORD_MIN_LENGTH = 6
 
 
 def _as_text(value: Union[str, bytes]) -> str:
@@ -307,7 +313,7 @@ def get_key_pair(key: str) -> Tuple[str, str]:
 def parse_hyphen_uuid(value: str) -> Optional[str]:
     """A canonical hyphenated UUID, or None. The access-key position of a
     legacy worker token holds one."""
-    if not re.match(
+    if len(value) != 36 or not re.match(
         r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", value, re.I
     ):
         return None
@@ -344,6 +350,26 @@ def migrated_token_key_pair(token: str) -> Tuple[str, str]:
 
 
 AUTH_CACHE_HEADER = "x-gpustack-auth-cache"
+DEFAULT_JWT_TOKEN_EXPIRE_MINUTES = 120
+SESSION_ID_MAX_LENGTH = 64
+_LEGACY_SESSION_PREFIX = "legacy:"
+_LEGACY_SESSION_HASH_LENGTH = 48
+
+
+def session_revocation_key(payload: dict, raw_token: str) -> str:
+    """Derive a bounded revocation identifier for a decoded session token.
+
+    Tokens carrying a valid ``sid`` claim use that session identifier directly
+    so sliding renewals share the same revocation record. Tokens issued without
+    a ``sid`` fall back to a truncated SHA-256 digest of the raw token string.
+    """
+    sid = payload.get("sid")
+    if isinstance(sid, str) and sid and len(sid) <= SESSION_ID_MAX_LENGTH:
+        return sid
+    digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[
+        :_LEGACY_SESSION_HASH_LENGTH
+    ]
+    return f"{_LEGACY_SESSION_PREFIX}{digest}"
 
 
 class JWTManager:
@@ -354,15 +380,27 @@ class JWTManager:
         expires_delta: Optional[timedelta] = None,
     ):
         if expires_delta is None:
-            expires_delta = timedelta(minutes=envs.JWT_TOKEN_EXPIRE_MINUTES)
+            expires_delta = timedelta(minutes=DEFAULT_JWT_TOKEN_EXPIRE_MINUTES)
         self.secret_key = secret_key
         self.algorithm = algorithm
         self.expires_delta = expires_delta
 
-    def create_jwt_token(self, username: str):
-        to_encode = {"sub": username}
-        expire = datetime.now(timezone.utc) + self.expires_delta
-        to_encode.update({"exp": expire})
+    @property
+    def expires_in_seconds(self) -> int:
+        return int(self.expires_delta.total_seconds())
+
+    def create_jwt_token(
+        self,
+        username: str,
+        expires_delta: Optional[timedelta] = None,
+        sid: Optional[str] = None,
+    ):
+        delta = expires_delta if expires_delta is not None else self.expires_delta
+        to_encode = {
+            "sub": username,
+            "sid": sid or uuid.uuid4().hex,
+            "exp": datetime.now(timezone.utc) + delta,
+        }
         encoded_jwt = jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
         return encoded_jwt
 

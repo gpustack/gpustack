@@ -387,6 +387,199 @@ async def test_create_stores_the_version_an_omitted_one_resolved_to(monkeypatch)
     assert created.provider_version == "v1"
 
 
+def _runtime_split_provider(*, mixed_topology: bool = False) -> CacheProvider:
+    from gpustack.schemas.cache_providers import CacheProviderComponent
+
+    components = (
+        {
+            "coordinator": CacheProviderComponent(
+                enabled_by="enable_p2p", gpu_access=False
+            ),
+            "server": CacheProviderComponent(topology="per_node", attach_endpoint=True),
+        }
+        if mixed_topology
+        else {}
+    )
+    fields = [CacheProviderField(name="ram_size", type="number", required=True)]
+    if mixed_topology:
+        fields.append(
+            CacheProviderField(name="enable_p2p", type="boolean", default=False)
+        )
+    return CacheProvider(
+        name="LMCache",
+        topology="per_node",
+        attach_locality="node_local",
+        runner_dependency="lmcache",
+        default_version="0.5.9",
+        components=components,
+        versions={
+            "0.5.7": CacheProviderVersionConfig(
+                runtime_images={
+                    "cuda": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                    "cpu": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                }
+            ),
+            "0.5.9": CacheProviderVersionConfig(
+                runtime_images={
+                    "cann-910b": {"9.3": "gpustack/runner:cann9.3-910b-vllm0.34.0"},
+                    "cann-a3": {"9.3": "gpustack/runner:cann9.3-a3-vllm0.34.0"},
+                }
+            ),
+        },
+        fields=fields,
+    )
+
+
+def _runtime_worker(worker_id: int, devices):
+    return SimpleNamespace(
+        id=worker_id,
+        name=f"w{worker_id}",
+        deleted_at=None,
+        cluster_id=1,
+        labels={},
+        system_reserved=None,
+        status=SimpleNamespace(
+            gpu_devices=devices,
+            memory=SimpleNamespace(total=64 * 1024**3),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "devices,requested_version,expected_version",
+    [
+        ([SimpleNamespace(type="cuda", arch_family=None)], None, "0.5.7"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], None, "0.5.9"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910_9392")], None, "0.5.9"),
+        (
+            [
+                SimpleNamespace(type="cann", arch_family="Ascend950"),
+                SimpleNamespace(type="cann", arch_family="Ascend910B2"),
+            ],
+            None,
+            "0.5.9",
+        ),
+        ([], None, "0.5.7"),
+        (None, None, None),
+        (None, "", None),
+    ],
+)
+async def test_create_resolves_omitted_version_per_cluster_runtime(
+    monkeypatch, devices, requested_version, expected_version
+):
+    """When a provider's accelerator families sit on different package
+    versions, omitting provider_version pins the newest version compatible
+    with the target cluster's reported workers and defers pinning while
+    worker GPU inventory is still unreported."""
+    cluster_worker = _runtime_worker(5, devices)
+    _patch_create_prereqs(monkeypatch, worker=cluster_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider())
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cluster_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    created = await cache_services_route.create_cache_service(
+        session=MagicMock(),
+        ctx=_user_ctx(),
+        cache_service_in=_managed_create(
+            worker_id=None, provider_version=requested_version
+        ),
+    )
+
+    assert created.provider_version == expected_version
+
+
+@pytest.mark.asyncio
+async def test_create_mixed_topology_retains_per_node_workers_with_worker_id(
+    monkeypatch,
+):
+    """Pinning a replicas component via worker_id does not restrict enabled
+    per_node components, so version resolution still inspects every matching
+    worker in the cluster."""
+    cpu_worker = _runtime_worker(5, [])
+    ascend_worker = _runtime_worker(
+        6, [SimpleNamespace(type="cann", arch_family="Ascend910B2")]
+    )
+    _patch_create_prereqs(monkeypatch, worker=cpu_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider(mixed_topology=True))
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cpu_worker, ascend_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    created = await cache_services_route.create_cache_service(
+        session=MagicMock(),
+        ctx=_user_ctx(),
+        cache_service_in=_managed_create(worker_id=cpu_worker.id),
+    )
+
+    assert created.provider_version == "0.5.9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "devices,requested_version,accepted",
+    [
+        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.9", False),
+        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.7", True),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], "0.5.7", False),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], "0.5.9", True),
+        ([SimpleNamespace(type="cann", arch_family="Ascend950")], None, False),
+        (None, "0.5.9", True),
+    ],
+)
+async def test_create_rejects_version_incompatible_with_target_workers(
+    monkeypatch, devices, requested_version, accepted
+):
+    """A catalog version whose runtime_images covers none of the target
+    workers' reported runtimes is rejected at creation time rather than
+    failing on every worker at startup."""
+    cluster_worker = _runtime_worker(5, devices)
+    _patch_create_prereqs(monkeypatch, worker=cluster_worker)
+    _patch_provider(monkeypatch, _runtime_split_provider())
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cluster_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    payload = _managed_create(worker_id=None, provider_version=requested_version)
+    if accepted:
+        created = await cache_services_route.create_cache_service(
+            session=MagicMock(),
+            ctx=_user_ctx(),
+            cache_service_in=payload,
+        )
+        assert created.provider_version == requested_version
+    else:
+        with pytest.raises(BadRequestException) as exc_info:
+            await cache_services_route.create_cache_service(
+                session=MagicMock(),
+                ctx=_user_ctx(),
+                cache_service_in=payload,
+            )
+        assert "has no compatible image" in exc_info.value.message
+
+
 @pytest.mark.asyncio
 async def test_update_without_a_version_leaves_the_pinned_one(monkeypatch):
     """An edit carries the fields it changes, so an absent version means

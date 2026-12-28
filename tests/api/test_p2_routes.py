@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.dialects import mysql
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
@@ -542,6 +543,193 @@ async def test_add_group_members_rejects_missing_user(monkeypatch):
             group_id=5,
             body=user_groups_route.GroupMembershipCreate(user_ids=[99]),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+@pytest.mark.parametrize("active_first", [None, True, False])
+async def test_add_group_members_checks_membership_after_locking_group(
+    monkeypatch, dialect, active_first
+):
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
+    load_group = AsyncMock(return_value=group)
+    monkeypatch.setattr(user_groups_route.Principal, "one_by_id", load_group)
+    archived = PrincipalMembership(
+        id=1,
+        parent_principal_id=group.id,
+        member_principal_id=user.id,
+        created_at=user.created_at,
+        deleted_at=user.updated_at,
+    )
+    rows = [archived]
+    if active_first is not None:
+        current = PrincipalMembership(
+            id=2, parent_principal_id=group.id, member_principal_id=user.id
+        )
+        rows.insert(0 if active_first else 1, current)
+    session = _session_returning([user], rows)
+    session.get_bind.return_value.dialect.name = dialect
+    session.execute = AsyncMock()
+    body = user_groups_route.GroupMembershipCreate(user_ids=[user.id])
+
+    async def load_group_after_isolation_is_set(*args, **kwargs):
+        if dialect == "postgresql":
+            session.execute.assert_awaited_once()
+            statement = session.execute.await_args.args[0]
+            assert str(statement) == ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        else:
+            session.execute.assert_not_awaited()
+        return group
+
+    load_group.side_effect = load_group_after_isolation_is_set
+
+    if active_first is not None:
+        with pytest.raises(AlreadyExistsException):
+            await user_groups_route.add_group_members(session, group.id, body)
+        session.add.assert_not_called()
+        session.commit.assert_not_awaited()
+    else:
+        result = await user_groups_route.add_group_members(session, group.id, body)
+        assert [member.user_id for member in result] == [user.id]
+        assert archived.deleted_at is None
+        session.add.assert_called_once_with(archived)
+        session.commit.assert_awaited_once()
+
+    load_group.assert_awaited_once_with(
+        session, group.id, for_update=True, refresh=True
+    )
+    membership_query = session.exec.await_args_list[-1].args[0]
+    assert "FOR UPDATE" not in str(membership_query.compile(dialect=mysql.dialect()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+async def test_remove_group_member_locks_group_before_soft_deleting_membership(
+    monkeypatch, dialect
+):
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
+    load_group = AsyncMock(return_value=group)
+    monkeypatch.setattr(user_groups_route.Principal, "one_by_id", load_group)
+    monkeypatch.setattr(
+        user_groups_route, "_resolve_user", AsyncMock(return_value=user)
+    )
+    membership = MagicMock(spec=PrincipalMembership, delete=AsyncMock())
+    session = _session_returning(membership)
+    session.get_bind.return_value.dialect.name = dialect
+    session.execute = AsyncMock()
+
+    async def load_group_after_isolation_is_set(*args, **kwargs):
+        if dialect == "postgresql":
+            session.execute.assert_awaited_once()
+            statement = session.execute.await_args.args[0]
+            assert str(statement) == ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        else:
+            session.execute.assert_not_awaited()
+        return group
+
+    load_group.side_effect = load_group_after_isolation_is_set
+
+    await user_groups_route.remove_group_member(session, group.id, user.id)
+
+    load_group.assert_awaited_once_with(
+        session, group.id, for_update=True, refresh=True
+    )
+    membership_query = session.exec.await_args.args[0]
+    assert "FOR UPDATE" not in str(membership_query.compile(dialect=mysql.dialect()))
+    membership.delete.assert_awaited_once_with(session, soft=True)
+
+
+@pytest.mark.asyncio
+async def test_add_group_members_invalidates_access_cache_after_commit(monkeypatch):
+    """A group passes on every route shared with it, so each added user's
+    ``get_user_accessible_model_names`` cache must be dropped. That happens
+    only once the memberships are committed: an earlier flush could be
+    refilled from the rows as they were before the change.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    users = [
+        _principal(id=98, kind=PrincipalType.USER, name="user-98"),
+        _principal(id=99, kind=PrincipalType.USER, name="user-99"),
+    ]
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    # Bulk user resolve, then the existing-membership lookup (none yet).
+    session = _session_returning(users, [])
+
+    async def after_commit(*user_ids):
+        session.commit.assert_awaited_once()
+
+    invalidated = AsyncMock(side_effect=after_commit)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.add_group_members(
+        session,
+        group.id,
+        user_groups_route.GroupMembershipCreate(user_ids=[98, 99, 98]),
+    )
+
+    invalidated.assert_awaited_once_with(98, 99)
+
+
+@pytest.mark.asyncio
+async def test_remove_group_member_invalidates_access_cache_after_delete(monkeypatch):
+    """Leaving a group revokes the routes shared with it. Token auth
+    authorizes from the cached accessible-model set, so the removed user's
+    entry must be dropped once the membership is deleted; otherwise those
+    routes stay usable until TTL expiry.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    user = _principal(id=99, kind=PrincipalType.USER, name="user-99")
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    monkeypatch.setattr(
+        user_groups_route, "_resolve_user", AsyncMock(return_value=user)
+    )
+    membership = MagicMock(spec=PrincipalMembership, delete=AsyncMock())
+    session = _session_returning(membership)
+
+    async def after_delete(*user_ids):
+        membership.delete.assert_awaited_once_with(session, soft=True)
+
+    invalidated = AsyncMock(side_effect=after_delete)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.remove_group_member(session, group.id, user.id)
+
+    invalidated.assert_awaited_once_with(99)
+
+
+@pytest.mark.asyncio
+async def test_delete_group_invalidates_access_cache_of_its_members(monkeypatch):
+    """Deleting a group revokes the routes shared with it for every member.
+    The members are only known while the group exists, so they are read
+    before the delete and their cache entries are dropped after it.
+    """
+    group = _principal(id=5, kind=PrincipalType.GROUP, name="team-a")
+    monkeypatch.setattr(
+        user_groups_route.Principal, "one_by_id", AsyncMock(return_value=group)
+    )
+    # The only query is the member lookup.
+    session = _session_returning([98, 99])
+
+    async def delete_after_reading_members(*args, **kwargs):
+        session.exec.assert_awaited_once()
+
+    group.delete = AsyncMock(side_effect=delete_after_reading_members)
+
+    async def after_delete(*user_ids):
+        group.delete.assert_awaited_once_with(session)
+
+    invalidated = AsyncMock(side_effect=after_delete)
+    monkeypatch.setattr(user_groups_route, "delete_accessible_model_cache", invalidated)
+
+    await user_groups_route.delete_group(session, group.id)
+
+    invalidated.assert_awaited_once_with(98, 99)
 
 
 # ---- _resolve_dashboard_scope ----------------------------------------------
