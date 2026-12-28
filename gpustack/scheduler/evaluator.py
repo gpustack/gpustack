@@ -3044,7 +3044,10 @@ def _extract_definition_launch_config(
     get_env = getattr(definition, "get_backend_env", None)
     if callable(get_env):
         try:
-            backend_env = dict(get_env(resolved_version) or {})
+            # A removed pin can still select the latest image and entrypoint.
+            # The Worker renders the command with backend defaults in that case.
+            env_version = resolved_version if version_config is not None else None
+            backend_env = dict(get_env(env_version) or {})
         except Exception as exc:
             logger.warning(
                 "Failed to load backend env for %s version %s: %s",

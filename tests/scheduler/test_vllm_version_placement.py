@@ -322,6 +322,51 @@ async def test_family_version_uses_owner_env_for_rendering_only(deployment, vers
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "default_tp,latest_tp,model_env,image,expected",
+    [
+        ("1", "2", {}, None, 1),
+        ("2", "1", {}, None, 2),
+        ("1", "2", {"TP": "2"}, None, 2),
+        ("1", "2", {}, "example/pinned", 1),
+    ],
+)
+async def test_removed_family_version_uses_default_command_env(
+    config, monkeypatch, deployment, default_tp, latest_tp, model_env, image, expected
+):
+    model, backend = deployment
+    backend.backend_name = model.backend = "vendor"
+    backend.backend_family = BackendEnum.VLLM
+    backend.is_built_in = False
+    backend.default_run_command = "serve {{model_path}} --tensor-parallel-size={{TP}}"
+    backend.default_env = {"TP": default_tp}
+    latest = backend.version_configs.root[model.backend_version]
+    latest.run_command = "serve {{model_path}} --tp=4"
+    latest.entrypoint = "vllm"
+    latest.env = {"TP": latest_tp}
+    model.backend_version = "removed"
+    model.image_name = image
+    model.env = model_env
+
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(
+        config,
+        monkeypatch,
+        model,
+        linux_nvidia_19_4090_24gx2(),
+        {"vendor": BackendEnum.VLLM},
+    )
+    assert candidate is not None, messages
+    assert len(candidate.gpu_indexes) == expected
+    assert model.model_dump() == before
+
+    template = await evaluator._load_launch_template(None, model, cached_catalog=True)
+    assert template.entrypoint_args == ["vllm"]
+    assert template.run_command == backend.default_run_command
+    assert template.render_env["TP"] == str(expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["", None])
 async def test_explicit_builtin_image_needs_no_version_lookup(deployment, version):
     model, _ = deployment
