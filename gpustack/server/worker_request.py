@@ -322,21 +322,26 @@ def _remaining_timeout(
     timeout: aiohttp.ClientTimeout,
     elapsed: float,
 ) -> aiohttp.ClientTimeout:
-    """Subtract pre-request DNS elapsed time so total/connect share one deadline."""
+    """Subtract pre-request elapsed time while preserving disabled (None/0) timeouts."""
     if elapsed <= 0:
         return timeout
     remaining_total = timeout.total
-    if remaining_total is not None:
+    if remaining_total is not None and remaining_total > 0:
         remaining_total = remaining_total - elapsed
         if remaining_total <= 0:
-            raise TimeoutError("Worker request timed out during host resolution")
+            raise TimeoutError("Worker request timed out before connecting")
     remaining_connect = timeout.connect
-    if remaining_connect is not None:
+    if remaining_connect is not None and remaining_connect > 0:
         remaining_connect = remaining_connect - elapsed
         if remaining_connect <= 0:
-            raise TimeoutError("Worker request timed out during host resolution")
+            raise TimeoutError("Worker request timed out before connecting")
     remaining_sock_connect = timeout.sock_connect
-    if remaining_sock_connect is not None and remaining_total is not None:
+    if (
+        remaining_sock_connect is not None
+        and remaining_sock_connect > 0
+        and remaining_total is not None
+        and remaining_total > 0
+    ):
         remaining_sock_connect = min(remaining_sock_connect, remaining_total)
     return aiohttp.ClientTimeout(
         total=remaining_total,
@@ -355,6 +360,64 @@ def _resolve_env_proxy(
     except LookupError:
         return None, None
     return str(proxy_url), proxy_auth
+
+
+async def _resolve_env_proxy_async(
+    url: str,
+    timeout: aiohttp.ClientTimeout,
+) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
+    """Resolve environment proxy config off the event loop within the timeout budget."""
+    coro = asyncio.to_thread(_resolve_env_proxy, url)
+    budget = _dns_check_timeout(timeout)
+    if budget is not None:
+        return await asyncio.wait_for(coro, timeout=budget)
+    return await coro
+
+
+async def _prepare_direct_worker_request(
+    *,
+    client: aiohttp.ClientSession,
+    hostname: str,
+    port: int,
+    path: str,
+    url: str,
+    use_env_proxy: bool,
+    req_headers: Dict[str, str],
+    timeout: aiohttp.ClientTimeout,
+) -> Tuple[str, Optional[str], Optional[aiohttp.BasicAuth], aiohttp.ClientTimeout]:
+    """Resolve optional env proxy and direct DNS checks within one shared deadline."""
+    env_proxy: Optional[str] = None
+    env_proxy_auth: Optional[aiohttp.BasicAuth] = None
+    request_url = url
+    request_proxy: Optional[str] = None
+    effective_timeout = timeout
+
+    if use_env_proxy and getattr(client, "trust_env", False):
+        started = time.monotonic()
+        env_proxy, env_proxy_auth = await _resolve_env_proxy_async(
+            url, effective_timeout
+        )
+        effective_timeout = _remaining_timeout(
+            effective_timeout, time.monotonic() - started
+        )
+
+    if env_proxy is not None or not uses_safe_worker_resolver(client):
+        started = time.monotonic()
+        resolved_ips = await _check_direct_worker_host(hostname, effective_timeout)
+        effective_timeout = _remaining_timeout(
+            effective_timeout, time.monotonic() - started
+        )
+        if env_proxy is not None and resolved_ips:
+            pinned_ip = resolved_ips[0]
+            if pinned_ip != hostname:
+                request_url = (
+                    f"http://{format_url_host(pinned_ip)}:{port}/{path.lstrip('/')}"
+                )
+                if not any(k.lower() == "host" for k in req_headers):
+                    req_headers["Host"] = f"{format_url_host(hostname)}:{port}"
+            request_proxy = env_proxy
+
+    return request_url, request_proxy, env_proxy_auth, effective_timeout
 
 
 @asynccontextmanager
@@ -392,7 +455,8 @@ async def _request_to_worker(
 
     if client is None:
         raise ValueError(
-            f"No http client available: proxy_client={proxy_client}, no_proxy_client={no_proxy_client}"
+            "No http client available: "
+            f"proxy_client={proxy_client}, no_proxy_client={no_proxy_client}"
         )
 
     req_headers = {"Authorization": f"Bearer {worker.token}"}
@@ -402,38 +466,28 @@ async def _request_to_worker(
     if timeout is None:
         timeout = aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5)
 
-    # Sessions wired with SafeWorkerResolver validate DNS at connect time
-    # (preventing DNS rebinding and respecting aiohttp's timeout natively).
-    # For custom/mock sessions or explicit environment proxies where the proxy
-    # would otherwise resolve the host independently, validate within the
-    # shared deadline and pin proxy requests to the validated IP.
-    env_proxy, env_proxy_auth = (
-        _resolve_env_proxy(url)
-        if proxy_address is None
-        and use_env_proxy
-        and getattr(client, "trust_env", False)
-        else (None, None)
-    )
     request_url = url
     request_proxy = proxy_address
+    env_proxy_auth: Optional[aiohttp.BasicAuth] = None
     effective_timeout = timeout
-    if proxy_address is None and (
-        env_proxy is not None or not uses_safe_worker_resolver(client)
-    ):
-        started = time.monotonic()
-        resolved_ips = await _check_direct_worker_host(hostname, timeout)
-        effective_timeout = _remaining_timeout(timeout, time.monotonic() - started)
-        if env_proxy is not None and resolved_ips:
-            pinned_ip = resolved_ips[0]
-            if pinned_ip != hostname:
-                request_url = (
-                    f"http://{format_url_host(pinned_ip)}:{port}/{path.lstrip('/')}"
-                )
-                if not any(k.lower() == "host" for k in req_headers):
-                    req_headers["Host"] = f"{format_url_host(hostname)}:{port}"
-            request_proxy = env_proxy
+    if proxy_address is None:
+        (
+            request_url,
+            request_proxy,
+            env_proxy_auth,
+            effective_timeout,
+        ) = await _prepare_direct_worker_request(
+            client=client,
+            hostname=hostname,
+            port=port,
+            path=path,
+            url=url,
+            use_env_proxy=use_env_proxy,
+            req_headers=req_headers,
+            timeout=timeout,
+        )
 
-    allowed_proxy = proxy_address or env_proxy
+    allowed_proxy = proxy_address or request_proxy
     request_kwargs = {
         "method": method,
         "url": request_url,
@@ -444,7 +498,7 @@ async def _request_to_worker(
         "proxy": request_proxy,
         "allow_redirects": False,
     }
-    if env_proxy is not None and env_proxy_auth is not None:
+    if request_proxy is not None and env_proxy_auth is not None:
         request_kwargs["proxy_auth"] = env_proxy_auth
 
     with worker_request_span(

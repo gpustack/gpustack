@@ -756,6 +756,107 @@ async def test_request_to_worker_env_proxy_pins_validated_ip_and_honors_no_proxy
 
 
 @pytest.mark.asyncio
+async def test_request_to_worker_preserves_disabled_zero_timeout_with_env_proxy(
+    monkeypatch,
+):
+    import aiohttp
+    from yarl import URL
+
+    now = 10.0
+
+    def fake_monotonic():
+        nonlocal now
+        now += 0.05
+        return now
+
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    monkeypatch.setattr(
+        worker_request, "time", SimpleNamespace(monotonic=fake_monotonic)
+    )
+    monkeypatch.setattr(
+        aiohttp.helpers,
+        "get_env_proxy_for_url",
+        lambda _url: (URL("http://127.0.0.1:8888"), None),
+    )
+    client = SimpleNamespace(
+        trust_env=True, request=AsyncMock(side_effect=fake_request)
+    )
+
+    resp, body = await worker_request.request_to_worker(
+        worker=_worker(),
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+        timeout=aiohttp.ClientTimeout(total=0, connect=0),
+    )
+
+    assert resp.status == 200
+    assert body == b"ok"
+    assert captured["timeout"].total == 0
+    assert captured["timeout"].connect == 0
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_env_proxy_lookup_runs_in_thread_and_shares_deadline(
+    monkeypatch,
+):
+    import threading
+    import aiohttp
+    from yarl import URL
+
+    main_thread_id = threading.get_ident()
+    lookup_thread_ids = []
+    now = 200.0
+
+    def fake_monotonic():
+        return now
+
+    def slow_proxy_lookup(_url):
+        nonlocal now
+        lookup_thread_ids.append(threading.get_ident())
+        now += 0.07
+        return URL("http://127.0.0.1:8888"), None
+
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    monkeypatch.setattr(
+        worker_request, "time", SimpleNamespace(monotonic=fake_monotonic)
+    )
+    monkeypatch.setattr(aiohttp.helpers, "get_env_proxy_for_url", slow_proxy_lookup)
+    client = SimpleNamespace(
+        trust_env=True, request=AsyncMock(side_effect=fake_request)
+    )
+
+    await worker_request.request_to_worker(
+        worker=_worker(),
+        method="GET",
+        path="healthz",
+        proxy_client=client,
+        no_proxy_client=client,
+        timeout=aiohttp.ClientTimeout(total=0.1, sock_connect=0.1),
+    )
+
+    assert len(lookup_thread_ids) == 1
+    assert lookup_thread_ids[0] != main_thread_id
+    assert captured["timeout"].total == pytest.approx(0.03, abs=1e-6)
+    assert captured["timeout"].sock_connect == pytest.approx(0.03, abs=1e-6)
+
+
+@pytest.mark.asyncio
 async def test_stream_response_chunks_yields_long_line_before_reading_more():
     prefix = b"data: " + b"x" * 4096
     first_line_consumed = False
