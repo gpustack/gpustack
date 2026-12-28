@@ -219,6 +219,132 @@ async def test_family_command_uses_effective_env(monkeypatch, env, expected):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"run_command": "--tp={{gpu_count}} --dp=2"},
+        {"run_command": "--tp={{gpu_count}} --pp-size=1 --dp=2"},
+        {"run_command": COMMAND + " --dp-size=2"},
+        {"backend_version": VERSION},
+        {"run_command": COMMAND, "backend_parameters": ["--dp=2"]},
+        {
+            "run_command": COMMAND + " --dp=1 --enable-dp-attention",
+            "backend_parameters": ["--attn-dp-size=2 --data-parallel-size 2"],
+        },
+    ],
+)
+@pytest.mark.parametrize(
+    "widths,manual", [([2], False), ([1, 1, 1], False), ([2, 2], True)]
+)
+async def test_local_tp_pipeline_refuses_independent_copies(
+    config, monkeypatch, catalog, options, widths, manual
+):
+    version = catalog.return_value[0].version_configs.root[VERSION]
+    version.run_command = "--tp={{LOCAL_TP}} --pipeline-parallel-size=2 --dp=2"
+    candidate, messages, _ = await _select(
+        config, monkeypatch, widths, manual=manual, **options
+    )
+    assert candidate is None
+    message = " ".join(messages)
+    assert "--dp-size=1" in message
+    assert "replicas" in message and "fixed TP" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters",
+    [
+        (COMMAND + " --dp=2", ["--dp-size=1"]),
+        (COMMAND + " --dp-size=2 --enable-dp-attention", []),
+        (COMMAND, ["--dp-size=2", "--enable-dp-attention"]),
+        (COMMAND + " --attn-dp-size=2", []),
+        (COMMAND + " --name 'text --dp-size=2'", []),
+    ],
+)
+async def test_local_tp_pipeline_keeps_shared_weights(
+    config, monkeypatch, catalog, command, parameters
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        run_command=command,
+        backend_parameters=parameters,
+    )
+    assert candidate, messages
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry,parameters,allowed",
+    [
+        ("--dp-size=2", [], False),
+        ("--dp-size=2 --enable-dp-attention", [], True),
+        ("--dp-size=2", ["--dp=1"], True),
+        ("--dp-size=2 --enable-dp-attention", ["--attn-dp-size=2"], False),
+    ],
+)
+async def test_local_tp_pipeline_checks_effective_dp(
+    config, monkeypatch, catalog, entry, parameters, allowed
+):
+    catalog.return_value[0].default_entrypoint = f"sglang serve {entry}"
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        backend_version=VERSION,
+        backend_parameters=parameters,
+    )
+    if allowed:
+        assert candidate, messages
+        assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    else:
+        assert candidate is None
+        assert "--dp-size=1" in " ".join(messages)
+
+
+@pytest.mark.asyncio
+async def test_fixed_tp_allows_independent_dp(config, monkeypatch, catalog):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        run_command=COMMAND + " --dp=2",
+        backend_parameters=["--tp=1"],
+    )
+    assert candidate, messages
+    assert len(candidate.gpu_indexes) == 4
+    assert candidate.parallelism == {"tp": 1, "pp": 2, "dp": 2}
+
+
+@pytest.mark.asyncio
+async def test_manual_width_defers_local_tp_dp_refusal_to_selection(catalog):
+    model = Model(
+        name="pool",
+        backend=BackendEnum.SGLANG,
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        run_command=COMMAND + " --dp-size=2",
+        gpu_selector=GPUSelector(gpu_ids=["a:cuda:0", "b:cuda:0"]),
+    )
+    session = AsyncMock()
+    await scheduler.set_sglang_manual_width(session, model, {}, before_metadata=True)
+    assert model.gpu_selector.gpus_per_replica is None
+    _, _, errors = await scheduler._sglang_selector_model(
+        session, model, BackendEnum.SGLANG, None
+    )
+    assert "--dp-size=1" in " ".join(errors)
+
+    model.env = {"GPUSTACK_SKIP_GPU_COUNT_CHECK": "1"}
+    _, stages, errors = await scheduler._sglang_selector_model(
+        session, model, BackendEnum.SGLANG, None
+    )
+    assert not errors
+    assert stages is None
+
+
+@pytest.mark.asyncio
 async def test_standalone_selector_infers_local_stages(config, catalog):
     model = Model(
         name="standalone",

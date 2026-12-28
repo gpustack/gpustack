@@ -45,6 +45,7 @@ from gpustack.policies.utils import (
     sort_gpu_indexes_by_allocatable_rate,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     ModelInstance,
     ComputedResourceClaim,
     Model,
@@ -106,8 +107,42 @@ _DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
 LocalTPStages = Union[Literal["auto"], int, None]
 
 
+class IncompatibleLocalTP(EngineCompatibilityError):
+    """A local TP launch cannot map the requested ranks to Workers."""
+
+
+def _local_tp_single_copy(model: Model, argv: List[str]) -> bool:
+    if find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is None:
+        return True
+    dp = find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True)
+    if dp is None or dp < 1:
+        return False
+    if dp == 1:
+        return True
+    if should_skip_gpu_count_check(model, backend_family=BackendEnum.SGLANG):
+        return False
+    # Legacy attention DP shares the TP group. With separate attention DP
+    # greater than one, --dp-size still specifies independent copies.
+    if find_bool_parameter(
+        argv, ["enable-dp-attention"], last_wins=True, tokenized=True
+    ):
+        attention = find_last_int_parameter(
+            argv, ["attn-dp-size", "attention-data-parallel-size"], tokenized=True
+        )
+        if (attention or 1) <= 1:
+            return True
+    raise IncompatibleLocalTP(
+        "SGLang local TP uses all allocated GPUs on each worker and cannot fit "
+        f"independent --dp-size={dp}. Use --dp-size=1 with more replicas "
+        "or set a fixed TP on one worker."
+    )
+
+
 def get_local_tp_stages(
-    model: Model, *, command_args: Optional[List[str]] = None
+    model: Model,
+    *,
+    command_args: Optional[List[str]] = None,
+    entrypoint_args: Optional[List[str]] = None,
 ) -> Optional[int]:
     """Read PP only when TP will occupy a whole local allocation."""
     if (
@@ -134,11 +169,7 @@ def get_local_tp_stages(
     argv = [*command_args, *command.flatten_to_argv(model.backend_parameters)]
     if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
         return None
-    # Independent copies have a different mapping of ranks to hosts.
-    if (
-        find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is not None
-        and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
-    ):
+    if not _local_tp_single_copy(model, [*(entrypoint_args or []), *argv]):
         return None
     stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
     return stages if stages and stages > 1 else None
