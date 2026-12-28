@@ -173,7 +173,7 @@ Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
-同一 release 中的 Worker 默认通过 Server 内部服务的专用端口上报。自定义 Server URL 沿用该地址的路由。直连 API 端口的请求仍由主进程处理。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
+同一 release 中的 Worker 默认通过 Server 内部服务的专用端口上报。远程 Worker 使用 Ingress 地址时，向该地址的 `POST /v2/traces/otlp` 上报。Ingress 将这条路径转发给同一个接收进程。接收进程先校验 Worker 凭证和认证策略，再分配上传名额。接收端口（默认 `30082`）只需在内部网络开放。直连 API 端口的请求仍由主进程处理。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
 
 对于 GitOps 部署，在 Server release 所在命名空间创建 Secret，并将名称设为 `tracing.tempo.queryTLSSecretName`。Secret 应包含 `ca.crt`、`server.crt`、`server.key`、`client.crt` 和 `client.key`。服务端证书必须覆盖 `<release>-tempo.<namespace>.svc.<cluster-domain>`。更新服务端和客户端证书时使用同一个 CA。创建新 Secret 并更新 Helm values 中的名称，使 Tempo 和 Server Pod 使用新证书完成更新。 还需包含 `tls.crt` 和 `tls.key`，内容分别与 `client.crt` 和 `client.key` 相同，供 Higress 通过 SDS 获取。升级后重启现有模型实例，以配置实例专属追踪凭据。
 

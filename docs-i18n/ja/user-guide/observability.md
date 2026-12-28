@@ -169,7 +169,7 @@ Tempo と Alloy のイメージは `global.hub` を使用します。デフォ�
 
 チャートはサーバー Pod から独立して Tempo を実行し、デフォルトで `/var/tempo` に `emptyDir` をマウントします。Tempo Pod を置き換えると、このボリュームに保存したトレースは失われます。Pod の置き換え後もトレースを保持するには、リリースと同じ名前空間にある既存の PVC を `tracing.tempo.existingClaim` に指定します。ボリュームへの書き込みを UID またはグループ `10001` に許可してください。ブロックの保持期間を変更するには、`tracing.tempo.retention` を設定してリリースをアップグレードします。 保持期間が空または無効な場合は `168h` が使われます。
 
-同じリリースの Worker は既定で Server の内部サービスの専用ポートに送信します。Server URL を指定すると、その経路が使われます。API ポートへの直接送信はメインプロセスが処理します。Server と組み込み Higress は相互 TLS で Tempo に書き込み、推論コンテナーには Tempo のクライアント認証情報を渡しません。
+同じリリースの Worker は既定で Server の内部サービスの専用ポートに送信します。Ingress の URL を使うリモート Worker は、そのホストの `POST /v2/traces/otlp` に送信します。Ingress はこのパスを同じ受信プロセスに転送します。受信プロセスは Worker の認証情報と認証ポリシーを確認してから、送信の処理枠を確保します。受信ポート（既定は `30082`）は内部ネットワークにのみ公開してください。API ポートへの直接送信はメインプロセスが処理します。Server と組み込み Higress は相互 TLS で Tempo に書き込み、推論コンテナーには Tempo のクライアント認証情報を渡しません。
 
 GitOps デプロイでは、サーバーリリースの名前空間に Secret を作成し、その名前を `tracing.tempo.queryTLSSecretName` に設定します。Secret には `ca.crt`、`server.crt`、`server.key`、`client.crt`、`client.key` を含めます。サーバー証明書は `<release>-tempo.<namespace>.svc.<cluster-domain>` をカバーする必要があります。サーバー証明書とクライアント証明書の更新には同じ CA を使います。新しい Secret を作成して Helm values の名前を更新すると、Tempo とサーバーの Pod が新しい証明書で更新されます。 SDS 経由で Higress が取得できるよう、`client.crt` と `client.key` と同じ内容をそれぞれ `tls.crt` と `tls.key` にも設定してください。アップグレード後は既存のモデルインスタンスを再起動してトレース認証情報を設定してください。
 

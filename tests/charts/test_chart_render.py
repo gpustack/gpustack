@@ -270,10 +270,10 @@ def _check_trace_ingest_routes(docs, port):
     paths = ingress["spec"]["rules"][0]["http"]["paths"]
     assert paths[-1]["path"] == "/"
     assert [
-        p["backend"]["service"]["port"]["number"]
+        (p["backend"]["service"]["name"], p["backend"]["service"]["port"]["number"])
         for p in paths
         if p["path"] == "/v2/traces/otlp" and p["pathType"] == "Exact"
-    ] == expected
+    ] == [("gpustack-server-cluster-ip", value) for value in expected]
     for name in ("gpustack-server", "gpustack-server-cluster-ip"):
         service = next(
             d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name
