@@ -1100,3 +1100,46 @@ def test_custom_start_passes_distributed_flag_to_configured_env(distributed):
     assert recorded == [distributed]
     assert len(created) == 1
     assert created[0]["env"] == {"TEST_ENV": str(distributed)}
+
+
+def test_custom_build_command_args_preserves_json_and_continuations():
+    """Non-router custom run commands keep JSON tokens intact and strip shell
+    continuations and stray trailing backslashes."""
+
+    class _StubBackend:
+        def replace_command_param(self, *, command=None, **kwargs):
+            return command or ""
+
+    server = CustomServer.__new__(CustomServer)
+    server._model_spec = SimpleNamespace(disaggregation=None, roles=[])
+    server._model = SimpleNamespace(
+        disaggregation=None,
+        roles=[],
+        run_command=(
+            "python server.py \\\n"
+            '  --extra={"note": "don\'t fail", "items": [1, 2]} '
+            "--port 8000 \\"
+        ),
+        backend_version=None,
+        name="custom-json",
+        env={},
+        backend_parameters=[],
+    )
+    server._model_instance = SimpleNamespace(role=None, port=8000, model_name="m")
+    server._model_path = "/models/m"
+    server._worker = SimpleNamespace(ip="10.0.0.1")
+    server.inference_backend = _StubBackend()
+    server._get_selected_gpu_devices = lambda: []
+    server._get_serving_port = lambda: 8000
+    server._flatten_backend_param = lambda: []
+    server._get_injected_backend_parameters = lambda a, b, c: []
+
+    args, injected = server._build_command_args()
+    assert args == [
+        "python",
+        "server.py",
+        '--extra={"note": "don\'t fail", "items": [1, 2]}',
+        "--port",
+        "8000",
+    ]
+    assert injected == []

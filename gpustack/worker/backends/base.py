@@ -76,6 +76,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     format_backend_parameters,
     is_parameter_key,
+    safe_split,
     trust_remote_code_enabled,
 )
 from gpustack.utils.model_instance_workers import (
@@ -2292,7 +2293,7 @@ exec "$@"
                 port=port,
             )
             if command:
-                return shlex.split(command), False
+                return safe_split(command), False
             return default_args, True
 
         if not self.inference_backend:
@@ -2327,7 +2328,7 @@ exec "$@"
             env={**self._family_backend_env(), **(self._model.env or {})},
         )
         if command:
-            return shlex.split(command), False
+            return safe_split(command), False
 
         # Return original default_args by default
         return default_args, True
