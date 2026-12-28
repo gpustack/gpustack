@@ -4573,6 +4573,78 @@ def test_custom_command_equal_to_default_arguments_keeps_its_source():
     assert server.build_versioned_command_args(defaults) == (defaults, False)
 
 
+def test_build_versioned_command_args_preserves_json_and_continuations():
+    """Unquoted JSON values and shell line continuations survive tokenization."""
+    server = _make_versioned_args_server(
+        run_command=(
+            "--model {{model_path}} \\\n"
+            '  --override-generation-config={"stop": ["</s>", "end turn"]} '
+            "--port {{port}} \\"
+        )
+    )
+    args, uses_default = server.build_versioned_command_args(["--default"])
+    assert not uses_default
+    assert args == [
+        "--model",
+        "/models/qwen",
+        '--override-generation-config={"stop": ["</s>", "end turn"]}',
+        "--port",
+        "8000",
+    ]
+
+
+def test_build_versioned_command_args_frozen_preserves_json_and_continuations():
+    """Frozen PD role run commands use the same JSON- and continuation-safe split."""
+    from types import SimpleNamespace
+
+    server = _make_versioned_args_server(run_command="--model /models/qwen")
+    server._model_spec = SimpleNamespace(_frozen_pd_mode=object())
+    server._render_frozen_run_command = lambda model_path=None, port=None: (
+        "--model /models/qwen \\\n"
+        '  --extra={"note": "don\'t fail"} '
+        "--port 8000 \\"
+    )
+    args, uses_default = server.build_versioned_command_args(["--default"])
+    assert not uses_default
+    assert args == [
+        "--model",
+        "/models/qwen",
+        '--extra={"note": "don\'t fail"}',
+        "--port",
+        "8000",
+    ]
+
+
+def test_build_versioned_command_args_rejects_unbalanced_quotes():
+    """Malformed quotes continue to fail tokenization loudly."""
+    server = _make_versioned_args_server(run_command='--model "/unbalanced')
+    with pytest.raises(ValueError):
+        server.build_versioned_command_args(["--default"])
+
+
+@pytest.mark.parametrize(
+    "run_command,expected",
+    [
+        (
+            r'--model /models/qwen --c={\"a\":\"b\"}',
+            ["--model", "/models/qwen", '--c={"a":"b"}'],
+        ),
+        (
+            r'--model /models/qwen "--c={\"a\": \"b c\"}"',
+            ["--model", "/models/qwen", '--c={"a": "b c"}'],
+        ),
+    ],
+)
+def test_build_versioned_command_args_preserves_shell_escaped_json(
+    run_command, expected
+):
+    """Shell-escaped JSON after '=' continues to unescape as shlex.split does."""
+    server = _make_versioned_args_server(run_command=run_command)
+    args, uses_default = server.build_versioned_command_args(["--default"])
+    assert not uses_default
+    assert args == expected
+
+
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
 def test_observability_does_not_depend_on_default_argument_identity(
     tmp_path, monkeypatch, engine
