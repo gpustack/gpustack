@@ -579,6 +579,38 @@ def _looks_like_parameter(value: str) -> bool:
         return True
 
 
+def _scan_json_segment_end(text: str, start: int) -> Optional[int]:
+    """Return the exclusive end index of a JSON segment, or None if shell-escaped."""
+    depth = 0  # Bracket nesting level
+    in_string = False  # Whether we're inside a quoted string
+    escape = False  # Whether previous char was backslash
+    j = start
+    n = len(text)
+
+    while j < n:
+        c = text[j]
+        if escape:
+            escape = False
+        elif c == "\\":
+            if not in_string:
+                # A backslash outside a JSON string indicates shell escaping
+                # (for example --c={\"a\":\"b\"}); leave it for shlex.split.
+                return None
+            escape = True
+        elif c == '"':
+            in_string = not in_string
+        elif not in_string:
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+        j += 1
+
+    return j
+
+
 def _mask_json_segments(text: str):
     """
     Replace JSON segments with placeholders before shlex.split.
@@ -604,37 +636,11 @@ def _mask_json_segments(text: str):
             and text[i + 1] in "{["
         ):
             start = i + 1
-            j = start
-
-            # Track state for proper JSON parsing
-            depth = 0  # Bracket nesting level
-            in_string = False  # Whether we're inside a quoted string
-            escape = False  # Whether previous char was backslash
-
-            # Manually parse to find the matching closing bracket
-            while j < n:
-                c = text[j]
-
-                # Handle escape sequences (e.g., \" inside strings)
-                if escape:
-                    escape = False
-                elif c == "\\":
-                    escape = True
-                # Toggle string state on unescaped quotes
-                elif c == '"':
-                    in_string = not in_string
-                # Only count brackets outside of strings
-                elif not in_string:
-                    if c in "{[":
-                        depth += 1
-                    elif c in "}]":
-                        depth -= 1
-                        # Found matching closing bracket
-                        if depth == 0:
-                            j += 1
-                            break
-
-                j += 1
+            j = _scan_json_segment_end(text, start)
+            if j is None:
+                result.append(separator)
+                i += 1
+                continue
 
             json_text = text[start:j]
             if separator != "=":

@@ -319,6 +319,26 @@ def test_safe_split_placeholder_collision():
 
 
 @pytest.mark.parametrize(
+    'expr,expected',
+    [
+        (r'--c={\"a\":\"b\"}', ['--c={"a":"b"}']),
+        (r'"--c={\"a\": \"b c\"}"', ['--c={"a": "b c"}']),
+        (r'"--c=[\"x\", \"y z\"]"', ['--c=["x", "y z"]']),
+        (r'"--c={\"a\": {\"b\": \"c\"}}"', ['--c={"a": {"b": "c"}}']),
+        (r'"--c={\"a\": [1, 2]}"', ['--c={"a": [1, 2]}']),
+        (r'--c={"a": "say \"hi\""}', [r'--c={"a": "say \"hi\""}']),
+        (
+            r'"--c={\"a\": \"b c\"}" --hf-overrides={"k": "v w"}',
+            ['--c={"a": "b c"}', '--hf-overrides={"k": "v w"}'],
+        ),
+        (r"--c='{\"a\": \"b\"}'", [r'--c={\"a\": \"b\"}']),
+    ],
+)
+def test_safe_split_preserves_shell_escaped_json(expr, expected):
+    assert safe_split(expr) == expected
+
+
+@pytest.mark.parametrize(
     'token,expected',
     [
         ('--foo', True),

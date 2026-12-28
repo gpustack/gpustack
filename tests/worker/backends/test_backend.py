@@ -4622,6 +4622,29 @@ def test_build_versioned_command_args_rejects_unbalanced_quotes():
         server.build_versioned_command_args(["--default"])
 
 
+@pytest.mark.parametrize(
+    "run_command,expected",
+    [
+        (
+            r'--model /models/qwen --c={\"a\":\"b\"}',
+            ["--model", "/models/qwen", '--c={"a":"b"}'],
+        ),
+        (
+            r'--model /models/qwen "--c={\"a\": \"b c\"}"',
+            ["--model", "/models/qwen", '--c={"a": "b c"}'],
+        ),
+    ],
+)
+def test_build_versioned_command_args_preserves_shell_escaped_json(
+    run_command, expected
+):
+    """Shell-escaped JSON after '=' continues to unescape as shlex.split does."""
+    server = _make_versioned_args_server(run_command=run_command)
+    args, uses_default = server.build_versioned_command_args(["--default"])
+    assert not uses_default
+    assert args == expected
+
+
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
 def test_observability_does_not_depend_on_default_argument_identity(
     tmp_path, monkeypatch, engine
