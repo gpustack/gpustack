@@ -1581,15 +1581,23 @@ async def test_cancelled_worker_auth_releases_pending_lookup_after_failure(monke
     assert not read._log_traceback
 
 
-@pytest.mark.asyncio
-async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(monkeypatch):
-    from gpustack.api import auth
+@pytest.fixture(scope="module")
+def trace_management_app():
     from gpustack.routes.routes import management_router
 
     app = FastAPI()
     app.include_router(management_router)
     exceptions.register_handlers(app)
     app.state.server_config = MagicMock()
+    return app
+
+
+@pytest.mark.asyncio
+async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(
+    monkeypatch, trace_management_app
+):
+    from gpustack.api import auth
+
     monkeypatch.setattr(trace_routes, "_TRACE_INGEST_TIMEOUT", 0.1)
     release, finished = asyncio.Event(), asyncio.Event()
 
@@ -1602,7 +1610,7 @@ async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(monkeyp
 
     monkeypatch.setattr(auth, "get_user_from_api_token", lookup)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://local"
+        transport=httpx.ASGITransport(app=trace_management_app), base_url="http://local"
     ) as client:
         upload = asyncio.create_task(
             client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
@@ -1610,7 +1618,7 @@ async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(monkeyp
         try:
             done, _ = await asyncio.wait([upload], timeout=0.5)
             assert done and upload.result().status_code == 503
-            assert not hasattr(app.state, "trace_upload_slots")
+            assert not hasattr(trace_management_app.state, "trace_upload_slots")
         finally:
             release.set()
             await asyncio.gather(upload, return_exceptions=True)
@@ -1618,15 +1626,13 @@ async def test_direct_api_trace_upload_bounds_uncached_credential_lookup(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_trace_upload_redacts_wrapped_api_credential_errors(monkeypatch, caplog):
+async def test_trace_upload_redacts_wrapped_api_credential_errors(
+    monkeypatch, caplog, trace_management_app
+):
     from sqlalchemy.exc import OperationalError
-    from gpustack.api import auth
-    from gpustack.routes.routes import management_router
 
-    app = FastAPI()
-    app.include_router(management_router)
-    exceptions.register_handlers(app)
-    app.state.server_config = MagicMock()
+    from gpustack.api import auth
+
     failure = OperationalError(
         "select sensitive_column",
         ("sensitive_parameter",),
@@ -1636,7 +1642,7 @@ async def test_trace_upload_redacts_wrapped_api_credential_errors(monkeypatch, c
         auth, "_get_api_token_candidates", AsyncMock(side_effect=failure)
     )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://local"
+        transport=httpx.ASGITransport(app=trace_management_app), base_url="http://local"
     ) as client:
         result = await client.post("/v2/traces/otlp", headers=_WORKER_HEADERS)
     assert result.status_code == 503
