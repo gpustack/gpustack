@@ -115,11 +115,14 @@ def _monitoring_summary(data: dict) -> dict:
                 stats.append(
                     {**_project(series, ('name', 'statistic', 'dimensions')), **summary}
                 )
-        # Preserve range summaries, including censored quantile lower bounds.
+        # Preserve range summaries, including censored quantile bounds.
         ranges = [
             entry
             for entry in metric.get('summaries') or []
-            if entry.get('value') is not None or entry.get('lower_bound') is not None
+            if any(
+                entry.get(field) is not None
+                for field in ('value', 'lower_bound', 'upper_bound')
+            )
         ]
         if stats or ranges:
             metrics[key] = {

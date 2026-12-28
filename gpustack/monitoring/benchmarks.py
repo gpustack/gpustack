@@ -57,6 +57,7 @@ from .benchmark_access import (
 )
 from .catalog import HARDWARE_KEYS, model_metric_definitions
 from .config import get_query_config
+from .histogram_bounds import refresh_bound_reason
 from .models import (
     _Collection,
     collect_model_metrics,
@@ -528,16 +529,7 @@ async def collect_benchmark_model_metrics(
     response.history_scope = HISTORY_SCOPE
     if not summary_only:
         _project_samples(response, history, phase_id)
-    response.available = any(
-        summary.value is not None
-        for metric in response.metrics.values()
-        for summary in metric.summaries
-    ) or any(
-        value is not None
-        for metric in response.metrics.values()
-        for line in metric.series
-        for _, value in line.points
-    )
+    response.available = any(metric.observed for metric in response.metrics.values())
     if not response.available and response.reason is None:
         response.reason = 'no_samples'
     return response if summary_only else _statistics(response)
@@ -677,6 +669,13 @@ def _project_samples(response, history, phase_id):
                 for t, v in series.points
                 if response.start <= t < response.end
             ]
+            for name in ('lower_bounds', 'upper_bounds'):
+                bounds = [
+                    (t, bound)
+                    for t, bound in getattr(series, name) or []
+                    if earliest <= t < response.end
+                ]
+                setattr(series, name, bounds or None)
         if (
             phase_id is not None
             and metric.kind != 'gauge'
@@ -685,6 +684,7 @@ def _project_samples(response, history, phase_id):
             and response.end - response.start <= response.rate_window_seconds
         ):
             metric.reason = 'insufficient_phase_rate_window'
+        refresh_bound_reason(metric)
         if metric.kind == 'gauge':
             metric.summaries = []
             for line in metric.series:

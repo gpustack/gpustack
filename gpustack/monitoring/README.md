@@ -71,6 +71,16 @@ the native percentile query to double-count aliases. Identical scrape copies
 still follow the regular transport deduplication rules.
 Unmatched populations or a failed CDF cannot prove a lower bound; the risky
 quantile is missing with an explicit reason, while Avg remains independent.
+
+A quantile whose rank falls inside the first positive bucket is known only to be
+at most that bucket's ceiling. Interpolating there returns a fixed fraction of
+the ceiling, so it is reported as null with `histogram_first_bucket_unresolved`
+and an `upper_bound` (`upper_bounds` in trends). Each quantile is decided
+separately, for every histogram metric including transfer sizes and speeds.
+Ranks in the `le="0"` bucket remain 0, and a rank landing on a cumulative count
+is that bucket's ceiling. Archive captures treat a bound as an observation: a
+repair replaces a saved value with it, while a missing sample keeps the value.
+
 Normal trends below the ceiling need no additional query. Updating an engine's
 bucket schema improves future observations, not the precision of stored history.
 

@@ -601,6 +601,204 @@ async def test_first_bucket_tpot_keeps_average_without_fabricated_percentiles(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('view', ['aggregate', 'instances'])
+@pytest.mark.parametrize(
+    ('buckets', 'expected', 'reason'),
+    [
+        (
+            {'0.01': 9999, '0.025': 10000},
+            {'p50': None, 'p95': None, 'p99': None},
+            'histogram_first_bucket_unresolved',
+        ),
+        (
+            {'0.01': 7000, '0.025': 10000},
+            {'p50': None, 'p95': 0.0225, 'p99': 0.0245},
+            'histogram_first_bucket_unresolved',
+        ),
+        (
+            {'0.01': 5000, '0.025': 10000},
+            {'p50': 0.01, 'p95': 0.0235, 'p99': 0.0247},
+            None,
+        ),
+        (
+            {'0': 6000, '0.01': 9999, '0.025': 10000},
+            {'p50': 0, 'p95': None, 'p99': None},
+            'histogram_first_bucket_unresolved',
+        ),
+        (
+            {'0': 5000 - 1e-9, '0.01': 9999, '0.025': 10000},
+            {'p50': 0, 'p95': None, 'p99': None},
+            'histogram_first_bucket_unresolved',
+        ),
+        (
+            {
+                '0': 9900 - 1e-9,
+                '0.01': 9900 - 1e-9,
+                '0.025': 9900 - 1e-9,
+                '0.05': 10000,
+            },
+            {'p50': 0, 'p95': 0, 'p99': 0},
+            None,
+        ),
+        (
+            {'0.01': 5000 - 1e-9, '0.025': 5000 - 1e-9, '0.05': 10000},
+            {'p50': 0.01, 'p95': 0.0475, 'p99': 0.0495},
+            None,
+        ),
+    ],
+    ids=[
+        'single-outlier',
+        'only-median',
+        'rank-on-ceiling',
+        'median-in-zero-bucket',
+        'median-on-zero-bucket-edge',
+        'zero-bucket-edge-before-empty-buckets',
+        'first-bucket-edge-before-empty-buckets',
+    ],
+)
+async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
+    monkeypatch, view, buckets, expected, reason
+):
+    module = _collector()
+    prefix = 'gpustack:inter_token_latency_seconds'
+    count, average = 10000, 0.0033
+    labels = _entry(0)['metric']
+    rows = [_entry(value, le=le) for le, value in {**buckets, '+Inf': count}.items()]
+
+    def interpolate(quantile):
+        rank, floor, below = quantile * count, 0.0, 0
+        for le, cumulative in buckets.items():
+            bound = float(le)
+            if rank <= cumulative:
+                return floor + (bound - floor) * (rank - below) / (cumulative - below)
+            floor, below = bound, cumulative
+
+    def instant(query):
+        if prefix + '_count{' in query:
+            return [_entry(count)]
+        if prefix + '_sum{' in query:
+            return [_entry(average * count)]
+        if prefix + '_bucket{' in query:
+            return rows
+        return []
+
+    def ranges(query):
+        if prefix + '_' not in query:
+            return []
+        if 'histogram_component' in query:
+            return [_histogram_range_component('count', labels, (5000, str(count)))] + [
+                _histogram_range_component(
+                    'buckets', row['metric'], (5000, row['value'][1])
+                )
+                for row in rows
+            ]
+        value = average
+        for quantile in (0.5, 0.95, 0.99):
+            if f'histogram_quantile({quantile},' in query:
+                value = interpolate(quantile)
+        return [{'metric': labels, 'values': [[5000, str(value)]]}]
+
+    _prometheus(monkeypatch, module, instant, ranges)
+    result = await module.collect_model_metrics(
+        _model(),
+        [_instance()],
+        start=1400,
+        end=5000,
+        window_seconds=3600,
+        view=view,
+        statistics=('avg', 'p50', 'p95', 'p99'),
+        section='llm',
+        client=object(),
+    )
+
+    metric = result.metrics['itl']
+    expected = {'avg': average, **expected}
+    assert metric.reason == reason
+    assert {s.statistic: s.value for s in metric.summaries} == pytest.approx(
+        expected, abs=1e-12
+    )
+    assert all(len(line.points) == 1 for line in metric.series)
+    assert {
+        line.statistic: line.points[0][1] for line in metric.series
+    } == pytest.approx(expected, abs=1e-12)
+    unresolved = {stat for stat, value in expected.items() if value is None}
+    assert {
+        s.statistic: s.upper_bound
+        for s in metric.summaries
+        if s.upper_bound is not None
+    } == dict.fromkeys(unresolved, 0.01)
+    assert {
+        line.statistic: line.upper_bounds for line in metric.series if line.upper_bounds
+    } == dict.fromkeys(unresolved, [(5000, 0.01)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('view', ['aggregate', 'instances'])
+async def test_large_population_keeps_a_rank_just_past_the_last_finite_bucket(
+    monkeypatch, view
+):
+    module = _collector()
+    prefix = 'gpustack:inter_token_latency_seconds'
+    below, count = 10890098, 11000099
+    labels = _entry(0)['metric']
+    rows = [
+        _entry(value, le=le)
+        for le, value in [('0.01', below), ('0.025', below), ('+Inf', count)]
+    ]
+
+    def instant(query):
+        if prefix + '_count{' in query:
+            return [_entry(count)]
+        if prefix + '_sum{' in query:
+            return [_entry(count * 0.005)]
+        return rows if prefix + '_bucket{' in query else []
+
+    def ranges(query):
+        if prefix + '_' not in query:
+            return []
+        if 'histogram_component' in query:
+            return [
+                _histogram_range_component('count', labels, (5000, str(count))),
+                *(
+                    _histogram_range_component(
+                        'buckets', row['metric'], (5000, row['value'][1])
+                    )
+                    for row in rows
+                ),
+                {
+                    'metric': {**labels, 'histogram_upper_bound': '0.025'},
+                    'values': [[5000, str(below / count)]],
+                },
+            ]
+        return [{'metric': labels, 'values': [[5000, '0.025']]}]
+
+    _prometheus(monkeypatch, module, instant, ranges)
+    result = await module.collect_model_metrics(
+        _model(),
+        [_instance()],
+        start=1400,
+        end=5000,
+        window_seconds=3600,
+        view=view,
+        statistics=('p99',),
+        section='llm',
+        client=object(),
+    )
+
+    metric = result.metrics['itl']
+    summary = next(s for s in metric.summaries if s.statistic == 'p99')
+    assert (summary.value, summary.lower_bound, summary.upper_bound) == (
+        None,
+        0.025,
+        None,
+    )
+    line = metric.series[0]
+    assert line.points == [(5000, None)]
+    assert line.lower_bounds == [(5000, 0.025)]
+    assert line.upper_bounds is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('view', ['aggregate', 'instances'])
 async def test_first_bucket_trend_uses_each_points_active_layout(monkeypatch, view):
     module = _collector()
     prefix = 'gpustack:time_to_first_token_seconds'

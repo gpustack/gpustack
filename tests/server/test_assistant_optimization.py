@@ -384,6 +384,7 @@ async def test_benchmark_detail_masks_snapshot_and_summarizes_monitoring(unavail
         ],
         'summaries': [
             {'statistic': 'p95', 'dimensions': {}, 'value': None, 'lower_bound': 4.0},
+            {'statistic': 'p50', 'dimensions': {}, 'value': None, 'upper_bound': 0.01},
         ],
     }
     url_results[f'{path}/metrics']['metrics']['time_to_first_token'] = latencies
@@ -427,6 +428,7 @@ async def test_benchmark_detail_masks_snapshot_and_summarizes_monitoring(unavail
         p95 = result['engine_metrics']['metrics']['time_to_first_token']
         assert p95['series'] == []
         assert p95['range_summaries'][0]['lower_bound'] == 4.0
+        assert p95['range_summaries'][1]['upper_bound'] == 0.01
     rendered = json.dumps(result, allow_nan=False)
     for forbidden in (
         'points',
