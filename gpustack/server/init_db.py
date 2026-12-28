@@ -16,9 +16,11 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlalchemy import DDL, Connection, event, text
 from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.pool import NullPool
 
 from gpustack import envs
 from gpustack.server import db
+from gpustack.server.db_readiness import DatabaseReadiness
 from gpustack.utils.db import (
     disable_mysql_autocommit,
     is_opengauss,
@@ -150,6 +152,10 @@ async def connect_db(db_url: str):
 async def init_db(db_url: str):
     await connect_db(db_url)
     await create_db_and_tables(db.engine)
+    if db.readiness is None:
+        db.readiness = DatabaseReadiness.for_engine(
+            await init_db_engine(db_url, pooled=False)
+        )
 
 
 def is_read_only_transaction_error(exc: BaseException) -> bool:
@@ -364,7 +370,16 @@ def build_postgres_connect_args(
     return db_url, connect_args
 
 
-async def init_db_engine(db_url: str):
+async def init_db_engine(db_url: str, pooled: bool = True) -> AsyncEngine:
+    """Create an engine for the configured database.
+
+    Args:
+        db_url: The database URL as configured.
+        pooled: False to open a new connection on every checkout.
+
+    Returns:
+        The engine. No connection has been opened on it yet.
+    """
     connect_args = {}
     if db_url.startswith("postgresql://"):
         # Probe once to see whether we're talking to openGauss — it presents
@@ -383,15 +398,17 @@ async def init_db_engine(db_url: str):
     # to apply it here or the first checkout fails to parse the version.
     patch_pg_version_info()
 
+    pool_options: Dict[str, Any] = {"poolclass": NullPool}
+    if pooled:
+        pool_options = {
+            "pool_size": envs.DB_POOL_SIZE,
+            "max_overflow": envs.DB_MAX_OVERFLOW,
+            "pool_timeout": envs.DB_POOL_TIMEOUT,
+            "pool_recycle": envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
+            "pool_pre_ping": True,
+        }
     engine = create_async_engine(
-        db_url,
-        echo=envs.DB_ECHO,
-        pool_size=envs.DB_POOL_SIZE,
-        max_overflow=envs.DB_MAX_OVERFLOW,
-        pool_timeout=envs.DB_POOL_TIMEOUT,
-        pool_recycle=envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else -1,
-        pool_pre_ping=True,
-        connect_args=connect_args,
+        db_url, echo=envs.DB_ECHO, connect_args=connect_args, **pool_options
     )
     disable_mysql_autocommit(engine.sync_engine)
     return engine

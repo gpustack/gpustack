@@ -254,8 +254,12 @@ server:
   # to disable a probe. The server only starts serving HTTP after DB migrations
   # and init complete, so the startupProbe (up to ~300s here) guards the
   # slow-start window before livenessProbe takes over — increase its
-  # `failureThreshold` for slow/remote databases. Ports refer to the container's
-  # named `http` port.
+  # `failureThreshold` for slow/remote databases. `/readyz` answers 503 while the
+  # server cannot reach the database, which takes the pod out of the Services
+  # without restarting it; `/healthz` never checks the database, so a database
+  # outage does not restart every replica. Keep the readiness `timeoutSeconds` at
+  # 2 or more: the database check itself takes up to 1.5s. Ports refer to the
+  # container's named `http` port.
   startupProbe:
     httpGet:
       path: /healthz
