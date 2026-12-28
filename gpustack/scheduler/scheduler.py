@@ -61,6 +61,9 @@ from gpustack.policies.candidate_selectors import (
     VLLMOmniResourceFitSelector,
     VLLMResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.gguf_resource_fit_selector import (
+    vllm_gguf_pool_width,
+)
 from gpustack.policies.candidate_selectors.instance_type_whole_card_selector import (
     InstanceTypeWholeCardSelector,
     is_whole_card_claim,
@@ -3028,8 +3031,8 @@ async def evaluate_gguf_model(
             should_update = True
             model.distributed_inference_across_workers = True
 
-        gpus_per_replica_modified = set_model_gpus_per_replica(
-            model, backend_family=backend_family
+        gpus_per_replica_modified = await set_gguf_pool_width(
+            model, require_backend_family(get_backend(model), backend_family)
         )
         should_update = should_update or gpus_per_replica_modified
 
@@ -3573,6 +3576,17 @@ def model_gpus_per_replica(
             return max(1, len(selector.gpu_ids) // replicas)
         return default_manual_gpu_count(model, backend_family=family)
     return None
+
+
+async def set_gguf_pool_width(model: Model, family: str) -> bool:
+    """Size an unpinned GGUF pool once the model's category is known."""
+    selector = model.gpu_selector
+    if selector and not selector.gpus_per_replica:
+        width = await vllm_gguf_pool_width(model, family)
+        if width:
+            model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
+            return True
+    return set_model_gpus_per_replica(model, backend_family=family)
 
 
 async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
