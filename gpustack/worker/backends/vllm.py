@@ -1954,20 +1954,22 @@ class VLLMServer(InferenceServer):
         )
         user_arguments = self._flatten_backend_param()
         is_omni = is_omni_model(self._model, backend_family=self._backend_family)
-        # Engine flags in a rendered command precede user overrides. Inspect
-        # the original tokens so quoted values cannot introduce extra flags.
+        # Entrypoint flags precede the rendered command and user overrides,
+        # even when the default command supplies only the model path.
         planned_parameters = normalize_vllm_parameters(self._model.backend_parameters)
         parameters = planned_parameters
         disaggregation = getattr(self._model, "disaggregation", None)
+        entrypoint_flags = any(arg.startswith("-") for arg in entrypoint or [])
         use_command = (
-            not uses_default_command
+            (not uses_default_command or entrypoint_flags)
             and not is_omni
             and disaggregation is None
             and get_model_instance_workloads(self._model_instance) is None
         )
         if use_command:
+            command = [] if uses_default_command else arguments
             parameters = normalize_vllm_parameters(
-                [*(entrypoint or []), *arguments, *user_arguments], tokenized=True
+                [*(entrypoint or []), *command, *user_arguments], tokenized=True
             )
         executor_backend = self._executor_backend()
         # Without a planned DP RPC port, ports[1] may already be VLLM_PORT.
@@ -2032,7 +2034,21 @@ class VLLMServer(InferenceServer):
         *,
         legacy_launch: bool,
     ) -> bool:
-        if not ctx.is_omni or ctx.is_distributed:
+        if not ctx.is_omni:
+            if (
+                not legacy_launch
+                or (ctx.is_distributed and ctx.executor_backend == "mp")
+                or getattr(self._model, "disaggregation", None) is not None
+            ):
+                return False
+            # Prefill context parallelism consumes ranks of its own. MP uses
+            # the full topology to derive TP, including this dimension.
+            flat = parse_user_parallelism(
+                parallelism_parameters, last_wins=True, tokenized=True
+            )
+            return (flat.pcp or 1) > 1
+
+        if ctx.is_distributed:
             return False
 
         # Respect the actual rendered layout even when the executable

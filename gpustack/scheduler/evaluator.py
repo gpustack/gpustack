@@ -3025,6 +3025,8 @@ def _extract_definition_launch_config(
     version: Optional[str],
     family_backend: bool,
     image_name: Optional[str] = None,
+    *,
+    use_worker_entrypoint: bool = False,
 ) -> Tuple[List[str], Optional[str], Dict[str, Any], Optional[str]]:
     """Extract ``(entrypoint_args, run_command, backend_env, resolved_custom_version)``."""
     version_config = None
@@ -3045,13 +3047,15 @@ def _extract_definition_launch_config(
     get_entrypoint = getattr(definition, "get_container_entrypoint", None)
     if callable(get_entrypoint):
         entrypoint_args = list(get_entrypoint(resolved_version) or [])
-    # An SGLang Worker uses its own entrypoint if the version lookup returns
+    # The Worker uses its own entrypoint if the version lookup returns
     # none. A raw catalog default may describe a different GPU layout.
     sglang = (
         backend_name == BackendEnum.SGLANG
         or getattr(definition, "backend_family", None) == BackendEnum.SGLANG
     )
-    if not entrypoint_args and not (sglang and callable(get_entrypoint)):
+    if not entrypoint_args and not (
+        (sglang or use_worker_entrypoint) and callable(get_entrypoint)
+    ):
         raw_entrypoint = (
             getattr(version_config, "entrypoint", None) if version_config else None
         ) or getattr(definition, "default_entrypoint", None)
@@ -3107,16 +3111,12 @@ async def vllm_version_placement_model(
     *,
     cached_catalog: bool = False,
 ) -> ModelSpecBase:
-    """Expose the selected version's command only to ordinary vLLM placement."""
+    """Expose the launch entrypoint and command only to ordinary vLLM placement."""
     from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 
     if (
         family != BackendEnum.VLLM
         or role is not None
-        or (
-            (model.run_command or (model.image_name and not model.backend_version))
-            and is_built_in_backend(get_backend(model))
-        )
         or model.roles
         or model.disaggregation
         or getattr(model, "_frozen_pd_mode", None)
@@ -3132,15 +3132,21 @@ async def vllm_version_placement_model(
     # Only image resolution replaces an empty version with the catalog default.
     if model.backend_version == "" and not model.image_name:
         spec = model.model_copy(update={"backend_version": None})
-    template = await _load_launch_template(session, spec, cached_catalog=cached_catalog)
+    # Model commands and explicit images can still use a catalog entrypoint.
+    template = await _load_launch_template(
+        session, spec, cached_catalog=cached_catalog, use_worker_entrypoint=True
+    )
     if not template.resolvable:
         raise VLLMBackendUnavailable(
             "Could not resolve the vLLM backend version command. Please retry."
         )
-    if not template.run_command:
+    if not template.run_command and not any(
+        arg.startswith("-") for arg in template.entrypoint_args
+    ):
         return model
 
     placement = model.model_copy(update={"run_command": template.run_command})
+    placement._vllm_entrypoint_args = template.entrypoint_args
     placement._vllm_command_env = template.render_env
     return placement
 
@@ -3152,6 +3158,7 @@ async def _load_launch_template(
     role_name: Optional[str] = None,
     owner_principal_id: Any = _UNSET,
     cached_catalog: bool = False,
+    use_worker_entrypoint: bool = False,
 ) -> _ResolvedLaunchTemplate:
     """Load backend entrypoint, command template, and merged env for ``spec``."""
     backend_name = get_backend(spec)
@@ -3206,6 +3213,7 @@ async def _load_launch_template(
                     version,
                     family_backend,
                     image_name=getattr(spec, "image_name", None),
+                    use_worker_entrypoint=use_worker_entrypoint,
                 )
             )
             entrypoint_args = def_entrypoint

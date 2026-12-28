@@ -1294,6 +1294,7 @@ class ModelSpecBase(SQLModel, ModelSource):
     # Only the placement copy can inherit backend values for command rendering.
     # Keep them out of model.env, which also controls resource overrides.
     _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
+    _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
 
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages

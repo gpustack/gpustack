@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import BackendEnum
+from gpustack.schemas.models import BackendEnum, GPUSelector
 from gpustack.utils.command import find_last_parameter
 from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
 from tests.scheduler.test_vllm_version_placement import _find_candidate
@@ -53,18 +53,7 @@ async def test_version_placement_matches_worker_arguments(
     assert candidate is not None, messages
     assert len(candidate.gpu_indexes) == tp * pp
 
-    instance = server._model_instance
-    instance.distributed_servers = None
-    instance.worker_id = worker.id
-    instance.gpu_indexes = candidate.gpu_indexes
-    server._get_selected_gpu_devices.return_value = [
-        gpu for gpu in worker.status.gpu_devices if gpu.index in candidate.gpu_indexes
-    ]
-    argv, _ = server._build_command_args(
-        instance.port,
-        is_distributed=False,
-        entrypoint=server._get_configured_entrypoint(),
-    )
+    argv = _launch_argv(server, worker, candidate)
     assert find_last_parameter(
         argv, ["tensor-parallel-size", "tp"], tokenized=True
     ) == str(tp)
@@ -72,3 +61,93 @@ async def test_version_placement_matches_worker_arguments(
         argv, ["pipeline-parallel-size", "pp"], tokenized=True
     )
     assert (pipeline or "1") == str(pp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", [BackendEnum.VLLM, "vendor-vllm"])
+@pytest.mark.parametrize(
+    "entry,version_command,model_command,parameters,manual,expected",
+    [
+        ("--tensor-parallel-size=2", "{{model_path}}", None, [], False, (2, 1, 1, 1)),
+        ("--pipeline-parallel-size 2", None, None, [], True, (1, 2, 1, 1)),
+        ("--data_parallel_size=2", None, None, [], True, (1, 1, 2, 1)),
+        ("--prefill-context-parallel-size=2", None, None, [], False, (1, 1, 1, 2)),
+        ("-tp=2", "-tp=1", "{{model_path}}", [], False, (2, 1, 1, 1)),
+        ("-pp=2", "{{model_path}} --pp=1", None, [], False, (1, 1, 1, 1)),
+        ("-dp=2", None, "{{model_path}} --dp=1", [], False, (1, 1, 1, 1)),
+        ("-tp=2", None, None, ["-tp 1"], False, (1, 1, 1, 1)),
+        ('--served-model-name "foo -tp=2"', None, None, [], False, (1, 1, 1, 1)),
+    ],
+)
+async def test_entrypoint_placement_matches_worker(
+    config,
+    monkeypatch,
+    backend_name,
+    entry,
+    version_command,
+    model_command,
+    parameters,
+    manual,
+    expected,
+):
+    worker = linux_nvidia_19_4090_24gx2()
+    server = _vllm_server(None, worker.id, backend=backend_name)
+    model = server._model
+    backend = server.inference_backend
+    version = backend.version_configs.root.pop(model.backend_version)
+    model.backend_version = "nightly-custom"
+    backend.version_configs.root[model.backend_version] = version
+    version.custom_framework = "cuda"
+    version.run_command = version_command
+    version.entrypoint = "vllm serve " + entry
+    backend.default_entrypoint = "vllm serve --tp=8"
+    model.run_command = model_command
+    model.backend_parameters = parameters
+    if manual:
+        model.gpu_selector = GPUSelector(
+            gpu_ids=[
+                f"{worker.name}:cuda:{g.index}" for g in worker.status.gpu_devices
+            ],
+            gpus_per_replica=2,
+        )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(
+        config, monkeypatch, model, worker, {model.backend: BackendEnum.VLLM}
+    )
+    assert model.model_dump() == before
+    assert candidate is not None, messages
+    tp, pp, dp, pcp = expected
+    assert len(candidate.gpu_indexes) == tp * pp * dp * pcp
+
+    argv = _launch_argv(server, worker, candidate)
+    for dimension, aliases in zip(
+        expected,
+        [
+            ["tensor-parallel-size", "tp"],
+            ["pipeline-parallel-size", "pp"],
+            ["data-parallel-size", "data_parallel_size", "dp"],
+            ["prefill-context-parallel-size", "pcp"],
+        ],
+    ):
+        value = find_last_parameter(argv, aliases, tokenized=True)
+        assert int(value or 1) == dimension, argv
+    if manual:
+        assert "--tensor-parallel-size" not in argv
+
+
+def _launch_argv(server, worker, candidate):
+    instance = server._model_instance
+    instance.distributed_servers = None
+    instance.worker_id = worker.id
+    instance.gpu_indexes = candidate.gpu_indexes
+    server._get_selected_gpu_devices.return_value = [
+        gpu for gpu in worker.status.gpu_devices if gpu.index in candidate.gpu_indexes
+    ]
+    entrypoint = server._get_configured_entrypoint()
+    args, _ = server._build_command_args(
+        instance.port, is_distributed=False, entrypoint=entrypoint
+    )
+    return entrypoint + args

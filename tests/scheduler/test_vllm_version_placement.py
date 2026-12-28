@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from sqlmodel import Session, create_engine
@@ -21,8 +22,11 @@ from gpustack.schemas.models import (
     ModelInstance,
     ModelInstanceStateEnum,
 )
+from gpustack.schemas.port_reservations import WorkerPortAvailability
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
+    linux_nvidia_5_a100_80gx2,
+    linux_nvidia_6_a100_80gx2,
     linux_nvidia_19_4090_24gx2,
 )
 from tests.utils.model import new_model, new_model_instance
@@ -191,8 +195,9 @@ async def test_omni_pool_capacity_uses_the_same_version_width(
 
 
 async def _find_candidate(config, monkeypatch, model, worker, backend_families=None):
+    workers = worker if isinstance(worker, list) else [worker]
     monkeypatch.setattr(
-        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=(workers, []))
     )
     monkeypatch.setattr(
         base_candidate_selector,
@@ -209,10 +214,10 @@ async def _find_candidate(config, monkeypatch, model, worker, backend_families=N
         vllm, "estimate_model_vram", AsyncMock(return_value=4 * 1024**3)
     )
     return await scheduler.find_candidate(
-        object(),
+        AsyncMock(),
         config,
         model,
-        [worker],
+        workers,
         [],
         resource_view=ResourceView([]),
         families_by_owner={},
@@ -263,10 +268,49 @@ async def test_reloaded_model_keeps_command_layout(
 
 
 @pytest.mark.asyncio
-async def test_manual_pool_uses_version_width_without_persisting_command(
-    deployment, monkeypatch
+@pytest.mark.parametrize("dimension", ["tp", "pp", "dp"])
+async def test_default_entrypoint_requires_both_cards(
+    config, monkeypatch, deployment, dimension
 ):
-    model, _ = deployment
+    model, backend = deployment
+    backend.default_entrypoint = f"vllm serve -{dimension}=2"
+    backend.version_configs.root[model.backend_version].run_command = None
+    model.distributed_inference_across_workers = True
+    workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:1]
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.worker_port_snapshots",
+        AsyncMock(return_value=snapshots),
+    )
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.CacheServiceInstance.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
+    candidate, _ = await _find_candidate(config, monkeypatch, model, workers[:1])
+    assert candidate is None
+    candidate, messages = await _find_candidate(config, monkeypatch, model, workers)
+    assert candidate is not None, messages
+    members = [candidate, *candidate.subordinate_workers]
+    assert [len(w.gpu_indexes) for w in members] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", [None, "vllm serve -pp=2"])
+async def test_manual_pool_uses_version_width_without_persisting_command(
+    deployment, monkeypatch, entrypoint
+):
+    model, backend = deployment
+    if entrypoint:
+        version = backend.version_configs.root[model.backend_version]
+        version.entrypoint = entrypoint
+        version.run_command = None
     model.gpu_selector = GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)])
     monkeypatch.setattr(
         evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
@@ -399,16 +443,36 @@ async def test_removed_family_version_saves_manual_width_before_filtering(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["", None])
-async def test_explicit_builtin_image_needs_no_version_lookup(deployment, version):
-    model, _ = deployment
+async def test_explicit_builtin_image_inherits_only_entrypoint(deployment, version):
+    model, backend = deployment
+    backend.default_version = model.backend_version
+    backend.default_entrypoint = "vllm serve -pp=2"
     model.image_name = "example/pinned"
     model.backend_version = version
-    InferenceBackend.cached_all.side_effect = TimeoutError()
+    InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
+    with pytest.raises(scheduler.VLLMBackendUnavailable):
+        await evaluator.vllm_version_placement_model(
+            AsyncMock(), model, BackendEnum.VLLM
+        )
+    view = await evaluator.vllm_version_placement_model(
+        AsyncMock(), model, BackendEnum.VLLM
+    )
+    assert view.run_command is None
+    assert scheduler.model_gpus_per_replica(view, backend_family=BackendEnum.VLLM) == 2
+    assert model.backend_version == version
+
+
+@pytest.mark.asyncio
+async def test_removed_builtin_pin_uses_worker_entrypoint(deployment):
+    model, backend = deployment
+    model.backend_version = "removed"
+    backend.default_entrypoint = "vllm serve -tp=4"
+    assert backend.get_container_entrypoint(model.backend_version) is None
     view = await evaluator.vllm_version_placement_model(
         AsyncMock(), model, BackendEnum.VLLM
     )
     assert view is model
-    InferenceBackend.cached_all.assert_not_awaited()
+    InferenceBackend.cached_all.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -481,8 +545,14 @@ async def test_unavailable_version_catalog_blocks_placement(
 
 
 @pytest.mark.asyncio
-async def test_enqueue_retries_catalog_without_pinning_pool(monkeypatch, deployment):
+@pytest.mark.parametrize("own_command", [False, True])
+async def test_enqueue_retries_catalog_without_pinning_pool(
+    monkeypatch, deployment, own_command
+):
     model, backend = deployment
+    if own_command:
+        model.run_command = "{{model_path}}"
+        backend.default_entrypoint = "vllm serve -tp=2"
     model.gpu_selector = GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)])
     instance = new_model_instance(1, "example-0", model.id)
     instance.created_at = instance.updated_at = datetime.now(timezone.utc)
