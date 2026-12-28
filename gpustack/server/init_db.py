@@ -155,8 +155,14 @@ async def init_db(db_url: str):
     await create_db_and_tables(db.engine)
     if db.readiness is None:
         db.readiness = DatabaseReadiness.for_engine(
-            await init_db_engine(db_url, pooled=False)
+            await init_db_engine(db_url, pooled=False),
+            max_connection_age=(
+                envs.DB_POOL_RECYCLE if envs.DB_POOL_RECYCLE > 0 else None
+            ),
         )
+        # Setting up the first connection takes the longest. Have it done by
+        # the time the first probe arrives.
+        db.readiness.start()
 
 
 def is_read_only_transaction_error(exc: BaseException) -> bool:
