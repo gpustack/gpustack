@@ -246,6 +246,7 @@ async def test_local_tp_pipeline_refuses_independent_copies(
     )
     assert candidate is None
     message = " ".join(messages)
+    assert "Failed to resolve the SGLang backend launch configuration" not in message
     assert "--dp-size=1" in message
     assert "replicas" in message and "fixed TP" in message
 

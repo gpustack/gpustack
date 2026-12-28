@@ -2378,6 +2378,8 @@ async def _sglang_selector_model(
         if isinstance(model, ModelSpec):
             raise
         return None, None, [str(exc)]
+    except IncompatibleLocalTP as exc:
+        return None, None, [str(exc)]
     except Exception as exc:
         message = f"Failed to resolve the SGLang backend launch configuration: {exc}"
         return None, None, [message]
