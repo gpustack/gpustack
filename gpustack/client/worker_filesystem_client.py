@@ -1,6 +1,7 @@
+import asyncio
 import json
 import logging
-from typing import Dict, Optional
+from typing import Awaitable, Callable, Dict, Optional, Sequence, TypeVar
 
 import aiohttp
 from gpustack.schemas.filesystem import FileExistsResponse
@@ -14,6 +15,36 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 15
 _GGUF_PARSE_TIMEOUT = 90
+DEFAULT_WORKER_PROBE_BATCH_SIZE = 8
+
+_ProbeResultT = TypeVar("_ProbeResultT")
+
+
+async def probe_workers_until_first(
+    workers: Sequence[Worker],
+    probe_fn: Callable[[Worker], Awaitable[_ProbeResultT]],
+    is_hit: Callable[[_ProbeResultT], bool],
+    *,
+    batch_size: int = DEFAULT_WORKER_PROBE_BATCH_SIZE,
+) -> Optional[_ProbeResultT]:
+    """Probe workers in bounded batches, returning the first matching result
+    and cancelling any remaining tasks in the active batch."""
+    step = max(1, batch_size)
+    for start in range(0, len(workers), step):
+        batch = workers[start : start + step]
+        tasks = [asyncio.create_task(probe_fn(worker)) for worker in batch]
+        try:
+            for completed in asyncio.as_completed(tasks):
+                result = await completed
+                if is_hit(result):
+                    return result
+        finally:
+            pending = [t for t in tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+    return None
 
 
 class WorkerFilesystemClient:

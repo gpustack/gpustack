@@ -6,7 +6,10 @@ import os
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.base import (
     Allocatable,
@@ -829,10 +832,12 @@ async def get_local_model_weight_size(
     if not workers:
         raise FileNotFoundError(f"The specified path '{local_path}' does not exist.")
 
-    async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
-        """Try to get model weight size from a single worker."""
-        try:
-            async with WorkerFilesystemClient() as fs_client:
+    logger.info(f"Probing model weight size across {len(workers)} workers")
+    async with WorkerFilesystemClient() as fs_client:
+
+        async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
+            """Try to get model weight size from a single worker."""
+            try:
                 size = await fs_client.get_model_weight_size(worker, local_path)
                 if isinstance(size, int):
                     logger.info(
@@ -840,19 +845,17 @@ async def get_local_model_weight_size(
                     )
                     return size
                 return None
-        except Exception as e:
-            logger.debug(
-                f"Failed to get model weight size from worker {worker.id}: {e}"
-            )
-            return None
+            except Exception as e:
+                logger.debug(
+                    f"Failed to get model weight size from worker {worker.id}: {e}"
+                )
+                return None
 
-    # Concurrently try all workers and return the first successful result
-    logger.info(f"Broadcasting model weight size request to {len(workers)} workers")
-    tasks = [try_get_size_from_worker(worker) for worker in workers]
-
-    # Use as_completed to get results as they finish
-    for completed_task in asyncio.as_completed(tasks):
-        result = await completed_task
+        result = await probe_workers_until_first(
+            workers,
+            try_get_size_from_worker,
+            lambda r: r is not None,
+        )
         if result is not None:
             return _store_weight_size(cache_key, result)
 

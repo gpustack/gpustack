@@ -453,15 +453,20 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
         scheduling.Model,
         'one_by_id',
         AsyncMock(
-            return_value=new_model(
-                1, 'router-model', huggingface_repo_id='a/b', backend='vLLM'
+            return_value=scheduling.Model(
+                id=1,
+                name='router-model',
+                source='local_path',
+                local_path='/nonexistent/router-model',
+                backend='vLLM',
+                replicas=1,
             )
         ),
     )
     workers = AsyncMock(
         side_effect=[failure, []] if failed_read == 'workers' else None, return_value=[]
     )
-    monkeypatch.setattr(scheduling.Worker, 'all', workers)
+    monkeypatch.setattr(scheduling.Worker, 'all_by_fields', workers)
     monkeypatch.setattr(ModelInstance, 'all', AsyncMock(return_value=[row]))
     monkeypatch.setattr(
         scheduling, 'prioritize_workers_with_model_files', AsyncMock(return_value=[])
@@ -685,7 +690,10 @@ async def test_failed_router_placement_keeps_legacy_worker_binding(config, statu
         ),
         patch.object(ModelInstance, 'all', AsyncMock(return_value=[instance])),
         patch.object(ModelInstance, 'one_by_id', AsyncMock(return_value=instance)),
-        patch.object(scheduling.Worker, 'all', AsyncMock(return_value=[worker])),
+        patch.object(
+            scheduling.Worker, 'all_by_fields', AsyncMock(return_value=[worker])
+        ),
+        patch.object(scheduling.Worker, 'all_by_ids', AsyncMock(return_value=[worker])),
         patch.object(scheduling.Model, 'one_by_id', AsyncMock(return_value=model)),
     ):
         await runner._enqueue_pending_instances()

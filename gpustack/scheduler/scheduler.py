@@ -12,7 +12,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy import Text, cast, or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload, undefer
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
@@ -84,7 +84,10 @@ from gpustack.policies.utils import (
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
 )
-from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
+from gpustack.policies.worker_filters.label_matching_filter import (
+    LabelMatchingFilter,
+    label_matching,
+)
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.gpu_schedulability_filter import (
     GPUSchedulabilityFilter,
@@ -124,6 +127,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    SourceEnum,
     apply_decision_image_input_meta,
     get_backend_family,
     get_backend,
@@ -395,11 +399,24 @@ class Scheduler:
                         await self._queue.put(instance)
                     return
 
-                # Get available workers for potential remote parsing
-                workers = await Worker.all(session)
-                sorted_workers = await prioritize_workers_with_model_files(
-                    session, model, workers
-                )
+                # Only query cluster workers when metadata may need remote worker reads.
+                if _needs_remote_worker_evaluation(model):
+                    worker_fields = (
+                        {"cluster_id": model.cluster_id}
+                        if model.cluster_id is not None
+                        else {}
+                    )
+                    workers = await Worker.all_by_fields(
+                        session,
+                        fields=worker_fields,
+                        extra_conditions=[Worker.deleted_at.is_(None)],
+                        options=[defer(Worker.status)],
+                    )
+                    sorted_workers = await prioritize_workers_with_model_files(
+                        session, model, workers
+                    )
+                else:
+                    sorted_workers = []
                 await end_read_transaction(session)
 
                 should_update_model = False
@@ -739,10 +756,6 @@ class Scheduler:
         state_message = ""
 
         async with async_session() as session:
-            workers = await Worker.all(session)
-            if not workers:
-                state_message = "No available workers"
-
             model = await Model.one_by_id(session, instance.model_id)
             if model is None:
                 state_message = "Model not found"
@@ -782,24 +795,29 @@ class Scheduler:
                         model_instance.state_message = error.message
                         await ModelInstanceService(session).update(model_instance)
                     return
-                workers = [
-                    worker
-                    for worker in workers
-                    if PD_EXECUTION_SCHEMA_VERSION
-                    in (getattr(worker.status, "pd_execution_versions", None) or [])
-                ]
-                if not workers:
-                    state_message = (
-                        f"No Worker supports PD execution plan schema "
-                        f"{PD_EXECUTION_SCHEMA_VERSION}"
-                    )
 
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
             )
 
+            workers: List[Worker] = []
             candidate = None
-            messages = []
+            messages: List[str] = []
+            if model is not None:
+                workers, prefilter_state_message, prefilter_messages = (
+                    await _load_scheduling_workers(
+                        session,
+                        model,
+                        model_instance,
+                        model_instances,
+                        revision_id=revision_id,
+                    )
+                )
+                if prefilter_state_message:
+                    state_message = prefilter_state_message
+                if prefilter_messages:
+                    messages = prefilter_messages
+
             if workers and model:
                 group_path = bool(model.roles)
                 try:
@@ -911,6 +929,171 @@ class Scheduler:
                     f"Scheduled model instance {model_instance.name} to worker "
                     f"{model_instance.worker_name} gpu {candidate.gpu_indexes}"
                 )
+
+
+_WORKER_HYDRATE_CHUNK_SIZE = 200
+
+
+def _needs_remote_worker_evaluation(model: Union[Model, ModelSpec]) -> bool:
+    """Return True when metadata evaluation may need to read a LOCAL_PATH from workers."""
+    candidates = [model, *(getattr(model, "roles", None) or [])]
+    for entry in candidates:
+        if getattr(entry, "source", None) != SourceEnum.LOCAL_PATH:
+            continue
+        local_path = getattr(entry, "local_path", None)
+        if not local_path or not os.path.exists(local_path):
+            return True
+    return False
+
+
+def _role_selector_specs(
+    model: Union[Model, ModelSpec], role: Optional[str]
+) -> List[Tuple[Optional[Dict[str, str]], Optional[Set[str]]]]:
+    if getattr(model, "roles", None):
+        role_names = [r.name for r in model.roles]
+        if role is not None and role not in role_names:
+            role_names.append(role)
+        effective_models = [role_effective_model(model, name) for name in role_names]
+    else:
+        effective_models = [model]
+
+    specs: List[Tuple[Optional[Dict[str, str]], Optional[Set[str]]]] = []
+    for eff in effective_models:
+        gpu_names = (
+            set(group_gpu_ids_by_worker(eff.gpu_selector.gpu_ids).keys())
+            if eff.gpu_selector and eff.gpu_selector.gpu_ids
+            else None
+        )
+        specs.append((eff.worker_selector, gpu_names))
+    return specs
+
+
+def _select_scheduling_worker_ids(
+    light_workers: Sequence[Worker],
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: Sequence[ModelInstance],
+) -> List[int]:
+    """Select worker IDs that need full ``Worker.status`` hydration for scheduling."""
+    specs = _role_selector_specs(model, getattr(model_instance, "role", None))
+    needed: Set[int] = set()
+    model_id = getattr(model, "id", None)
+    if model_id is not None:
+        needed.update(_cohort_worker_ids(_model_cohort(model_instances, model_id)))
+    if getattr(model_instance, "worker_id", None) is not None:
+        needed.add(model_instance.worker_id)
+
+    for worker in light_workers:
+        wid = getattr(worker, "id", None)
+        if wid is None:
+            continue
+        if wid in needed:
+            continue
+        if getattr(worker, "state", None) != WorkerStateEnum.READY:
+            continue
+        labels = getattr(worker, "labels", None) or {}
+        name = getattr(worker, "name", None)
+        for worker_selector, gpu_names in specs:
+            if gpu_names is not None and name not in gpu_names:
+                continue
+            if worker_selector and not label_matching(worker_selector, labels):
+                continue
+            needed.add(wid)
+            break
+
+    return sorted(needed)
+
+
+async def _prefilter_metadata_messages(
+    session: AsyncSession,
+    light_workers: List[Worker],
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: List[ModelInstance],
+) -> List[str]:
+    """Run non-status filters on deferred-status workers to produce exact diagnostics."""
+    role = getattr(model_instance, "role", None)
+    effective = role_effective_model(model, role) if role else model
+    model_id = getattr(model, "id", None)
+    require_managed = get_model_instance_workloads(model_instance) is not None or (
+        model_id is not None
+        and model_requires_managed_worker_binding(
+            _model_cohort(model_instances, model_id), model_id
+        )
+    )
+    backend_family = None
+    backend = get_backend(effective)
+    if backend and not is_built_in_backend(backend):
+        families = await load_model_backend_families(session, model)
+        backend_family = get_backend_family(model, families, find_role(model, role))
+
+    filters = [
+        ClusterFilter(effective),
+        GPUMatchingFilter(effective),
+        LabelMatchingFilter(effective, backend_family=backend_family),
+        StatusFilter(effective, require_managed),
+    ]
+    _, filter_messages = await WorkerFilterChain(filters).filter(light_workers)
+    return [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
+
+
+async def _load_scheduling_workers(
+    session: AsyncSession,
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    model_instances: List[ModelInstance],
+    *,
+    revision_id: Optional[int] = None,
+) -> Tuple[List[Worker], str, List[str]]:
+    """Two-phase worker loader for scheduling: query cluster metadata with
+    ``Worker.status`` deferred, then hydrate full ``Worker.status`` only for
+    READY selector-matching candidates (and existing cohort workers) in bounded
+    chunks that yield between batches."""
+    cluster_id = getattr(model, "cluster_id", None)
+    worker_fields = {"cluster_id": cluster_id} if cluster_id is not None else {}
+    light_workers = await Worker.all_by_fields(
+        session,
+        fields=worker_fields,
+        extra_conditions=[Worker.deleted_at.is_(None)],
+        options=[defer(Worker.status)],
+    )
+    if not light_workers:
+        return [], "No available workers", []
+
+    needed_ids = _select_scheduling_worker_ids(
+        light_workers, model, model_instance, model_instances
+    )
+    if not needed_ids:
+        messages = await _prefilter_metadata_messages(
+            session, light_workers, model, model_instance, model_instances
+        )
+        return [], "", messages
+
+    workers: List[Worker] = []
+    for start in range(0, len(needed_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+        chunk = needed_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+        batch = await Worker.all_by_ids(
+            session, chunk, options=[undefer(Worker.status)]
+        )
+        workers.extend(batch)
+        if start + _WORKER_HYDRATE_CHUNK_SIZE < len(needed_ids):
+            await asyncio.sleep(0)
+
+    if revision_id is not None:
+        workers = [
+            worker
+            for worker in workers
+            if PD_EXECUTION_SCHEMA_VERSION
+            in (getattr(worker.status, "pd_execution_versions", None) or [])
+        ]
+        if not workers:
+            return (
+                [],
+                f"No Worker supports PD execution plan schema {PD_EXECUTION_SCHEMA_VERSION}",
+                [],
+            )
+
+    return workers, "", []
 
 
 async def resolve_scheduling_backend_families(
@@ -2922,7 +3105,12 @@ async def find_candidate(
     messages.extend(port_messages)
     candidates = _prefer_cpu_retry_candidates(candidates, instance)
     candidate_scorers = [
-        PlacementScorer(model, model_instances, resource_view=resource_view),
+        PlacementScorer(
+            model,
+            model_instances,
+            resource_view=resource_view,
+            workers=all_workers,
+        ),
     ]
     locality_max_score = envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE
     if locality_max_score > 0:

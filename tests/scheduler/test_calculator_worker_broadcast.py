@@ -595,3 +595,56 @@ async def test_automatic_placement_checks_local_path_on_each_worker():
                 assert selected == workers[:1]
         assert probe.await_count == 2
         assert (await rule.filter(workers))[0] == workers
+
+
+@pytest.mark.asyncio
+async def test_read_local_path_file_probes_in_bounded_batches_with_early_stop():
+    """Probing stops after the first successful batch without touching later workers."""
+    model = make_local_path_model()
+    workers = [SimpleNamespace(id=i, name=f"worker-{i}") for i in range(25)]
+    touched = []
+
+    async def fake_read(self, worker, path, *, missing_ok=False):
+        touched.append(worker.name)
+        if worker.name == "worker-2":
+            return {"architectures": ["Qwen3ForCausalLM"]}
+        await asyncio.sleep(1)
+        return None
+
+    with patch(
+        "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_model_config",
+        new=fake_read,
+    ):
+        result = await read_local_path_file_from_workers(model, "config.json", workers)
+
+    assert result == {"architectures": ["Qwen3ForCausalLM"]}
+    assert len(touched) <= 8
+    assert all(int(name.split("-")[1]) < 8 for name in touched)
+
+
+@pytest.mark.asyncio
+async def test_get_local_model_weight_size_advances_batches_until_hit():
+    """When batch 1 fails, probing moves to batch 2 and stops before batch 3."""
+    from gpustack.policies.utils import get_local_model_weight_size
+
+    workers = [SimpleNamespace(id=i, name=f"worker-{i}") for i in range(25)]
+    touched = []
+
+    async def fake_size(self, worker, path):
+        touched.append(worker.id)
+        if worker.id == 10:
+            return 123456
+        raise RuntimeError("missing")
+
+    with (
+        patch("gpustack.policies.utils.os.path.exists", return_value=False),
+        patch(
+            "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.get_model_weight_size",
+            new=fake_size,
+        ),
+    ):
+        size = await get_local_model_weight_size("/models/remote", workers=workers)
+
+    assert size == 123456
+    assert all(wid < 16 for wid in touched)
+    assert 10 in touched
