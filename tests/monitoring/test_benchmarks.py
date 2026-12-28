@@ -453,6 +453,64 @@ def test_phase_projection_drops_bounds_of_masked_points():
     assert line.upper_bounds == [(1075, 0.01)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'bounded, available, reason',
+    [
+        (1080, True, 'histogram_first_bucket_unresolved'),
+        (1000, False, 'no_samples'),
+    ],
+    ids=['only-bounds', 'bounds-masked'],
+)
+async def test_live_phase_availability_follows_visible_bounds(
+    monkeypatch, bounded, available, reason
+):
+    from gpustack.monitoring.time_range import MonitoringInterval
+    from gpustack.schemas.model_metrics import MetricSeries, ModelMetric, ModelMetrics
+
+    module, history = _module(), _history()
+    monkeypatch.setattr(
+        module, '_selected_interval', lambda *_: MonitoringInterval(1000, 1100, 100)
+    )
+    response = ModelMetrics(
+        model_id=9,
+        start=1000,
+        end=1100,
+        step=5,
+        rate_window_seconds=75,
+        last_refreshed_at=1100,
+        history_scope='current',
+        metrics={
+            'itl': ModelMetric(
+                kind='histogram',
+                unit='seconds',
+                measurement_scope='engine_local',
+                status='stale',
+                reason='histogram_first_bucket_unresolved',
+                series=[
+                    MetricSeries(
+                        name='P50',
+                        statistic='p50',
+                        points=[(bounded, None)],
+                        upper_bounds=[(bounded, 0.01)],
+                    )
+                ],
+            )
+        },
+    )
+    monkeypatch.setattr(
+        module, 'collect_model_metrics', AsyncMock(return_value=response)
+    )
+
+    result = await module.collect_benchmark_model_metrics(
+        history, phase_id='128:0', statistic='p50', client=object()
+    )
+
+    assert result.available is available
+    assert result.reason == (None if available else 'no_samples')
+    assert result.metrics['itl'].reason == reason
+
+
 def test_short_phase_masks_rolling_points_and_retains_real_summary():
     from gpustack.schemas.model_metrics import MetricSeries, MetricSummary, ModelMetric
     from gpustack.schemas.benchmark_monitoring import BenchmarkModelMetrics

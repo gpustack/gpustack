@@ -4,11 +4,15 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries
+from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries, ModelMetric
 
 from .queries import MetricQueryScope, histogram_statistics
 
 QUANTILES = {'p50': 0.5, 'p95': 0.95, 'p99': 0.99}
+FIRST_BUCKET_UNRESOLVED = 'histogram_first_bucket_unresolved'
+# Covers rounding of summed bucket increases only. A looser tolerance would treat
+# neighboring ranks of a large population as equal.
+_RANK_TOLERANCE = 1e-12
 
 
 def histogram_tail(
@@ -34,7 +38,8 @@ def histogram_lower_bounds(
     return {
         stat: ceiling
         for stat, quantile in QUANTILES.items()
-        if quantile > fraction and not math.isclose(quantile, fraction, rel_tol=1e-12)
+        if quantile > fraction
+        and not math.isclose(quantile, fraction, rel_tol=_RANK_TOLERANCE)
     }
 
 
@@ -77,13 +82,29 @@ def quantile_corrections(
     for stat, quantile in QUANTILES.items():
         rank = quantile * count
         edge = next(
-            (b for b, below in merged.items() if math.isclose(below, rank)), None
+            (
+                b
+                for b, below in merged.items()
+                if math.isclose(below, rank, rel_tol=_RANK_TOLERANCE)
+            ),
+            None,
         )
         if edge is not None:
             corrections[stat] = edge, None
         elif merged.get(0, 0) < rank < merged[ceiling]:
             corrections[stat] = None, ceiling
     return corrections
+
+
+def mark_first_bucket_unresolved(metric: ModelMetric) -> None:
+    """Explain upper bounds unless a more serious reason is already set."""
+    if metric.reason in (
+        None,
+        'no_samples',
+        'zero_observations',
+        'histogram_quantile_out_of_range',
+    ):
+        metric.reason = FIRST_BUCKET_UNRESOLVED
 
 
 def group_key(dimensions: MetricDimensions, view: str) -> object:
@@ -206,7 +227,7 @@ def apply_lower_bounds(
                 incomplete = True
                 points.append((timestamp, None))
             elif quantile > fraction and not math.isclose(
-                quantile, fraction, rel_tol=1e-12
+                quantile, fraction, rel_tol=_RANK_TOLERANCE
             ):
                 censored = True
                 points.append((timestamp, None))

@@ -57,6 +57,7 @@ from .benchmark_access import (
 )
 from .catalog import HARDWARE_KEYS, model_metric_definitions
 from .config import get_query_config
+from .histogram_bounds import FIRST_BUCKET_UNRESOLVED
 from .models import (
     _Collection,
     collect_model_metrics,
@@ -528,16 +529,7 @@ async def collect_benchmark_model_metrics(
     response.history_scope = HISTORY_SCOPE
     if not summary_only:
         _project_samples(response, history, phase_id)
-    response.available = any(
-        summary.value is not None
-        for metric in response.metrics.values()
-        for summary in metric.summaries
-    ) or any(
-        value is not None
-        for metric in response.metrics.values()
-        for line in metric.series
-        for _, value in line.points
-    )
+    response.available = any(metric.observed for metric in response.metrics.values())
     if not response.available and response.reason is None:
         response.reason = 'no_samples'
     return response if summary_only else _statistics(response)
@@ -692,6 +684,8 @@ def _project_samples(response, history, phase_id):
             and response.end - response.start <= response.rate_window_seconds
         ):
             metric.reason = 'insufficient_phase_rate_window'
+        if metric.reason == FIRST_BUCKET_UNRESOLVED and not metric.has_upper_bounds:
+            metric.reason = None if metric.observed else 'no_samples'
         if metric.kind == 'gauge':
             metric.summaries = []
             for line in metric.series:

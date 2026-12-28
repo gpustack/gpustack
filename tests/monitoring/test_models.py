@@ -733,6 +733,72 @@ async def test_each_percentile_is_unresolved_only_inside_the_first_bucket(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('view', ['aggregate', 'instances'])
+async def test_large_population_keeps_a_rank_just_past_the_last_finite_bucket(
+    monkeypatch, view
+):
+    module = _collector()
+    prefix = 'gpustack:inter_token_latency_seconds'
+    below, count = 10890098, 11000099
+    labels = _entry(0)['metric']
+    rows = [
+        _entry(value, le=le)
+        for le, value in [('0.01', below), ('0.025', below), ('+Inf', count)]
+    ]
+
+    def instant(query):
+        if prefix + '_count{' in query:
+            return [_entry(count)]
+        if prefix + '_sum{' in query:
+            return [_entry(count * 0.005)]
+        return rows if prefix + '_bucket{' in query else []
+
+    def ranges(query):
+        if prefix + '_' not in query:
+            return []
+        if 'histogram_component' in query:
+            return [
+                _histogram_range_component('count', labels, (5000, str(count))),
+                *(
+                    _histogram_range_component(
+                        'buckets', row['metric'], (5000, row['value'][1])
+                    )
+                    for row in rows
+                ),
+                {
+                    'metric': {**labels, 'histogram_upper_bound': '0.025'},
+                    'values': [[5000, str(below / count)]],
+                },
+            ]
+        return [{'metric': labels, 'values': [[5000, '0.025']]}]
+
+    _prometheus(monkeypatch, module, instant, ranges)
+    result = await module.collect_model_metrics(
+        _model(),
+        [_instance()],
+        start=1400,
+        end=5000,
+        window_seconds=3600,
+        view=view,
+        statistics=('p99',),
+        section='llm',
+        client=object(),
+    )
+
+    metric = result.metrics['itl']
+    summary = next(s for s in metric.summaries if s.statistic == 'p99')
+    assert (summary.value, summary.lower_bound, summary.upper_bound) == (
+        None,
+        0.025,
+        None,
+    )
+    line = metric.series[0]
+    assert line.points == [(5000, None)]
+    assert line.lower_bounds == [(5000, 0.025)]
+    assert line.upper_bounds is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('view', ['aggregate', 'instances'])
 async def test_first_bucket_trend_uses_each_points_active_layout(monkeypatch, view):
     module = _collector()
     prefix = 'gpustack:time_to_first_token_seconds'

@@ -32,11 +32,13 @@ from gpustack.utils.model_instance_workers import (
 )
 from .catalog import model_metric_definitions
 from .histogram_bounds import (
+    FIRST_BUCKET_UNRESOLVED,
     QUANTILES,
     apply_lower_bounds,
     ceiling_scopes,
     group_key,
     histogram_lower_bounds,
+    mark_first_bucket_unresolved,
     quantile_corrections,
     requires_bound_check,
     trend_ceilings,
@@ -796,7 +798,7 @@ class _Collection:
             self.numeric_status(metric)
             if incompatible or reason in (
                 'histogram_quantile_out_of_range',
-                'histogram_first_bucket_unresolved',
+                FIRST_BUCKET_UNRESOLVED,
                 'histogram_bounds_unavailable',
                 'query_failed',
             ):
@@ -816,7 +818,7 @@ class _Collection:
         trend_scopes = self.histogram_trend_scopes(scope, sums, counts, buckets)
         if incompatible:
             if not trend_scopes and not any(
-                summary.value is not None and summary.statistic != 'avg'
+                summary.observed and summary.statistic != 'avg'
                 for summary in metric.summaries
             ):
                 metric.supported_statistics = ['avg']
@@ -892,7 +894,7 @@ class _Collection:
         if incomplete:
             self.histogram_bounds_unavailable(metric, failed)
         elif censored:
-            self.histogram_first_bucket_unresolved(metric)
+            mark_first_bucket_unresolved(metric)
 
     @staticmethod
     def histogram_bounds_unavailable(metric, failed):
@@ -900,16 +902,6 @@ class _Collection:
             metric.reason = 'query_failed'
         elif metric.reason not in ('query_failed', 'incompatible_histogram_buckets'):
             metric.reason = 'histogram_bounds_unavailable'
-
-    @staticmethod
-    def histogram_first_bucket_unresolved(metric):
-        if metric.reason in (
-            None,
-            'no_samples',
-            'zero_observations',
-            'histogram_quantile_out_of_range',
-        ):
-            metric.reason = 'histogram_first_bucket_unresolved'
 
     async def histogram_trend_bounds(
         self, definition, metric, sums, counts, buckets, candidates
@@ -1076,7 +1068,7 @@ class _Collection:
                 else {}
             )
             if any(bound is not None for _, bound in corrections.values()):
-                self.histogram_first_bucket_unresolved(metric)
+                mark_first_bucket_unresolved(metric)
             elif bounds and metric.reason in (None, 'no_samples'):
                 metric.reason = 'histogram_quantile_out_of_range'
             for stat in HISTOGRAM_STATISTICS:

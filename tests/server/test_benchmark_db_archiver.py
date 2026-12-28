@@ -149,6 +149,31 @@ def test_resolved_repair_replaces_saved_bounds():
     assert metric == current.metrics['ttft']
 
 
+def test_resolved_repair_clears_the_reason_despite_shared_gaps():
+    previous = first_bucket_capture(None, 100, bound=0.01)
+    current = first_bucket_capture(0.0125, 200)
+    for response in (previous, current):
+        response.metrics['ttft'].series[0].points.insert(0, (995, None))
+
+    metric = worker._merge_scope(current, previous, 995, 1015).metrics['ttft']
+
+    assert metric.series[0].points[0] == (995, None)
+    assert not metric.has_upper_bounds
+    assert metric.reason is None
+
+
+@pytest.mark.parametrize('reason', [None, 'no_samples', 'zero_observations'])
+def test_retained_bounds_keep_their_reason_after_an_idle_capture(reason):
+    previous = first_bucket_capture(None, 100, bound=0.01)
+    current = first_bucket_capture(None, None)
+    current.metrics['ttft'].reason = reason
+
+    metric = worker._merge_scope(current, previous, 1000, 1015).metrics['ttft']
+
+    assert metric.series[0].upper_bounds == [(1000, 0.01), (1010, 0.01)]
+    assert metric.reason == 'histogram_first_bucket_unresolved'
+
+
 def test_verified_bounds_count_as_archive_coverage():
     response = first_bucket_capture(None, 200, bound=0.01)
     assert worker._archive_outcome(

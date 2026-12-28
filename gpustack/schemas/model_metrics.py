@@ -185,6 +185,20 @@ class ModelMetric(BaseModel):
     summaries: List[MetricSummary] = Field(default_factory=list)
     coverage: Optional[MetricCoverage] = None
 
+    @property
+    def observed(self) -> bool:
+        """Whether any summary or trend point holds a value or a verified bound."""
+        return any(summary.observed for summary in self.summaries) or any(
+            line.censored or any(value is not None for _, value in line.points)
+            for line in self.series
+        )
+
+    @property
+    def has_upper_bounds(self) -> bool:
+        return any(summary.upper_bound is not None for summary in self.summaries) or (
+            any(line.upper_bounds for line in self.series)
+        )
+
 
 class ModelMetrics(BaseModel):
     model_id: int
