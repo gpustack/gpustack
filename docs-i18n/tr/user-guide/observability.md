@@ -138,7 +138,7 @@ Tek bir dağıtımın motorları ve yönetilen PD Router için otomatik izlemeyi
 
 Yönetilen motorlar, örneğe özel kimlik bilgileriyle Worker'ın yerel iz proxy'sine bağlanır. Yerleşik Tempo kullanıldığında yerleşik ağ geçidi ve Helm Ingress, `POST /v2/traces/otlp` isteklerini ayrı bir `trace-ingest` işlemine yönlendirir. Bu işlem veritabanında Worker kimliğini ve örnek atamalarını doğrular, kabul edilen kayıtları Tempo’ya iletir. Higress kendi izlerini doğrudan Tempo’ya gönderir. Tempo'ya yazma karşılıklı TLS gerektirir; istemci kimlik bilgileri yalnızca platform bileşenlerine verilir. Genel çıkarım girişleri yeni bir trace ID oluşturur ve çağıranın iz bağlamını devralmaz.
 
-Alıcı aynı anda en fazla 16 yükleme işler ve en fazla dört veritabanı bağlantısı kullanır. Tüm yükleme yuvaları doluysa HTTP 503 döndürür. Alıcının durumunu Server API’den ayrı olarak dahili alıcı portunda (varsayılan `30082`) `GET /healthz` ile kontrol edin. Bu kontrol, verilerin Tempo’ya ulaştığını doğrulamaz.
+Alıcı aynı anda en fazla 16 yükleme işler ve en fazla dört veritabanı bağlantısı kullanır. Alıcı ve ana API, tüm yükleme yuvaları dolduğunda veya yükleme 4 saniyeyi aştığında HTTP 503 döndürür. Alıcı, istekler arasında paylaşılan Worker kimlik bilgisi sorgusunu da 2 saniyeyle sınırlar. Alıcının durumunu Server API’den ayrı olarak dahili alıcı portunda (varsayılan `30082`) `GET /healthz` ile kontrol edin. Bu kontrol, verilerin Tempo’ya ulaştığını doğrulamaz.
 
 Worker kayıt sırasında yeni bir API anahtarı alırsa, o Worker'ın yerel proxy'si üzerinden iz gönderen çalışan model örneklerini yeniden başlatın. Böylece örnekler yeni iz kimlik bilgilerini alır. Worker aynı API anahtarıyla yeniden başlatıldığında mevcut iz kimlik bilgileri geçerliliğini korur.
 

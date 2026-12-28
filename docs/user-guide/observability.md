@@ -134,7 +134,7 @@ To skip automatic tracing for one deployment’s engines and managed PD Router, 
 
 Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With bundled Tempo, the embedded gateway and the Helm Ingress route `POST /v2/traces/otlp` to the dedicated `trace-ingest` process. It checks Worker credentials and instance assignments in the database, then forwards accepted spans to Tempo. Higress exports its own spans directly to Tempo. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
 
-The receiver accepts up to 16 simultaneous uploads and uses at most four database connections. It returns HTTP 503 when all upload slots are busy. Monitor `GET /healthz` on the internal receiver port (default `30082`) separately from the Server API. This checks the receiver process, not delivery to Tempo.
+The receiver accepts up to 16 simultaneous uploads and uses at most four database connections. Both the receiver and the main API return HTTP 503 when all upload slots are busy or the four-second upload deadline expires. The receiver also limits its shared Worker credential lookup to two seconds. Monitor `GET /healthz` on the internal receiver port (default `30082`) separately from the Server API. This checks the receiver process, not delivery to Tempo.
 
 If a Worker receives a new API key during registration, restart the running model instances that export traces through that Worker's local proxy so they receive fresh trace credentials. Ordinary Worker restarts with the same API key keep the existing trace credentials valid.
 

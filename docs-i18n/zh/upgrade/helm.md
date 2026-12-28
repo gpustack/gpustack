@@ -18,6 +18,8 @@
 
 ## Helm 升级中的追踪存储 { #trace-storage-on-helm-upgrades }
 
+使用内置 Tempo 时，请在每个 Server Pod 内为 Worker 的追踪上报预留 TCP 端口 `30082`。端口冲突会导致 Server 启动失败。如需更换内部端口，请在升级前修改 values 文件中的 `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT`。如需关闭追踪，请设置 `tracing.enabled=false`。
+
 内置 Tempo 作为独立工作负载运行。升级原先在 Server Pod 内运行 Tempo 的 release 时，新 Tempo 工作负载会使用自己的存储卷。Helm 将旧的 `<data_dir>/tempo` 文件留在 Server 数据卷上。若需保留历史 Trace，请单独备份这些文件。
 
 新 Tempo Pod 默认使用 `emptyDir`，每次替换 Pod 时都会从空的追踪存储开始。若要在后续替换 Pod 时保留 Trace，请在升级前将 `tracing.tempo.existingClaim` 设为已有的 PVC。参见[配置 Helm](../user-guide/observability.md#configure-helm)。

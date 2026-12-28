@@ -193,7 +193,10 @@ def check_ports_availability(cfg: Config, *services: str):
         message = f"Port {port} required for service '{service}' is not available."
         if service in trace_ingest_services.services:
             # Worker credentials must not be sent to an unrelated listener.
-            message += " Set GPUSTACK_TRACE_INGEST_PORT to an available port."
+            message += (
+                " Set GPUSTACK_TRACE_INGEST_PORT to an available port"
+                " or set GPUSTACK_DISABLE_TRACING=true."
+            )
         logger.error(message)
         should_fail = True
     if should_fail:

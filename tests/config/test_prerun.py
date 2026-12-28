@@ -392,6 +392,7 @@ def test_busy_trace_receiver_port_fails_preflight_with_configuration_hint(
 
     assert "30082" in caplog.text
     assert "GPUSTACK_TRACE_INGEST_PORT" in caplog.text
+    assert "GPUSTACK_DISABLE_TRACING=true" in caplog.text
 
 
 def test_check_ports_availability_fails_a_port_held_by_a_live_listener(

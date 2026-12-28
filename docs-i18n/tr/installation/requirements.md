@@ -381,6 +381,7 @@ GPUStack iletişim için bu bağlantı noktalarını kullanır:
 | TCP 443 | GPUStack UI ve API uç noktaları için varsayılan bağlantı noktası (TLS etkin) |
 | TCP 10161 | Sunucu ölçümleri uç noktası için varsayılan bağlantı noktası |
 | TCP 30080 | GPUStack sunucu dahili API'si için varsayılan bağlantı noktası |
+| TCP 30082 | Worker izlerini alan dahili port. Bu portu dış erişime açmayın. |
 | TCP 5432 | Gömülü Postgres Veritabanı için varsayılan bağlantı noktası |
 
 #### Worker Bağlantı Noktaları { #worker-ports }
