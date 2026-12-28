@@ -6326,6 +6326,7 @@ async def sync_gateway(
     networking_api: k8s_client.NetworkingV1Api,
     extensions_api: ExtensionsHigressIoV1Api,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
+    schedule_reconcile: Optional[Callable[[int, float], None]] = None,
 ):
     event_type = event.type
     model_route_from_db = await ModelRoute.one_by_id(
@@ -6408,6 +6409,7 @@ async def sync_gateway(
             effective_name=effective_name,
             fallback_destinations=fallback_destinations,
             destinations=destinations,
+            schedule_reconcile=schedule_reconcile,
         )
     )
     if not ingress_teardown:
@@ -9920,11 +9922,93 @@ class ModelRouteController:
         self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         self._networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None
         self._resync_task: Optional[asyncio.Task] = None
+        self._delayed_reconcile_tasks: Dict[int, Tuple[float, asyncio.Task]] = {}
+        self._active_delayed_reconcile_tasks: Set[asyncio.Task] = set()
         # One reconcile at a time: the resync task and the subscription
         # loop below both drive ``_reconcile``, whose diff-gated writes
         # are read-compare-write on the shared gateway CRs. Interleaving
         # two passes lets a stale comparison clobber a fresher write.
         self._reconcile_lock = asyncio.Lock()
+
+    def _cancel_delayed_reconcile(self, route_id: int) -> None:
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        if not tasks:
+            return
+        entry = tasks.pop(route_id, None)
+        if entry is not None:
+            entry[1].cancel()
+
+    def _schedule_route_reconcile(self, route_id: int, delay_seconds: float) -> None:
+        """Schedule a single follow-up reconcile for ``route_id`` after
+        ``delay_seconds`` without blocking the active reconcile loop."""
+        delay = max(0.0, delay_seconds)
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._delayed_reconcile_tasks = tasks
+        active = getattr(self, "_active_delayed_reconcile_tasks", None)
+        if active is None:
+            active = set()
+            self._active_delayed_reconcile_tasks = active
+        loop = asyncio.get_running_loop()
+        fire_at = loop.time() + delay
+        existing = tasks.get(route_id)
+        if existing is not None:
+            existing_fire_at, existing_task = existing
+            if not existing_task.done() and existing_fire_at <= fire_at:
+                return
+            existing_task.cancel()
+
+        async def _run_delayed() -> None:
+            current_task = asyncio.current_task()
+            try:
+                await asyncio.sleep(delay)
+                # Clear the pending slot before reconciling so a follow-up
+                # schedule from inside _reconcile (e.g. timer wake-up slightly
+                # before the wall-clock deadline) can arm a fresh timer.
+                current = tasks.get(route_id)
+                if current is not None and current[1] is current_task:
+                    tasks.pop(route_id, None)
+                async with self._reconcile_lock:
+                    async with async_session() as session:
+                        route = await ModelRoute.one_by_id(session, route_id)
+                    if route is None or route.deleted_at is not None:
+                        return
+                    await self._reconcile(Event(type=EventType.UPDATED, data=route))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "Delayed gateway route reconcile failed for route %s: %s",
+                    route_id,
+                    e,
+                )
+            finally:
+                current = tasks.get(route_id)
+                if current is not None and current[1] is current_task:
+                    tasks.pop(route_id, None)
+
+        task = asyncio.create_task(_run_delayed())
+        tasks[route_id] = (fire_at, task)
+        active.add(task)
+        # Done callbacks run even when a task is cancelled before its first
+        # step, so cancelled tasks never leak in the active set.
+        task.add_done_callback(active.discard)
+
+    async def _cancel_all_delayed_reconciles(self) -> None:
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        active = getattr(self, "_active_delayed_reconcile_tasks", None)
+        pending: Set[asyncio.Task] = set()
+        if tasks:
+            pending.update(task for _, task in tasks.values())
+            tasks.clear()
+        if active:
+            pending.update(active)
+            active.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def start(self):
         if not self._disable_gateway:
@@ -9952,6 +10036,8 @@ class ModelRouteController:
             if self._resync_task is not None:
                 self._resync_task.cancel()
                 await asyncio.gather(self._resync_task, return_exceptions=True)
+                self._resync_task = None
+            await self._cancel_all_delayed_reconciles()
 
     async def _resync_loop(self):
         interval = GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS
@@ -10141,6 +10227,10 @@ class ModelRouteController:
         """
         Reconcile the model route.
         """
+        if event.type == EventType.DELETED:
+            deleted_route_id = resolve_event_id(event)
+            if deleted_route_id is not None:
+                self._cancel_delayed_reconcile(deleted_route_id)
         model_route: ModelRoute = event.data
         if not model_route:
             return
@@ -10172,5 +10262,6 @@ class ModelRouteController:
                     extensions_api=self._higress_extension_api,
                     model_route=model_route,
                     istio_networking_api=self._networking_istio_api,
+                    schedule_reconcile=self._schedule_route_reconcile,
                 )
             await distribute_models_to_user(session, model_route, event)

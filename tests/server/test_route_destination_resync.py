@@ -255,3 +255,324 @@ async def test_resync_reconciles_every_live_route():
     }
     assert cleanups["cleanup_model_mapper"].await_count == 1
     assert cleanups["cleanup_generic_proxy_router"].await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_delayed_route_reconcile_fires_deduplicates_and_reschedules():
+    live = ModelRoute(id=7, name="live-route")
+    reconciled = []
+    done = asyncio.Event()
+
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+
+    async def fake_reconcile(event):
+        reconciled.append((event.type, event.data.id))
+        if len(reconciled) == 1:
+            # Rescheduling from inside the delayed pass (e.g. timer jitter
+            # waking slightly before the wall-clock deadline) must arm a
+            # fresh timer instead of colliding with the running task.
+            controller._schedule_route_reconcile(live.id, 0.01)
+        else:
+            done.set()
+
+    controller._reconcile = fake_reconcile
+
+    async def one_by_id(session, route_id, options=None):
+        return live if route_id == live.id else None
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                one_by_id,
+            )
+        )
+        # A later deadline keeps the earlier pending task; an earlier
+        # deadline replaces it so there is at most one pending task per
+        # route.
+        controller._schedule_route_reconcile(live.id, 0.5)
+        first_task = controller._delayed_reconcile_tasks[live.id][1]
+        controller._schedule_route_reconcile(live.id, 1.0)
+        assert controller._delayed_reconcile_tasks[live.id][1] is first_task
+
+        controller._schedule_route_reconcile(live.id, 0.01)
+        second_task = controller._delayed_reconcile_tasks[live.id][1]
+        assert second_task is not first_task
+
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        # Allow the second task's finally block to settle.
+        await asyncio.sleep(0)
+
+    assert reconciled == [(EventType.UPDATED, live.id), (EventType.UPDATED, live.id)]
+    assert controller._delayed_reconcile_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_delayed_route_reconcile_cancelled_on_shutdown():
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+    controller._reconcile = AsyncMock()
+
+    controller._schedule_route_reconcile(1, 60.0)
+    controller._schedule_route_reconcile(2, 60.0)
+    tasks = [task for _, task in controller._delayed_reconcile_tasks.values()]
+    assert len(tasks) == 2
+
+    await controller._cancel_all_delayed_reconciles()
+    assert controller._delayed_reconcile_tasks == {}
+    assert controller._active_delayed_reconcile_tasks == set()
+    assert all(task.cancelled() for task in tasks)
+    assert controller._reconcile.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_delayed_route_reconcile_cancels_inflight_task_on_shutdown():
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+    controller._reconcile = AsyncMock()
+
+    # Hold _reconcile_lock so the delayed task wakes from sleep, pops its
+    # pending slot, and blocks waiting on the lock when shutdown arrives.
+    async with controller._reconcile_lock:
+        controller._schedule_route_reconcile(1, 0.0)
+        task = controller._delayed_reconcile_tasks[1][1]
+        for _ in range(5):
+            await asyncio.sleep(0)
+            if 1 not in controller._delayed_reconcile_tasks:
+                break
+        assert 1 not in controller._delayed_reconcile_tasks
+        assert task in controller._active_delayed_reconcile_tasks
+
+        await controller._cancel_all_delayed_reconciles()
+
+    assert task.cancelled()
+    assert controller._active_delayed_reconcile_tasks == set()
+    assert controller._reconcile.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_delayed_route_reconcile_handles_deleted_route_and_errors():
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+    controller._reconcile = AsyncMock(side_effect=RuntimeError("boom"))
+
+    # Deleted route skips _reconcile cleanly and releases active tracking.
+    deleted = ModelRoute(id=9, name="gone", deleted_at="2026-01-01")
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                AsyncMock(return_value=deleted),
+            )
+        )
+        controller._schedule_route_reconcile(deleted.id, 0.0)
+        task = controller._delayed_reconcile_tasks[deleted.id][1]
+        await task
+    assert controller._reconcile.await_count == 0
+    assert controller._active_delayed_reconcile_tasks == set()
+
+    # A failing _reconcile is logged and still cleans up active tracking.
+    live = ModelRoute(id=10, name="live")
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                AsyncMock(return_value=live),
+            )
+        )
+        controller._schedule_route_reconcile(live.id, 0.0)
+        task = controller._delayed_reconcile_tasks[live.id][1]
+        await task
+    assert controller._reconcile.await_count == 1
+    assert controller._active_delayed_reconcile_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_controller_wires_schedule_reconcile_to_lb_and_cancels_on_delete():
+    from gpustack.routes.plugins.lb.plugin import LBPlugin
+
+    route = ModelRoute(id=42, name="wired", owner_principal_id=1)
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._config = SimpleNamespace(
+        get_namespace=lambda: "gpustack",
+        gateway_namespace="higress-system",
+        gateway_ingress_class="higress",
+    )
+    controller._disable_gateway = False
+    controller._networking_api = object()
+    controller._higress_extension_api = object()
+    controller._networking_istio_api = object()
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+    controller._sync_targets = AsyncMock(return_value=False)
+
+    captured = {}
+
+    async def fake_sync_model_route_lb(**kwargs):
+        captured["schedule_reconcile"] = kwargs["schedule_reconcile"]
+        kwargs["schedule_reconcile"](route.id, 60.0)
+
+    async def fake_dispatch(ctx):
+        await LBPlugin().reconcile_route(ctx)
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=_NullSession(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ModelRoute.one_by_id",
+                AsyncMock(return_value=route),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.refresh_decision_image_input",
+                AsyncMock(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.calculate_destinations",
+                AsyncMock(return_value=([(100, "m", SimpleNamespace())], [])),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.Principal.one_by_id",
+                AsyncMock(return_value=None),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.effective_route_name",
+                return_value="wired",
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.mcp_handler.ensure_model_ingress",
+                AsyncMock(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.ensure_route_generic_proxy_router_config",
+                AsyncMock(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.distribute_models_to_user",
+                AsyncMock(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "gpustack.server.controllers.dispatch_route_reconcile",
+                side_effect=fake_dispatch,
+            )
+        )
+        stack.enter_context(patch.object(LBPlugin, "refresh_lb_mode", AsyncMock()))
+        stack.enter_context(
+            patch(
+                "gpustack.routes.plugins.lb.reconciler.sync_model_route_lb",
+                side_effect=fake_sync_model_route_lb,
+            )
+        )
+        await controller._reconcile(Event(type=EventType.UPDATED, data=route))
+
+    assert captured["schedule_reconcile"] == controller._schedule_route_reconcile
+    pending_task = controller._delayed_reconcile_tasks[route.id][1]
+    assert not pending_task.done()
+
+    # An unhydrated DELETED event still cancels the pending delayed reconcile
+    # before returning early.
+    await controller._reconcile(Event(type=EventType.DELETED, data={"id": route.id}))
+    await asyncio.gather(pending_task, return_exceptions=True)
+    assert pending_task.cancelled()
+    assert controller._delayed_reconcile_tasks == {}
+    assert controller._active_delayed_reconcile_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_controller_start_cancels_resync_before_delayed_reconciles():
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._disable_gateway = False
+    controller._networking_api = object()
+    controller._higress_extension_api = object()
+    controller._networking_istio_api = object()
+    controller._resync_task = None
+    controller._reconcile_lock = asyncio.Lock()
+    controller._delayed_reconcile_tasks = {}
+    controller._active_delayed_reconcile_tasks = set()
+
+    order = []
+
+    async def fake_resync_loop():
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            # A resync pass that schedules a delayed reconcile while shutting
+            # down must still have that task cleaned up before start() exits.
+            controller._schedule_route_reconcile(7, 60.0)
+            order.append("resync_stopped")
+            raise
+
+    orig_cancel_all = controller._cancel_all_delayed_reconciles
+
+    async def tracked_cancel_all():
+        order.append("delayed_cancelled")
+        await orig_cancel_all()
+
+    async def empty_subscribe(**kwargs):
+        # Yield once so fake_resync_loop starts and enters its try block before
+        # subscribe exits.
+        await asyncio.sleep(0)
+        if False:
+            yield None
+
+    controller._resync_loop = fake_resync_loop
+    controller._cancel_all_delayed_reconciles = tracked_cancel_all
+
+    with patch(
+        "gpustack.server.controllers.ModelRoute.subscribe",
+        side_effect=empty_subscribe,
+    ):
+        await controller.start()
+
+    assert order == ["resync_stopped", "delayed_cancelled"]
+    assert controller._resync_task is None
+    assert controller._delayed_reconcile_tasks == {}
+    assert controller._active_delayed_reconcile_tasks == set()

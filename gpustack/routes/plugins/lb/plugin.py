@@ -216,6 +216,7 @@ class LBPlugin(RoutePlugin):
             ingress_name=ctx.ingress_name,
             event_is_delete=ctx.event_is_delete,
             extensions_api=ctx.extensions_api,
+            schedule_reconcile=ctx.schedule_reconcile,
         )
         if ctx.collector is None:
             # The LB rule itself was already flushed (restricted to its
