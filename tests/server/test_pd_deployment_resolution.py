@@ -2543,10 +2543,14 @@ def test_custom_managed_router_accepts_optional_run_command_and_rejects_without_
         dependencies={"nixl-cu12": "1"},
         bundles=[],
     )
+    command = (
+        "/opt/bin/my-vllm-router --custom-flag 42 "
+        "--label=\"it's\" --template=\"text --host other\""
+    )
     draft = deployment(
         backend="vLLM Router",
         image_name="example/custom-vllm-router:dev",
-        run_command="/opt/bin/my-vllm-router --custom-flag 42",
+        run_command=command,
     )
     draft.image_name = None
     draft.backend_version = "0.33.0"
@@ -2555,13 +2559,15 @@ def test_custom_managed_router_accepts_optional_run_command_and_rejects_without_
     assert res.plan is not None
     router = res.plan.roles["router"]
     assert router.entrypoint is None
-    assert router.run_command == "/opt/bin/my-vllm-router --custom-flag 42"
+    assert router.run_command == command
     assert router.command_source == "role"
     assert "--vllm-pd-disaggregation" in router.required_args
-    assert router.launch_preview[:3] == [
+    assert router.launch_preview[:5] == [
         "/opt/bin/my-vllm-router",
         "--custom-flag",
         "42",
+        "--label=it's",
+        "--template=text --host other",
     ]
     assert "--vllm-pd-disaggregation" in router.launch_preview
 
