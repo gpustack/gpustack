@@ -396,28 +396,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return None
         return self._copy_vram_shortage(layout, self._usable_vram_per_gpu(candidate))
 
-    def _manual_select_multi_worker_multi_gpu_candidates(
-        self,
-        workers: List[Worker],
-        gpu_memory_utilization: float,
-        request: RequestEstimateUsage,
-        gpu_type: Optional[str] = None,
-    ) -> List[ModelInstanceScheduleCandidate]:
-        """Combine the workers with most usable VRAM among those with equal GPU counts."""
-        return super()._manual_select_multi_worker_multi_gpu_candidates(
-            sorted(
-                workers,
-                key=lambda worker: (
-                    len(worker.status.gpu_devices),
-                    self._all_gpus_meet_ratio(worker, gpu_type),
-                    self._worker_gpu_budget(worker, gpu_type),
-                ),
-                reverse=True,
-            ),
-            gpu_memory_utilization,
-            request,
-            gpu_type,
+    def _manual_multi_worker_sort_key(
+        self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
+    ) -> Tuple[int, ...]:
+        """Prefer wider workers, then rank workers of equal width by VRAM."""
+        fits, gpu_count = super()._manual_multi_worker_sort_key(
+            worker, self._min_allocatable_ratio(gpu_type), gpu_type
         )
+        return gpu_count, fits, self._worker_gpu_budget(worker, gpu_type)
 
     def _set_messages(self):
         """Set scheduling messages for SGLang."""
@@ -835,21 +821,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return 0
         return self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
 
-    def _all_gpus_meet_ratio(self, worker: Worker, gpu_type: Optional[str]) -> bool:
-        """Whether the worker has GPUs, all with enough of their VRAM allocatable."""
-        if not worker.status or not worker.status.gpu_devices:
-            return False
-        ratio = self._min_allocatable_ratio(gpu_type)
-        if not ratio:
-            return True
-        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
-        return all(
-            gpu.memory
-            and gpu.memory.total
-            and allocatable.vram.get(gpu.index, 0) / gpu.memory.total >= ratio
-            for gpu in worker.status.gpu_devices
-        )
-
     def _record_multi_gpu_capacity(
         self,
         worker: Worker,
@@ -1190,10 +1161,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         order gives the largest budget for any number of workers.
         """
         fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        ratio = self._min_allocatable_ratio(gpu_type)
         usable_workers = [
             worker
             for worker in workers
-            if self._all_gpus_meet_ratio(worker, gpu_type)
+            if self._worker_gpus_meet_ratio(worker, gpu_type, ratio)
             and self._worker_ram_fits(
                 worker,
                 {

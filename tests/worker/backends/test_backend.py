@@ -434,6 +434,94 @@ def test_tls_collector_guard_preserves_explicit_engine_trace_settings(tmp_path, 
     assert not any("--otlp-traces-endpoint" in item for item in injected)
 
 
+@pytest.mark.parametrize(
+    ("rust_frontend", "expect_injected"),
+    [
+        ("1", False),
+        (" 1 ", False),
+        ("0", True),
+        ("true", True),
+        ("false", True),
+        ("auto", True),
+        (None, True),
+    ],
+)
+def test_vllm_rust_frontend_skips_auto_engine_tracing(
+    tmp_path, caplog, rust_frontend, expect_injected
+):
+    model_env = (
+        {"VLLM_USE_RUST_FRONTEND": rust_frontend} if rust_frontend is not None else {}
+    )
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path, "vllm", logs=True, traces=True, model_env=model_env
+        )
+    arguments = launch["command_args"]
+    assert _NATIVE_LOG_FLAGS["vllm"][0] in arguments
+    assert ("--otlp-traces-endpoint" in arguments) is expect_injected
+    assert any("--otlp-traces-endpoint" in item for item in injected) is expect_injected
+    if expect_injected:
+        assert (
+            arguments[arguments.index("--otlp-traces-endpoint") + 1] == _TRACE_COLLECTOR
+        )
+        assert not any(
+            "Skipping automatic engine tracing" in msg for msg in caplog.messages
+        )
+    else:
+        assert "OTEL_SERVICE_NAME" not in launch["env"]
+        assert "OTEL_RESOURCE_ATTRIBUTES" not in launch["env"]
+        assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in launch["env"]
+        assert any(
+            "Skipping automatic engine tracing" in msg
+            and "VLLM_USE_RUST_FRONTEND" in msg
+            for msg in caplog.messages
+        )
+
+
+def test_vllm_rust_frontend_preserves_explicit_otlp_traces_endpoint(tmp_path, caplog):
+    parameters = ["--otlp-traces-endpoint=custom:4317"]
+    with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
+        launch, injected = _capture_observable_engine_launch(
+            tmp_path,
+            "vllm",
+            logs=True,
+            traces=True,
+            parameters=parameters,
+            model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+        )
+    assert "--otlp-traces-endpoint=custom:4317" in launch["command_args"]
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+    assert not any(
+        "Skipping automatic engine tracing" in msg for msg in caplog.messages
+    )
+
+
+def test_vllm_rust_frontend_injects_tracing_when_version_supports_it(
+    tmp_path, monkeypatch
+):
+    seen_versions = []
+
+    def _supports(engine_version):
+        seen_versions.append(engine_version)
+        return True
+
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm._rust_frontend_supports_tracing",
+        _supports,
+    )
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        logs=True,
+        traces=True,
+        model_env={"VLLM_USE_RUST_FRONTEND": "1"},
+    )
+    assert len(seen_versions) == 1
+    assert "--otlp-traces-endpoint" in launch["command_args"]
+    assert any("--otlp-traces-endpoint" in item for item in injected)
+    assert "OTEL_SERVICE_NAME" in launch["env"]
+
+
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)
 @pytest.mark.parametrize(
     ("model_env", "expected"),
@@ -3626,6 +3714,51 @@ def test_replace_command_param_substitutes_all_placeholders_together():
     )
 
 
+def test_run_command_env_resolves_only_deployment_placeholders():
+    backend = InferenceBackend(backend_name="example")
+    env = {
+        "TARGET": "{{model_path}}:{{port}}:{{gpu_ids}}",
+        "port": "9999",
+        "OTHER": "{{SECRET}}",
+        "SECRET": "private",
+        "CYCLE": "{{CYCLE}}",
+        "EMPTY": "",
+    }
+    command = backend.replace_command_param(
+        version=None,
+        model_path="/models/{{port}}",
+        port=4000,
+        gpu_ids=[0, 2],
+        command="{{TARGET}} {{port}} {{OTHER}} {{CYCLE}} {{UNKNOWN}} [{{EMPTY}}]",
+        env=env,
+    )
+    assert command == (
+        "/models/{{port}}:4000:0,2 4000 {{SECRET}} {{CYCLE}} {{UNKNOWN}} []"
+    )
+    assert env["TARGET"] == "{{model_path}}:{{port}}:{{gpu_ids}}"
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+def test_sglang_run_command_uses_local_gpu_count_from_env(version_template):
+    backend = _sglang_command_contract_backend(
+        "--tp-size {{TP_SIZE}}", version_template=version_template
+    )
+    backend._model.disaggregation = None
+    backend._model.backend_parameters = []
+    backend._model.env = {"TP_SIZE": "{{gpu_count}}", "gpu_count": "9"}
+    mi = backend._model_instance
+    mi.role, mi.distributed_servers, mi.gpu_indexes = None, None, [0, 1]
+    mi.named_ports, mi.ports = None, [40000]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in mi.gpu_indexes
+    ]
+
+    argv, _ = backend._build_command_args(40000, False, True)
+
+    assert argv[argv.index("--tp-size") + 1] == "2"
+    assert backend._model.env["TP_SIZE"] == "{{gpu_count}}"
+
+
 @pytest.mark.parametrize(
     "command, command_args, command_script, expected_command, expected_args",
     [
@@ -6057,6 +6190,64 @@ def _sglang_launch_backend(config, monkeypatch):
     return backend
 
 
+@pytest.mark.parametrize(
+    'version,router_version,command,policy',
+    [
+        ('1.0.0', '0.1.0', ['sgl-router'], 'least_in_flight'),
+        (
+            '0.5.23',
+            '0.3.2',
+            ['python3', '-m', 'sglang_router.launch_router'],
+            'cache_aware',
+        ),
+    ],
+)
+def test_explicit_sglang_runner_uses_catalog_router(
+    config, monkeypatch, version, router_version, command, policy
+):
+    from gpustack.utils.model_ports import model_port_requests
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    image = f'gpustack/runner:cuda13.0-sglang{version}'
+    model = backend._model
+    model.image_name = image
+    model.backend_version = None
+    model.backend_parameters = ['--dp-size=2', f'--policy={policy}']
+    mi = backend._model_instance
+    requests = model_port_requests(model, None, [2])
+    mi.named_ports = {name: mi.named_ports[name] for name, _, _ in requests}
+    mi.ports = [band.base for band in mi.named_ports.values()]
+    assert ('_sglang_smg_metrics' in mi.named_ports) == (version == '0.5.23')
+
+    backend._start()
+
+    (engine, smg), (_, plan) = backend._workload_plan_callback.call_args.args
+    assert engine.component.router_version == router_version
+    assert smg.component.metrics_port == (40003 if version == '0.5.23' else None)
+    assert (
+        plan.containers[0].image == engine.component.image == model.image_name == image
+    )
+    assert plan.containers[0].execution.command == command
+    assert policy in plan.containers[0].execution.args
+    assert model.backend_version is None
+    assert model.backend_parameters == ['--dp-size=2', f'--policy={policy}']
+
+
+def test_explicit_sglang_runner_requires_consistent_platform_metadata(monkeypatch):
+    from gpustack.utils import model_instance_workers as workers
+
+    model = _managed_sglang_backend()._model
+    model.image_name = 'vendor/sglang:latest'
+    rows = [
+        types.SimpleNamespace(
+            docker_image=model.image_name, service_version='1.0.0', dependencies=deps
+        )
+        for deps in (None, {})
+    ]
+    monkeypatch.setattr(workers, 'list_runners', lambda **kw: rows)
+    assert workers.explicit_sglang_runner(model) is None
+
+
 def _probed_sglang_backend(config, monkeypatch, image, dependencies):
     backend = _sglang_launch_backend(config, monkeypatch)
 
@@ -6675,6 +6866,164 @@ def test_sglang_run_command_accepts_rendered_tp_template():
     argv, _ = backend._build_command_args(40000, True, True)
     assert find_last_parameter(argv, ['tp-size'], tokenized=True) == '2'
     assert '{{TP_SIZE}}' not in argv
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("--tp={{WIDTH}}", ["--tp=2"]),
+        ("--pp-size=2", ["--pp-size=2"]),
+        ("--dp=2", []),
+        ("--dp-size=1", ["--tp-size"]),
+        ("--data-parallel-size 2 --enable-dp-attention", ["--tp-size"]),
+        ("--attn-dp-size=2", ["--tp-size"]),
+        ("--dp=2 --attn-dp-size=2", []),
+        ("--chat-template 'text --tp=1'", ["--tp-size"]),
+    ],
+)
+def test_sglang_parallelism_in_command_prevents_auto_tp(
+    version_template, command, expected
+):
+    backend = _sglang_command_contract_backend(
+        command, version_template=version_template
+    )
+    backend._model.backend_parameters = []
+    backend._model.env = {"WIDTH": "2"}
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(40000, False, True)
+    assert [arg for arg in argv if arg.startswith(("--tp", "--pp"))] == expected
+
+
+def test_sglang_entrypoint_parallelism_prevents_auto_tp():
+    backend = _sglang_command_contract_backend("--model-path {{model_path}}")
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    backend._model_instance.role = None
+    backend._model_instance.gpu_indexes = [0, 1]
+    backend._model_instance.distributed_servers = None
+    backend._model_instance.named_ports = None
+    argv, _ = backend._build_command_args(
+        40000, False, True, entrypoint=["sglang", "serve", "--tp=2"]
+    )
+    assert "--tp-size" not in argv
+
+
+@pytest.mark.parametrize("tp,expected_pp", [("{{gpu_count}}", 2), ("4", 1)])
+def test_sglang_version_command_multinode_tp(tp, expected_pp):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend("--tp=" + tp, version_template=True)
+    backend._model.backend_parameters = []
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = [0, 1]
+    instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert "--tp-size" not in argv
+    assert find_last_int_parameter(argv, ["tp"], tokenized=True) == 4 // expected_pp
+    pp = find_last_int_parameter(argv, ["pp-size"], tokenized=True)
+    assert (pp or 1) == expected_pp
+
+
+def _set_sglang_pipeline_workers(backend, local_width, nodes):
+    backend._model.disaggregation = None
+    instance = backend._model_instance
+    instance.role = None
+    instance.gpu_indexes = list(range(local_width))
+    instance.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(
+            worker_id=i, worker_ip=f"10.0.0.{i}", gpu_indexes=instance.gpu_indexes
+        )
+        for i in range(2, nodes + 1)
+    ]
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
+    ]
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "command,parameters,local_width,nodes,expected_tp,expected_pp",
+    [
+        ("--tp={{gpu_count}} --pp-size=1", [], 1, 2, 1, 2),
+        (
+            "--tensor-parallel-size {{gpu_count}} --pipeline-parallel-size 1",
+            [],
+            2,
+            2,
+            2,
+            2,
+        ),
+        ("--tp={{gpu_count}} --pp-size=1", [], 1, 3, 1, 3),
+        ("--tp={{gpu_count}} --pp-size=2", [], 1, 2, 1, 2),
+        ("--tp=2 --pp-size=1", [], 1, 2, 2, 1),
+        ("--tp=2 --pp-size=1", [], 2, 2, 2, 1),
+        ("--tp={{gpu_count}} --pp-size=1 {{EXTRA}}", [], 2, 2, 2, 1),
+        ("--{{TP_ARG}}={{gpu_count}} --pp-size=1", [], 2, 2, 2, 2),
+        ("--tp={{gpu_count}} --pp-size=1", ["--tp-size=2"], 1, 2, 2, 1),
+        ("--tp={{gpu_count}} --pp-size=1", ["--pp-size=1"], 1, 2, 1, 1),
+    ],
+)
+def test_sglang_multinode_pipeline_default(
+    version_template, command, parameters, local_width, nodes, expected_tp, expected_pp
+):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend(
+        command, version_template=version_template
+    )
+    backend._model.backend_parameters = parameters
+    backend._model.env = {"EXTRA": "--tp=2", "TP_ARG": "tp", "gpu_count": "9"}
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
+    argv, _ = backend._build_command_args(40000, True, True)
+    tp = find_last_int_parameter(
+        argv, ["tp", "tp-size", "tensor-parallel-size"], tokenized=True
+    )
+    pp = find_last_int_parameter(
+        argv, ["pp-size", "pipeline-parallel-size"], tokenized=True
+    )
+    assert (tp, pp) == (expected_tp, expected_pp)
+    assert find_last_int_parameter(argv, ["nnodes"], tokenized=True) == nodes
+
+
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize(
+    "tp,local_width,nodes,expected_pp",
+    [
+        ("{{gpu_count}}", 1, 2, 2),
+        ("{{gpu_count}}", 2, 2, 2),
+        ("{{gpu_count}}", 1, 3, 3),
+        ("2", 2, 2, 1),
+    ],
+)
+def test_sglang_multinode_rendered_env_tp(
+    version_template, tp, local_width, nodes, expected_pp
+):
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _sglang_command_contract_backend(
+        "--tp={{TP_SIZE}} --pp-size=1", version_template=version_template
+    )
+    backend._model.env = {"TP_SIZE": tp, "gpu_count": "9"}
+    backend._model.backend_parameters = []
+    _set_sglang_pipeline_workers(backend, local_width, nodes)
+    # Once rendered, a literal TP and a worker-local TP can be identical.
+    backend.build_versioned_command_args = lambda _: (
+        [f"--tp={local_width}", "--pp-size=1"],
+        False,
+    )
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert find_last_int_parameter(argv, ["pp-size"], tokenized=True) == expected_pp
+    assert "--tp-size" not in argv
 
 
 def test_sglang_run_command_dpa_keeps_automatic_tp_for_two_gpus():

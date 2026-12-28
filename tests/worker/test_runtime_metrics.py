@@ -270,6 +270,103 @@ def test_unsupported_family_does_not_drop_the_endpoint():
     assert "gpustack:num_requests_running" in unified
 
 
+def _metrics_config_aggregator(response_get):
+    http_client = Mock()
+    http_client.get = response_get
+    clientset = SimpleNamespace(
+        base_url="http://server",
+        http_client=Mock(get_httpx_client=Mock(return_value=http_client)),
+    )
+    return (
+        RuntimeMetricsAggregator(
+            cache={}, worker_id_getter=lambda: 1, clientset=clientset
+        ),
+        http_client.get,
+    )
+
+
+@pytest.mark.parametrize("failure", ["503", "network"])
+def test_metrics_config_keeps_last_config_on_transient_failure(monkeypatch, failure):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    current = {"runtime_mapping": {"vllm": {"source": "cached"}}}
+    response = Mock(status_code=200)
+    response.json.return_value = current
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 1
+
+    aggregator._metrics_config_cache.clear()
+    if failure == "503":
+        get.return_value = Mock(status_code=503)
+    else:
+        get.side_effect = OSError("connection refused")
+
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 2
+
+    now[0] += rma._METRICS_CONFIG_RETRY_BACKOFF_SECONDS - 1
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 2
+
+    now[0] += 2
+    refreshed = {"runtime_mapping": {"vllm": {"source": "fresh"}}}
+    refreshed_response = Mock(status_code=200)
+    refreshed_response.json.return_value = refreshed
+    get.side_effect = None
+    get.return_value = refreshed_response
+
+    assert aggregator._get_metrics_config() == refreshed
+    assert get.call_count == 3
+
+
+def test_metrics_config_uses_builtin_without_cache_or_on_404(monkeypatch):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    builtin = get_builtin_metrics_config()
+    response = Mock(status_code=503)
+    response.json.return_value = {}
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 1
+    now[0] += 1
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 1
+
+    now[0] += rma._METRICS_CONFIG_RETRY_BACKOFF_SECONDS
+    custom = {"runtime_mapping": {"vllm": {"source": "online"}}}
+    response = Mock(status_code=200)
+    response.json.return_value = custom
+    get.return_value = response
+    assert aggregator._get_metrics_config() == custom
+    assert get.call_count == 2
+
+    aggregator._metrics_config_cache.clear()
+    get.return_value = Mock(status_code=404)
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 3
+
+
+def test_metrics_config_empty_response_uses_builtin(caplog):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    response = Mock(status_code=200)
+    response.json.return_value = {}
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    with caplog.at_level(logging.WARNING, logger=rma.__name__):
+        assert aggregator._get_metrics_config() == get_builtin_metrics_config()
+
+    assert get.call_count == 1
+    assert "empty" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Cache lifecycle: metrics of a model instance that is gone must stop being
 # exported. The worker cache is shared with ``MetricExporter``, which re-exports

@@ -1146,7 +1146,9 @@ def _managed_router_args(
     required = dict.fromkeys(router.platform_owned_flags, 'platform')
     groups = dict(argument_groups(router.connection_args))
     required.update(dict.fromkeys(groups, 'recipe'))
-    authored = dict(argument_groups(safe_split(command))) if command else {}
+    authored = (
+        dict(argument_groups(safe_split(command), tokenized=True)) if command else {}
+    )
     for flag in authored.keys() & required.keys():
         if flag not in groups or _flag_values(authored[flag]) != _flag_values(
             groups[flag]

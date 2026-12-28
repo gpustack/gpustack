@@ -44,13 +44,15 @@ def render(
     variables: Mapping[str, object],
     *,
     context: str = "",
+    warn_unresolved: bool = True,
 ) -> Optional[str]:
     """Substitute `{{name}}` from `variables`.
 
     An unknown name is left as it is rather than blanked, because a run
     command may legitimately reference something resolved later, and blanking
     would turn a missing value into a plausible-looking wrong one. Unknown
-    names are logged with `context` so they stop being invisible.
+    names are logged with `context` by default. Intermediate renderers can
+    defer warnings for placeholders resolved at launch.
     """
     if not text:
         return text
@@ -66,7 +68,7 @@ def render(
         return "" if value is None else str(value)
 
     rendered = _PLACEHOLDER.sub(_substitute, text)
-    if missing:
+    if missing and warn_unresolved:
         where = f" in {context}" if context else ""
         logger.warning(
             "Left %s unresolved%s: no value for %s. "
@@ -95,6 +97,30 @@ def render_values(
         key: render(value, variables, context=f"env {key}")
         for key, value in env.items()
     }
+
+
+def command_variables(
+    command: str,
+    env: Optional[Mapping[str, object]],
+    deployment: Mapping[str, object],
+) -> Dict[str, object]:
+    """Resolve environment references in a run command against its deployment.
+
+    Only expand the referenced env values. Rendering the resulting command
+    again would also expand other env names and literal text in model paths.
+    """
+    variables = dict(deployment)
+    if env:
+        for name in placeholders(command):
+            if name in variables or name not in env:
+                continue
+            value = env[name]
+            if isinstance(value, str):
+                # The worker reports unresolved env values at launch, when
+                # runtime variables such as named ports are available.
+                value = render(value, deployment, warn_unresolved=False)
+            variables[name] = value
+    return variables
 
 
 def deployment_variables(

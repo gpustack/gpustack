@@ -78,6 +78,9 @@ def catalog_entries(request):
 @pytest.fixture
 def packaged_catalog(catalog_entries, monkeypatch):
     filename, entries = catalog_entries
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     # Evaluation may modify nested payloads; only parsing is shared across tests.
     monkeypatch.setattr(
         catalog, "_model_set_entries", AsyncMock(return_value=deepcopy(entries))

@@ -25,6 +25,7 @@ from typing import (
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlmodel import col, select
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -98,6 +99,11 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
 from gpustack.utils.network import is_ipaddress
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -1245,7 +1251,7 @@ def model_instance_registry(
         elif worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return _worker_tunnel_proxy_registry(worker, name)
     address = model_instance.worker_advertise_address or model_instance.worker_ip
-    if address is None or address == "" or model_instance.port is None:
+    if not _is_valid_worker_endpoint(address, model_instance.port):
         return None
     domain = address
     port = model_instance.port
@@ -1263,6 +1269,25 @@ def model_instance_registry(
     )
 
 
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if not address or port is None:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+        validate_port(port, field_name="worker port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
 ) -> McpBridgeRegistry:
@@ -1276,7 +1301,7 @@ def _worker_reserve_proxy_registry(
     Returns ``None`` if the worker has no resolvable address or port.
     """
     address = worker.advertise_address or worker.ip
-    if address is None or address == "" or worker.port is None:
+    if not _is_valid_worker_endpoint(address, worker.port):
         return None
     domain = address
     port = worker.port
@@ -2205,7 +2230,7 @@ def _prospective_registry_service_name(
         registry = _worker_tunnel_proxy_registry(worker, name)
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
-    if not address:
+    if not _is_valid_worker_endpoint(address, endpoint.port):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 
@@ -3823,26 +3848,42 @@ async def worker_websocket_connect_callback(
     _server: Optional[ServerInfo],
     client: Optional[RegisteredClientInfo],
     proxy_address: Optional[str] = None,
+    expected_proxy_address: Optional[str] = None,
 ) -> None:
     """Update ``worker.proxy_address`` in the database when a tunnel connects or disconnects.
 
     Called by ``MessageServerHandler`` as the ``callback_on_connect`` /
     ``callback_on_disconnect`` hook. On connect, ``proxy_address`` is the
     server-side HTTP proxy URL the gateway should route to; on disconnect it is
-    ``None``, clearing the field so the worker is no longer reachable via tunnel.
+    ``None``, clearing the field only when the stored address still matches
+    ``expected_proxy_address`` so a delayed disconnect on one process or
+    replica cannot erase a newer tunnel registered on another.
 
-    The worker is looked up by matching ``client.client_id`` against
-    ``Worker.worker_uuid``. If no matching worker is found the callback logs an
-    error and returns without modifying the database.
+    The live worker row is looked up by matching ``client.client_id`` against
+    ``Worker.worker_uuid`` with ``deleted_at IS NULL`` under a row lock. If no
+    matching live worker is found the callback logs an error and returns
+    without modifying the database.
     """
     if client is None:
         return
     async with async_session() as session:
-        worker = await Worker.one_by_field(
-            session=session, field="worker_uuid", value=str(client.client_id)
+        stmt = (
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(client.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+            .with_for_update()
         )
+        worker = (await session.exec(stmt)).first()
         if worker is None:
             logger.error(f"Worker with UUID {client.client_id} not found.")
+            return
+        if (
+            expected_proxy_address is not None
+            and worker.proxy_address != expected_proxy_address
+        ):
             return
         if worker.proxy_address == proxy_address:
             return

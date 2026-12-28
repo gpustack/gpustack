@@ -840,6 +840,7 @@ class WorkerService:
         source: Union[dict, SQLModel, None] = None,
         *,
         sync_coordinator: bool = True,
+        publish_event_ids: Optional[Set[int]] = None,
         **kwargs,
     ) -> int:
         if not workers:
@@ -865,7 +866,12 @@ class WorkerService:
                     ),
                 )
             )
-        updated = await Worker.batch_update(self.session, workers)
+        if publish_event_ids is None:
+            updated = await Worker.batch_update(self.session, workers)
+        else:
+            updated = await Worker.batch_update(
+                self.session, workers, publish_event_ids=publish_event_ids
+            )
 
         for w, old_key in zip(workers, old_keys):
             await delete_cache_by_key(

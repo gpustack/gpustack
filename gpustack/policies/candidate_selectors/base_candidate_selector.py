@@ -1353,6 +1353,31 @@ class ScheduleCandidatesSelector(ABC):
             )
         ]
 
+    def _worker_gpus_meet_ratio(
+        self, worker: Worker, gpu_type: Optional[str], ratio: float
+    ) -> bool:
+        """Whether all GPUs offered by this worker meet the free VRAM ratio."""
+        if not worker.status or not worker.status.gpu_devices:
+            return False
+        if ratio <= 0:
+            return True
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+        return all(
+            gpu.memory
+            and gpu.memory.total
+            and allocatable.vram.get(gpu.index, 0) / gpu.memory.total >= ratio
+            for gpu in worker.status.gpu_devices
+        )
+
+    def _manual_multi_worker_sort_key(
+        self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
+    ) -> Tuple[int, ...]:
+        """Rank a worker whose GPU list contains only the pinned devices."""
+        return (
+            self._worker_gpus_meet_ratio(worker, gpu_type, gpu_memory_utilization),
+            len(worker.status.gpu_devices),
+        )
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -1364,7 +1389,13 @@ class ScheduleCandidatesSelector(ABC):
         if len(workers) < 2:
             return []
 
-        # Main worker is the first one (with most GPUs)
+        workers = sorted(
+            workers,
+            key=lambda worker: self._manual_multi_worker_sort_key(
+                worker, gpu_memory_utilization, gpu_type
+            ),
+            reverse=True,
+        )
         main_worker = workers[0]
         main_worker_name = main_worker.name
         main_gpu_indexes = self._selected_gpu_indexes_by_gpu_type_and_worker.get(

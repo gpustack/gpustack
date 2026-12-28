@@ -701,6 +701,8 @@ async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, pol
         ('1.0.0-custom', None, '--dp-rank-policy=round_robin'),
         (None, 'custom/sglang', '--policy=least_in_flight'),
         ('1.0.0', 'custom/sglang', '--dp-rank-policy=round_robin'),
+        (None, 'gpustack/runner:cuda13.0-sglang1.0.0', '--policy=cache_aware'),
+        (None, 'vendor/runner:cuda13.0-sglang1.0.0', '--policy=least_in_flight'),
     ],
 )
 def test_sglang_policy_respects_explicit_image_and_version(version, image, policy):
@@ -748,7 +750,11 @@ async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, me
         (["--dp=2"], ["--dp-rank-policy", "least_in_flight"], "least_in_flight"),
     ],
 )
-def test_sglang_native_rank_policy(parallelism, options, expected):
+@pytest.mark.parametrize(
+    "version,image",
+    [("1.0.0", None), (None, "docker.io/gpustack/runner:cuda13.0-sglang1.0.0")],
+)
+def test_sglang_native_rank_policy(parallelism, options, expected, version, image):
     from gpustack.utils.model_instance_workers import sglang_policy_parameters
 
     parameters = parallelism + options
@@ -757,7 +763,8 @@ def test_sglang_native_rank_policy(parallelism, options, expected):
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/sg",
         backend="SGLang",
-        backend_version="1.0.0",
+        backend_version=version,
+        image_name=image,
         backend_parameters=list(parameters),
     )
     models._validate_sglang_smg_policy(model)
@@ -765,6 +772,7 @@ def test_sglang_native_rank_policy(parallelism, options, expected):
     assert engine == parallelism
     assert policy == expected
     assert model.backend_parameters == parameters
+    assert model.image_name == image and model.backend_version == version
 
 
 @pytest.mark.parametrize(
@@ -820,6 +828,7 @@ def test_sglang_pd_policy_is_outside_ordinary_component_validation():
         (None, None, False),
         ('custom', None, False),
         ('0.5.21', 'custom/sglang:latest', False),
+        (None, 'gpustack/runner:cuda13.0-sglang0.5.21', True),
     ],
 )
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])

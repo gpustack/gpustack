@@ -29,6 +29,7 @@ from gpustack.server.worker_request import (
     build_log_stream_timeout,
     classify_log_connection_error,
     format_log_stream_exception,
+    get_worker_http_clients,
     raise_for_log_tunnel_disconnect,
     request_to_worker,
     stream_to_worker,
@@ -791,12 +792,13 @@ async def get_serving_logs(  # noqa: C901
 
     # Both modes stream. Reading the whole body first would hold an entire
     # serving log in the server process, and these run to gigabytes.
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     stream = stream_to_worker(
         worker=worker,
         method="GET",
         path=f"serveLogs/{model_instance.id}",
-        proxy_client=request.app.state.http_client,
-        no_proxy_client=request.app.state.http_client_no_proxy,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
         params=params,
         timeout=timeout,
         on_exception=format_log_stream_exception,
@@ -1083,12 +1085,13 @@ def _stream_worker_log(
     limit: int = 1000,
 ):
     """The worker's (chunk, headers, status) stream of one log, for a download."""
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return stream_to_worker(
         worker=stream["worker"],
         method="GET",
         path=f"serveLogs/{model_instance.id}",
-        proxy_client=request.app.state.http_client,
-        no_proxy_client=request.app.state.http_client_no_proxy,
+        proxy_client=proxy_client,
+        no_proxy_client=no_proxy_client,
         params=_build_serve_log_params(
             model_instance,
             container_name=stream["container_internal"],
@@ -1478,6 +1481,7 @@ async def fetch_serve_log_options_from_worker(
     for_view: bool = False,
 ) -> ServeLogOptionsResponse:
     timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     try:
         resp, body = await request_to_worker(
             worker=worker,
@@ -1488,8 +1492,8 @@ async def fetch_serve_log_options_from_worker(
                 if current_restart_count is not None
                 else None
             ),
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             timeout=timeout,
             raise_on_error=not for_view,
         )

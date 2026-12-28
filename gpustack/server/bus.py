@@ -23,6 +23,9 @@ from gpustack.server.coordinator.models import get_model_for_topic
 
 logger = logging.getLogger(__name__)
 _MISSING = object()
+# Local telemetry topic carrying status-only Worker updates for UI watch streams
+# without waking control-plane controllers or triggering coordinator broadcasts.
+WORKER_STATUS_TOPIC = "worker_status"
 
 
 class EventCountKind(Enum):
@@ -396,6 +399,7 @@ class EventBus:
         self._coordinator = None
         self._listen_task: Optional[asyncio.Task] = None
         self._subscribed_channels: set = set()
+        self._coordinator_callbacks: Dict[str, Callable[[Event], Any]] = {}
         # Holds strong references to fire-and-forget tasks so the GC
         # doesn't reap them mid-execution (Python's create_task only
         # holds a weak reference to the task it returns).
@@ -474,19 +478,70 @@ class EventBus:
             if self._coordinator:
                 self._spawn(self._subscribe_to_coordinator(topic))
 
-        self.subscribers[topic].append(subscriber)
-        if route_key is not None:
-            field_name, field_value = route_key
+        self._register_subscriber(topic, subscriber)
+        return subscriber
+
+    def _register_subscriber(self, topic: str, subscriber: Subscriber) -> None:
+        self.subscribers.setdefault(topic, []).append(subscriber)
+        if subscriber.route_key is not None:
+            field_name, field_value = subscriber.route_key
             by_field = self._indexed_subscribers.setdefault(topic, {})
             by_value = by_field.setdefault(field_name, {})
             by_value.setdefault(field_value, []).append(subscriber)
         else:
             self._wildcard_subscribers.setdefault(topic, []).append(subscriber)
-        return subscriber
+
+    def has_distributed_coordinator(self) -> bool:
+        """Return whether a distributed cross-instance coordinator is active."""
+        return self._coordinator is not None and self._coordinator.is_distributed
+
+    def has_subscribers(self, topic: str) -> bool:
+        """Return whether ``topic`` currently has any local subscribers."""
+        return bool(self.subscribers.get(topic))
+
+    def attach_topic(self, topic: str, subscriber: Subscriber) -> None:
+        """Attach an existing subscriber to an additional topic.
+
+        When a distributed coordinator is active, subscribes the auxiliary
+        topic on demand for the first local subscriber so replicas with no
+        active watchers incur no cross-instance traffic.
+        """
+        first_subscriber = topic not in self.subscribers
+        self._register_subscriber(topic, subscriber)
+        if first_subscriber and self.has_distributed_coordinator():
+            self._spawn(self._subscribe_to_coordinator(topic))
+
+    def detach_topic(self, topic: str, subscriber: Subscriber) -> None:
+        """Detach a subscriber from an auxiliary topic without closing it."""
+        subs = self.subscribers.get(topic)
+        if subs is not None:
+            try:
+                subs.remove(subscriber)
+            except ValueError:
+                return
+            if not subs:
+                del self.subscribers[topic]
+                self._unsubscribe_from_coordinator(topic)
+            self._remove_from_routing_index(topic, subscriber)
+
+    def publish_local(self, topic: str, event: Event) -> None:
+        """Deliver an event strictly to local subscribers of ``topic``."""
+        if not self.subscribers.get(topic):
+            return
+        self._route_event(event, topic)
+
+    def _unsubscribe_from_coordinator(self, topic: str) -> None:
+        callback = self._coordinator_callbacks.pop(topic, None)
+        self._subscribed_channels.discard(topic)
+        if callback is not None and self._coordinator is not None:
+            try:
+                self._coordinator.unsubscribe(topic, callback)
+            except ValueError:
+                pass
 
     async def _subscribe_to_coordinator(self, topic: str):
         """Subscribe to coordinator for a topic."""
-        if topic in self._subscribed_channels:
+        if topic in self._subscribed_channels or not self.subscribers.get(topic):
             return
 
         try:
@@ -496,6 +551,7 @@ class EventBus:
 
             # Register callback with coordinator
             self._coordinator.subscribe(topic, on_event)
+            self._coordinator_callbacks[topic] = on_event
             self._subscribed_channels.add(topic)
             logger.debug(f"Subscribed to coordinator topic: {topic}")
         except Exception as e:
@@ -548,6 +604,8 @@ class EventBus:
         # pay for a distributed-mode optimisation.
         if self._coordinator is None or not self._coordinator.is_distributed:
             return
+        if topic == WORKER_STATUS_TOPIC:
+            return
         # Unregistered topics return before the lookup in every mode.
         if get_model_for_topic(topic) is None:
             return
@@ -558,6 +616,35 @@ class EventBus:
             detector.remove(event.id)
         else:
             detector.put(event.id, event.data)
+
+    async def _process_worker_status_coordinator_event(self, event: Event, topic: str):
+        """Hydrate a cross-instance telemetry event only when UI watchers exist."""
+        from gpustack.server.db import async_session
+
+        if not self.subscribers.get(topic):
+            return
+        model_class = get_model_for_topic(topic)
+        if model_class is None:
+            return
+        try:
+            async with async_session() as session:
+                obj = await model_class.one_by_id(session, event.id)
+                if obj is None:
+                    return
+            self._route_event(
+                Event(
+                    type=event.type,
+                    data=obj,
+                    changed_fields={},
+                    id=event.id,
+                ),
+                topic,
+            )
+        except Exception as e:
+            logger.error(
+                f"Failed to enrich coordinator event for {topic}: {e}. "
+                f"Skipping event to avoid sending incomplete data."
+            )
 
     async def _process_coordinator_event(self, event: Event, topic: str):
         """
@@ -586,6 +673,10 @@ class EventBus:
             logger.warning(
                 f"Skipping event for topic {topic}: no ID present, cannot fetch data."
             )
+            return
+
+        if topic == WORKER_STATUS_TOPIC:
+            await self._process_worker_status_coordinator_event(event, topic)
             return
 
         try:

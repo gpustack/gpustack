@@ -61,7 +61,7 @@ async def test_cleanup_offline_worker_instances_deletes_main_worker_instances():
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[offline_worker, other_worker]),
         ),
         patch(
@@ -118,7 +118,7 @@ async def test_cleanup_offline_worker_instances_deletes_distributed_instances_wi
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[main_worker, offline_subordinate]),
         ),
         patch(
@@ -186,7 +186,7 @@ async def test_offline_grace_does_not_delete_or_reschedule_managed_instances(
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[main, subordinate]),
         ),
         patch(
@@ -233,7 +233,7 @@ async def test_cleanup_keeps_instances_while_the_server_has_just_started(monkeyp
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[offline_worker]),
         ),
         patch(
@@ -282,7 +282,7 @@ async def test_cleanup_still_reschedules_once_the_observation_window_expires(
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[offline_worker]),
         ),
         patch(
@@ -346,7 +346,7 @@ async def test_cleanup_follows_the_same_reschedule_grace_after_a_restart(
             return_value=mock_async_session(),
         ),
         patch(
-            "gpustack.server.worker_instance_cleaner.Worker.all",
+            "gpustack.server.worker_instance_cleaner.Worker.all_by_fields",
             AsyncMock(return_value=[offline_worker]),
         ),
         patch(
@@ -372,3 +372,74 @@ async def test_cleanup_follows_the_same_reschedule_grace_after_a_restart(
         batch_delete.assert_awaited_once()
     else:
         batch_delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_queries_only_not_ready_workers_and_defers_status(monkeypatch):
+    from contextlib import asynccontextmanager
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.workers import Worker, WorkerStatus
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all, tables=[Worker.__table__])
+    session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with session_factory() as session:
+        session.add_all(
+            [
+                Worker(
+                    id=1,
+                    name="ready-worker",
+                    hostname="ready-worker",
+                    ip="10.0.0.1",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="w-ready",
+                    cluster_id=1,
+                    status=WorkerStatus(),
+                    state=WorkerStateEnum.READY,
+                ),
+                Worker(
+                    id=2,
+                    name="offline-worker",
+                    hostname="offline-worker",
+                    ip="10.0.0.2",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="w-offline",
+                    cluster_id=1,
+                    status=WorkerStatus(),
+                    state=WorkerStateEnum.NOT_READY,
+                    heartbeat_time=datetime.now(timezone.utc) - timedelta(seconds=60),
+                ),
+            ]
+        )
+        await session.commit()
+
+    worker_sqls = []
+
+    def _capture(_conn, _cursor, statement, _params, _ctx, _execmany):
+        if "FROM workers" in statement:
+            worker_sqls.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+
+    @asynccontextmanager
+    async def _session():
+        async with session_factory() as s:
+            yield s
+
+    monkeypatch.setattr(
+        "gpustack.server.worker_instance_cleaner.async_session", _session
+    )
+    await WorkerInstanceCleaner()._cleanup_offline_worker_instances()
+    await engine.dispose()
+
+    assert len(worker_sqls) == 1
+    assert "workers.state =" in worker_sqls[0]
+    assert "workers.status" not in worker_sqls[0]

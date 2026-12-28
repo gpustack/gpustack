@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Union
 
+from gpustack_runner.runner import Runner, list_runners
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.validation.scheduler import EngineValidation
@@ -1152,8 +1153,41 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     return sglang_algorithm_name(speculative_config.algorithm)
 
 
+def explicit_sglang_runner(model: Model) -> Optional[Runner]:
+    """Use an exact catalog image only when platforms agree on SMG support."""
+    if (
+        not model.image_name
+        or get_backend(model).lower() != BackendEnum.SGLANG.lower()
+        or model.disaggregation is not None
+        or is_image_or_video_model(model)
+    ):
+        return None
+    reference = model.image_name.removeprefix("docker.io/")
+    matches = [
+        row
+        for row in list_runners(service="sglang")
+        if row.docker_image and row.docker_image.removeprefix("docker.io/") == reference
+    ]
+    # An unprobed image (None) differs from a probe with no Router package.
+    packages = ("sglang", "sgl-router", "sglang-router")
+    signatures = {
+        (
+            row.service_version,
+            (
+                None
+                if row.dependencies is None
+                else tuple(row.dependencies.get(k) for k in packages)
+            ),
+        )
+        for row in matches
+    }
+    return matches[0] if len(signatures) == 1 else None
+
+
 def _sglang_runner_version(model: Model) -> Optional[str]:
-    """A frozen PD Runner pins its image without replacing the catalog version."""
+    """Use the explicit image's version without changing the deployment spec."""
+    if runner := explicit_sglang_runner(model):
+        return runner.service_version
     version = get_engine_version(model)
     if not version:
         return None

@@ -21,6 +21,10 @@ from gpustack.utils.motor_kv_conductor import motor_kv_event_port
 from gpustack.utils.motor_parameters import validate_motor_engine_parameters
 from gpustack.utils.pd_router_membership import active_router_peers
 from gpustack.utils.pd_router_command import router_peer_url_host
+from gpustack.utils.url_security import (
+    allow_proxy_target,
+    create_worker_tcp_connector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,20 +204,22 @@ async def reconcile_membership(
         headers['Proxy-Authorization'] = f'Bearer {proxy_token}'
 
     async def request(method, path, body=None):
-        async with client.request(
-            method,
-            base + path,
-            json=body,
-            headers=headers,
-            proxy=proxy,
-            timeout=aiohttp.ClientTimeout(total=15),
-        ) as response:
-            if response.status != 200:
-                raise ValueError('Motor management request failed')
-            payload = await response.json()
-            if method == 'POST' and payload.get('status') != 'success':
-                raise ValueError('Motor rejected membership update')
-            return payload
+        with allow_proxy_target(proxy):
+            async with client.request(
+                method,
+                base + path,
+                json=body,
+                headers=headers,
+                proxy=proxy,
+                timeout=aiohttp.ClientTimeout(total=15),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise ValueError('Motor management request failed')
+                payload = await response.json()
+                if method == 'POST' and payload.get('status') != 'success':
+                    raise ValueError('Motor rejected membership update')
+                return payload
 
     current = read_registry(await request('GET', '/instances'))
     wanted = {member['id']: _visible_member(member) for member in desired}
@@ -275,17 +281,19 @@ async def control_ready(
     )
     if key:
         headers['X-Motor-Management-Key'] = key
-    async with client.request(
-        'GET',
-        base + '/readiness',
-        headers=headers,
-        proxy=proxy,
-        timeout=aiohttp.ClientTimeout(total=5),
-    ) as response:
-        if response.status != 200:
-            return False
-        payload = await response.json()
-        return isinstance(payload, dict) and payload.get('ready') is True
+    with allow_proxy_target(proxy):
+        async with client.request(
+            'GET',
+            base + '/readiness',
+            headers=headers,
+            proxy=proxy,
+            timeout=aiohttp.ClientTimeout(total=5),
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                return False
+            payload = await response.json()
+            return isinstance(payload, dict) and payload.get('ready') is True
 
 
 def control_eligible(instance) -> bool:
@@ -485,7 +493,7 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                         raise ValueError("Motor Router address is not known yet")
                     port = reserved.fence["named_ports"]["management"]["base"]
                     async with aiohttp.ClientSession(
-                        connector=aiohttp.TCPConnector(force_close=True)
+                        connector=create_worker_tcp_connector(force_close=True)
                     ) as client:
                         base = f"http://{router_peer_url_host(host)}:{port}"
                         observed = await reconcile_membership(

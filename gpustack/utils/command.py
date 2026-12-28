@@ -204,6 +204,43 @@ def find_last_int_parameter(
     return None
 
 
+def sglang_command_parallelism(
+    argv: List[str], backend_parameters: Optional[List[str]] = None
+) -> Dict[str, int]:
+    """Read the command's weight layout, respecting later deployment overrides."""
+    user = flatten_to_argv(backend_parameters)
+    result = {}
+    for aliases in (
+        ("tp-size", "tensor-parallel-size", "tp"),
+        ("pp-size", "pipeline-parallel-size"),
+        ("dp-size", "data-parallel-size", "dp"),
+    ):
+        if find_last_parameter(user, aliases, tokenized=True) is not None:
+            continue
+        value = find_last_int_parameter(argv, aliases, tokenized=True)
+        if value is not None:
+            result[aliases[0]] = value
+        elif placeholders(find_last_parameter(argv, aliases, tokenized=True)):
+            # A partial layout (e.g. PP alone when TP is local GPU count)
+            # would force the missing dimension to one before placement.
+            return {}
+
+    if "dp-size" in result:
+        effective = [*argv, *user]
+        # Legacy DPA shares the TP group. With --attn-dp-size, --dp instead
+        # counts independent copies. A template default of one permits auto TP.
+        legacy_dpa = find_bool_parameter(
+            effective, ["enable-dp-attention"], last_wins=True, tokenized=True
+        ) and not find_last_int_parameter(
+            effective,
+            ["attn-dp-size", "attention-data-parallel-size"],
+            tokenized=True,
+        )
+        if result["dp-size"] == 1 or legacy_dpa:
+            del result["dp-size"]
+    return result
+
+
 def find_bool_parameter(
     parameters: List[str],
     param_names: Sequence[str],

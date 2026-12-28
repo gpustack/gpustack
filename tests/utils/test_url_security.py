@@ -9,13 +9,17 @@ import pytest
 
 from gpustack.utils.url_security import (
     CredentialsInURLError,
+    SafeWorkerResolver,
     URLSecurityError,
+    allow_proxy_target,
     async_check_host_addresses,
     disallowed_ip_reason,
     extract_effective_ips,
     make_ssrf_request_hook,
     normalize_ip_address,
+    validate_host_address,
     validate_http_url,
+    validate_port,
     validate_resolved_addresses,
 )
 
@@ -249,3 +253,135 @@ async def test_ssrf_request_hook_blocks_redirect_into_metadata_or_private(monkey
         with pytest.raises(URLSecurityError, match="credentials"):
             await client.get("https://user:secret@public.example.com/")
         assert seen_hosts == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "10.0.0.5",
+        "172.16.0.10",
+        "192.168.1.20",
+        "203.0.113.10",
+        "fd00::10",
+        "2001:db8::5",
+        "worker.example.com",
+        "worker.example.com.",
+        "gpu-node-01",
+        "gpustack_worker",
+        "worker-0.cluster.local",
+    ],
+)
+def test_validate_host_address_accepts_safe_hosts(host):
+    assert validate_host_address(host) == host
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        " ",
+        "10.0.0.5 ",
+        "10.0.0.5\r\n",
+        "127.0.0.1",
+        "127.0.0.2",
+        "::1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "2002:7f00:0001::1",
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "127.1",
+        "2130706433",
+        "0177.0.0.1",
+        "0x7f000001",
+        "0x7f.0x0.0x0.0x1",
+        "169.254.169.254",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "fe80::1%eth0",
+        "fd00:ec2::254",
+        "100.100.100.200",
+        "192.0.0.192",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "127.0.0.1:15000/config_dump#",
+        "10.0.0.5:10150",
+        "10.0.0.5/path",
+        "10.0.0.5?foo=bar",
+        "10.0.0.5#frag",
+        "user@10.0.0.5",
+        "[fd00::10]",
+        "10.0.0.5\\evil",
+        "a" * 254,
+        "bad..host",
+        "-leading-hyphen",
+    ],
+)
+def test_validate_host_address_rejects_unsafe_hosts(host):
+    with pytest.raises(URLSecurityError):
+        validate_host_address(host)
+
+
+def test_validate_port_bounds_and_disabled_sentinel():
+    assert validate_port(1) == 1
+    assert validate_port(10150) == 10150
+    assert validate_port(65535) == 65535
+    assert validate_port(-1, allow_disabled_sentinel=True) == -1
+
+    for bad in (0, -1, -2, 65536, True, False, "10150"):
+        with pytest.raises(URLSecurityError):
+            validate_port(bad)
+    for bad in (0, -2, 65536, True):
+        with pytest.raises(URLSecurityError):
+            validate_port(bad, allow_disabled_sentinel=True)
+
+
+@pytest.mark.asyncio
+async def test_safe_worker_resolver_enforces_policy_and_scoped_proxy_allowance():
+    answers = {
+        "worker.internal": [
+            {"hostname": "worker.internal", "host": "10.0.0.5", "port": 10150}
+        ],
+        "rebind.example": [
+            {"hostname": "rebind.example", "host": "127.0.0.1", "port": 15000}
+        ],
+        "imds.example": [
+            {"hostname": "imds.example", "host": "169.254.169.254", "port": 80}
+        ],
+        "127.0.0.1": [{"hostname": "127.0.0.1", "host": "127.0.0.1", "port": 30079}],
+    }
+
+    class _FakeInner:
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [
+                {**entry, "port": port, "family": family, "proto": 0, "flags": 0}
+                for entry in answers[host]
+            ]
+
+        async def close(self):
+            return None
+
+    resolver = SafeWorkerResolver(resolver=_FakeInner())
+    ok = await resolver.resolve("worker.internal", 10150)
+    assert ok[0]["host"] == "10.0.0.5"
+
+    for host, port in (
+        ("rebind.example", 15000),
+        ("imds.example", 80),
+        ("127.0.0.1", 30079),
+    ):
+        with pytest.raises(OSError):
+            await resolver.resolve(host, port)
+
+    # Scoped proxy allowance permits only the exact local tunnel proxy endpoint.
+    with allow_proxy_target("http://127.0.0.1:30079"):
+        proxied = await resolver.resolve("127.0.0.1", 30079)
+        assert proxied[0]["host"] == "127.0.0.1"
+        with pytest.raises(OSError):
+            await resolver.resolve("127.0.0.1", 15000)
+
+    with pytest.raises(OSError):
+        await resolver.resolve("127.0.0.1", 30079)

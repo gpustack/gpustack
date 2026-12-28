@@ -103,6 +103,7 @@ from gpustack.server.services import (
 from gpustack.server.worker_request import (
     build_log_stream_timeout,
     format_log_stream_exception,
+    get_worker_http_clients,
     request_to_worker,
     stream_to_worker,
 )
@@ -2055,14 +2056,15 @@ async def get_benchmark_logs(  # noqa: C901
             else None
         ),
     )
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     if log_options.follow:
         return StreamingResponseWithStatusCode(
             stream_to_worker(
                 worker=worker,
                 method="GET",
                 path=f"benchmark_logs/{benchmark.id}",
-                proxy_client=request.app.state.http_client,
-                no_proxy_client=request.app.state.http_client_no_proxy,
+                proxy_client=proxy_client,
+                no_proxy_client=no_proxy_client,
                 params={
                     "tail": log_options.tail,
                     "follow": log_options.follow,
@@ -2079,8 +2081,8 @@ async def get_benchmark_logs(  # noqa: C901
             worker=worker,
             method="GET",
             path=f"benchmark_logs/{benchmark.id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params={
                 "tail": log_options.tail,
                 "follow": log_options.follow,

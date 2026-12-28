@@ -1259,6 +1259,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         session: AsyncSession,
         updates: List[SQLModel],
         auto_commit: bool = True,
+        publish_event_ids: Optional[AbstractSet[Any]] = None,
     ) -> int:
         """Batch update multiple records with different data.
 
@@ -1266,6 +1267,9 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             session: The database session
             updates: A list of SQLModel objects with id field
             auto_commit: Whether to commit the transaction automatically
+            publish_event_ids: Optional subset of IDs that should emit
+                control-plane ``UPDATED`` events. ``None`` publishes for every
+                updated row.
 
         Returns:
             The number of records successfully updated
@@ -1282,14 +1286,24 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
         try:
             for obj in updates:
-                cls._publish_event_after_commit(session, EventType.UPDATED, obj)
+                if publish_event_ids is None or obj.id in publish_event_ids:
+                    cls._publish_event_after_commit(session, EventType.UPDATED, obj)
                 session.add(obj)
 
             if auto_commit:
                 await session.commit()
 
-            # Invalidate cached_all cache after successful batch update
-            await cls._invalidate_cached_all()
+            # Evict cached_all locally on telemetry-only batches without
+            # broadcasting cross-replica invalidation when no control-plane
+            # events were emitted.
+            if publish_event_ids is None or publish_event_ids:
+                await cls._invalidate_cached_all()
+            else:
+                _clear_replay_index_for_class(cls)
+                invalidate_cache_by_key_sync(
+                    _key=class_key("cached_all")(None, cls),
+                    sync_coordinator=False,
+                )
             return len(updates)
         except Exception as e:
             await session.rollback()
@@ -1419,6 +1433,28 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
 
     @classmethod
+    async def _load_replay_items(
+        cls,
+        options: Optional[List],
+        route_key: Optional[Tuple[str, Any]],
+        use_cache: bool,
+    ) -> list:
+        if use_cache:
+            initial_items = await cls.cached_all(options=options)
+            if route_key is not None:
+                return _replay_items_for_route_key(cls, initial_items, route_key)
+            return initial_items
+        initial_items = await cls._do_cached_all_query(options=options)
+        if route_key is not None:
+            field_name, expected = route_key
+            return [
+                item
+                for item in initial_items
+                if getattr(item, field_name, None) == expected
+            ]
+        return initial_items
+
+    @classmethod
     async def subscribe(
         cls,
         source: str,
@@ -1427,6 +1463,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         replay_existing: bool = True,
         event_filter: Optional[Callable[[Event], bool]] = None,
         route_key: Optional[Tuple[str, Any]] = None,
+        extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
@@ -1445,6 +1483,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         if route_key is not None:
             subscribe_kwargs["route_key"] = route_key
         subscriber = event_bus.subscribe(topic, **subscribe_kwargs)
+        attached_extra_topics = tuple(
+            t for t in (extra_topics or ()) if t and t != topic
+        )
+        for extra_topic in attached_extra_topics:
+            event_bus.attach_topic(extra_topic, subscriber)
         logger.info(
             "subscribed, source=%s topic=%s subscriber=%s",
             source,
@@ -1459,11 +1502,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     event_types is None or EventType.CREATED in event_types
                 )
                 if include_created:
-                    initial_items = await cls.cached_all(options=options)
-                    replay_items = (
-                        _replay_items_for_route_key(cls, initial_items, route_key)
-                        if route_key is not None
-                        else initial_items
+                    replay_items = await cls._load_replay_items(
+                        options, route_key, use_cache
                     )
                     for item in replay_items:
                         yield Event(type=EventType.CREATED, data=item)
@@ -1493,6 +1533,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         finally:
             if wheel is not None:
                 wheel.unregister(subscriber)
+            for extra_topic in attached_extra_topics:
+                event_bus.detach_topic(extra_topic, subscriber)
             event_bus.unsubscribe(cls.__name__.lower(), subscriber)
 
     @classmethod
@@ -1507,6 +1549,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         send_delete_for_previously_delivered: bool = False,
         send_delete_on_unmatch: bool = False,
         route_key: Optional[Tuple[str, Any]] = None,
+        extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1542,6 +1586,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         subscribe_kwargs: dict = {"source": "streaming", "options": options}
         if effective_route_key is not None:
             subscribe_kwargs["route_key"] = effective_route_key
+        if extra_topics:
+            subscribe_kwargs["extra_topics"] = extra_topics
+        if not use_cache:
+            subscribe_kwargs["use_cache"] = False
         events = cls.subscribe(**subscribe_kwargs)
 
         # Share public projection and JSON encoding across concurrent

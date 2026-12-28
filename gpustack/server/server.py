@@ -596,8 +596,10 @@ class Server:
 
     def _start_worker_syncer(self, app: FastAPI):
         worker_syncer = WorkerSyncer(
-            lambda: getattr(app.state, "http_client", None),
-            lambda: getattr(app.state, "http_client_no_proxy", None),
+            lambda: getattr(app.state, "worker_http_client", None)
+            or getattr(app.state, "http_client", None),
+            lambda: getattr(app.state, "worker_http_client_no_proxy", None)
+            or getattr(app.state, "http_client_no_proxy", None),
         )
         self._create_supervised_task("WorkerSyncer", worker_syncer.start)
 
