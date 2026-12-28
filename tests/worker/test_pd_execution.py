@@ -589,8 +589,9 @@ def test_frozen_run_command_renders_pd_injection_and_template_variables():
             "run_command": (
                 "--model {{model_path}} --port {{port}} --nic {{net_device}} "
                 "--kv-rank {{kv_rank}} --decode-tp {{roles.decode.tensor_parallel_size}} "
-                "--host {{VLLM_NIXL_SIDE_CHANNEL_HOST}}"
+                "--host {{VLLM_NIXL_SIDE_CHANNEL_HOST}} --endpoint {{ENDPOINT}}"
             ),
+            "env": {"ENDPOINT": "{{worker_ip}}:{{port}}"},
         },
     )
     server = object.__new__(VLLMServer)
@@ -634,6 +635,8 @@ def test_frozen_run_command_renders_pd_injection_and_template_variables():
         "4",
         "--host",
         "10.0.0.1",
+        "--endpoint",
+        "10.0.0.1:9100",
     ]
     server._pd_injection.assert_called_once_with(port=9100)
     server._pd_template_variables.assert_not_called()
