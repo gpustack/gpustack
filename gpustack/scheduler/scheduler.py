@@ -1987,6 +1987,7 @@ def build_candidate_selector(
     backend_family: Optional[str] = None,
     resource_view: ResourceView,
     managed_sglang: bool = False,
+    sglang_local_tp_stages: Optional[int] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     cpu_millicores: Optional[int] = None,
     whole_card_width: Optional[int] = None,
@@ -2095,6 +2096,7 @@ def build_candidate_selector(
             model_instances,
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            local_tp_stages=sglang_local_tp_stages,
             backend_family=family,
             families_by_owner=families_by_owner,
         )
@@ -2778,6 +2780,61 @@ def _filter_candidates_by_gpu_memory_bands(
     return kept, []
 
 
+class _PipelineCatalogUnavailable(ConnectionError):
+    """A transient launch lookup failed during a scheduling preview."""
+
+
+async def _sglang_pipeline_stages(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str],
+    *,
+    cached_catalog: bool = False,
+) -> Optional[int]:
+    """Only pass a version's pipeline constraint to the selector."""
+    if family != BackendEnum.SGLANG or role is not None or model.roles:
+        return None
+    if model.run_command and "{{gpu_count}}" not in model.run_command:
+        return None
+    if (
+        is_image_or_video_model(model)
+        or is_gguf_model(model)
+        or model.gpu_type_selector
+    ):
+        return None
+    if find_last_parameter(
+        model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
+    ):
+        return None
+    if is_built_in_backend(get_backend(model)):
+        if model.run_command:
+            return SGLangResourceFitSelector.local_tp_stages(model)
+        if model.image_name and not model.backend_version:
+            return None
+
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    # An explicit image bypasses the Worker's automatic version selection.
+    spec = (
+        model.model_copy(update={"backend_version": None})
+        if model.backend_version == "" and not model.image_name
+        else model
+    )
+    template = await _load_launch_template(session, spec, cached_catalog=cached_catalog)
+    if not template.resolvable:
+        message = "Could not resolve the SGLang backend launch configuration."
+        if isinstance(model, ModelSpec):
+            # A transient catalog failure must not be cached as an incompatible model.
+            raise _PipelineCatalogUnavailable(message)
+        raise ValueError(message)
+    if "{{gpu_count}}" not in (template.run_command or ""):
+        return None
+    return SGLangResourceFitSelector.local_tp_stages(
+        model, run_command=template.run_command, env=template.render_env
+    )
+
+
 async def _select_candidates(
     candidates_selector: ScheduleCandidatesSelector,
     workers: List[Worker],
@@ -3006,9 +3063,14 @@ async def find_candidate(
             ),
             resource_view=resource_view,
             managed_sglang=managed_sglang,
+            sglang_local_tp_stages=await _sglang_pipeline_stages(
+                session, model, backend_family, role
+            ),
             backend_family=backend_family,
             families_by_owner=families_by_owner,
         )
+    except _PipelineCatalogUnavailable:
+        raise
     except Exception as e:
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
@@ -3836,6 +3898,28 @@ async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -
                 backend_family=backend_family,
                 omni_args=declared_omni_arguments(placement),
             )
+    if (
+        backend_family == BackendEnum.SGLANG
+        and selector
+        and selector.gpu_ids
+        and not selector.gpus_per_replica
+        and (model.replicas or 1) == 1
+        and not should_skip_gpu_count_check(model, backend_family=backend_family)
+    ):
+        groups = group_gpu_ids_by_worker(selector.gpu_ids)
+        if len(groups) > 1 and len({len(ids) for ids in groups.values()}) == 1:
+            stages = await _sglang_pipeline_stages(
+                None, model, backend_family, None, cached_catalog=True
+            )
+            if stages == len(groups):
+                # Metadata may still select a diffusion model with its own GPU count.
+                if not model.categories:
+                    return False
+                # Whole local TP groups can use a non-power-of-two stage count.
+                model.gpu_selector = selector.model_copy(
+                    update={"gpus_per_replica": len(selector.gpu_ids)}
+                )
+                return True
     return set_model_gpus_per_replica(model, backend_family=backend_family)
 
 

@@ -1,8 +1,10 @@
 import logging
+import shlex
 from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
+from gpustack.utils import command, context_length, template
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -47,6 +49,8 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
+    RoleEffectiveModel,
+    is_gguf_model,
     is_image_or_video_model,
     ROUTER_DEFAULT_MEMORY,
 )
@@ -96,6 +100,9 @@ def reserve_sglang_smg_ram(
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
 _VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
+_TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
+_PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
+_DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
@@ -109,6 +116,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         managed_sglang: bool = False,
+        local_tp_stages: Optional[int] = None,
     ):
         super().__init__(
             cfg,
@@ -162,11 +170,74 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._reserved_vram: int = 0
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
         self._is_diffusion = is_image_or_video_model(self._model)
+        self._local_tp_stages: Optional[int] = None
+        if not self._is_diffusion and not should_skip_gpu_count_check(
+            model, backend_family=self._backend_family
+        ):
+            self._local_tp_stages = (
+                local_tp_stages
+                if local_tp_stages is not None
+                else self.local_tp_stages(model)
+            )
+        if self._local_tp_stages is not None and find_last_parameter(
+            model.backend_parameters, (*_PP_OPTIONS, *_DP_OPTIONS)
+        ):
+            # A PP override or explicit DP=1 must not pin the replica width
+            # before a Worker supplies TP. The equal-node defaults already
+            # compute TP and PP from the validated allocation.
+            args = command.flatten_to_argv(model.backend_parameters)
+            for flag in (*_PP_OPTIONS, *_DP_OPTIONS):
+                args, _ = command.extract_flag_arguments(args, flag)
+            # Consumers parse backend_parameters again. Keep quoted inline
+            # values opaque even when they contain text resembling a flag.
+            parameters = []
+            for arg in args:
+                key, sep, value = arg.partition("=")
+                if sep and command.is_parameter_key(key):
+                    arg = f"{key}={shlex.quote(value)}"
+                parameters.append(arg)
+            self._model = model.model_copy(update={"backend_parameters": parameters})
 
-        world_size, strategies = (
-            SGLangResourceFitSelector.get_world_size_from_backend_parameters(model)
+        world_size, strategies = self.get_world_size_from_backend_parameters(
+            self._model
         )
         self._set_gpu_count(world_size, strategies)
+
+    @staticmethod
+    def local_tp_stages(
+        model: Model,
+        *,
+        run_command: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Optional[int]:
+        """Read PP only when TP will occupy a whole local allocation."""
+        launch = run_command or model.run_command
+        if "{{gpu_count}}" not in (launch or ""):
+            return None
+        if (
+            model.roles
+            or isinstance(model, RoleEffectiveModel)
+            or model.gpu_type_selector
+            or is_image_or_video_model(model)
+            or is_gguf_model(model)
+        ):
+            return None
+        variables = dict(model.env or {}) if env is None else dict(env)
+        for name in template.deployment_variables():
+            variables[name] = "{{" + name + "}}"
+        rendered = template.render(launch, variables, context="run command")
+        argv = context_length.split_command_arguments(rendered)
+        argv.extend(command.flatten_to_argv(model.backend_parameters))
+        if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
+            return None
+        # Independent copies have a different mapping of ranks to hosts.
+        if (
+            find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is not None
+            and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
+        ):
+            return None
+        stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
+        return stages if stages and stages > 1 else None
 
     async def _init_model_parameters(self, workers: List[Worker]):
         await super()._init_model_parameters(workers)
@@ -185,15 +256,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        tp = find_last_int_parameter(
-            model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
-        )
-        pp = find_last_int_parameter(
-            model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
-        )
-        dp = find_int_parameter(
-            model.backend_parameters, ["dp-size", "data-parallel-size", "dp"]
-        )
+        tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
+        pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
+        dp = find_int_parameter(model.backend_parameters, _DP_OPTIONS)
         if any(value is not None and value <= 0 for value in (tp, pp)):
             raise ValueError("SGLang tp-size and pp-size must be positive.")
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
@@ -248,10 +313,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _validate_and_set_arguments(self):
         model = self._model
         self._tp_size = (
-            find_last_int_parameter(
-                model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
-            )
-            or 1
+            find_last_int_parameter(model.backend_parameters, _TP_OPTIONS) or 1
         )
         if self._is_diffusion:
             validate_sglang_diffusion_version(model, self._validation)
@@ -259,11 +321,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             model, backend_family=self._backend_family, validation=self._validation
         )
         self._pp_size = (
-            find_last_int_parameter(
-                model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
-            )
-            or 1
+            find_last_int_parameter(model.backend_parameters, _PP_OPTIONS) or 1
         )
+        if self._local_tp_stages is not None:
+            self._pp_size = self._local_tp_stages
+            rank = find_last_parameter(model.backend_parameters, ["node-rank"])
+            if self._pp_size > 1 and rank is not None:
+                raise EngineCompatibilityError(
+                    "Remove --node-rank from backend parameters so each SGLang "
+                    "Worker can use its assigned rank."
+                )
         self._dp_size, _, _enable_dp_attention = sglang_parallelism(
             model.backend_parameters
         )
@@ -300,6 +367,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
         declared = self._get_nnodes()
         actual = 1 + len(candidate.subordinate_workers or [])
+        # The Worker renders TP from its own devices. Each stage therefore
+        # fills one Worker, and all Workers must render the same TP.
+        if self._local_tp_stages is not None and (
+            actual != self._local_tp_stages
+            or any(
+                len(member.gpu_indexes or []) != len(candidate.gpu_indexes or [])
+                for member in candidate.subordinate_workers or []
+            )
+        ):
+            self._add_message(
+                f"SGLang --pp-size={self._local_tp_stages} with local TP requires "
+                f"{self._local_tp_stages} workers with equal GPU counts."
+            )
+            return False
         if declared is not None and declared != actual:
             self._add_message(
                 f"--nnodes={declared} conflicts with the {actual} allocated workers."
