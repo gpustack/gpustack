@@ -76,7 +76,13 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
         categories=["llm"],
         backend=BackendEnum.SGLANG,
         distributed_inference_across_workers=True,
-        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(gib << 30), "gpu_count": "7", "PP": "3"},
+        env={
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(gib << 30),
+            "gpu_count": "7",
+            "PP": "3",
+            "LOCAL_TP": "{{gpu_count}}",
+            "LAYOUT": "--tp={{gpu_count}} --pp-size=2",
+        },
         **options,
     )
     session = AsyncMock()
@@ -128,6 +134,113 @@ async def test_local_tp_requires_one_worker_per_stage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize("widths", [[2, 2], [1, 1, 1]])
+async def test_indirect_local_tp_matches_pipeline_workers(
+    config, monkeypatch, catalog, version_template, widths
+):
+    command = "--tp={{LOCAL_TP}} --pp-size=2"
+    if version_template:
+        catalog.return_value[0].version_configs.root[VERSION].run_command = command
+    candidate, messages = await _select(
+        config,
+        monkeypatch,
+        widths,
+        manual=True,
+        run_command=None if version_template else command,
+        backend_version=VERSION,
+    )
+    if len(widths) == 3:
+        assert candidate is None
+        assert messages
+    else:
+        assert candidate, messages
+        assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env,expected", [({}, 2), ({"LOCAL_TP": "2"}, None)])
+async def test_family_command_uses_inherited_env_only_when_needed(
+    monkeypatch, env, expected
+):
+    model = Model(
+        name="family",
+        backend="custom-sglang",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        run_command="--model-path {{model_path}} --tp={{LOCAL_TP}} --pp-size=2",
+        env=env,
+    )
+    lookup = AsyncMock(
+        return_value=InferenceBackend(
+            backend_name=model.backend, default_env={"LOCAL_TP": "{{gpu_count}}"}
+        )
+    )
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    stages = await scheduler._sglang_pipeline_stages(
+        AsyncMock(), model, BackendEnum.SGLANG, None
+    )
+    assert stages == expected
+    assert lookup.await_count == (1 if expected else 0)
+
+
+@pytest.mark.asyncio
+async def test_standalone_selector_infers_local_stages(config, catalog):
+    model = Model(
+        name="standalone",
+        backend=BackendEnum.SGLANG,
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        run_command=COMMAND,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([linux_nvidia_5_a100_80gx2()])
+    assert not candidates
+    assert "pp-size=2" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_family_pp_override_survives_selector_construction(
+    config, monkeypatch, catalog
+):
+    model = Model(
+        name="family",
+        backend="custom-sglang",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        run_command="--tp={{LOCAL_TP}} --pp-size=2 {{EXTRA}}",
+        env={"LOCAL_TP": "{{gpu_count}}", "GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    definition = InferenceBackend(
+        backend_name=model.backend, default_env={"EXTRA": "--pp-size=1"}
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    stages = await scheduler._sglang_pipeline_stages(
+        AsyncMock(), model, BackendEnum.SGLANG, None
+    )
+    assert stages is None
+    selector = scheduler.build_candidate_selector(
+        config,
+        model,
+        [],
+        backend_family=BackendEnum.SGLANG,
+        sglang_local_tp_stages=stages,
+        resource_view=ResourceView([]),
+    )
+    candidates = await selector.select_candidates([linux_nvidia_5_a100_80gx2()])
+    assert candidates
+    assert not candidates[0].subordinate_workers
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "command,params,manual,expected",
     [
@@ -143,6 +256,9 @@ async def test_local_tp_requires_one_worker_per_stage(
         (COMMAND, ["--pipeline-parallel-size 3"], False, (2, 3)),
         (COMMAND, ["--dp=1"], False, (2, 2)),
         (COMMAND, ["--dp=01"], False, (2, 2)),
+        ("--tp={{LOCAL_TP}} --pp-size=2", [], False, (2, 2)),
+        ("{{LAYOUT}}", [], False, (2, 2)),
+        ("--tp={{LOCAL_TP}} --pp-size=2", ["--tp=1 --pp-size=1"], False, (1, 1)),
         (COMMAND, ["--pp-size=2 --chat-template='x --node-rank=0'"], False, (2, 2)),
         ("--tp={{gpu_count}} --pp-size=1", [], False, (1, 1)),
         (COMMAND, ["--tp-size=1 --pp-size=1"], False, (1, 1)),

@@ -69,6 +69,11 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+    LocalTPStages,
+    get_local_tp_stages,
+    may_use_local_tp,
+)
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
     omni_placement_model,
@@ -1987,7 +1992,7 @@ def build_candidate_selector(
     backend_family: Optional[str] = None,
     resource_view: ResourceView,
     managed_sglang: bool = False,
-    sglang_local_tp_stages: Optional[int] = None,
+    sglang_local_tp_stages: LocalTPStages = "auto",
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     cpu_millicores: Optional[int] = None,
     whole_card_width: Optional[int] = None,
@@ -2795,8 +2800,6 @@ async def _sglang_pipeline_stages(
     """Only pass a version's pipeline constraint to the selector."""
     if family != BackendEnum.SGLANG or role is not None or model.roles:
         return None
-    if model.run_command and "{{gpu_count}}" not in model.run_command:
-        return None
     if (
         is_image_or_video_model(model)
         or is_gguf_model(model)
@@ -2809,9 +2812,13 @@ async def _sglang_pipeline_stages(
         return None
     if is_built_in_backend(get_backend(model)):
         if model.run_command:
-            return SGLangResourceFitSelector.local_tp_stages(model)
+            return get_local_tp_stages(model)
         if model.image_name and not model.backend_version:
             return None
+    elif model.run_command and not may_use_local_tp(
+        model.run_command, model.env, inherit_env=True
+    ):
+        return None
 
     from gpustack.scheduler.evaluator import _load_launch_template
 
@@ -2828,9 +2835,9 @@ async def _sglang_pipeline_stages(
             # A transient catalog failure must not be cached as an incompatible model.
             raise _PipelineCatalogUnavailable(message)
         raise ValueError(message)
-    if "{{gpu_count}}" not in (template.run_command or ""):
+    if not template.run_command:
         return None
-    return SGLangResourceFitSelector.local_tp_stages(
+    return get_local_tp_stages(
         model, run_command=template.run_command, env=template.render_env
     )
 

@@ -2,7 +2,7 @@ import logging
 import shlex
 from collections import defaultdict
 from dataclasses import replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple, Union
 
 from gpustack.utils import command, context_length, template
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -103,6 +103,63 @@ _VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
 _TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
 _PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
 _DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
+LocalTPStages = Union[Literal["auto"], int, None]
+
+
+def may_use_local_tp(
+    launch: str, env: Optional[Dict[str, str]], *, inherit_env: bool = False
+) -> bool:
+    """Check for a possible local TP before parsing the effective arguments."""
+    names = set(template.placeholders(launch))
+    if "gpu_count" in names:
+        return True
+    # Deployment variables are never supplied by the backend. An unknown
+    # env name may still come from the selected version of a family backend.
+    values = env or {}
+    for name in names.difference(template.deployment_variables()):
+        if inherit_env and name not in values:
+            return True
+        value = values.get(name)
+        if isinstance(value, str) and "{{gpu_count}}" in value:
+            return True
+    return False
+
+
+def get_local_tp_stages(
+    model: Model,
+    *,
+    run_command: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[int]:
+    """Read PP only when TP will occupy a whole local allocation."""
+    launch = run_command or model.run_command
+    values = model.env if env is None else env
+    if not launch or not may_use_local_tp(launch, values):
+        return None
+    if (
+        model.roles
+        or isinstance(model, RoleEffectiveModel)
+        or model.gpu_type_selector
+        or is_image_or_video_model(model)
+        or is_gguf_model(model)
+    ):
+        return None
+    variables = dict(values or {})
+    for name in template.deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    rendered = template.render(launch, variables, context="run command")
+    argv = context_length.split_command_arguments(rendered)
+    argv.extend(command.flatten_to_argv(model.backend_parameters))
+    if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
+        return None
+    # Independent copies have a different mapping of ranks to hosts.
+    if (
+        find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is not None
+        and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
+    ):
+        return None
+    stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
+    return stages if stages and stages > 1 else None
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
@@ -116,7 +173,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
         managed_sglang: bool = False,
-        local_tp_stages: Optional[int] = None,
+        local_tp_stages: LocalTPStages = "auto",
     ):
         super().__init__(
             cfg,
@@ -174,10 +231,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._is_diffusion and not should_skip_gpu_count_check(
             model, backend_family=self._backend_family
         ):
+            # Only standalone selectors infer from the model alone. A resolved
+            # None can reflect an override from the backend environment.
             self._local_tp_stages = (
-                local_tp_stages
-                if local_tp_stages is not None
-                else self.local_tp_stages(model)
+                get_local_tp_stages(model)
+                if local_tp_stages == "auto"
+                else local_tp_stages
             )
         if self._local_tp_stages is not None and find_last_parameter(
             model.backend_parameters, (*_PP_OPTIONS, *_DP_OPTIONS)
@@ -202,42 +261,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._model
         )
         self._set_gpu_count(world_size, strategies)
-
-    @staticmethod
-    def local_tp_stages(
-        model: Model,
-        *,
-        run_command: Optional[str] = None,
-        env: Optional[Dict[str, str]] = None,
-    ) -> Optional[int]:
-        """Read PP only when TP will occupy a whole local allocation."""
-        launch = run_command or model.run_command
-        if "{{gpu_count}}" not in (launch or ""):
-            return None
-        if (
-            model.roles
-            or isinstance(model, RoleEffectiveModel)
-            or model.gpu_type_selector
-            or is_image_or_video_model(model)
-            or is_gguf_model(model)
-        ):
-            return None
-        variables = dict(model.env or {}) if env is None else dict(env)
-        for name in template.deployment_variables():
-            variables[name] = "{{" + name + "}}"
-        rendered = template.render(launch, variables, context="run command")
-        argv = context_length.split_command_arguments(rendered)
-        argv.extend(command.flatten_to_argv(model.backend_parameters))
-        if find_last_parameter(argv, _TP_OPTIONS, tokenized=True) != "{{gpu_count}}":
-            return None
-        # Independent copies have a different mapping of ranks to hosts.
-        if (
-            find_last_parameter(argv, _DP_OPTIONS, tokenized=True) is not None
-            and find_last_int_parameter(argv, _DP_OPTIONS, tokenized=True) != 1
-        ):
-            return None
-        stages = find_last_int_parameter(argv, _PP_OPTIONS, tokenized=True)
-        return stages if stages and stages > 1 else None
 
     async def _init_model_parameters(self, workers: List[Worker]):
         await super()._init_model_parameters(workers)
