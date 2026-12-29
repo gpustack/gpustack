@@ -241,6 +241,62 @@ def sglang_command_parallelism(
     return result
 
 
+_SGLANG_DIFFUSION_VALUE_PARALLELISM_OPTIONS = (
+    "num-gpus",
+    "tp-size",
+    "tensor-parallel-size",
+    "tp",
+    "ulysses-degree",
+    "ring-degree",
+    "sp-degree",
+    "cfg-parallel-size",
+    "dit-tp-size",
+    "pp-size",
+    "pipeline-parallel-size",
+    "dp-size",
+    "data-parallel-size",
+    "dp",
+)
+
+
+def sglang_diffusion_width(
+    argv: Sequence[str], backend_parameters: Optional[Sequence[str]] = None
+) -> Tuple[Optional[int], Optional[str]]:
+    """Read SGLang diffusion GPU count, preferring ``--num-gpus`` over ``--tp-size``."""
+    effective = [*argv, *flatten_to_argv(backend_parameters)]
+    for flag in ("num-gpus", "tp-size"):
+        raw = find_last_parameter(effective, (flag,), tokenized=True)
+        if raw is None:
+            continue
+        if placeholders(raw):
+            return None, None
+        try:
+            value = int(raw)
+        except ValueError:
+            return None, None
+        if value <= 0:
+            raise ValueError(f"SGLang {flag} must be positive.")
+        return value, flag
+    return None, None
+
+
+def has_sglang_diffusion_parallelism(
+    argv: Sequence[str], backend_parameters: Optional[Sequence[str]] = None
+) -> bool:
+    """Return True when launch args or backend parameters declare a diffusion layout."""
+    effective = [*argv, *flatten_to_argv(backend_parameters)]
+    if (
+        find_parameter(
+            effective, _SGLANG_DIFFUSION_VALUE_PARALLELISM_OPTIONS, tokenized=True
+        )
+        is not None
+    ):
+        return True
+    return find_bool_parameter(
+        effective, ("enable-cfg-parallel",), last_wins=True, tokenized=True
+    )
+
+
 def find_bool_parameter(
     parameters: List[str],
     param_names: Sequence[str],
