@@ -168,9 +168,6 @@ async def _redact_cluster_event(event: Event) -> None:
                 )
 
 
-_redact_cluster_event._cacheable = True
-
-
 def get_server_url(request: Request, cluster_override: Optional[str]) -> str:
     """Resolve the worker-facing server URL.
 

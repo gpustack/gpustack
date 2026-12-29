@@ -50,6 +50,7 @@ from gpustack.server.bus import event_bus
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
     _instance_worker_ids,
+    fresh_worker_cache_session,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -552,7 +553,6 @@ def _aggregate_raw_overview_workers(
 async def _load_overview_worker_stats(
     session: AsyncSession,
     owner_id: Optional[int],
-    captured_version: int,
 ) -> _OverviewWorkerStats:
     now = time.monotonic()
     cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
@@ -574,18 +574,25 @@ async def _load_overview_worker_stats(
         ).where(Worker.deleted_at.is_(None))
         if owner_id is not None:
             stmt = stmt.where(Worker.owner_principal_id == owner_id)
-        res = await session.exec(stmt.execution_options(autoflush=False))
-        light_rows = list(res.all()) if res is not None else []
-        statuses_by_id = await resolve_worker_statuses(
-            session, [(row[0], row[1]) for row in light_rows]
-        )
+        async with fresh_worker_cache_session(session) as (
+            read_session,
+            captured_version,
+        ):
+            res = await read_session.exec(stmt.execution_options(autoflush=False))
+            light_rows = list(res.all()) if res is not None else []
+            statuses_by_id = await resolve_worker_statuses(
+                read_session, [(row[0], row[1]) for row in light_rows]
+            )
         rows = [
             (row[0], row[2], row[3], row[4], statuses_by_id.get(row[0]))
             for row in light_rows
         ]
         if len(rows) > _OVERVIEW_WORKER_STATS_CACHE_THRESHOLD:
             stats = await asyncio.to_thread(_aggregate_raw_overview_workers, rows)
-            if worker_cache_version() == captured_version:
+            if (
+                captured_version is not None
+                and worker_cache_version() == captured_version
+            ):
                 _OVERVIEW_WORKER_STATS_TTL_CACHE[owner_id] = (time.monotonic(), stats)
             else:
                 _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
@@ -601,7 +608,6 @@ async def get_resource_summary(
     owner_id: Optional[int] = None,
 ) -> DashboardResourceSummary:
     """Summarize live system inventory in caller scope independent of usage filters."""
-    captured_version = worker_cache_version()
     statement = select(Cluster).where(
         Cluster.deleted_at.is_(None), *cluster_visibility_conditions(ctx, Cluster)
     )
@@ -615,7 +621,7 @@ async def get_resource_summary(
     instances = await ModelInstance.all_by_fields(session, fields=fields)
 
     if session_dialect_name(session):
-        stats = await _load_overview_worker_stats(session, owner_id, captured_version)
+        stats = await _load_overview_worker_stats(session, owner_id)
         worker_group = stats.worker_group
         gpu_group = stats.gpu_group
         gpu_utilization = stats.gpu_utilization

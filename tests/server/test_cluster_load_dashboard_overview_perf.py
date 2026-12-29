@@ -495,18 +495,26 @@ async def test_dashboard_worker_summary_cache_isolated_by_tenant_and_version_gua
                 assert (1, 10) in dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE
                 assert (1, 20) in dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE
 
-        # Commit landing during scope must prevent caching the stale snapshot.
+        # Commit landing mid-query must prevent caching the stale snapshot.
         dashboard_route.invalidate_dashboard_worker_summary_cache()
+        orig_summarize = dashboard_route.summarize_worker_rows
+
+        def _summarize_with_commit(rows):
+            cluster_load._invalidate_cluster_load_on_worker_event(
+                Event(
+                    type=EventType.UPDATED,
+                    id=1,
+                    data=SimpleNamespace(cluster_id=1),
+                    changed_fields={"state": (["ready"], ["not_ready"])},
+                )
+            )
+            return orig_summarize(rows)
+
+        monkeypatch.setattr(
+            dashboard_route, "summarize_worker_rows", _summarize_with_commit
+        )
         async with AsyncSession(engine) as session:
             with dashboard_route._dashboard_worker_summary_scope():
-                cluster_load._invalidate_cluster_load_on_worker_event(
-                    Event(
-                        type=EventType.UPDATED,
-                        id=1,
-                        data=SimpleNamespace(cluster_id=1),
-                        changed_fields={"state": (["ready"], ["not_ready"])},
-                    )
-                )
                 await dashboard_route._load_dashboard_worker_summary(
                     session, cluster_id=1, owner_principal_id=10
                 )
@@ -520,7 +528,7 @@ async def test_dashboard_worker_summary_cache_isolated_by_tenant_and_version_gua
 
 
 @pytest.mark.asyncio
-async def test_redact_cluster_event_populates_summary_counts_and_is_cacheable(
+async def test_redact_cluster_event_populates_counts_and_does_not_freeze_replay(
     monkeypatch,
 ):
     from gpustack.server import db as server_db
@@ -561,9 +569,192 @@ async def test_redact_cluster_event_populates_summary_counts_and_is_cacheable(
         changed_fields={"name": (["old"], ["c7"]), "k8s_options": (None, {})},
     )
     await clusters_route._redact_cluster_event(event)
-    assert getattr(clusters_route._redact_cluster_event, "_cacheable", False) is True
+    assert getattr(clusters_route._redact_cluster_event, "_cacheable", False) is False
     assert "k8s_options" not in event.changed_fields
     assert cluster_pub.workers == 12
     assert cluster_pub.ready_workers == 10
     assert cluster_pub.gpus == 96
     assert cluster_pub.models == 3
+
+
+@pytest.mark.asyncio
+async def test_cluster_streaming_replays_live_counts_and_recovers_after_count_failure(
+    monkeypatch,
+):
+    import json
+    from gpustack.server import db as server_db
+
+    await cache.clear()
+    engine = create_async_engine("sqlite+aiosqlite://")
+    monkeypatch.setattr(server_db, "engine", engine)
+
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    now = datetime.now(timezone.utc)
+    async with engine.begin() as conn:
+        await conn.run_sync(Cluster.__table__.create)
+    async with AsyncSession(engine) as session:
+        session.add(
+            Cluster(
+                id=7,
+                name="c7",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+    monkeypatch.setattr(clusters_route, "async_session", lambda: _DummySessionCtx())
+
+    counts_state = {"value": (2, 2, 16, 1), "fail": False}
+
+    async def _dynamic_counts(_session, _cid):
+        if counts_state["fail"]:
+            raise RuntimeError("transient db error")
+        return counts_state["value"]
+
+    monkeypatch.setattr(clusters_route, "load_cluster_summary_counts", _dynamic_counts)
+
+    async def _read_first_replay():
+        gen = Cluster.streaming(
+            fields={"deleted_at": None},
+            event_transform=clusters_route._redact_cluster_event,
+        )
+        try:
+            raw = await gen.__anext__()
+            return json.loads(raw)["data"]["workers"]
+        finally:
+            await gen.aclose()
+
+    try:
+        # First watcher sees 2 workers.
+        assert await _read_first_replay() == 2
+
+        # After a third worker is added, a new watcher must see 3 (not frozen 2).
+        counts_state["value"] = (3, 3, 24, 1)
+        assert await _read_first_replay() == 3
+
+        # Transient count query failure returns 0 without poisoning future watchers.
+        counts_state["fail"] = True
+        assert await _read_first_replay() == 0
+
+        counts_state["fail"] = False
+        assert await _read_first_replay() == 3
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasses_cache(
+    monkeypatch, tmp_path
+):
+    from sqlalchemy import text
+    from gpustack.schemas.principals import PrincipalType
+
+    await cache.clear()
+    monkeypatch.setattr(cluster_load, "_CLUSTER_LOAD_CACHE_MIN_WORKERS", 0)
+    monkeypatch.setattr(
+        dashboard_route, "_DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS", 0
+    )
+    monkeypatch.setattr(dashboard_overview, "_OVERVIEW_WORKER_STATS_CACHE_THRESHOLD", 0)
+    monkeypatch.setattr(cluster_accelerators, "_CLUSTER_VENDORS_CACHE_THRESHOLD", 0)
+
+    db_path = tmp_path / "rr_snapshot.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+            await conn.run_sync(ModelInstance.__table__.create)
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(_make_worker(1, cluster_id=1, vendor="NVIDIA"))
+            session.add(_make_worker(2, cluster_id=1, vendor="NVIDIA"))
+            await session.commit()
+
+        admin_ctx = TenantContext(
+            user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+            is_platform_admin=True,
+            current_principal_id=None,
+            org_role=None,
+        )
+
+        # Open a caller session whose transaction snapshot is fixed at 2 workers
+        # (simulating MySQL/OceanBase REPEATABLE READ after an earlier SELECT).
+        async with AsyncSession(engine) as caller_session:
+            await caller_session.exec(text("SELECT id FROM clusters"))
+
+            # Another connection commits a 3rd worker with a new vendor after the
+            # caller's snapshot was established, before any cache fill runs.
+            async with AsyncSession(engine) as writer_session:
+                writer_session.add(_make_worker(3, cluster_id=1, vendor="AMD"))
+                await writer_session.commit()
+            cluster_load._invalidate_cluster_load_on_worker_event(
+                Event(
+                    type=EventType.CREATED,
+                    id=3,
+                    data=SimpleNamespace(cluster_id=1),
+                )
+            )
+
+            # All four cache paths must read from a fresh session and see 3 workers
+            # (never pinning the caller's 2-worker REPEATABLE READ snapshot).
+            c1 = Cluster(
+                id=1,
+                name="c1",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=1,
+            )
+            await cluster_load.populate_clusters_summary_and_load(caller_session, [c1])
+            assert c1._workers == 3
+            assert cluster_load._CLUSTER_WORKER_BUCKET_CACHE[1][1]["workers"] == 3
+
+            with dashboard_route._dashboard_worker_summary_scope():
+                w_cnt, g_cnt, _ = await dashboard_route._load_dashboard_worker_summary(
+                    caller_session, cluster_id=1
+                )
+                assert (w_cnt, g_cnt) == (3, 3)
+
+            overview = await dashboard_overview.get_resource_summary(
+                caller_session, admin_ctx, owner_id=None
+            )
+            assert overview.workers.total == 3
+
+            vendors = await cluster_accelerators.cluster_vendors(caller_session, 1)
+            assert vendors == {"nvidia", "amd"}
+
+        # Verify use_cache=False bypasses stale _CLUSTER_WORKER_BUCKET_CACHE
+        # (used by WorkerController._publish_cluster_update).
+        cluster_load._CLUSTER_WORKER_BUCKET_CACHE[1] = (
+            cluster_load.monotonic(),
+            {"workers": 99, "ready_workers": 99, "gpus": 999},
+        )
+        async with AsyncSession(engine) as session:
+            assert await cluster_load.load_cluster_summary_counts(
+                session, 1, use_cache=True
+            ) == (99, 99, 999, 0)
+            assert await cluster_load.load_cluster_summary_counts(
+                session, 1, use_cache=False
+            ) == (3, 3, 3, 0)
+    finally:
+        await cache.clear()
+        await engine.dispose()

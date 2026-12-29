@@ -439,18 +439,23 @@ async def test_dashboard_single_worker_projection_and_tenant_parity():
             )
             await session.commit()
 
-            # Count how many SQL statements touch workers inside one dashboard() call.
+            # Count how many SQL statements touch workers inside one dashboard() call,
+            # including any short-lived read sessions opened on the engine.
+            from sqlalchemy import event as sa_event
+
             executed_sql = []
-            orig_exec = session.exec
 
-            async def tracking_exec(stmt, *args, **kwargs):
-                executed_sql.append(str(stmt))
-                return await orig_exec(stmt, *args, **kwargs)
+            def _record_sql(_conn, _cursor, statement, *_args):
+                executed_sql.append(statement)
 
-            session.exec = tracking_exec
-
-            org1_ctx = _ctx(owner_id=org1.id, role=OrgRole.OWNER, grants=())
-            summary = await route.dashboard(session, org1_ctx, cluster_id=None)
+            sa_event.listen(engine.sync_engine, "before_cursor_execute", _record_sql)
+            try:
+                org1_ctx = _ctx(owner_id=org1.id, role=OrgRole.OWNER, grants=())
+                summary = await route.dashboard(session, org1_ctx, cluster_id=None)
+            finally:
+                sa_event.remove(
+                    engine.sync_engine, "before_cursor_execute", _record_sql
+                )
 
             assert summary.resource_counts.cluster_count == 1
             assert summary.resource_counts.worker_count == 2

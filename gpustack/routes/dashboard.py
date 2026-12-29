@@ -36,6 +36,7 @@ from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import event_bus
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
+    fresh_worker_cache_session,
     has_warm_worker_cache,
     raw_worker_status_text_column,
     resolve_worker_statuses,
@@ -51,9 +52,6 @@ _DASHBOARD_WORKER_SUMMARY: ContextVar[
         Dict[Tuple[Optional[int], Optional[int]], Tuple[int, int, List[SystemLoad]]]
     ]
 ] = ContextVar("_DASHBOARD_WORKER_SUMMARY", default=None)
-_DASHBOARD_WORKER_SUMMARY_VERSION: ContextVar[Optional[int]] = ContextVar(
-    "_DASHBOARD_WORKER_SUMMARY_VERSION", default=None
-)
 
 _DASHBOARD_WORKER_SUMMARY_TTL_SECONDS = 5.0
 _DASHBOARD_WORKER_SUMMARY_LARGE_TTL_SECONDS = 10.0
@@ -111,11 +109,9 @@ register_cache_clear_hook(invalidate_dashboard_worker_summary_cache)
 def _dashboard_worker_summary_scope() -> Iterator[None]:
     """Share one raw Worker projection between get_resource_counts and get_system_load."""
     token = _DASHBOARD_WORKER_SUMMARY.set({})
-    version_token = _DASHBOARD_WORKER_SUMMARY_VERSION.set(worker_cache_version())
     try:
         yield
     finally:
-        _DASHBOARD_WORKER_SUMMARY_VERSION.reset(version_token)
         _DASHBOARD_WORKER_SUMMARY.reset(token)
 
 
@@ -148,38 +144,48 @@ async def _load_dashboard_worker_summary(
                 cache[cache_key] = summary
             return summary
 
-        captured_version = _DASHBOARD_WORKER_SUMMARY_VERSION.get()
-        if captured_version is None:
-            captured_version = worker_cache_version()
-
-        if session_dialect_name(session) is not None and has_warm_worker_cache():
-            stmt = select(Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state)
-            if cluster_id is not None:
-                stmt = stmt.where(Worker.cluster_id == cluster_id)
-            if owner_principal_id is not None:
-                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
-            light_rows = (
-                await session.exec(stmt.execution_options(autoflush=False))
-            ).all()
-            statuses_by_id = await resolve_worker_statuses(
-                session, [(row[0], row[1]) for row in light_rows]
-            )
-            rows = [(row[2], row[3], statuses_by_id.get(row[0])) for row in light_rows]
-        else:
-            stmt = select(
-                Worker.cluster_id, Worker.state, raw_worker_status_text_column()
-            )
-            if cluster_id is not None:
-                stmt = stmt.where(Worker.cluster_id == cluster_id)
-            if owner_principal_id is not None:
-                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
-            rows = (await session.exec(stmt.execution_options(autoflush=False))).all()
+        async with fresh_worker_cache_session(session) as (
+            read_session,
+            captured_version,
+        ):
+            if (
+                session_dialect_name(read_session) is not None
+                and has_warm_worker_cache()
+            ):
+                stmt = select(
+                    Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state
+                )
+                if cluster_id is not None:
+                    stmt = stmt.where(Worker.cluster_id == cluster_id)
+                if owner_principal_id is not None:
+                    stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+                light_rows = (
+                    await read_session.exec(stmt.execution_options(autoflush=False))
+                ).all()
+                statuses_by_id = await resolve_worker_statuses(
+                    read_session, [(row[0], row[1]) for row in light_rows]
+                )
+                rows = [
+                    (row[2], row[3], statuses_by_id.get(row[0])) for row in light_rows
+                ]
+            else:
+                stmt = select(
+                    Worker.cluster_id, Worker.state, raw_worker_status_text_column()
+                )
+                if cluster_id is not None:
+                    stmt = stmt.where(Worker.cluster_id == cluster_id)
+                if owner_principal_id is not None:
+                    stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+                rows = (
+                    await read_session.exec(stmt.execution_options(autoflush=False))
+                ).all()
         if len(rows) > 100:
             summary = await asyncio.to_thread(summarize_worker_rows, rows)
         else:
             summary = summarize_worker_rows(rows)
         if (
-            worker_cache_version() == captured_version
+            captured_version is not None
+            and worker_cache_version() == captured_version
             and summary[0] > _DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS
         ):
             _DASHBOARD_WORKER_SUMMARY_TTL_CACHE[cache_key] = (monotonic(), summary)

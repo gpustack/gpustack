@@ -1,15 +1,17 @@
 """Live cluster-level resource load aggregation over READY workers."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import math
 from datetime import datetime, timezone
 from time import monotonic
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from cachetools import LRUCache
 from sqlalchemy import Text, case, cast, func
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -49,6 +51,37 @@ _worker_cache_version = 0
 def worker_cache_version() -> int:
     """Return a monotonically increasing version bumped on worker ORM/remote events."""
     return _worker_cache_version
+
+
+@asynccontextmanager
+async def fresh_worker_cache_session(
+    session: Any,
+) -> AsyncIterator[Tuple[Any, Optional[int]]]:
+    """Yield ``(read_session, captured_version)`` for a version-guarded cache fill.
+
+    When ``session`` is a clean ``AsyncSession`` bound to an ``AsyncEngine``,
+    captures ``worker_cache_version()`` before opening a short-lived read
+    session on that engine so ``REPEATABLE READ`` snapshots fixed by earlier
+    queries on ``session`` (e.g. MySQL/OceanBase) cannot populate process caches
+    with pre-commit worker rows.
+
+    Returns ``captured_version=None`` when the read must stay on ``session``
+    (mocks, connection-bound transactions, or sessions with uncommitted writes),
+    signalling callers not to store the result in process-local TTL caches.
+    """
+    if (
+        isinstance(session, AsyncSession)
+        and not session.new
+        and not session.dirty
+        and not session.deleted
+    ):
+        bind = getattr(session, "bind", None)
+        if isinstance(bind, AsyncEngine):
+            captured_version = worker_cache_version()
+            async with AsyncSession(bind, expire_on_commit=False) as read_session:
+                yield read_session, captured_version
+                return
+    yield session, None
 
 
 def _cluster_load_lock(key: Tuple[int, ...]) -> asyncio.Lock:
@@ -445,13 +478,16 @@ async def load_worker_pool_counts(
 
 
 async def load_cluster_summary_counts(
-    session: AsyncSession, cluster_id: int
+    session: AsyncSession,
+    cluster_id: int,
+    *,
+    use_cache: bool = True,
 ) -> Tuple[int, int, int, int]:
     """Compute (workers, ready_workers, gpus, models) for a cluster using
     warm worker caches or lightweight column projections instead of eager-loading
     full Worker/Model ORM rows.
     """
-    cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cluster_id)
+    cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cluster_id) if use_cache else None
     if cached is not None and (monotonic() - cached[0]) < _cluster_bucket_ttl(
         cached[1]
     ):
@@ -517,13 +553,16 @@ async def populate_worker_pool_counts(
 
 
 async def populate_cluster_summary_counts(
-    session: AsyncSession, cluster: Cluster
+    session: AsyncSession,
+    cluster: Cluster,
+    *,
+    use_cache: bool = True,
 ) -> None:
     """Attach lightweight summary counts to a Cluster without eager-loading workers or models."""
     if cluster.id is None:
         return
     workers, ready_workers, gpus, models = await load_cluster_summary_counts(
-        session, cluster.id
+        session, cluster.id, use_cache=use_cache
     )
     cluster._workers = workers
     cluster._ready_workers = ready_workers
@@ -1126,11 +1165,18 @@ async def _load_cluster_worker_buckets(
         if not still_uncached:
             return buckets
 
-        captured_version = worker_cache_version()
-        fetched = await _fetch_uncached_cluster_buckets(session, still_uncached)
+        async with fresh_worker_cache_session(session) as (
+            read_session,
+            captured_version,
+        ):
+            fetched = await _fetch_uncached_cluster_buckets(
+                read_session, still_uncached
+            )
 
         fill_ts = monotonic()
-        can_store = worker_cache_version() == captured_version
+        can_store = (
+            captured_version is not None and worker_cache_version() == captured_version
+        )
         for cid in still_uncached:
             bucket = fetched.get(cid)
             if bucket is not None:
