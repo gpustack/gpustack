@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import re
+import threading
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -67,7 +68,6 @@ _EXPORTER_DEFAULT_INTERVAL_SECONDS = 3.0
 _EXPORTER_LARGE_FLEET_INTERVAL_SECONDS = 10.0
 _EXPORTER_LARGE_FLEET_MIN_WORKERS = 500
 _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS = 100
-_EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES = 100
 _WORKER_METRICS_SAFETY_TTL_SECONDS = 60.0
 _RUNTIME_INFO_FAMILIES = frozenset(
     ("gpustack:model_instance_source", "gpustack:model_instance_placement")
@@ -259,29 +259,46 @@ class MetricExporter(Collector):
 
     def __init__(self, cfg: Config):
         self._cache_metrics = ([], 0.0)
-        self._cached_exposition: Tuple[bytes, bytes, float] = (b"", b"", 0.0)
+        self._exposition_lock = threading.Lock()
+        self._cached_exposition: Tuple[Optional[Sequence[Any]], bytes, bytes] = (
+            None,
+            b"",
+            b"",
+        )
         self._worker_metrics_cache: Optional[_WorkerMetricsCache] = None
         self._last_worker_count = 0
         self._port = cfg.metrics_port
 
     def _cached_exporter_bytes(self) -> bytes:
-        base_bytes, runtime_bytes, collected_at = self._cached_exposition
-        if not base_bytes and not runtime_bytes:
+        metrics, collected_at = self._cache_metrics
+        if not metrics:
             return b""
+        cached_metrics, base_bytes, runtime_bytes = self._cached_exposition
+        if cached_metrics is not metrics:
+            with self._exposition_lock:
+                cached_metrics, base_bytes, runtime_bytes = self._cached_exposition
+                if cached_metrics is not metrics:
+                    worker_cache = self._worker_metrics_cache
+                    cached_worker_bytes = (
+                        worker_cache.worker_bytes
+                        if worker_cache is not None
+                        and any(m is worker_cache.worker_info for m in metrics)
+                        else None
+                    )
+                    base_bytes, runtime_bytes = _render_exporter_exposition(
+                        metrics, worker_bytes=cached_worker_bytes
+                    )
+                    self._cached_exposition = (metrics, base_bytes, runtime_bytes)
         if runtime_bytes and monotonic() < collected_at + _RUNTIME_INFO_TTL_SECONDS:
             return base_bytes + runtime_bytes
         return base_bytes
 
     def render_http_metrics(self, registry=REGISTRY) -> bytes:
-        """Render the full ``/metrics`` exposition payload, reusing pre-rendered
-        exporter bytes so scrapes avoid re-formatting unchanged worker series."""
+        """Render the full ``/metrics`` exposition payload, splicing pre-rendered
+        worker bytes with lazily cached dynamic exporter bytes so scrapes avoid
+        re-formatting unchanged series and unscraped refreshes do no formatting."""
         other_bytes = generate_latest(_ExcludingRegistryView(registry, self))
-        exporter_bytes = self._cached_exporter_bytes()
-        if not exporter_bytes and self._cache_metrics[0]:
-            exporter_bytes = generate_latest(
-                _StaticMetricsCollector(list(self.collect()))
-            )
-        return other_bytes + exporter_bytes
+        return other_bytes + self._cached_exporter_bytes()
 
     def collect(self):
         metrics, collected_at = self._cache_metrics
@@ -293,40 +310,12 @@ class MetricExporter(Collector):
                 continue
             yield metric
 
-    async def _render_exposition_for_cache(
-        self, metrics: Sequence[Any]
-    ) -> Tuple[bytes, bytes]:
-        worker_cache = self._worker_metrics_cache
-        cached_worker_bytes = (
-            worker_cache.worker_bytes
-            if worker_cache is not None
-            and any(m is worker_cache.worker_info for m in metrics)
-            else None
-        )
-        dynamic_samples = sum(
-            len(m.samples)
-            for m in metrics
-            if cached_worker_bytes is None or m.name not in _WORKER_METRIC_FAMILIES
-        )
-        if dynamic_samples > _EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES:
-            return await asyncio.to_thread(
-                _render_exporter_exposition,
-                metrics,
-                worker_bytes=cached_worker_bytes,
-            )
-        return _render_exporter_exposition(metrics, worker_bytes=cached_worker_bytes)
-
     async def generate_metrics_cache(self):
         while True:
             try:
                 async with async_session() as session:
                     metrics = await self._collect_metrics(session)
-                    collected_at = monotonic()
-                    base_bytes, runtime_bytes = await self._render_exposition_for_cache(
-                        metrics
-                    )
-                    self._cache_metrics = (metrics, collected_at)
-                    self._cached_exposition = (base_bytes, runtime_bytes, collected_at)
+                    self._cache_metrics = (metrics, monotonic())
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -888,36 +877,6 @@ def _is_valid_scrape_target(address: Optional[str], port: Optional[int]) -> bool
     return True
 
 
-def _build_worker_targets_sync(
-    worker_list: Sequence[Any], is_proxy: bool
-) -> List[dict]:
-    cluster_workers: Dict[Tuple[Any, Any], List[str]] = {}
-    for worker in worker_list:
-        preferred_address = worker.advertise_address if not is_proxy else worker.ip
-        if (
-            worker.deleted_at is None
-            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
-            and worker.metrics_port
-            and worker.metrics_port > 0
-            and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
-            and _is_valid_scrape_target(preferred_address, worker.metrics_port)
-        ):
-            key = (worker.cluster_id, worker.cluster.name)
-            cluster_workers.setdefault(key, []).append(
-                f"{preferred_address}:{worker.metrics_port}"
-            )
-    return [
-        {
-            "labels": {
-                "cluster_id": str(cluster_id),
-                "cluster_name": cluster_name,
-            },
-            "targets": endpoints,
-        }
-        for (cluster_id, cluster_name), endpoints in cluster_workers.items()
-    ]
-
-
 async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """Prometheus HTTP SD target list. The direct list (is_proxy=False)
     holds targets the Prometheus server reaches on its own network; the
@@ -926,6 +885,7 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     Prometheus tracks the metrics endpoint's health independently of the
     worker's management health check.
     """
+    targets = []
     if hasattr(session, "exec"):
         rows = (
             await session.exec(
@@ -982,13 +942,31 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
                 defer(Worker.token),
             ],
         )
-
-    if len(worker_list) > _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS:
-        targets = await asyncio.to_thread(
-            _build_worker_targets_sync, worker_list, is_proxy
+    cluster_workers = {}
+    for worker in worker_list:
+        preferred_address = worker.advertise_address if not is_proxy else worker.ip
+        if (
+            worker.deleted_at is None
+            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
+            and worker.metrics_port
+            and worker.metrics_port > 0
+            and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
+            and _is_valid_scrape_target(preferred_address, worker.metrics_port)
+        ):
+            key = (worker.cluster_id, worker.cluster.name)
+            if key not in cluster_workers:
+                cluster_workers[key] = []
+            cluster_workers[key].append(f"{preferred_address}:{worker.metrics_port}")
+    for (cluster_id, cluster_name), endpoints in cluster_workers.items():
+        targets.append(
+            {
+                "labels": {
+                    "cluster_id": str(cluster_id),
+                    "cluster_name": cluster_name,
+                },
+                "targets": endpoints,
+            }
         )
-    else:
-        targets = _build_worker_targets_sync(worker_list, is_proxy)
 
     targets.extend(await _cache_service_targets(session, worker_list, is_proxy))
 

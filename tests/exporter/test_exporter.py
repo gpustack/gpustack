@@ -1771,11 +1771,17 @@ def test_render_http_metrics_matches_registry_and_respects_runtime_ttl(monkeypat
     worker_bytes = generate_latest(
         exporter_mod._StaticMetricsCollector((worker_info, worker_status))
     )
-    base_bytes, runtime_bytes = exporter_mod._render_exporter_exposition(
-        metrics, worker_bytes=worker_bytes
+    exporter._worker_metrics_cache = exporter_mod._WorkerMetricsCache(
+        cached_at=now_box[0],
+        version=1,
+        cluster_sig=((1, "default"),),
+        worker_info=worker_info,
+        worker_status=worker_status,
+        worker_names_by_cluster={1: {1: "w1"}},
+        worker_count=1,
+        worker_bytes=worker_bytes,
     )
     exporter._cache_metrics = (metrics, now_box[0])
-    exporter._cached_exposition = (base_bytes, runtime_bytes, now_box[0])
 
     before_expiry = exporter.render_http_metrics(registry).decode()
     assert "custom_other_gauge 42.0" in before_expiry
@@ -1935,15 +1941,17 @@ async def test_worker_metrics_cache_does_not_mask_commit_between_cluster_and_wor
     )
 
 
-@pytest.mark.asyncio
-async def test_render_exposition_offloads_large_dynamic_metrics_with_cached_worker_bytes(
+def test_render_http_metrics_lazily_formats_once_per_refresh_with_cached_worker_bytes(
     monkeypatch,
 ):
-    from prometheus_client import generate_latest
+    from prometheus_client import CollectorRegistry, generate_latest
     from prometheus_client.core import GaugeMetricFamily, InfoMetricFamily
     from gpustack.exporter import exporter as exporter_mod
 
+    registry = CollectorRegistry()
     exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    registry.register(exporter)
+
     worker_info = InfoMetricFamily("gpustack:worker", "Worker info")
     worker_info.add_metric(["worker_id"], {"worker_id": "1"})
     worker_status = GaugeMetricFamily(
@@ -1964,29 +1972,48 @@ async def test_render_exposition_offloads_large_dynamic_metrics_with_cached_work
         worker_bytes=worker_bytes,
     )
 
-    instance_status = GaugeMetricFamily(
+    instance_status_v1 = GaugeMetricFamily(
         "gpustack:model_instance_status",
         "Instance status",
         labels=["model_instance_id"],
     )
-    for i in range(exporter_mod._EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES + 10):
-        instance_status.add_metric([str(i)], 1)
+    instance_status_v1.add_metric(["1"], 1)
 
-    offloaded = []
-    orig_to_thread = exporter_mod.asyncio.to_thread
+    render_calls = []
+    orig_render = exporter_mod._render_exporter_exposition
 
-    async def _recording_to_thread(func, *args, **kwargs):
-        offloaded.append((func, kwargs.get("worker_bytes")))
-        return await orig_to_thread(func, *args, **kwargs)
+    def _recording_render(metrics, *, worker_bytes=None):
+        render_calls.append(worker_bytes)
+        return orig_render(metrics, worker_bytes=worker_bytes)
 
-    monkeypatch.setattr(exporter_mod.asyncio, "to_thread", _recording_to_thread)
+    monkeypatch.setattr(exporter_mod, "_render_exporter_exposition", _recording_render)
 
-    base_bytes, runtime_bytes = await exporter._render_exposition_for_cache(
-        [worker_info, worker_status, instance_status]
+    # Updating _cache_metrics does no dynamic formatting until scraped.
+    exporter._cache_metrics = ([worker_info, worker_status, instance_status_v1], 100.0)
+    assert render_calls == []
+
+    # First scrape formats dynamic metrics once, splicing pre-rendered worker_bytes.
+    first = exporter.render_http_metrics(registry)
+    assert len(render_calls) == 1
+    assert render_calls[0] == worker_bytes
+    assert b'gpustack:worker_status{worker_id="1"} 1.0' in first
+    assert b'gpustack:model_instance_status{model_instance_id="1"} 1.0' in first
+
+    # Subsequent scrapes within the same refresh reuse cached bytes.
+    second = exporter.render_http_metrics(registry)
+    assert second == first
+    assert len(render_calls) == 1
+
+    # A new refresh invalidates the lazy exposition cache on the next scrape.
+    instance_status_v2 = GaugeMetricFamily(
+        "gpustack:model_instance_status",
+        "Instance status",
+        labels=["model_instance_id"],
     )
-    assert len(offloaded) == 1
-    assert offloaded[0][0] is exporter_mod._render_exporter_exposition
-    assert offloaded[0][1] == worker_bytes
-    assert b'gpustack:worker_status{worker_id="1"} 1.0' in base_bytes
-    assert b'gpustack:model_instance_status{model_instance_id="0"} 1.0' in base_bytes
-    assert runtime_bytes == b""
+    instance_status_v2.add_metric(["2"], 1)
+    exporter._cache_metrics = ([worker_info, worker_status, instance_status_v2], 103.0)
+    assert len(render_calls) == 1
+
+    third = exporter.render_http_metrics(registry)
+    assert len(render_calls) == 2
+    assert b'gpustack:model_instance_status{model_instance_id="2"} 1.0' in third
