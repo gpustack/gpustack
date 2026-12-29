@@ -2,7 +2,7 @@ import logging
 import math
 import random
 import secrets
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlencode
 
 import aiohttp
@@ -42,7 +42,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.server.bus import Event, event_field
+from gpustack.server.bus import Event, event_field, is_id_only
 from gpustack.server.cluster_load import (
     populate_cluster_summary_counts,
     populate_clusters_summary_and_load,
@@ -137,10 +137,90 @@ async def _redact_cluster_event(event: Event) -> None:
     # non-public fields can contain credentials, including retired secrets.
     event.changed_fields = {
         key: value
-        for key, value in event.changed_fields.items()
+        for key, value in (event.changed_fields or {}).items()
         if key in ClusterPublic.model_fields
         and key not in {"worker_config", "k8s_options"}
     }
+
+
+def _can_view_cluster_deployment_options(
+    cluster: Union[Cluster, ClusterPublic], ctx: TenantContext
+) -> bool:
+    """Whether the caller may read free-form deployment fields
+    (``k8s_options.helm_values`` and ``k8s_options.operator``).
+
+    Matches cluster management permission (owning Org owner or platform admin),
+    excluding SYSTEM accounts, which do not need deployment options on
+    ``ClusterPublic`` responses.
+    """
+    if ctx.user is not None and ctx.user.kind == PrincipalType.SYSTEM:
+        return False
+    return _is_cluster_manageable(cluster, ctx)
+
+
+def redact_cluster_public_for_caller(
+    cluster_public: ClusterPublic, ctx: TenantContext
+) -> ClusterPublic:
+    """Strip owner-only Kubernetes deployment options for non-managers."""
+    if _can_view_cluster_deployment_options(cluster_public, ctx):
+        return cluster_public
+    if cluster_public.k8s_options is None:
+        return cluster_public
+    if (
+        cluster_public.k8s_options.helm_values is None
+        and cluster_public.k8s_options.operator is None
+    ):
+        return cluster_public
+    k8s_options = cluster_public.k8s_options.model_copy(
+        update={"helm_values": None, "operator": None}
+    )
+    return cluster_public.model_copy(update={"k8s_options": k8s_options})
+
+
+def project_cluster_public(
+    cluster: Union[Cluster, ClusterPublic], ctx: TenantContext
+) -> ClusterPublic:
+    """Project a Cluster to ClusterPublic with role-appropriate redaction."""
+    public = (
+        cluster
+        if isinstance(cluster, ClusterPublic)
+        else ClusterPublic.model_validate(cluster)
+    )
+    return redact_cluster_public_for_caller(public, ctx)
+
+
+def _make_cluster_event_transform(
+    ctx: TenantContext,
+) -> Callable[[Event], Awaitable[None]]:
+    # Intentionally not marked ``_cacheable``: projection branches on caller
+    # permissions, so serialized watch frames must not be shared across
+    # subscribers via ``Event._watch_frame_cache``.
+    async def _transform(event: Event) -> None:
+        await _redact_cluster_event(event)
+        if is_id_only(event.data):
+            return
+        # Clear event.data before validating or projecting so any exception
+        # leaves an ID-only payload (dropped for CREATED/UPDATED, tombstone
+        # for DELETED) rather than leaking an unredacted raw payload. Catch
+        # and log only the exception type so ValidationError input_value never
+        # echoes secrets into server logs.
+        raw = event.data
+        event.data = {"id": event.id}
+        try:
+            if isinstance(raw, ClusterPublic):
+                event.data = redact_cluster_public_for_caller(raw, ctx)
+            elif isinstance(raw, (Cluster, dict)):
+                event.data = redact_cluster_public_for_caller(
+                    ClusterPublic.model_validate(raw), ctx
+                )
+        except Exception as e:
+            logger.warning(
+                "Failed to project streamed cluster event %s: %s",
+                event.id,
+                type(e).__name__,
+            )
+
+    return _transform
 
 
 def get_server_url(request: Request, cluster_override: Optional[str]) -> str:
@@ -163,7 +243,9 @@ def get_server_url(request: Request, cluster_override: Optional[str]) -> str:
     return url.rstrip("/")
 
 
-def _is_cluster_visible(cluster: Cluster, ctx: TenantContext) -> bool:
+def _is_cluster_visible(
+    cluster: Union[Cluster, ClusterPublic, Dict[str, Any]], ctx: TenantContext
+) -> bool:
     """Python-side mirror of cluster_visibility_conditions for in-memory lists."""
     if cluster_scoped_system(ctx):
         return event_field(cluster, "id") == ctx.scoped_cluster_id
@@ -171,15 +253,17 @@ def _is_cluster_visible(cluster: Cluster, ctx: TenantContext) -> bool:
         return True
     if (
         ctx.current_principal_id is not None
-        and cluster.owner_principal_id == ctx.current_principal_id
+        and event_field(cluster, "owner_principal_id") == ctx.current_principal_id
     ):
         return True
-    if cluster.id in ctx.accessible_cluster_ids:
+    if event_field(cluster, "id") in ctx.accessible_cluster_ids:
         return True
     return False
 
 
-def _is_cluster_manageable(cluster: Cluster, ctx: TenantContext) -> bool:
+def _is_cluster_manageable(
+    cluster: Union[Cluster, ClusterPublic], ctx: TenantContext
+) -> bool:
     """Match cluster write permissions, including ownership and Org role."""
     if cluster_scoped_system(ctx):
         return event_field(cluster, "id") == ctx.scoped_cluster_id
@@ -187,7 +271,7 @@ def _is_cluster_manageable(cluster: Cluster, ctx: TenantContext) -> bool:
         return True
     return (
         ctx.current_principal_id is not None
-        and cluster.owner_principal_id == ctx.current_principal_id
+        and event_field(cluster, "owner_principal_id") == ctx.current_principal_id
         and (
             ctx.is_platform_admin
             or (not ctx.current_is_personal_scope and ctx.org_role == OrgRole.OWNER)
@@ -289,7 +373,7 @@ async def get_clusters(
                 options=CLUSTER_LOAD_OPTIONS,
                 visibility_filter=visibility_check,
                 filter_func=_matches_gpu_filter,
-                event_transform=_redact_cluster_event,
+                event_transform=_make_cluster_event_transform(ctx),
             ),
             media_type="text/event-stream",
         )
@@ -328,7 +412,10 @@ async def get_clusters(
                 total=len(items),
                 totalPage=1,
             )
-            return PaginatedList[ClusterPublic](items=items, pagination=pagination)
+            return PaginatedList[ClusterPublic](
+                items=[project_cluster_public(item, ctx) for item in items],
+                pagination=pagination,
+            )
 
         # sort in memory
         order_by = params.order_by
@@ -360,7 +447,8 @@ async def get_clusters(
         )
 
         return PaginatedList[ClusterPublic](
-            items=paginated_items, pagination=pagination
+            items=[project_cluster_public(item, ctx) for item in paginated_items],
+            pagination=pagination,
         )
 
 
@@ -423,7 +511,7 @@ async def get_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
     await populate_clusters_summary_and_load(session, [cluster])
-    return cluster
+    return project_cluster_public(cluster, ctx)
 
 
 DOCKER_HUB_REGISTRY_HOSTS = {
@@ -1015,7 +1103,7 @@ async def create_cluster(
             )
         await session.commit()
         await session.refresh(cluster)
-        return cluster
+        return project_cluster_public(cluster, ctx)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to create cluster: {e}")
 
@@ -1060,7 +1148,7 @@ async def update_cluster(
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update cluster: {e}")
 
-    return cluster
+    return project_cluster_public(cluster, ctx)
 
 
 async def check_topology_layers_not_stranded(

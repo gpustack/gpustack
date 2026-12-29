@@ -8,6 +8,7 @@ from sqlalchemy.orm import aliased
 from sqlmodel import select
 
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.routes.clusters import project_cluster_public
 from gpustack.schemas.cluster_access import ClusterAccess
 from gpustack.schemas.clusters import Cluster, ClusterPublic
 from gpustack.schemas.organizations import OrganizationPublic
@@ -170,4 +171,5 @@ async def list_my_clusters_in_org(
     cluster_stmt = select(Cluster).where(
         Cluster.id.in_(cluster_ids), Cluster.deleted_at.is_(None)
     )
-    return list((await session.exec(cluster_stmt)).all())
+    clusters = list((await session.exec(cluster_stmt)).all())
+    return [project_cluster_public(cluster, ctx) for cluster in clusters]
