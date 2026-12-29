@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 
 from gpustack.api.exceptions import (
@@ -2164,3 +2166,36 @@ async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put
     assert error.value.message == f'Failed to {action} inference backend from YAML'
     assert 'driver' in caplog.text
     assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.parametrize("model_cls", [InferenceBackendCreate, InferenceBackendUpdate])
+@pytest.mark.parametrize("from_json", [False, True])
+@pytest.mark.parametrize(
+    "owner",
+    [True, False, "1", "not-an-id", 1.0, 1.5, [1], {"id": 1}],
+)
+def test_json_owner_must_be_an_integer_or_null(model_cls, from_json, owner):
+    payload = {"backend_name": "my-custom", "owner_principal_id": owner}
+
+    with pytest.raises(ValidationError) as error:
+        if from_json:
+            model_cls.model_validate_json(json.dumps(payload))
+        else:
+            model_cls.model_validate(payload)
+
+    assert "owner_principal_id must be an integer or null" in str(error.value)
+
+
+@pytest.mark.parametrize("model_cls", [InferenceBackendCreate, InferenceBackendUpdate])
+@pytest.mark.parametrize("from_json", [False, True])
+@pytest.mark.parametrize("owner", [None, 1, 42])
+def test_json_owner_accepts_integer_or_null(model_cls, from_json, owner):
+    payload = {"backend_name": "my-custom", "owner_principal_id": owner}
+
+    model = (
+        model_cls.model_validate_json(json.dumps(payload))
+        if from_json
+        else model_cls.model_validate(payload)
+    )
+
+    assert model.owner_principal_id == owner
