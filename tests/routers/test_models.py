@@ -2650,6 +2650,210 @@ async def test_overwrite_guards_a_shared_lora_route_with_no_primary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_lora", [False, True])
+async def test_overwrite_preserves_route_after_deployment_rename(
+    engine, no_gpu_lookup, with_lora
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    lora_block = (
+        "  lora_list:\n  - lora_name: sql\n    lora_repo_name: org/sql-lora\n"
+        if with_lora
+        else ""
+    )
+    doc = (
+        "- name: rn-llm-a\n"
+        "  source: huggingface\n"
+        "  huggingface_repo_id: Qwen/Qwen3-0.6B\n"
+        "  backend: vLLM\n"
+        "  replicas: 0\n"
+        f"{lora_block}"
+        "  enable_model_route: true\n"
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID)
+        )
+        await _import(session, ctx, doc)
+        model = await Model.one_by_field(session, "name", "rn-llm-a")
+        values = {"name": "rn-llm-b"}
+        if with_lora:
+            values["lora_list"] = [
+                {
+                    "lora_name": "rn-llm-b:sql",
+                    "lora_repo_name": "org/sql-lora",
+                    "source": "huggingface",
+                }
+            ]
+        await session.exec(update(Model).where(Model.id == model.id).values(**values))
+        await session.commit()
+
+        exported = await export_models(session, ctx, DeploymentExportRequest())
+        (entry,) = _entries(exported)
+        assert entry["name"] == "rn-llm-b"
+        assert entry["enable_model_route"] is True
+
+        unchanged = await _import(session, ctx, exported.body.decode(), dry_run=True)
+        assert unchanged.valid is True
+        assert _plan(unchanged) == [("rn-llm-b", "unchanged", [])]
+
+        entry["description"] = "probe"
+        edited = yaml.safe_dump_all([entry], sort_keys=False)
+        plan = await _import(session, ctx, edited, dry_run=True)
+        assert plan.valid is True
+        assert plan.entries[0].errors == []
+        assert _plan(plan) == [("rn-llm-b", "update", ["description"])]
+
+        await _import(session, ctx, edited, overwrite=["rn-llm-b"])
+        expected_routes = ["rn-llm-a", "rn-llm-b:sql"] if with_lora else ["rn-llm-a"]
+        assert await _route_names(session) == expected_routes
+        updated = await Model.one_by_field(session, "name", "rn-llm-b")
+        assert updated.description == "probe"
+
+        entry["enable_model_route"] = False
+        disabled = yaml.safe_dump_all([entry], sort_keys=False)
+        await _import(session, ctx, disabled, overwrite=["rn-llm-b"])
+        assert await _route_names(session) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_route_name", ["custom-route", "rn-llm:v2"])
+@pytest.mark.parametrize("with_lora", [False, True])
+async def test_overwrite_preserves_renamed_primary_route(
+    engine, no_gpu_lookup, new_route_name, with_lora
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    lora_block = (
+        "  lora_list:\n  - lora_name: sql\n    lora_repo_name: org/sql-lora\n"
+        if with_lora
+        else ""
+    )
+    doc = (
+        "- name: rn-llm-a\n"
+        "  source: huggingface\n"
+        "  huggingface_repo_id: Qwen/Qwen3-0.6B\n"
+        "  backend: vLLM\n"
+        "  replicas: 0\n"
+        f"{lora_block}"
+        "  enable_model_route: true\n"
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID)
+        )
+        await _import(session, ctx, doc)
+        primary = await ModelRoute.one_by_field(session, "name", "rn-llm-a")
+        await session.exec(
+            update(ModelRoute)
+            .where(ModelRoute.id == primary.id)
+            .values(name=new_route_name)
+        )
+        await session.exec(
+            update(ModelRouteTarget)
+            .where(ModelRouteTarget.route_id == primary.id)
+            .values(route_name=new_route_name)
+        )
+        await session.commit()
+
+        exported = await export_models(session, ctx, DeploymentExportRequest())
+        (entry,) = _entries(exported)
+        assert entry["enable_model_route"] is True
+
+        entry["description"] = "probe"
+        edited = yaml.safe_dump_all([entry], sort_keys=False)
+        plan = await _import(session, ctx, edited, dry_run=True)
+        assert plan.valid is True
+        assert plan.entries[0].errors == []
+        assert _plan(plan) == [("rn-llm-a", "update", ["description"])]
+
+        await _import(session, ctx, edited, overwrite=["rn-llm-a"])
+        expected_routes = (
+            sorted([new_route_name, "rn-llm-a:sql"]) if with_lora else [new_route_name]
+        )
+        assert await _route_names(session) == expected_routes
+
+        (other,) = await _seed(session, _model_row("other"))
+        await _seed(
+            session,
+            ModelRouteTarget(
+                name="other-deployment",
+                route_name=new_route_name,
+                route_id=primary.id,
+                model_id=other.id,
+                weight=100,
+            ),
+        )
+        entry["enable_model_route"] = False
+        disabled = yaml.safe_dump_all([entry], sort_keys=False)
+        blocked = await _import(session, ctx, disabled, dry_run=True)
+        assert blocked.entries[0].errors == [
+            f"model route(s) {new_route_name} also target other deployments; "
+            "detach them before disabling the route"
+        ]
+
+        await session.exec(
+            delete(ModelRouteTarget).where(ModelRouteTarget.model_id == other.id)
+        )
+        await session.commit()
+        await _import(session, ctx, disabled, overwrite=["rn-llm-a"])
+        assert await _route_names(session) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lora_route_name", ["rn-llm-a:sql", "sql-alias"])
+async def test_lora_only_routes_never_count_as_primary(
+    engine, no_gpu_lookup, lora_route_name
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    doc = (
+        "- name: rn-llm-a\n"
+        "  source: huggingface\n"
+        "  huggingface_repo_id: Qwen/Qwen3-0.6B\n"
+        "  backend: vLLM\n"
+        "  replicas: 0\n"
+        "  lora_list:\n"
+        "  - lora_name: sql\n"
+        "    lora_repo_name: org/sql-lora\n"
+        "  enable_model_route: true\n"
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID)
+        )
+        await _import(session, ctx, doc)
+        primary = await ModelRoute.one_by_field(session, "name", "rn-llm-a")
+        await session.exec(
+            delete(ModelRouteTarget).where(ModelRouteTarget.route_id == primary.id)
+        )
+        await session.exec(delete(ModelRoute).where(ModelRoute.id == primary.id))
+        child = await ModelRoute.one_by_field(session, "name", "rn-llm-a:sql")
+        if lora_route_name != child.name:
+            await session.exec(
+                update(ModelRoute)
+                .where(ModelRoute.id == child.id)
+                .values(name=lora_route_name)
+            )
+            await session.exec(
+                update(ModelRouteTarget)
+                .where(ModelRouteTarget.route_id == child.id)
+                .values(route_name=lora_route_name)
+            )
+        await session.commit()
+
+        exported = await export_models(session, ctx, DeploymentExportRequest())
+        (entry,) = _entries(exported)
+        assert entry["enable_model_route"] is False
+
+        entry["enable_model_route"] = True
+        reenabled = yaml.safe_dump_all([entry], sort_keys=False)
+        plan = await _import(session, ctx, reenabled, dry_run=True)
+        assert plan.entries[0].current["enable_model_route"] is False
+        assert "enable_model_route" in [c.field for c in plan.entries[0].changes]
+
+        await _import(session, ctx, reenabled, overwrite=["rn-llm-a"])
+        assert "rn-llm-a" in await _route_names(session)
+
+
+@pytest.mark.asyncio
 async def test_overwrite_waits_for_a_running_deployment_to_stop(engine, no_gpu_lookup):
     ctx = _ctx(DEFAULT_ORG_ID)
     async with AsyncSession(engine, expire_on_commit=False) as session:

@@ -1,5 +1,5 @@
 import logging
-from typing import Set
+from typing import Optional, Set
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -156,7 +156,12 @@ def is_lora_list_stale(model: Model) -> bool:
     return False
 
 
-async def cleanup_orphan_lora_routes(session: AsyncSession, model: Model) -> bool:
+async def cleanup_orphan_lora_routes(
+    session: AsyncSession,
+    model: Model,
+    *,
+    exclude_route_ids: Optional[Set[int]] = None,
+) -> bool:
     """Remove LoRA ModelRoutes no longer in model.lora_list, unless
     still mounted on a non-stale RUNNING instance. Caller commits.
     """
@@ -170,8 +175,14 @@ async def cleanup_orphan_lora_routes(session: AsyncSession, model: Model) -> boo
         fields={"created_model_id": model.id, "deleted_at": None},
     )
     # LoRA child routes are named `<base>:<lora>`; the primary auto-route
-    # for the Model itself has no `:` and must not be reaped here.
-    orphans = [r for r in existing if ":" in r.name and r.name not in desired_names]
+    # for the Model itself has no `:` and must not be reaped here (nor should
+    # any primary route explicitly excluded after a rename containing `:`).
+    excluded = exclude_route_ids or set()
+    orphans = [
+        r
+        for r in existing
+        if r.id not in excluded and ":" in r.name and r.name not in desired_names
+    ]
     if not orphans:
         return False
 
