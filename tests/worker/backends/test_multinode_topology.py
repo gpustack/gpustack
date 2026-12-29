@@ -379,6 +379,7 @@ def test_command_tp_drives_mp_rendezvous_and_env(
     server._set_cache_env = MagicMock()
     monkeypatch.setattr(InferenceServer, "_get_configured_env", lambda self: {})
 
+    master_port = str(server._model_instance.ports[2])
     server._start()
     launch = server._create_workload.call_args.kwargs
     argv = launch["command"] + launch["command_args"]
@@ -388,6 +389,7 @@ def test_command_tp_drives_mp_rendezvous_and_env(
     assert "--data-parallel-rpc-port" not in argv
     assert _argument_value(argv, "--nnodes") == "2"
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--master-port") == master_port
     assert ("--headless" in argv) is (worker_id == 2)
     assert "VLLM_DP_MASTER_PORT" not in launch["env"]
     assert "VLLM_PORT" not in launch["env"]
@@ -1067,6 +1069,7 @@ def test_nested_mp_uses_leader_dp_address(worker_id):
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
     assert _argument_value(argv, "--nnodes") == "4"
     assert _argument_value(argv, "--master-addr") == mi.worker_ip
+    assert _argument_value(argv, "--master-port") == str(mi.ports[2])
     assert _argument_value(argv, "--data-parallel-address") == mi.worker_ip
     assert _argument_value(argv, "--data-parallel-rpc-port") == str(mi.ports[1])
 
