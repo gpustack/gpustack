@@ -1,16 +1,29 @@
-{{- $watchIsolation := .Values.gateway.watchIsolation | default dict }}
-{{- if and .Values.server.enabled (hasKey $watchIsolation "enabled") (not (kindIs "bool" $watchIsolation.enabled)) }}
+{{- /* Every section is read through `default dict`: a `--set gateway=null`
+       style override must fall to the documented default, not fail the render
+       on a nil pointer. */ -}}
+{{- $gateway := .Values.gateway | default dict }}
+{{- $server := .Values.server | default dict }}
+{{- $serverIngress := $server.ingress | default dict }}
+{{- $higressCore := index .Values "higress-core" | default dict }}
+{{- $higressCoreGlobal := $higressCore.global | default dict }}
+{{- $watchIsolation := $gateway.watchIsolation | default dict }}
+{{- if and $server.enabled (hasKey $watchIsolation "enabled") (not (kindIs "bool" $watchIsolation.enabled)) }}
 {{- fail "gateway.watchIsolation.enabled must be a boolean." }}
 {{- end }}
-{{- if and .Values.server.enabled $watchIsolation.enabled }}
-{{- if not (index .Values "higress-core" "enabled") }}
+{{- if and $server.enabled $watchIsolation.enabled }}
+{{- /* Kept as the manual switch for servers older than the one that isolates
+       the /v2 route itself (`--gateway-watch-isolation`, on by default from
+       Higress 2.2.8). Both may be on at once: each route carries its own
+       disable list, so whichever one a Watch request lands on, the inference
+       filters are off it. */ -}}
+{{- if not $higressCore.enabled }}
 {{- fail "gateway.watchIsolation.enabled requires the bundled Higress gateway." }}
 {{- end }}
-{{- if not (index .Values "higress-core" "global" "enableIstioAPI") }}
+{{- if not $higressCoreGlobal.enableIstioAPI }}
 {{- fail "gateway.watchIsolation.enabled requires higress-core.global.enableIstioAPI." }}
 {{- end }}
-{{- $gateway := index .Subcharts "higress-core" }}
-{{- $selector := include "gateway.selectorLabels" $gateway | fromYaml }}
+{{- $higressValues := index .Subcharts "higress-core" }}
+{{- $selector := include "gateway.selectorLabels" $higressValues | fromYaml }}
 {{- if not $selector }}
 {{- fail "Watch isolation requires a non-empty Higress gateway workload selector." }}
 {{- end }}
@@ -51,10 +64,10 @@ metadata:
     {{- nindent 4 . }}
     {{- end }}
 spec:
-  ingressClassName: {{ .Values.gateway.ingressClassname | quote }}
+  ingressClassName: {{ $gateway.ingressClassname | quote }}
   rules:
-    - {{- if .Values.server.ingress.hostname }}
-      host: {{ .Values.server.ingress.hostname | quote }}
+    - {{- if $serverIngress.hostname }}
+      host: {{ $serverIngress.hostname | quote }}
       {{- end }}
       http:
         paths:

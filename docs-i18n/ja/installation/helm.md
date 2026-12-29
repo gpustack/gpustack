@@ -304,11 +304,15 @@ worker:
 
 ### Higress で Watch リクエストを分離する { #isolating-watch-requests-in-higress }
 
-ワーカーが同梱の Higress ゲートウェイ経由でサーバーに接続する必要がある場合は、サーバーの Helm リリースで `gateway.watchIsolation.enabled=true` を設定します。`higress-core.global.enableIstioAPI=true` が必要です。長時間接続する Watch ストリームが推論用の Wasm フィルター 10 個をスキップするため、VM の再構築後に古い VM を解放できます。認証とリクエストヘッダーのクリーンアップは引き続き有効です。
+サーバーの `/v2` API への長時間接続する Watch ストリームは、これまでゲートウェイの `/` ルートを利用していました。このルートでは、リクエストごとに各推論用 Wasm フィルター内でコンテキストが作成されます。コンテキストは作成された Wasm VM 世代を保持するため、ストリームが開いている間は Higress が古い VM を解放できませんでした。サーバーは既定で `/v2` プレフィックス全体をこれらのフィルターから分離するようになりました。メインの Ingress の隣に `<release>-api` Ingress（`/v2`、`pathType: Prefix`）と、そのルートで推論用 Wasm フィルターを無効化する EnvoyFilter を作成します。認証とリクエストヘッダーのクリーンアップは引き続き有効で、既存のストリームは再接続まで元のルートを使います。
 
-専用の Ingress は、`watch=true` を含む新しい `GET` リクエストのうち、パスが `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks`、`/v2/cache-service-instances` のいずれかに完全一致するものにのみ適用されます。既存のストリームは再接続まで元のルートを使います。他のリクエストに影響はありません。
+サーバーの `gateway_watch_isolation` 設定（`--gateway-watch-isolation`、`GPUSTACK_GATEWAY_WATCH_ISOLATION`）で制御します。
 
-Ingress `<release>-watch` または EnvoyFilter `<release>-watch-disable-ai-wasm` を手動で作成した場合は、有効にする前に Helm の所有権を確認してください。
+- `auto`（既定）: ゲートウェイが Higress 2.2.8 以降のときに有効です。バージョンは、ゲートウェイの名前空間にある `higress-config` ConfigMap、次に `higress-gateway` Deployment の `app.kubernetes.io/version` ラベルから読み取ります。組み込みゲートウェイは同梱バージョンを使います。バージョンを判定できない場合は分離は無効になり、サーバーがその理由をログに出力します。
+- `on`: ゲートウェイのバージョンにかかわらず有効にします。ルート単位の `FilterConfig.disabled` が機能することが分かっているゲートウェイでのみ使用してください。古い Envoy はルート設定全体を拒否します。
+- `off`: リソースを作成せず、以前に作成されたものは削除します。
+
+これより前のバージョンのサーバーでは、サーバーリリースの `gateway.watchIsolation.enabled=true` が手動スイッチとして引き続き使えます。`higress-core.global.enableIstioAPI=true` が必要で、`/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks`、`/v2/cache-service-instances` の完全一致パスへの `watch=true` 付きの新しい `GET` リクエストのみに一致する `<release>-watch` Ingress と、10 個の推論用 Wasm フィルターをスキップする `<release>-watch-disable-ai-wasm` EnvoyFilter を作成します。有効にする前に、これらのリソースを手動で作成したことがある場合は Helm の所有権を確認してください。
 
 ### プライベートレジストリからのイメージ取得 { #pulling-images-from-a-private-registry }
 
@@ -371,7 +375,7 @@ global:
 | `server.environmentConfig`             | `{}`                     | GPUStack サーバーに渡す追加の環境変数。 |
 | `server.nodeSelector`                  | `{}`                     | サーバー Pod の nodeSelector。空でなければ `global.nodeSelector` を置換。 |
 | `gateway.ingressClassname`             | `higress`                | Higress IngressClass の名前。見つかるとクラスター内ゲートウェイモードを有効化。 |
-| `gateway.watchIsolation.enabled`       | `false`                  | 同梱のゲートウェイで [Watch リクエスト](#isolating-watch-requests-in-higress)の推論用フィルターをスキップします。 |
+| `gateway.watchIsolation.enabled`       | `false`                  | `/v2` ルートを自ら分離しない旧バージョンのサーバー向けの手動 Watch 分離。[Higress で Watch リクエストを分離する](#isolating-watch-requests-in-higress) を参照してください。 |
 | `higress-core.enabled`                 | `true`                   | 同梱の Higress ゲートウェイをデプロイ。すでに導入済みなら無効化。 |
 | `higress-core.gateway.replicas`        | `2`                      | Higress ゲートウェイのレプリカ数。可用性のため 2 以上を維持。 |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | ゲートウェイのリソース。limits はサブチャートのデフォルトより引き上げ済み。[Higress ゲートウェイのリソースサイジング](#sizing-the-higress-gateway)を参照。 |

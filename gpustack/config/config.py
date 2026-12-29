@@ -48,6 +48,7 @@ from gpustack.schemas.workers import (
 )
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.schemas.config import (
+    GatewayWatchIsolationEnum,
     ModelInstanceProxyModeEnum,
     PredefinedConfig,
     PredefinedConfigNoDefaults,
@@ -210,6 +211,7 @@ class Config(WorkerConfig, BaseSettings):
         service_discovery_name: Name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.
         gateway_mode: Gateway deployment mode. Options are 'auto', 'embedded', 'incluster', 'external', 'disabled'. Default is 'auto'.
         gateway_kubeconfig: Path to the kubeconfig file for gateway. Only used when gateway_mode is 'external'.
+        gateway_watch_isolation: Keep the server's /v2 API route out of the inference Wasm filters. Options are 'auto' (default: on when the gateway is Higress >= 2.2.8), 'on', 'off'.
         gateway_concurrency: Number of concurrent connections for the embedded gateway. Default is 16.
         gateway_namespace: The namespace where the gateway component is deployed.
         namespace: Kubernetes namespace for GPUStack to deploy gateway routing rules and model instances.
@@ -386,6 +388,10 @@ class Config(WorkerConfig, BaseSettings):
     gateway_concurrency: int = 16
     gateway_plugin_server_url: Optional[str] = None
     gateway_ingress_class: str = "higress"
+    # Server only: the /v2 API route's isolation from the inference Wasm
+    # filters (see gpustack.gateway.ensure_watch_isolation_resources). A
+    # Worker gateway never carries that route.
+    gateway_watch_isolation: GatewayWatchIsolationEnum = GatewayWatchIsolationEnum.auto
     # CIDR networks of the proxies deployed in front of the gateway.
     # ``client_ip_getter`` walks X-Forwarded-For from the right and skips
     # entries inside these networks (addresses trusted proxies appended);

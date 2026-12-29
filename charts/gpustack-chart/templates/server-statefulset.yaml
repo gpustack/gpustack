@@ -59,7 +59,7 @@ spec:
             - name: GPUSTACK_GATEWAY_PLUGIN_SERVER_URL
               value: "http://{{ printf "%s-higress-plugins.%s.svc.%s:8080" .Release.Name .Release.Namespace .Values.clusterDomain }}"
             - name: GPUSTACK_GATEWAY_INGRESS_CLASS
-              value: "{{ .Values.gateway.ingressClassname }}"
+              value: "{{ (.Values.gateway | default dict).ingressClassname }}"
             - name: GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME
               value: "{{ .Release.Name }}"
             - name: GPUSTACK_GATEWAY_MODE
@@ -67,9 +67,9 @@ spec:
             {{- if index .Values "higress-core" "enabled" }}
             - name: GPUSTACK_GATEWAY_NAMESPACE
               value: "{{ .Release.Namespace }}"
-            {{- else if .Values.gateway.namespace }}
+            {{- else if (.Values.gateway | default dict).namespace }}
             - name: GPUSTACK_GATEWAY_NAMESPACE
-              value: "{{ .Values.gateway.namespace }}"
+              value: "{{ (.Values.gateway | default dict).namespace }}"
             {{- end }}
             - name: GPUSTACK_DEFAULT_CLUSTER_KUBERNETES
               value: 'true'

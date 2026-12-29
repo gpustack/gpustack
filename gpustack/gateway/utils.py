@@ -2625,6 +2625,10 @@ class AnchorIngressSettings:
     hostname: Optional[str] = None
     tls: Optional[List[V1IngressTLS]] = None
     tls_protocol_annotations: Dict[str, str] = dataclass_field(default_factory=dict)
+    # One entry per rule of the anchor, None for a rule without a host: the
+    # exact set of hosts (and host-less rules) a sibling Ingress has to serve
+    # to shadow the anchor on one path without widening what the anchor exposes.
+    hosts: List[Optional[str]] = dataclass_field(default_factory=list)
 
 
 async def mirror_from_anchor_ingress(
@@ -2666,10 +2670,11 @@ async def mirror_from_anchor_ingress(
     spec = getattr(ingress, 'spec', None)
     tls = getattr(spec, 'tls', None)
     hostname = None
+    hosts: List[Optional[str]] = []
     for rule in getattr(spec, 'rules', None) or []:
-        if rule.host:
+        hosts.append(getattr(rule, 'host', None))
+        if rule.host and hostname is None:
             hostname = rule.host
-            break
     anchor_annotations = getattr(metadata, 'annotations', None) or {}
     tls_protocol_annotations = {
         key: anchor_annotations[key]
@@ -2680,6 +2685,148 @@ async def mirror_from_anchor_ingress(
         hostname=hostname,
         tls=tls,
         tls_protocol_annotations=tls_protocol_annotations,
+        hosts=hosts,
+    )
+
+
+# The server's /v2 API route: a sibling of the anchor Ingress on one path, so
+# the gateway builds that route's filter chain without the inference Wasm
+# plugins.
+#
+# Every Worker watch stream to the server rides the anchor's ``/`` route, and
+# Envoy creates a context per request in every Wasm plugin in the chain. A
+# context pins the VM generation it was created in, and Higress' proactive
+# rebuild refuses to reclaim a generation that still has a live context -- so
+# for as long as the stream stays open, that worker thread's old VMs pile up.
+# A route-level ``FilterConfig{disabled: true}`` keeps a plugin out of the
+# chain entirely: no context, nothing pinned. Higress 2.2.8 (Envoy 1.36) is
+# the first release whose gateway honors it; older builds carry the field but
+# were never verified to act on it.
+API_ROUTE_PATH = "/v2"
+API_INGRESS_SUFFIX = "-api"
+API_ENVOYFILTER_SUFFIX = "-disable-wasm"
+MINIMUM_HIGRESS_VERSION = (2, 2, 8)
+# The label the Higress chart stamps on everything it deploys.
+HIGRESS_VERSION_LABEL = "app.kubernetes.io/version"
+# The plugins the /v2 route keeps. ext-auth answers for the gateway token and
+# API keys, and the header transformer strips the identity headers a client
+# must never be able to assert. The MCP provider is kept too: its source is
+# not in this repository, so "inert on /v2" could not be verified here, and
+# one more context is the cheaper mistake. Every other plugin the server
+# publishes is inert on /v2 (it matches model-route paths) and costs a context
+# per request for nothing. Literals, because ext_auth imports this module;
+# tests pin the two to the names the plugin builders return.
+WATCH_ISOLATION_RETAINED_PLUGINS = frozenset(
+    {"gpustack-llm-ext-auth", "gpustack-header-transformer", "gpustack-mcp-provider"}
+)
+
+
+def api_ingress_name() -> str:
+    return f"{GATEWAY_MIRROR_INGRESS_NAME}{API_INGRESS_SUFFIX}"
+
+
+def api_envoyfilter_name() -> str:
+    return f"{api_ingress_name()}{API_ENVOYFILTER_SUFFIX}"
+
+
+def api_route_name(cfg: Config) -> str:
+    """The Istio route name of the /v2 Ingress: namespaced when the Ingress
+    lives outside the gateway's namespace, bare otherwise (Higress qualifies
+    an Ingress name with its namespace only in the former case)."""
+    if cfg.get_namespace() == cfg.gateway_namespace:
+        return api_ingress_name()
+    return f"{cfg.get_namespace()}/{api_ingress_name()}"
+
+
+def disableable_watch_isolation_plugins(plugin_names: Iterable[str]) -> List[str]:
+    """The published WasmPlugin resource names the /v2 route turns off.
+
+    ``plugin_names`` are the resource names the server publishes (not the
+    manifest names), so the mapping from one to the other -- ext-auth and the
+    router are published under different names than their modules -- has
+    already happened. Sorted, so the EnvoyFilter spec is the same whatever
+    order the publication pass produced.
+    """
+    return sorted(
+        {name for name in plugin_names if name not in WATCH_ISOLATION_RETAINED_PLUGINS}
+    )
+
+
+def parse_higress_version(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """``2.2.8`` or ``v2.2.8`` as ``(2, 2, 8)``; None for anything else.
+
+    A pre-release or build suffix (``2.2.8-rc.1``) is accepted and ignored.
+    """
+    if not value:
+        return None
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def higress_supports_watch_isolation(version: str) -> bool:
+    parsed = parse_higress_version(version)
+    return parsed is not None and parsed >= MINIMUM_HIGRESS_VERSION
+
+
+def generate_api_ingress(
+    name: str,
+    namespace: str,
+    registry: McpBridgeRegistry,
+    ingress_class_name: str,
+    hosts: List[Optional[str]],
+    tls: Optional[List[V1IngressTLS]],
+    tls_protocol_annotations: Mapping[str, str],
+) -> k8s_client.V1Ingress:
+    """The /v2 Ingress: one ``Prefix`` rule per rule of the anchor.
+
+    Higress turns ``pathType: Prefix`` on a path other than ``/`` into an exact
+    match on the path plus a prefix match on ``<path>/``, so ``/v2`` covers
+    ``/v2`` and ``/v2/...`` and leaves ``/v2x`` to the anchor. Being longer,
+    it wins over the anchor's ``/`` route.
+
+    The backend and the ``higress.io/destination`` annotation are the anchor's
+    own McpBridge route, so both Ingresses deliver to the same place and differ
+    only in the filter chain. Hosts, TLS and the TLS protocol bounds are the
+    anchor's, read off it by the caller: the two share a listener.
+    """
+    if not hosts:
+        raise ValueError("hosts must not be empty")
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **tls_protocol_annotations,
+    }
+    rules = [
+        k8s_client.V1IngressRule(
+            host=host,
+            http=k8s_client.V1HTTPIngressRuleValue(
+                paths=[
+                    k8s_client.V1HTTPIngressPath(
+                        path=API_ROUTE_PATH,
+                        path_type="Prefix",
+                        backend=k8s_client.V1IngressBackend(
+                            resource=get_default_mcpbridge_ref()
+                        ),
+                    )
+                ]
+            ),
+        )
+        for host in hosts
+    ]
+    return k8s_client.V1Ingress(
+        metadata=k8s_client.V1ObjectMeta(
+            name=name,
+            namespace=namespace,
+            annotations=annotations,
+            labels=managed_labels,
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=ingress_class_name,
+            rules=rules,
+            tls=tls,
+        ),
     )
 
 

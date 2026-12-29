@@ -76,10 +76,10 @@ metadata:
     {{- nindent 4 . }}
   {{- end }}
 spec:
-  ingressClassName: {{ .Values.gateway.ingressClassname }}
+  ingressClassName: {{ (.Values.gateway | default dict).ingressClassname }}
   rules:
-    - {{- if .Values.server.ingress.hostname }}
-      host: {{ .Values.server.ingress.hostname }}
+    - {{- if (.Values.server.ingress | default dict).hostname }}
+      host: {{ (.Values.server.ingress | default dict).hostname }}
       {{- end }}
       http:
         paths:
