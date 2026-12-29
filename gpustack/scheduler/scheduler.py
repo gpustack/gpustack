@@ -1927,9 +1927,9 @@ async def _load_vram_reservations(
     unified = sorted(
         worker_id
         for worker_id in worker_ids
-        if workers[worker_id].status is not None
-        and workers[worker_id].status.memory is not None
-        and workers[worker_id].status.memory.is_unified_memory
+        if (status := workers[worker_id].status) is not None
+        and status.memory is not None
+        and status.memory.is_unified_memory
     )
     return await load_resource_view(
         session, [], cluster_id=model.cluster_id, worker_ids=unified
