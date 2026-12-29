@@ -974,6 +974,7 @@ def _sglang_validation_view(
 ) -> Tuple[ModelSpecBase, List[str]]:
     """Read the launch prefix without substituting an assumed allocation."""
     from gpustack.utils.command import sglang_run_command_args
+    from gpustack.validation.pd.effective import role_parameter_rows
 
     entrypoint = []
     command, env = model.run_command, model.env
@@ -985,7 +986,7 @@ def _sglang_validation_view(
             update={
                 "backend_version": resolved.backend_version,
                 "image_name": resolved.pull_reference,
-                "backend_parameters": resolved.backend_parameters,
+                "backend_parameters": role_parameter_rows(resolved.backend_parameters),
             }
         )
         if resolved.image_source == "runner":
