@@ -136,7 +136,6 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("PUT", "/v2/api-keys/{id}"),
         ("DELETE", "/v2/api-keys/{id}"),
         # Read-only POST query / export endpoints (tenant-scoped inside handlers).
-        ("POST", "/v2/clusters/{id}/topology/preview"),
         ("POST", "/v2/usage/breakdown"),
         ("POST", "/v2/usage/breakdown/export"),
         ("POST", "/v2/usage/breakdown/export/estimate"),
@@ -168,6 +167,7 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("DELETE", "/v2/clusters/{id}"),
         ("POST", "/v2/clusters/{id}/set-default"),
         ("POST", "/v2/clusters/{id}/worker-pools"),
+        ("POST", "/v2/clusters/{id}/topology/preview"),
         ("POST", "/v2/clusters/{id}/topology/locations"),
         ("DELETE", "/v2/clusters/{id}/proxy/{path:path}"),
         ("PATCH", "/v2/clusters/{id}/proxy/{path:path}"),

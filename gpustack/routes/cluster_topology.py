@@ -182,12 +182,25 @@ class TopologyViewPublic(BaseModel):
     suggestions: List[SuggestionPublic] = []
 
 
+async def _cluster_workers(session, ctx, cluster_id: int) -> List[Worker]:
+    """Workers in the cluster visible to the caller.
+
+    A shared cluster visible through ``cluster_access`` does not expose the
+    owner organization's workers to grantees, matching ``/v2/workers``.
+    """
+    return await Worker.all_by_fields(
+        session,
+        fields={"cluster_id": cluster_id},
+        extra_conditions=list(tenant_list_conditions(ctx, Worker)),
+    )
+
+
 @router.get("/{id}/topology", response_model=TopologyViewPublic)
 async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: int):
     """The saved mapping over the live fleet."""
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
-    workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _cluster_workers(session, ctx, id)
     return await _view_public(
         cluster.topology, workers, await _gather_references(session, ctx, id)
     )
@@ -209,7 +222,6 @@ async def _gather_references(session, ctx, cluster_id: int) -> Dict[str, List[st
     so the narrower list here can understate what blocks a delete, never
     permit one it should not.
     """
-    from gpustack.api.tenant import tenant_list_conditions
     from gpustack.schemas.models import Model
 
     out: Dict[str, List[str]] = {}
@@ -249,8 +261,9 @@ async def preview_cluster_topology(
     """
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
+    assert_cluster_writable(ctx, cluster)
     topology = body.topology if body and body.topology is not None else cluster.topology
-    workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _cluster_workers(session, ctx, id)
     return await _view_public(
         topology, workers, await _gather_references(session, ctx, id)
     )
@@ -512,7 +525,7 @@ async def set_cluster_topology_locations(
             *tenant_list_conditions(ctx, Worker),
         ],
     )
-    workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _cluster_workers(session, ctx, id)
     by_id = {w.id: w for w in locked_workers}
     try:
         resolved_view = build_view(cluster.topology, workers)
@@ -582,7 +595,7 @@ async def set_cluster_topology_locations(
         if ids
     ]
 
-    refreshed = await Worker.all_by_field(session, "cluster_id", id)
+    refreshed = await _cluster_workers(session, ctx, id)
     return LocationsPublic(
         previous=inverse,
         topology=await _view_public(
