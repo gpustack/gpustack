@@ -1025,6 +1025,8 @@ def _bool_flag_on(
     parameters: Optional[List[str]],
     argv: Optional[List[str]],
     flags: Sequence[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """The state of a boolean flag, or ``None`` where neither source has it.
 
@@ -1033,10 +1035,10 @@ def _bool_flag_on(
     parameters after that command, so theirs is the value it runs with. Only
     the source that mentions the flag is consulted, and within it the last
     value wins: a bare flag turns it on, one set to a false value turns it
-    off.
+    off. Set ``tokenized`` for resolved parameters. The command is always argv.
     """
     flags = _as_param_names(flags)
-    for source, tokenized in ((parameters, False), (argv, True)):
+    for source, is_argv in ((parameters, tokenized), (argv, True)):
         # The last mention is the one the engine runs with. A value that is
         # a template placeholder is not a value yet -- the worker substitutes
         # it before the engine sees it, and ``{{on}}`` may stand for
@@ -1044,7 +1046,7 @@ def _bool_flag_on(
         # than falling back to an earlier one.
         values = [
             value
-            for key, value in _iter_param_pairs(source or [], tokenized=tokenized)
+            for key, value in _iter_param_pairs(source or [], tokenized=is_argv)
             if key in flags
         ]
         if values:
@@ -1056,7 +1058,10 @@ def _bool_flag_on(
 
 
 def sglang_low_priority_values_first(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> bool:
     """Whether the deployment started SGLang scheduling the lower value first.
 
@@ -1064,15 +1069,24 @@ def sglang_low_priority_values_first(
     less urgent -- vLLM's direction -- where the gateway's translation for
     SGLang assumes the engine's default, the opposite. Read like the flag
     that turns priority scheduling on; see :func:`_bool_flag_on`.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
     return (
-        _bool_flag_on(backend_parameters, argv, SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+        _bool_flag_on(
+            backend_parameters,
+            argv,
+            SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS,
+            tokenized=tokenized,
+        )
         is True
     )
 
 
 def vllm_priority_scheduling_state(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """What the deployment's own parameters say about vLLM priority scheduling.
 
@@ -1081,8 +1095,11 @@ def vllm_priority_scheduling_state(
     :func:`extend_vllm_priority_scheduling_arguments`. ``True`` or ``False``
     where the deployment chose a policy, and that is what the engine runs
     with -- GPUStack does not override it.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
-    policy = find_last_parameter(backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS)
+    policy = find_last_parameter(
+        backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=tokenized
+    )
     if policy is None:
         policy = find_last_parameter(
             argv or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=True
@@ -1097,15 +1114,21 @@ def vllm_priority_scheduling_state(
 
 
 def sglang_priority_scheduling_state(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """What the deployment's own parameters say about SGLang priority scheduling.
 
     ``None`` where nothing names the flag and GPUStack starts the engine with
     it on; see :func:`extend_sglang_priority_scheduling_arguments`. Otherwise
     the state the deployment set, which is what the engine runs with.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
-    return _bool_flag_on(backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+    return _bool_flag_on(
+        backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS, tokenized=tokenized
+    )
 
 
 def request_priority_injection_enabled(model: Any) -> bool:
