@@ -1,11 +1,14 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy.exc import DBAPIError
 
 from gpustack.api.exceptions import (
     BadRequestException,
     ForbiddenException,
     InternalServerErrorException,
+    InvalidException,
 )
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import inference_backend as ib_route
@@ -1965,3 +1968,108 @@ async def test_list_backend_configs_clears_default_when_all_versions_filtered(
     response = await ib_route.list_backend_configs(MagicMock(), None)
     assert response.items[0].versions == []
     assert response.items[0].default_version is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('from_put', [False, True])
+@pytest.mark.parametrize('owner', ['[1]', '{id: 1}', 'not-an-id', '"1"', 'true', '1.5'])
+async def test_yaml_owner_must_be_an_integer_or_null(monkeypatch, from_put, owner):
+    backend = InferenceBackend(id=1, backend_name='my-custom')
+    lookup = AsyncMock(return_value=None)
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, 'one_by_id', AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    monkeypatch.setattr(InferenceBackend, 'update', update)
+    ctx = _all_mode_admin_ctx()
+    payload = {'content': f'backend_name: my-custom\nowner_principal_id: {owner}'}
+
+    with pytest.raises(BadRequestException) as error:
+        if from_put:
+            await ib_route.update_inference_backend_from_yaml(None, ctx, 1, payload)
+        else:
+            await ib_route.create_inference_backend_from_yaml(None, ctx, payload)
+
+    assert error.value.message == 'owner_principal_id must be an integer or null'
+    lookup.assert_not_awaited()
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('from_yaml', [False, True])
+@pytest.mark.parametrize(
+    'owner_id, principal, exists',
+    [
+        (42, Principal(id=42, name='org', kind=PrincipalType.ORG), True),
+        (42, None, False),
+        (
+            42,
+            Principal(
+                id=42,
+                name='org',
+                kind=PrincipalType.ORG,
+                deleted_at=datetime.now(timezone.utc),
+            ),
+            False,
+        ),
+        # Does not fit the integer column, so it must not reach the database.
+        (2**31, Principal(id=42, name='org', kind=PrincipalType.ORG), False),
+    ],
+)
+async def test_create_requires_an_existing_owner(
+    monkeypatch, from_yaml, owner_id, principal, exists
+):
+    monkeypatch.setattr(Principal, 'one_by_id', AsyncMock(return_value=principal))
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    create = AsyncMock(side_effect=lambda session, backend: backend)
+    monkeypatch.setattr(InferenceBackend, 'create', create)
+
+    async def create_backend():
+        ctx = _all_mode_admin_ctx()
+        if from_yaml:
+            content = f'backend_name: my-custom\nowner_principal_id: {owner_id}'
+            return await ib_route.create_inference_backend_from_yaml(
+                None, ctx, {'content': content}
+            )
+        return await ib_route.create_inference_backend(
+            None,
+            ctx,
+            InferenceBackendCreate(
+                backend_name='my-custom', owner_principal_id=owner_id
+            ),
+        )
+
+    if exists:
+        assert (await create_backend()).owner_principal_id == owner_id
+        return
+    with pytest.raises(InvalidException) as error:
+        await create_backend()
+    assert error.value.message == f'Principal {owner_id} not found'
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('from_put', [False, True])
+async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put):
+    failure = AsyncMock(
+        side_effect=DBAPIError(
+            'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    backend = InferenceBackend(id=1, backend_name='my-custom')
+    monkeypatch.setattr(InferenceBackend, 'one_by_id', AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    monkeypatch.setattr(InferenceBackend, 'create', failure)
+    monkeypatch.setattr(InferenceBackend, 'update', failure)
+    ctx = _all_mode_admin_ctx()
+    payload = {'content': 'backend_name: my-custom'}
+
+    with pytest.raises(InternalServerErrorException) as error:
+        if from_put:
+            await ib_route.update_inference_backend_from_yaml(None, ctx, 1, payload)
+        else:
+            await ib_route.create_inference_backend_from_yaml(None, ctx, payload)
+
+    action = 'update' if from_put else 'create'
+    assert error.value.message == f'Failed to {action} inference backend from YAML'
+    assert 'driver' in caplog.text
+    assert 'QAMARKER' not in caplog.text
