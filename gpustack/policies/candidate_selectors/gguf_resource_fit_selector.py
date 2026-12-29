@@ -35,7 +35,6 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
     VLLMResourceFitSelector,
 )
-from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
@@ -55,11 +54,7 @@ from gpustack.utils.gpu import (
     parse_gpu_id,
     group_gpu_ids_by_worker,
 )
-from gpustack.utils.inference_backend import (
-    ScopedBackendFamilies,
-    cached_backend_definition,
-    versioned_run_command,
-)
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.vllm_topology import vllm_lb_mode
 from gpustack.validation.scheduler import EngineCompatibilityError
@@ -124,30 +119,11 @@ async def vllm_gguf_pool_width(model: Model, family: str) -> Optional[int]:
     if should_skip_gpu_count_check(model, backend_family=family):
         return pinned or None
 
-    name = get_backend(model)
-    version = model.backend_version
-    command = model.run_command
-    env = model.env
-    independent = not is_built_in_backend(name)
-    if independent or (not command and (version or not model.image_name)):
-        definition = await cached_backend_definition(
-            name, getattr(model, "owner_principal_id", None)
-        )
-        if definition:
-            # The Worker fills in an automatic version only during image lookup.
-            if not version and not model.image_name:
-                _, resolved = definition.get_image_name(version)
-                version = resolved or version
-            if not command:
-                command, _ = versioned_run_command(
-                    definition, version, family_backend=independent
-                )
-            if independent:
-                target = definition.resolve_target_version(version)
-                env = {**definition.get_backend_env(target), **(env or {})}
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
 
-    # Backend defaults render the command but cannot waive deployment checks.
-    placement = model.model_copy(update={"run_command": command, "env": env})
+    placement = await vllm_version_placement_model(
+        None, model, family, cached_catalog=True
+    )
     world_size, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(
         placement
     )
