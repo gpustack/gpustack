@@ -268,10 +268,11 @@ class ResourceView:
         """Subtract reservations and system memory, including shared UMA capacity."""
         allocatable = compute_allocatable(worker, self.allocated(worker.id), gpu_type)
 
+        reserved = worker.system_reserved or SystemReserved()
         logger.debug(
             f"Worker {worker.name} gpu_type {gpu_type}, "
-            f"reserved memory: {worker.system_reserved.ram}, "
-            f"reserved gpu memory: {worker.system_reserved.vram}, "
+            f"reserved memory: {reserved.ram}, "
+            f"reserved gpu memory: {reserved.vram}, "
             f"allocatable memory: {allocatable.ram}, "
             f"allocatable gpu memory: {allocatable.vram}"
         )
