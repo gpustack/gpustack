@@ -2504,6 +2504,9 @@ class ModelInstanceMemberReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     restart_count: int = PydanticField(ge=0)
+    smg_create_attempt: Optional[int] = PydanticField(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
     workloads: Optional[List[ModelInstanceWorkloadRegistrationItem]] = None
     observations: Optional[List[ModelInstanceWorkloadObservation]] = None
     model_config_snapshot: Optional[ModelConfigSnapshot] = None
@@ -2535,6 +2538,11 @@ class ModelInstanceMemberReport(BaseModel):
 
     @model_validator(mode="after")
     def validate_report(self):
+        if self.smg_create_attempt is not None and any(
+            getattr(self, name) is not None
+            for name in self.model_fields_set - {"restart_count", "smg_create_attempt"}
+        ):
+            raise ValueError("Claim an SMG attempt separately from runtime reports")
         if self.workloads is not None and self.observations is not None:
             raise ValueError("Register workloads or report observations, not both")
         if self.preparation is not None and (
@@ -2605,6 +2613,14 @@ class DistributedServers(BaseModel):
     )
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
+    )
+    # There is one SMG per instance. Its create claim survives Worker restarts,
+    # including loss of the runtime response before the first RUNNING report.
+    smg_create_attempt: Optional[int] = PydanticField(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
     )
     # After losing their serving paths during maintenance, these API owners
     # must confirm their local readiness before their endpoints rejoin routing.

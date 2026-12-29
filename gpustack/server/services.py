@@ -2223,6 +2223,7 @@ class ModelInstanceService:
         )
         replacement.state = ModelInstanceWorkloadStateEnum.PENDING
         replacement.component.attempt = count + 1
+        servers.smg_create_attempt = None
         replacement.component.stop_requested = False
         replacement.component.last_restart_time = now
         source["state_message"] = ""
@@ -2328,6 +2329,7 @@ class ModelInstanceService:
         # running; late reports for this generation fail after the locked bump.
         servers = instance.distributed_servers.model_copy(deep=True)
         servers.workloads = []
+        servers.smg_create_attempt = None
         servers.maintenance_pending_worker_ids = []
         source = {
             "restart_count": count + 1,

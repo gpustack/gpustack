@@ -5,13 +5,13 @@ from datetime import datetime, timezone
 import pytest
 from httpx import ReadTimeout
 
+from gpustack.api.exceptions import InvalidException
 from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceWorkloadStateEnum,
     ModelPublic,
 )
 from tests.worker import test_serve_manager_lifecycle as lifecycle
-
 
 # Use the same two-worker runtime and reporting API as managed SMG recovery.
 manager = lifecycle.manager
@@ -117,14 +117,21 @@ def test_native_router_recovery_keeps_engine_and_policy(native_smg, public_model
 
 
 @pytest.fixture
-def pending_native_router(native_smg):
+def existing_pending_router(native_smg):
     s = native_smg
-    s.runtime[:] = [w for w in s.runtime if w.name.startswith('engine')]
+    s.runtime[-1].state = lifecycle.WorkloadStatusStateEnum.PENDING
     item = s.instance.distributed_servers.workloads[-1]
     item.state = ModelInstanceWorkloadStateEnum.PENDING
     item.component.ready = False
     s.instance.state = ModelInstanceStateEnum.STARTING
     s.serve._hold_managed_instance(s.instance)
+    return s
+
+
+@pytest.fixture
+def pending_native_router(existing_pending_router):
+    s = existing_pending_router
+    s.runtime.pop()
     return s
 
 
@@ -135,6 +142,234 @@ def test_pending_native_router_waits_during_runtime_outage(pending_native_router
     s.create.assert_not_called()
     s.delete.assert_not_called()
     assert router.state == ModelInstanceWorkloadStateEnum.PENDING
+
+
+@pytest.mark.usefixtures('manager')
+@pytest.mark.parametrize(
+    'fixture,attempt,restart',
+    [
+        ('pending_native_router', 0, False),
+        ('pending_native_router', 0, True),
+        ('pending_native_router', 1, True),
+        ('smg', 1, True),
+    ],
+)
+def test_missing_pending_router_cannot_reuse_attempt(
+    request, fixture, attempt, restart
+):
+    s = request.getfixturevalue(fixture)
+    s.model.restart_on_error = restart
+    if attempt:
+        lifecycle._pending_cpu(s)
+    create = s.create.side_effect
+
+    def pending(plan):
+        create(plan)
+        s.runtime[-1].state = lifecycle.WorkloadStatusStateEnum.PENDING
+
+    s.create.side_effect = pending
+    assert _sync(s)[-1].state == 'pending'
+    s.create.assert_called_once()
+    assert _sync(s)[-1].state == 'pending'
+    s.runtime[:] = [w for w in s.runtime if w.name.startswith('engine')]
+    s.serve._model_instance_by_instance_id.clear()
+    _sync(s)
+    router = _sync(s)[-1]
+    s.create.assert_called_once()
+    assert router.state == 'stopped'
+    assert router.component.attempt == attempt
+    assert s.runtime[0].name == 'engine-1'
+    s.delete.assert_not_called()
+
+
+@pytest.mark.parametrize('lookup', ['get', 'list'])
+def test_unstarted_replacement_waits_for_successful_lookup(
+    pending_native_router, lookup
+):
+    s = pending_native_router
+    lifecycle._pending_cpu(s)
+    query = getattr(s, lookup)
+    fetch = query.side_effect
+    query.side_effect = RuntimeError('lookup unavailable')
+    assert _sync(s)[-1].state == 'pending'
+    s.create.assert_not_called()
+
+    query.side_effect = fetch
+    _sync(s)
+    engine = next(
+        w for w in s.instance.distributed_servers.workloads if w.name == 'engine-1'
+    )
+    engine.component.ready = True
+    assert _sync(s)[-1].state == 'running'
+    s.create.assert_called_once()
+
+
+@pytest.mark.parametrize('attempt', [0, 1])
+@pytest.mark.parametrize('condition', ['normal', 'capacity', 'engine', 'lookup'])
+def test_existing_pending_router_is_adopted_once(
+    existing_pending_router, monkeypatch, attempt, condition
+):
+    s = existing_pending_router
+    s.model.restart_on_error = attempt > 0
+    if attempt:
+        status = s.runtime[-1]
+        router = lifecycle._pending_cpu(s)
+        status.name = router.name
+        status.labels = s.serve._registered_workload_labels(s.instance, router)
+        s.runtime.append(status)
+
+    with monkeypatch.context() as patch:
+        if condition == 'capacity':
+            patch.setattr('gpustack.worker.serve_manager._MANAGED_TASK_CONCURRENCY', 0)
+        elif condition == 'engine':
+            s.instance.distributed_servers.workloads[0].component.ready = False
+        elif condition == 'lookup':
+            patch.setattr(
+                s.list, 'side_effect', [RuntimeError('unavailable'), list(s.runtime)]
+            )
+        assert _sync(s)[-1].state == 'pending'
+    assert s.instance.distributed_servers.smg_create_attempt == attempt
+
+    s.runtime.pop()
+    s.serve._model_instance_by_instance_id.clear()
+    engine = next(
+        w for w in s.instance.distributed_servers.workloads if w.name == 'engine-1'
+    )
+    engine.component.ready = True
+    _sync(s)
+    assert _sync(s)[-1].state == 'stopped'
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+def test_pending_router_disappears_after_preparation_lookup(existing_pending_router):
+    s = existing_pending_router
+    s.model.restart_on_error = False
+
+    def discover_then_remove():
+        found = list(s.runtime)
+        if len(found) == 2:
+            s.runtime.pop()
+        return found
+
+    s.list.side_effect = discover_then_remove
+    _sync(s)
+    assert _sync(s)[-1].state == 'stopped'
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+def test_adoption_timeout_preserves_engine_health_checks(existing_pending_router):
+    s = existing_pending_router
+    s.instance.distributed_servers.workloads[0].component.ready = False
+    report = s.client.model_instances.report_workloads
+    send = report.side_effect
+    report.side_effect = ReadTimeout('adoption unavailable')
+    assert _sync(s)[-1].state == 'pending'
+    s.serve._sync_managed_rank_health.assert_called_once()
+    report.side_effect = send
+    assert _sync(s)[-1].state == 'pending'
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+def test_lookup_failure_after_smg_create_waits_for_observation(pending_native_router):
+    s = pending_native_router
+    create = s.create.side_effect
+    fetch = s.list.side_effect
+
+    def create_then_disconnect(plan):
+        create(plan)
+        s.list.side_effect = RuntimeError('runtime unavailable')
+
+    s.create.side_effect = create_then_disconnect
+    assert _sync(s)[-1].state == 'unknown'
+    s.list.side_effect = fetch
+    assert _sync(s)[-1].state == 'running'
+    s.create.assert_called_once()
+    s.delete.assert_not_called()
+
+
+@pytest.mark.parametrize('committed', [True, False])
+def test_uncertain_smg_claim_uses_server_record(pending_native_router, committed):
+    s = pending_native_router
+    report = s.client.model_instances.report_workloads
+    send = report.side_effect
+
+    def lost(**kwargs):
+        if kwargs['report'].smg_create_attempt is None:
+            return send(**kwargs)
+        if committed:
+            send(**kwargs)
+        raise ReadTimeout('claim response lost')
+
+    report.side_effect = lost
+    _sync(s)
+    s.create.assert_not_called()
+    report.side_effect = send
+    s.serve._model_instance_by_instance_id.clear()
+    router = _sync(s)[-1]
+    assert router.state == ('stopped' if committed else 'running')
+    assert s.create.call_count == int(not committed)
+
+
+@pytest.mark.parametrize('change', ['stop', 'engine'])
+def test_smg_create_rechecks_authority_after_claim(pending_native_router, change):
+    s = pending_native_router
+    s.model.restart_on_error = False
+    report = s.client.model_instances.report_workloads
+    send = report.side_effect
+
+    def changed(**kwargs):
+        result = send(**kwargs)
+        if kwargs['report'].smg_create_attempt is not None:
+            workloads = s.instance.distributed_servers.workloads
+            if change == 'stop':
+                workloads[-1].component.stop_requested = True
+            else:
+                engine = next(w for w in workloads if w.name == 'engine-1')
+                engine.component.ready = False
+        return result
+
+    report.side_effect = changed
+    assert _sync(s)[-1].state == 'stopped'
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_smg_create_requires_server_support(existing_pending_router, existing):
+    s = existing_pending_router
+    if not existing:
+        s.runtime.pop()
+    report = s.client.model_instances.report_workloads
+    send = report.side_effect
+
+    def unsupported(**kwargs):
+        if kwargs['report'].smg_create_attempt is not None:
+            raise InvalidException(
+                "('body', 'smg_create_attempt'): Extra inputs are not permitted"
+            )
+        return send(**kwargs)
+
+    report.side_effect = unsupported
+    assert _sync(s)[-1].state == 'pending'
+    s.create.assert_not_called()
+    assert (
+        sum(c.kwargs['report'].smg_create_attempt == 0 for c in report.call_args_list)
+        == 1
+    )
+    assert any(
+        'Upgrade the Server' in (c.kwargs['report'].state_message or '')
+        for c in report.call_args_list
+    ) == (not existing)
+    report.side_effect = send
+    assert _sync(s)[-1].state == ('pending' if existing else 'running')
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    assert s.create.call_count == int(not existing)
 
 
 @pytest.mark.parametrize(

@@ -114,6 +114,7 @@ from gpustack.utils.vllm_topology import (
 )
 from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
+    SMG_SERVER_UPGRADE_MESSAGE,
     distributed_servers_worker_ids,
     get_model_instance_worker_match,
     get_model_instance_workloads,
@@ -1886,6 +1887,7 @@ async def create_model_instance(
             model_instance_in.distributed_servers is not None
             and (
                 model_instance_in.distributed_servers.stop_requested
+                or model_instance_in.distributed_servers.smg_create_attempt is not None
                 or model_instance_in.distributed_servers.router_cpu_rejection
                 is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
@@ -2104,6 +2106,29 @@ def _confirm_serving_path_observation(servers, worker, report, local_workloads):
         servers.maintenance_pending_worker_ids.remove(worker.id)
 
 
+def _claim_smg_create(instance, worker_id, local, attempt) -> DistributedServers:
+    """Consume one pending Router attempt under the instance row lock."""
+    servers = instance.distributed_servers
+    if (
+        worker_id != instance.worker_id
+        or instance.state != ModelInstanceStateEnum.STARTING
+        or instance.draining_since is not None
+        or instance.deleted_at is not None
+        or servers.stop_requested
+        or servers.smg_create_attempt == attempt
+        or not any(
+            w.component is not None
+            and w.component.kind == "sglang_smg"
+            and w.component.attempt == attempt
+            and not w.component.stop_requested
+            and w.state == ModelInstanceWorkloadStateEnum.PENDING
+            for w in local
+        )
+    ):
+        raise ConflictException(message="SMG attempt is not available for creation")
+    return servers.model_copy(update={"smg_create_attempt": attempt})
+
+
 def _merge_workload_report(
     instance: ModelInstance,
     ctx: TenantContext,
@@ -2140,7 +2165,12 @@ def _merge_workload_report(
     elif report.observations is not None:
         workloads = _apply_workload_observations(local, report.observations)
     else:
-        return instance.distributed_servers
+        attempt = report.smg_create_attempt
+        return (
+            instance.distributed_servers
+            if attempt is None
+            else _claim_smg_create(instance, worker.id, local, attempt)
+        )
     _validate_reported_workloads(
         worker.id, local, workloads, report.workloads is not None
     )
@@ -2931,6 +2961,11 @@ def _preserve_managed_fields(
         rejection,
     ):
         raise ConflictException(message="Router recovery is server-owned")
+    if getattr(update.distributed_servers, 'smg_create_attempt', None) not in (
+        None,
+        getattr(instance.distributed_servers, 'smg_create_attempt', None),
+    ):
+        raise ConflictException(message="SMG creation requires a workload report")
     if incoming is not None and incoming != stored:
         raise ConflictException(
             message="Workloads can only be changed through workload_report"
@@ -3475,7 +3510,11 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
         raise ConflictException(
             message='Runtime report does not match the active round'
         )
-    if report.workloads is not None or report.observations is not None:
+    if (
+        report.workloads is not None
+        or report.observations is not None
+        or report.smg_create_attempt is not None
+    ):
         raise BadRequestException(message='Instance does not use managed workloads')
     main = worker.id == instance.worker_id
     source = report.model_dump(
@@ -3485,6 +3524,7 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
             'model_config_snapshot',
             'workloads',
             'observations',
+            'smg_create_attempt',
         },
     )
     source.update(source.pop('preparation', None) or {})
@@ -3613,6 +3653,11 @@ async def _managed_report_fields(
             model_instance, ctx, model_instance_in, current_worker
         )
     }
+    if (
+        model_instance_in.smg_create_attempt is not None
+        and model_instance.state_message == SMG_SERVER_UPGRADE_MESSAGE
+    ):
+        source["state_message"] = ""
     await _validate_workload_layout(
         session, model_instance, model_instance_in.workloads
     )

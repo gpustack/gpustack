@@ -2523,11 +2523,13 @@ async def test_smg_failure_and_recovery_preserve_healthy_engine_generation(
     smg_recovery,
 ):
     ctx = smg_recovery
+    ctx.instance.distributed_servers.smg_create_attempt = 0
     engines = [w.model_dump() for w in ctx.instance.distributed_servers.workloads[:2]]
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
     smg = ctx.instance.distributed_servers.workloads[-1]
     assert ctx.instance.state == ModelInstanceStateEnum.STARTING
     assert smg.component.stop_requested
+    assert ctx.instance.distributed_servers.smg_create_attempt == 0
     assert 'SMG' in ctx.instance.state_message
     smg.state = ModelInstanceWorkloadStateEnum.STOPPED
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
@@ -2535,6 +2537,7 @@ async def test_smg_failure_and_recovery_preserve_healthy_engine_generation(
     smg = ctx.instance.distributed_servers.workloads[-1]
     assert smg.name == 'mi-r0-smg-a1'
     assert smg.component.attempt == 1
+    assert ctx.instance.distributed_servers.smg_create_attempt is None
     assert not smg.component.stop_requested
     assert smg.component.api_port == 40001
     assert smg.component.metrics_port == 40002
@@ -2751,6 +2754,7 @@ async def test_smg_unconfirmed_stop_does_not_republish_unchanged_state(smg_recov
 @pytest.mark.parametrize('pending', ['running', 'unknown', 'stopped'])
 async def test_engine_generation_restart_waits_for_smg_stop(smg_recovery, pending):
     ctx = smg_recovery
+    ctx.instance.distributed_servers.smg_create_attempt = 0
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     for workload in ctx.instance.distributed_servers.workloads[:2]:
         workload.state = ModelInstanceWorkloadStateEnum.STOPPED
@@ -2762,6 +2766,7 @@ async def test_engine_generation_restart_waits_for_smg_stop(smg_recovery, pendin
     assert ctx.instance.restart_count == int(pending == 'stopped')
     if pending == 'stopped':
         assert ctx.instance.distributed_servers.workloads == []
+        assert ctx.instance.distributed_servers.smg_create_attempt is None
     else:
         assert len(ctx.instance.distributed_servers.workloads) == 3
 
