@@ -256,6 +256,23 @@ def test_allocatable_with_optional_system_reservations(
     assert available.ram == expected_ram
     assert available.vram == {0: expected_vram}
     assert worker.system_reserved == reserved
+    assert f"allocatable memory: {expected_ram}," in caplog.text
+
+
+def test_allocatable_skips_debug_formatting_when_disabled(caplog):
+    class WorkerName(str):
+        def __format__(self, spec):
+            raise AssertionError("Worker name formatted with debug logging disabled")
+
+    worker = _worker()
+    worker.name = WorkerName("worker")
+    worker.system_reserved = None
+
+    with caplog.at_level("WARNING", logger="gpustack.policies.resource_view"):
+        available = ResourceView([]).allocatable(worker)
+
+    assert available.ram == 100
+    assert worker.system_reserved is None
 
 
 @pytest.mark.parametrize("ram_claim, expected_groups", [(40, 1), (50, 0)])
