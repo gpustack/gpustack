@@ -298,6 +298,14 @@ worker:
 
 这样网关只承载客户端推理流量，网关重启不再影响 Worker 的注册、心跳和 watch。代理模式本身参见 [Worker 连接模式](../user-guide/cluster-management.md#worker-connection-modes)。
 
+### 在 Higress 中隔离 Watch 请求 { #isolating-watch-requests-in-higress }
+
+如果 Worker 必须通过内置 Higress 网关访问 Server，可在 Server 的 Helm release 中设置 `gateway.watchIsolation.enabled=true`，并确保 `higress-core.global.enableIstioAPI=true`。Watch 长连接会跳过十个推理相关的 Wasm 过滤器，避免在 VM 重建后继续占用旧 VM。鉴权和请求头清洗仍然生效。
+
+专用 Ingress 仅匹配带有 `watch=true` 的新 `GET` 请求，路径必须精确匹配 `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks` 或 `/v2/cache-service-instances`。已有的 Watch 流在重连前继续使用原路由。其他请求不受影响。
+
+如果曾手动创建 `<release>-watch` Ingress 或 `<release>-watch-disable-ai-wasm` EnvoyFilter，请在启用前检查这些资源的 Helm 归属。
+
 ### 从私有镜像仓库拉取镜像 { #pulling-images-from-a-private-registry }
 
 如需从镜像同步的私有仓库拉取 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot 镜像，请覆盖 `global.hub`：
@@ -359,6 +367,7 @@ global:
 | `server.environmentConfig` | `{}` | GPUStack Server 的额外环境变量。 |
 | `server.nodeSelector` | `{}` | Server Pod 的 nodeSelector；非空时替换 `global.nodeSelector`。 |
 | `gateway.ingressClassname` | `higress` | Higress IngressClass 名称；找到对应项时启用集群内网关模式。 |
+| `gateway.watchIsolation.enabled` | `false` | 在内置网关上为 [Watch 请求](#isolating-watch-requests-in-higress)跳过推理过滤器。 |
 | `higress-core.enabled` | `true` | 部署内置 Higress 网关；若已安装，则禁用。 |
 | `higress-core.gateway.replicas` | `2` | Higress 网关副本数；保持 >= 2 以保证可用性。 |
 | `higress-core.gateway.resources` | limits `4` CPU / `4096Mi` | 网关资源；limits 高于子 Chart 默认值。参见 [Higress 网关资源配置](#sizing-the-higress-gateway)。 |

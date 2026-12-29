@@ -302,6 +302,14 @@ worker:
 
 Böylece ağ geçidi yalnızca istemci çıkarım trafiğini taşır ve ağ geçidinin yeniden başlatılması artık çalışan kaydını, kalp atışlarını ve watch'ları etkilemez. Vekil modlarının kendisi için [Çalışan Bağlantı Modları](../user-guide/cluster-management.md#worker-connection-modes) bölümüne bakın.
 
+### Higress'te Watch İsteklerini Ayırma { #isolating-watch-requests-in-higress }
+
+Çalışanların sunucuya birlikte gelen Higress ağ geçidi üzerinden erişmesi gerekiyorsa sunucunun Helm sürümünde `gateway.watchIsolation.enabled=true` ayarını kullanın. Bunun için `higress-core.global.enableIstioAPI=true` gerekir. Uzun süre açık kalan Watch akışları çıkarım için kullanılan on Wasm filtresini atlar. Böylece VM'ler yeniden oluşturulduğunda eskileri serbest bırakılabilir. Kimlik doğrulama ve istek başlığı temizliği etkin kalır.
+
+Ayrı Ingress yalnızca `watch=true` içeren ve yolu `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` veya `/v2/cache-service-instances` ile tam eşleşen yeni `GET` isteklerine uygulanır. Açık akışlar yeniden bağlanana kadar eski rotayı kullanır. Diğer istekler etkilenmez.
+
+`<release>-watch` Ingress veya `<release>-watch-disable-ai-wasm` EnvoyFilter kaynağını elle oluşturduysanız bu ayarı etkinleştirmeden önce kaynakların hangi Helm sürümüne ait olduğunu kontrol edin.
+
 ### Özel Kayıttan İmaj Çekme { #pulling-images-from-a-private-registry }
 
 GPUStack sunucusu/çalışanı, higress eklentileri ve paket halindeki higress-core ağ geçidi/denetleyici/pilot imajlarını yansıtılmış özel bir kayıt defterinden çekmek için `global.hub`'i geçersiz kılın:
@@ -363,6 +371,7 @@ En sık kullanılan parametreler aşağıda listelenmiştir. Tam ve yetkili list
 | `server.environmentConfig`             | `{}`                     | GPUStack sunucusu için ekstra ortam değişkenleri. |
 | `server.nodeSelector`                  | `{}`                     | Sunucu bölmesi nodeSelector; boş olmadığında `global.nodeSelector`'in yerine geçer. |
 | `gateway.ingressClassname`             | `higress`                | Higress Giriş Sınıfı adı; bulunduğunda küme içi ağ geçidi modunu etkinleştirir. |
+| `gateway.watchIsolation.enabled`       | `false`                  | Birlikte gelen ağ geçidinde [Watch istekleri](#isolating-watch-requests-in-higress) için çıkarım filtrelerini atlar. |
 | `higress-core.enabled`                 | `true`                   | Birlikte verilen Higress ağ geçidini dağıtın; Zaten yüklüyse devre dışı bırakın. |
 | `higress-core.gateway.replicas`        | `2`                      | Higress ağ geçidi kopya sayısı; kullanılabilirlik için >= 2 tutun. |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ağ geçidi kaynakları; limits, alt chart varsayılanlarının üzerine çıkarılmıştır. Bkz. [Higress Ağ Geçidi Kaynak Boyutlandırma](#sizing-the-higress-gateway). |

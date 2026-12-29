@@ -302,6 +302,14 @@ worker:
 
 これによりゲートウェイはクライアントの推論トラフィックのみを扱い、ゲートウェイの再起動はワーカーの登録、ハートビート、watch に影響しなくなります。プロキシモード自体は [ワーカー接続モード](../user-guide/cluster-management.md#worker-connection-modes) を参照してください。
 
+### Higress で Watch リクエストを分離する { #isolating-watch-requests-in-higress }
+
+ワーカーが同梱の Higress ゲートウェイ経由でサーバーに接続する必要がある場合は、サーバーの Helm リリースで `gateway.watchIsolation.enabled=true` を設定します。`higress-core.global.enableIstioAPI=true` が必要です。長時間接続する Watch ストリームが推論用の Wasm フィルター 10 個をスキップするため、VM の再構築後に古い VM を解放できます。認証とリクエストヘッダーのクリーンアップは引き続き有効です。
+
+専用の Ingress は、`watch=true` を含む新しい `GET` リクエストのうち、パスが `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks`、`/v2/cache-service-instances` のいずれかに完全一致するものにのみ適用されます。既存のストリームは再接続まで元のルートを使います。他のリクエストに影響はありません。
+
+Ingress `<release>-watch` または EnvoyFilter `<release>-watch-disable-ai-wasm` を手動で作成した場合は、有効にする前に Helm の所有権を確認してください。
+
 ### プライベートレジストリからのイメージ取得 { #pulling-images-from-a-private-registry }
 
 GPUStack サーバー・ワーカー、higress-plugins、同梱の higress-core の gateway/controller/pilot のイメージをミラーリングされたプライベートレジストリから取得するには、`global.hub` を上書きします。
@@ -363,6 +371,7 @@ global:
 | `server.environmentConfig`             | `{}`                     | GPUStack サーバーに渡す追加の環境変数。 |
 | `server.nodeSelector`                  | `{}`                     | サーバー Pod の nodeSelector。空でなければ `global.nodeSelector` を置換。 |
 | `gateway.ingressClassname`             | `higress`                | Higress IngressClass の名前。見つかるとクラスター内ゲートウェイモードを有効化。 |
+| `gateway.watchIsolation.enabled`       | `false`                  | 同梱のゲートウェイで [Watch リクエスト](#isolating-watch-requests-in-higress)の推論用フィルターをスキップします。 |
 | `higress-core.enabled`                 | `true`                   | 同梱の Higress ゲートウェイをデプロイ。すでに導入済みなら無効化。 |
 | `higress-core.gateway.replicas`        | `2`                      | Higress ゲートウェイのレプリカ数。可用性のため 2 以上を維持。 |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | ゲートウェイのリソース。limits はサブチャートのデフォルトより引き上げ済み。[Higress ゲートウェイのリソースサイジング](#sizing-the-higress-gateway)を参照。 |
