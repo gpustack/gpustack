@@ -1,8 +1,9 @@
 import asyncio
+from dataclasses import dataclass
 import re
 from time import monotonic
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
@@ -16,6 +17,7 @@ from gpustack.config.config import Config
 from gpustack.exporter.bus_metrics import BusMetricsCollector
 from gpustack.exporter.gc_metrics import track_full_gc_duration
 from gpustack.logging import setup_logging, uvicorn_log_config
+from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.schemas.cache_providers import DEFAULT_METRICS_PORT_NAME
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -30,6 +32,7 @@ from gpustack.schemas.models import (
     shared_cache_service_ids_by_role,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.server.bus import Event, EventType, event_bus
 from gpustack.server.cache_provider_catalog import get_cache_providers
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep
@@ -60,9 +63,186 @@ _label_name_re = re.compile(label_name_pattern)
 
 DEFAULT_METRICS_PATH = "/metrics"
 _RUNTIME_INFO_TTL_SECONDS = 30
+_EXPORTER_DEFAULT_INTERVAL_SECONDS = 3.0
+_EXPORTER_LARGE_FLEET_INTERVAL_SECONDS = 10.0
+_EXPORTER_LARGE_FLEET_MIN_WORKERS = 500
+_EXPORTER_THREAD_OFFLOAD_MIN_WORKERS = 100
+_WORKER_METRICS_SAFETY_TTL_SECONDS = 60.0
 _RUNTIME_INFO_FAMILIES = frozenset(
     ("gpustack:model_instance_source", "gpustack:model_instance_placement")
 )
+_WORKER_METRIC_FAMILIES = frozenset(
+    (metric_name("worker"), metric_name("worker_status"))
+)
+_WORKER_METRIC_FIELDS = frozenset(
+    ("name", "cluster_id", "state", "labels", "deleted_at")
+)
+
+_worker_metrics_version = 0
+
+
+def _bump_worker_metrics_version(event: Any) -> None:
+    global _worker_metrics_version
+    if (
+        isinstance(event, Event)
+        and event.type == EventType.UPDATED
+        and event.changed_fields
+        and not (event.changed_fields.keys() & _WORKER_METRIC_FIELDS)
+    ):
+        return
+    _worker_metrics_version += 1
+
+
+register_post_commit_hook("worker", _bump_worker_metrics_version)
+event_bus.add_remote_event_listener("worker", _bump_worker_metrics_version)
+
+
+@dataclass(frozen=True)
+class _WorkerMetricsCache:
+    cached_at: float
+    version: int
+    cluster_sig: Tuple[Tuple[Any, str], ...]
+    worker_info: InfoMetricFamily
+    worker_status: GaugeMetricFamily
+    worker_names_by_cluster: Dict[Any, Dict[int, str]]
+    worker_count: int
+    worker_bytes: bytes
+
+
+class _StaticMetricsCollector:
+    """One-shot collector wrapper for pre-rendering MetricFamily sequences."""
+
+    def __init__(self, metrics: Sequence[Any]):
+        self._metrics = metrics
+
+    def collect(self):
+        return iter(self._metrics)
+
+
+class _ExcludingRegistryView:
+    """Registry view yielding metrics from all collectors except ``exclude``."""
+
+    def __init__(self, registry, exclude: Collector):
+        self._registry = registry
+        self._exclude = exclude
+
+    def collect(self):
+        ti = None
+        with self._registry._lock:
+            collectors = [
+                collector
+                for collector in self._registry._collector_to_names
+                if collector is not self._exclude
+            ]
+            if getattr(self._registry, "_target_info", None):
+                ti = self._registry._target_info_metric()
+        if ti:
+            yield ti
+        for collector in collectors:
+            yield from collector.collect()
+
+
+def _render_exporter_exposition(
+    metrics: Sequence[Any],
+    *,
+    worker_bytes: Optional[bytes] = None,
+) -> Tuple[bytes, bytes]:
+    if worker_bytes is not None:
+        base_metrics = [
+            m
+            for m in metrics
+            if m.name not in _RUNTIME_INFO_FAMILIES
+            and m.name not in _WORKER_METRIC_FAMILIES
+        ]
+        dynamic_base = (
+            generate_latest(_StaticMetricsCollector(base_metrics))
+            if base_metrics
+            else b""
+        )
+        base_bytes = worker_bytes + dynamic_base
+    else:
+        base_metrics = [m for m in metrics if m.name not in _RUNTIME_INFO_FAMILIES]
+        base_bytes = (
+            generate_latest(_StaticMetricsCollector(base_metrics))
+            if base_metrics
+            else b""
+        )
+    runtime_metrics = [m for m in metrics if m.name in _RUNTIME_INFO_FAMILIES]
+    runtime_bytes = (
+        generate_latest(_StaticMetricsCollector(runtime_metrics))
+        if runtime_metrics
+        else b""
+    )
+    return base_bytes, runtime_bytes
+
+
+def _add_cluster_worker_metrics(
+    cluster_id: Any,
+    cluster_name: str,
+    worker_labels: List[str],
+    items: Sequence[Tuple[Any, str, Any, Optional[Dict[str, Any]]]],
+    worker_info: InfoMetricFamily,
+    worker_status: GaugeMetricFamily,
+) -> Dict[int, str]:
+    cluster_label_values = [str(cluster_id), cluster_name]
+    worker_names_by_id: Dict[int, str] = {}
+    for wid, wname, wstate, wlabels in items:
+        worker_names_by_id[wid] = wname
+        worker_label_values = cluster_label_values + [str(wid), wname, wstate]
+        worker_dynamic_label_keys = []
+        worker_info_metric_values = {
+            "cluster_id": str(cluster_id),
+            "cluster_name": cluster_name,
+            "worker_id": str(wid),
+            "worker_name": wname,
+        }
+        for k, v in (wlabels or {}).items():
+            if not _label_name_re.match(k):
+                continue
+            worker_dynamic_label_keys.append(k)
+            worker_info_metric_values[k] = v
+
+        worker_info.add_metric(
+            worker_labels + worker_dynamic_label_keys,
+            worker_info_metric_values,
+        )
+        worker_status.add_metric(worker_label_values, 1)
+    return worker_names_by_id
+
+
+def _build_worker_metrics_sync(
+    cluster_sig: Tuple[Tuple[Any, str], ...],
+    worker_rows: Sequence[Tuple[Any, ...]],
+    worker_labels: List[str],
+) -> Tuple[InfoMetricFamily, GaugeMetricFamily, Dict[Any, Dict[int, str]], bytes]:
+    """Build worker Prometheus metric families and pre-render them off the loop."""
+    worker_info = InfoMetricFamily(metric_name("worker"), "Worker information")
+    worker_status = GaugeMetricFamily(
+        metric_name("worker_status"),
+        "Worker status",
+        labels=worker_labels + ["state"],
+    )
+    workers_by_cluster: Dict[
+        Any, List[Tuple[Any, str, Any, Optional[Dict[str, Any]]]]
+    ] = {}
+    for wid, cid, wname, wstate, wlabels in worker_rows:
+        workers_by_cluster.setdefault(cid, []).append((wid, wname, wstate, wlabels))
+
+    worker_names_by_cluster: Dict[Any, Dict[int, str]] = {}
+    for cluster_id, cluster_name in cluster_sig:
+        worker_names_by_cluster[cluster_id] = _add_cluster_worker_metrics(
+            cluster_id,
+            cluster_name,
+            worker_labels,
+            workers_by_cluster.get(cluster_id, ()),
+            worker_info,
+            worker_status,
+        )
+
+    worker_bytes = generate_latest(
+        _StaticMetricsCollector((worker_info, worker_status))
+    )
+    return worker_info, worker_status, worker_names_by_cluster, worker_bytes
 
 
 def _runtime_source_labels(source) -> dict:
@@ -78,7 +258,29 @@ class MetricExporter(Collector):
 
     def __init__(self, cfg: Config):
         self._cache_metrics = ([], 0.0)
+        self._cached_exposition: Tuple[bytes, bytes, float] = (b"", b"", 0.0)
+        self._worker_metrics_cache: Optional[_WorkerMetricsCache] = None
+        self._last_worker_count = 0
         self._port = cfg.metrics_port
+
+    def _cached_exporter_bytes(self) -> bytes:
+        base_bytes, runtime_bytes, collected_at = self._cached_exposition
+        if not base_bytes and not runtime_bytes:
+            return b""
+        if runtime_bytes and monotonic() < collected_at + _RUNTIME_INFO_TTL_SECONDS:
+            return base_bytes + runtime_bytes
+        return base_bytes
+
+    def render_http_metrics(self, registry=REGISTRY) -> bytes:
+        """Render the full ``/metrics`` exposition payload, reusing pre-rendered
+        exporter bytes so scrapes avoid re-formatting unchanged worker series."""
+        other_bytes = generate_latest(_ExcludingRegistryView(registry, self))
+        exporter_bytes = self._cached_exporter_bytes()
+        if not exporter_bytes and self._cache_metrics[0]:
+            exporter_bytes = generate_latest(
+                _StaticMetricsCollector(list(self.collect()))
+            )
+        return other_bytes + exporter_bytes
 
     def collect(self):
         metrics, collected_at = self._cache_metrics
@@ -95,7 +297,28 @@ class MetricExporter(Collector):
             try:
                 async with async_session() as session:
                     metrics = await self._collect_metrics(session)
-                    self._cache_metrics = (metrics, monotonic())
+                    collected_at = monotonic()
+                    worker_cache = self._worker_metrics_cache
+                    cached_worker_bytes = (
+                        worker_cache.worker_bytes
+                        if worker_cache is not None
+                        and any(m is worker_cache.worker_info for m in metrics)
+                        else None
+                    )
+                    if (
+                        cached_worker_bytes is None
+                        and self._last_worker_count
+                        > _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS
+                    ):
+                        base_bytes, runtime_bytes = await asyncio.to_thread(
+                            _render_exporter_exposition, metrics
+                        )
+                    else:
+                        base_bytes, runtime_bytes = _render_exporter_exposition(
+                            metrics, worker_bytes=cached_worker_bytes
+                        )
+                    self._cache_metrics = (metrics, collected_at)
+                    self._cached_exposition = (base_bytes, runtime_bytes, collected_at)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -104,7 +327,79 @@ class MetricExporter(Collector):
                 # through the server's asyncio.gather and takes the whole
                 # process down. Keep the last cache, log, and retry next tick.
                 logger.exception("Failed to refresh metrics cache")
-            await asyncio.sleep(3)
+            interval = (
+                _EXPORTER_LARGE_FLEET_INTERVAL_SECONDS
+                if self._last_worker_count > _EXPORTER_LARGE_FLEET_MIN_WORKERS
+                else _EXPORTER_DEFAULT_INTERVAL_SECONDS
+            )
+            await asyncio.sleep(interval)
+
+    async def _load_or_build_worker_metrics(
+        self,
+        session: AsyncSession,
+        cluster_sig: Tuple[Tuple[Any, str], ...],
+        worker_labels: List[str],
+    ) -> Tuple[InfoMetricFamily, GaugeMetricFamily, Dict[Any, Dict[int, str]]]:
+        now_mono = monotonic()
+        # Capture the version before querying so a commit landing while the
+        # query or thread build is in flight invalidates the cache on the next tick.
+        worker_version = _worker_metrics_version
+        cached = self._worker_metrics_cache
+        if (
+            cached is not None
+            and cached.version == worker_version
+            and cached.cluster_sig == cluster_sig
+            and (now_mono - cached.cached_at) < _WORKER_METRICS_SAFETY_TTL_SECONDS
+        ):
+            self._last_worker_count = cached.worker_count
+            return (
+                cached.worker_info,
+                cached.worker_status,
+                cached.worker_names_by_cluster,
+            )
+
+        worker_rows = (
+            await session.exec(
+                select(
+                    Worker.id,
+                    Worker.cluster_id,
+                    Worker.name,
+                    Worker.state,
+                    Worker.labels,
+                ).execution_options(autoflush=False)
+            )
+        ).all()
+        worker_count = len(worker_rows)
+        self._last_worker_count = worker_count
+
+        if worker_count > _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS:
+            (
+                worker_info,
+                worker_status,
+                worker_names_by_cluster,
+                worker_bytes,
+            ) = await asyncio.to_thread(
+                _build_worker_metrics_sync, cluster_sig, worker_rows, worker_labels
+            )
+        else:
+            (
+                worker_info,
+                worker_status,
+                worker_names_by_cluster,
+                worker_bytes,
+            ) = _build_worker_metrics_sync(cluster_sig, worker_rows, worker_labels)
+
+        self._worker_metrics_cache = _WorkerMetricsCache(
+            cached_at=now_mono,
+            version=worker_version,
+            cluster_sig=cluster_sig,
+            worker_info=worker_info,
+            worker_status=worker_status,
+            worker_names_by_cluster=worker_names_by_cluster,
+            worker_count=worker_count,
+            worker_bytes=worker_bytes,
+        )
+        return worker_info, worker_status, worker_names_by_cluster
 
     async def _collect_metrics(self, session: AsyncSession):
         cluster_labels = ["cluster_id", "cluster_name"]
@@ -245,9 +540,6 @@ class MetricExporter(Collector):
         }
 
         # cluster metrics
-        cluster_id_to_name = {}
-        model_id_to_name = {}
-        model_id_to_cluster_id = {}
         use_scalar_workers = hasattr(session, "exec")
         cluster_options = [
             selectinload(Cluster.cluster_models).selectinload(Model.instances),
@@ -261,33 +553,23 @@ class MetricExporter(Collector):
             )
         clusters = await Cluster.all(session, options=cluster_options)
 
-        workers_by_cluster: Optional[Dict[int, List]] = None
+        worker_names_by_cluster: Optional[Dict[Any, Dict[int, str]]] = None
         if use_scalar_workers:
-            workers_by_cluster = {}
-            worker_rows = (
-                await session.exec(
-                    select(
-                        Worker.id,
-                        Worker.cluster_id,
-                        Worker.name,
-                        Worker.state,
-                        Worker.labels,
-                    )
-                )
-            ).all()
-            for wid, cid, wname, wstate, wlabels in worker_rows:
-                workers_by_cluster.setdefault(cid, []).append(
-                    SimpleNamespace(
-                        id=wid,
-                        cluster_id=cid,
-                        name=wname,
-                        state=wstate,
-                        labels=wlabels,
-                    )
-                )
+            cluster_sig = tuple((c.id, c.name) for c in clusters)
+            (
+                worker_info,
+                worker_status,
+                worker_names_by_cluster,
+            ) = await self._load_or_build_worker_metrics(
+                session, cluster_sig, worker_labels
+            )
+            metrics[2] = worker_info
+            metrics[3] = worker_status
+        else:
+            self._worker_metrics_cache = None
+            self._last_worker_count = sum(len(c.cluster_workers) for c in clusters)
 
         for cluster in clusters:
-            cluster_id_to_name[str(cluster.id)] = cluster.name
             cluster_label_values = [str(cluster.id), cluster.name]
 
             cluster_info.add_metric(
@@ -305,48 +587,24 @@ class MetricExporter(Collector):
             )
 
             # worker metrics
-            workers = (
-                workers_by_cluster.get(cluster.id, [])
-                if workers_by_cluster is not None
-                else cluster.cluster_workers
-            )
-            workers_by_id = {worker.id: worker for worker in workers}
-            for worker in workers:
-                worker_label_values = cluster_label_values + [
-                    str(worker.id),
-                    worker.name,
-                    worker.state,
-                ]
-
-                worker_dynamic_label_keys = []
-                worker_info_metric_values = {
-                    "cluster_id": str(cluster.id),
-                    "cluster_name": cluster.name,
-                    "worker_id": str(worker.id),
-                    "worker_name": worker.name,
-                }
-                for k, v in (worker.labels or {}).items():
-                    if not _label_name_re.match(k):
-                        continue
-                    worker_dynamic_label_keys.append(k)
-                    worker_info_metric_values[k] = v
-
-                worker_info.add_metric(
-                    worker_labels + worker_dynamic_label_keys,
-                    worker_info_metric_values,
-                )
-
-                worker_status.add_metric(
-                    worker_label_values,
-                    1,
+            if worker_names_by_cluster is not None:
+                worker_names_by_id = worker_names_by_cluster.get(cluster.id, {})
+            else:
+                worker_names_by_id = _add_cluster_worker_metrics(
+                    cluster.id,
+                    cluster.name,
+                    worker_labels,
+                    [
+                        (w.id, w.name, w.state, w.labels)
+                        for w in cluster.cluster_workers
+                    ],
+                    worker_info,
+                    worker_status,
                 )
 
             # model metrics
             models = cluster.cluster_models
             for model in models:
-                model_id_to_name[str(model.id)] = model.name
-                model_id_to_cluster_id[str(model.id)] = str(cluster.id)
-
                 model_label_values = cluster_label_values + [
                     str(model.id),
                     model.name,
@@ -452,7 +710,7 @@ class MetricExporter(Collector):
                             "model_id": str(model.id),
                             "model_name": model.name,
                         },
-                        workers_by_id,
+                        worker_names_by_id,
                         source_info,
                         placement_info,
                         model=model,
@@ -531,7 +789,9 @@ class MetricExporter(Collector):
             }
             worker = workers.get(source.worker_id)
             if worker is not None:
-                labels["worker_name"] = worker.name
+                labels["worker_name"] = (
+                    worker if isinstance(worker, str) else worker.name
+                )
             if source.workload_state is not None:
                 labels["workload_state"] = source.workload_state
             if source.ready is not None:
@@ -550,7 +810,9 @@ class MetricExporter(Collector):
             }
             worker = workers.get(placement.worker_id)
             if worker is not None:
-                labels["placement_worker_name"] = worker.name
+                labels["placement_worker_name"] = (
+                    worker if isinstance(worker, str) else worker.name
+                )
             if placement.node_rank is not None:
                 labels["node_rank"] = str(placement.node_rank)
             placement_info.add_sample(placement_info.name + "_info", labels, 1)
@@ -567,7 +829,7 @@ class MetricExporter(Collector):
 
             @app.get("/metrics")
             def metrics():
-                data = generate_latest(REGISTRY)
+                data = self.render_http_metrics(REGISTRY)
                 return Response(content=data, media_type=CONTENT_TYPE_LATEST)
 
             @app.get("/metrics/targets")
@@ -615,6 +877,36 @@ def _is_valid_scrape_target(address: Optional[str], port: Optional[int]) -> bool
     return True
 
 
+def _build_worker_targets_sync(
+    worker_list: Sequence[Any], is_proxy: bool
+) -> List[dict]:
+    cluster_workers: Dict[Tuple[Any, Any], List[str]] = {}
+    for worker in worker_list:
+        preferred_address = worker.advertise_address if not is_proxy else worker.ip
+        if (
+            worker.deleted_at is None
+            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
+            and worker.metrics_port
+            and worker.metrics_port > 0
+            and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
+            and _is_valid_scrape_target(preferred_address, worker.metrics_port)
+        ):
+            key = (worker.cluster_id, worker.cluster.name)
+            cluster_workers.setdefault(key, []).append(
+                f"{preferred_address}:{worker.metrics_port}"
+            )
+    return [
+        {
+            "labels": {
+                "cluster_id": str(cluster_id),
+                "cluster_name": cluster_name,
+            },
+            "targets": endpoints,
+        }
+        for (cluster_id, cluster_name), endpoints in cluster_workers.items()
+    ]
+
+
 async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """Prometheus HTTP SD target list. The direct list (is_proxy=False)
     holds targets the Prometheus server reaches on its own network; the
@@ -623,7 +915,6 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     Prometheus tracks the metrics endpoint's health independently of the
     worker's management health check.
     """
-    targets = []
     if hasattr(session, "exec"):
         rows = (
             await session.exec(
@@ -638,7 +929,10 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
                     Worker.proxy_mode,
                     Worker.deleted_at,
                     Cluster.name,
-                ).join(Cluster, Worker.cluster_id == Cluster.id)
+                )
+                .join(Cluster, Worker.cluster_id == Cluster.id)
+                .where(Worker.deleted_at.is_(None))
+                .execution_options(autoflush=False)
             )
         ).all()
         worker_list = [
@@ -677,31 +971,13 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
                 defer(Worker.token),
             ],
         )
-    cluster_workers = {}
-    for worker in worker_list:
-        preferred_address = worker.advertise_address if not is_proxy else worker.ip
-        if (
-            worker.deleted_at is None
-            and worker.state in (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
-            and worker.metrics_port
-            and worker.metrics_port > 0
-            and (is_proxy == (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL))
-            and _is_valid_scrape_target(preferred_address, worker.metrics_port)
-        ):
-            key = (worker.cluster_id, worker.cluster.name)
-            if key not in cluster_workers:
-                cluster_workers[key] = []
-            cluster_workers[key].append(f"{preferred_address}:{worker.metrics_port}")
-    for (cluster_id, cluster_name), endpoints in cluster_workers.items():
-        targets.append(
-            {
-                "labels": {
-                    "cluster_id": str(cluster_id),
-                    "cluster_name": cluster_name,
-                },
-                "targets": endpoints,
-            }
+
+    if len(worker_list) > _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS:
+        targets = await asyncio.to_thread(
+            _build_worker_targets_sync, worker_list, is_proxy
         )
+    else:
+        targets = _build_worker_targets_sync(worker_list, is_proxy)
 
     targets.extend(await _cache_service_targets(session, worker_list, is_proxy))
 
