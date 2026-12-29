@@ -124,7 +124,7 @@ Bu örnekte:
 - `v1` sürümü, `LOG_LEVEL` değerini `debug` olarak geçersiz kılar
 - Her iki değişkene de komutta `{{VAR_NAME}}` sözdizimi kullanılarak başvurulur
 
-Ortam değişkenlerinin değerleri dağıtıma ait yer tutucular da içerebilir. Örneğin, dağıtım ortamında `TP_SIZE` değişkenini `{{gpu_count}}` olarak ayarlayın ve `run_command` içinde `--tp-size {{TP_SIZE}}` kullanın. İki GPU atanan bir çalışan düğümde komuta `--tp-size 2` iletilir. Bir ortam değişkeninin değeri başka bir ortam değişkenine başvuramaz.
+GPUStack v2.4.0 ve sonraki sürümlerde ortam değişkenlerinin değerleri dağıtıma ait yer tutucular da içerebilir. Örneğin, dağıtım ortamında `TP_SIZE` değişkenini `{{gpu_count}}` olarak ayarlayın ve `run_command` içinde `--tp-size {{TP_SIZE}}` kullanın. İki GPU atanan bir çalışan düğümde komuta `--tp-size 2` iletilir. Bir ortam değişkeninin değeri başka bir ortam değişkenine başvuramaz. Adlar aynıysa dağıtım değişkeni önceliklidir.
 
 ### Özel Giriş Noktası { #custom-entrypoint }
 

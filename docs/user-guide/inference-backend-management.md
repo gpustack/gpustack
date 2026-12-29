@@ -52,7 +52,7 @@ You can define environment variables at two levels:
 - **Backend level** (`Default Environment Variables`): Applied to all versions of the backend
 - **Version level** (`Environment Variables`): Specific to a version, overrides backend-level variables
 
-Environment variables can be referenced in commands using `{{VAR_NAME}}` syntax.
+Use `{{VAR_NAME}}` to reference an environment variable in a command. For example, set `TP` to `{{gpu_count}}` and use `--tp={{TP}}` in the command. On a Worker assigned two GPUs, this produces `--tp=2`. Starting with v2.4.0, GPUStack expands deployment placeholders in the referenced value once. Environment variables cannot reference one another, and deployment variables take precedence over environment variables with the same name.
 
 **Example:**
 
