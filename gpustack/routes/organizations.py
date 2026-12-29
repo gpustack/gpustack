@@ -18,6 +18,7 @@ from gpustack.api.exceptions import (
     AlreadyExistsException,
     ConflictException,
     ForbiddenException,
+    HTTPException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -174,6 +175,8 @@ async def delete_organization(session: SessionDep, id: int):
         # Remove Kubernetes resources that may outlive the DB rows.
         await delete_principal_namespaces(session, org)
         await org.delete(session)
+    except HTTPException:
+        raise
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete organization: {e}"

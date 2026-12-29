@@ -603,6 +603,17 @@ class ClusterOps:
                 e,
             )
 
+    async def namespace_exists(self, name: str) -> bool:
+        """Return whether the namespace exists in the cluster."""
+        core = client.CoreV1Api(self.api_client)
+        try:
+            await core.read_namespace(name=name)
+            return True
+        except client.exceptions.ApiException as e:
+            if e.status == http.HTTPStatus.NOT_FOUND:
+                return False
+            raise
+
     async def delete_namespace(self, name: str) -> bool:
         """
         Delete the namespace in the cluster if it exists.
