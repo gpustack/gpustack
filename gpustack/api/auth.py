@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 import hmac
@@ -1233,7 +1234,17 @@ async def authenticate_worker_by_request_headers(
         return user
 
 
-async def authenticate_proxy_request_headers(header_dict: Dict[str, str]) -> bool:
+@dataclass(frozen=True)
+class ProxyAuthContext:
+    """Authenticated caller identity for a server forward-proxy request."""
+
+    is_gateway: bool = False
+    principal: Optional[Principal] = None
+
+
+async def resolve_proxy_request_auth(
+    header_dict: Dict[str, str],
+) -> Optional[ProxyAuthContext]:
     """Authenticate a request to the server's forward proxy (tunnel mode).
 
     Every proxied request must authenticate, metrics scrapes included: the
@@ -1257,12 +1268,17 @@ async def authenticate_proxy_request_headers(header_dict: Dict[str, str]) -> boo
     forwards — it is consumed here, whichever credential ends up
     authenticating the request. A token in ``Proxy-Authorization`` needs
     no such handling: hop-by-hop headers are stripped before forwarding.
+
+    Returns:
+        A :class:`ProxyAuthContext` identifying the caller so downstream
+        authorization can bind the request to its allowed tunnel targets, or
+        ``None`` when authentication fails.
     """
     headers = Headers(header_dict)
     authorization = headers.get("Proxy-Authorization") or headers.get("Authorization")
     scheme, credentials = get_authorization_scheme_param(authorization)
     if scheme.lower() != "bearer" or not credentials:
-        return False
+        return None
     gateway_token = get_global_config().get_derived_gateway_token()
 
     # compare_digest raises TypeError on str arguments containing
@@ -1278,11 +1294,18 @@ async def authenticate_proxy_request_headers(header_dict: Dict[str, str]) -> boo
                 del header_dict[key]
 
     if hmac.compare_digest(credentials.encode("utf-8"), gateway_token.encode("utf-8")):
-        return True
+        return ProxyAuthContext(is_gateway=True)
     principal = await authenticate_worker_by_request_headers(
         header_dict, validate_proxy=None
     )
-    return principal is not None and principal.kind == PrincipalType.SYSTEM
+    if principal is None or principal.kind != PrincipalType.SYSTEM:
+        return None
+    return ProxyAuthContext(is_gateway=False, principal=principal)
+
+
+async def authenticate_proxy_request_headers(header_dict: Dict[str, str]) -> bool:
+    """Return whether ``header_dict`` carries a valid forward-proxy credential."""
+    return (await resolve_proxy_request_auth(header_dict)) is not None
 
 
 class BearerTokenAuthenticator(WebsocketAuthenticator):

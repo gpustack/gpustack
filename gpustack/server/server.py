@@ -144,6 +144,7 @@ from gpustack.gateway.utils import (
     cleanup_ai_proxy_config,
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
+    authorize_proxy_request_target,
     resolve_instance_address_from_model_header,
 )
 from gpustack.gateway import get_async_k8s_config
@@ -168,7 +169,7 @@ from alembic.config import Config as AlembicConfig
 from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer, StallPolicy
 from gpustack.utils.stall import stall_error_json, stall_error_sse
 from gpustack.api.auth import (
-    authenticate_proxy_request_headers,
+    resolve_proxy_request_auth,
 )
 
 from gpustack.gpu_instances import gateway_client
@@ -1556,9 +1557,11 @@ class Server:
         _proxy_server = HTTPSProxyServer(
             host=self._config.get_proxy_listen_address(),
             port=self._config.get_proxy_port(),
-            connection_manager_getter=app.state.message_server_handler.get_connection_manager,
-            authenticator=authenticate_proxy_request_headers,
+            connection_manager_resolver=app.state.message_server_handler.resolve_connection_manager,
+            authenticator=resolve_proxy_request_auth,
             header_router=resolve_instance_address_from_model_header,
+            target_authorizer=authorize_proxy_request_target,
+            allow_connect=False,
             stall_policy=StallPolicy(
                 ttft_timeout=envs.PROXY_TTFT_TIMEOUT,
                 idle_timeout=envs.PROXY_STREAM_IDLE_TIMEOUT,

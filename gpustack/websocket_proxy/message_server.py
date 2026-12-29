@@ -308,6 +308,36 @@ class MessageServerHandler:
             return peer
         return self.serving_peers.get(server_id)
 
+    def resolve_connection_manager_by_ip_in_cidr(
+        self, target_ip: str
+    ) -> Tuple[Optional[uuid.UUID], Optional[ConnectionManager]]:
+        """Find the owning client_id and ConnectionManager by matching IP against registered CIDRs.
+
+        Returns the matched ``(client_id, ConnectionManager)`` for local clients
+        or ``(client_id, RemoteConnectionManager)`` for peer clients.
+        """
+        client_id = self._cidr_registry.find_best_match(target_ip)
+        if not client_id:
+            return None, None
+
+        client_info = self.client_registry.get(client_id)
+        if not client_info:
+            return None, None
+
+        # Check if this is a local client (registered on this server)
+        if client_info.server_id == self._server_info.server_id:
+            manager = self.connection_managers.get(client_id)
+            return (client_id, manager) if manager is not None else (None, None)
+
+        # Peer client - find the peer and return RemoteConnectionManager
+        peer = self._find_peer_by_server_id(client_info.server_id)
+        if peer and peer.listen_address and peer.proxy_port:
+            return client_id, RemoteConnectionManager(
+                peer.listen_address, peer.proxy_port
+            )
+
+        return None, None
+
     def get_connection_manager_by_ip_in_cidr(
         self, target_ip: str
     ) -> Optional[ConnectionManager]:
@@ -316,24 +346,13 @@ class MessageServerHandler:
         Returns local ConnectionManager for local clients, or RemoteConnectionManager
         for peer clients.
         """
-        client_id = self._cidr_registry.find_best_match(target_ip)
-        if not client_id:
-            return None
+        return self.resolve_connection_manager_by_ip_in_cidr(target_ip)[1]
 
-        client_info = self.client_registry.get(client_id)
-        if not client_info:
-            return None
-
-        # Check if this is a local client (registered on this server)
-        if client_info.server_id == self._server_info.server_id:
-            return self.connection_managers.get(client_id)
-
-        # Peer client - find the peer and return RemoteConnectionManager
-        peer = self._find_peer_by_server_id(client_info.server_id)
-        if peer and peer.listen_address and peer.proxy_port:
-            return RemoteConnectionManager(peer.listen_address, peer.proxy_port)
-
-        return None
+    def resolve_connection_manager(
+        self, target_ip: str
+    ) -> Tuple[Optional[uuid.UUID], Optional[ConnectionManager]]:
+        """Get owning client_id and connection manager for target IP (local or remote)."""
+        return self.resolve_connection_manager_by_ip_in_cidr(target_ip)
 
     def get_connection_manager(self, target_ip: str) -> Optional[ConnectionManager]:
         """Get connection manager for target IP (local or remote)."""

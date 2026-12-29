@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import re
 import logging
 import copy
@@ -23,7 +24,7 @@ from typing import (
     Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlmodel import col, select
 from starlette.datastructures import Headers
@@ -83,6 +84,7 @@ from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
     maintenance_inference_path_unavailable,
+    model_instance_assigned_worker_ids,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -108,8 +110,11 @@ from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
 from gpustack.envs import GATEWAY_MIRROR_INGRESS_NAME
+from gpustack.api import auth as api_auth, tenant as api_tenant
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.schemas.principals import PrincipalType
 from gpustack.websocket_proxy.message import ServerInfo, RegisteredClientInfo
+from gpustack.websocket_proxy.proxy_server import ProxyTarget
 
 logger = logging.getLogger(__name__)
 
@@ -3797,10 +3802,8 @@ async def resolve_instance_address_from_model_header(
     destination = Headers(headers).get(router_header_key)
     if not destination or not destination.startswith("model-"):
         return None, 0
-    from gpustack.api.auth import authenticate_worker_by_request_headers
-    from gpustack.schemas.principals import PrincipalType
 
-    principal = await authenticate_worker_by_request_headers(headers)
+    principal = await api_auth.authenticate_worker_by_request_headers(headers)
     if principal is None or principal.kind != PrincipalType.SYSTEM:
         raise HTTPException(
             status_code=403, detail="Model routing requires internal credentials"
@@ -3852,13 +3855,12 @@ async def _assert_rank_destination_visible(
     session, principal, instance, unavailable_status
 ):
     """Check tenant visibility before resolving endpoints or Worker state."""
-    from fastapi import Request
-    from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
-
     request = Request({"type": "http", "headers": []})
     try:
-        ctx = await resolve_tenant_context(request, principal, session=session)
-        assert_resource_visible(
+        ctx = await api_tenant.resolve_tenant_context(
+            request, principal, session=session
+        )
+        api_tenant.assert_resource_visible(
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
@@ -3869,18 +3871,233 @@ async def _assert_rank_destination_visible(
 
 async def _assert_rank_destination_binding(session, principal, instance, worker):
     """Fence model routing to the current internal principal binding."""
-    if principal.worker is not None and (
-        principal.worker.id != worker.id or worker.system_principal_id != principal.id
-    ):
-        raise HTTPException(
-            status_code=403, detail="Destination belongs to another Worker"
-        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != worker.id
+            or worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
     if principal.cluster is not None:
         cluster = await Cluster.one_by_id(session, instance.cluster_id, refresh=True)
         if cluster is None or cluster.system_principal_id != principal.id:
             raise HTTPException(
                 status_code=403, detail="Cluster credential binding changed"
             )
+        return
+    if not api_auth.is_server_token_principal(principal):
+        raise HTTPException(
+            status_code=403, detail="System principal has no worker or cluster binding"
+        )
+
+
+def _same_ip_address(candidate: str, expected: Optional[str]) -> bool:
+    """Compare two IP strings by parsed address, rejecting non-IP values."""
+    if not candidate or not expected:
+        return False
+    try:
+        return ipaddress.ip_address(candidate) == ipaddress.ip_address(expected)
+    except ValueError:
+        return False
+
+
+def _matches_worker_address(host: str, worker: Worker) -> bool:
+    """Whether ``host`` matches one of ``worker``'s registered IP addresses."""
+    return any(
+        _same_ip_address(host, address)
+        for address in (worker.ip, worker.advertise_address)
+        if address
+    )
+
+
+def _distributed_worker_ports(distributed, worker_id: int) -> Set[int]:
+    """Return subordinate and managed-workload ports assigned to ``worker_id``."""
+    ports: Set[int] = set()
+    if distributed is None:
+        return ports
+    for subordinate in distributed.subordinate_workers or []:
+        if subordinate.worker_id == worker_id:
+            ports.update(subordinate.ports or [])
+    for workload in distributed.workloads or []:
+        if workload.worker_id != worker_id:
+            continue
+        component = workload.component
+        if component is not None:
+            ports.update(
+                p for p in (component.api_port, component.metrics_port) if p is not None
+            )
+        ports.update(
+            p.api_port
+            for p in (workload.dp_rank_placements or [])
+            if p.api_port is not None
+        )
+    return ports
+
+
+def _instance_worker_ports(instance: ModelInstance, worker_id: int) -> Set[int]:
+    """Return every serving or control port allocated to ``worker_id`` on ``instance``."""
+    ports: Set[int] = set()
+    if worker_id not in model_instance_assigned_worker_ids(instance):
+        return ports
+    if instance.worker_id == worker_id:
+        if instance.port is not None:
+            ports.add(instance.port)
+        ports.update(instance.ports or [])
+    for band in (instance.named_ports or {}).values():
+        base = getattr(band, "base", None)
+        if base is not None:
+            count = max(getattr(band, "count", 1) or 1, 1)
+            ports.update(range(base, base + count))
+    ports.update(_distributed_worker_ports(instance.distributed_servers, worker_id))
+    return ports
+
+
+async def _allowed_worker_proxy_ports(session, worker: Worker) -> Set[int]:
+    """Return all ports reachable on ``worker`` via a Worker-authenticated proxy hop."""
+    allowed: Set[int] = set()
+    if worker.port is not None:
+        allowed.add(worker.port)
+    stmt = select(ModelInstance).where(
+        ModelInstance.cluster_id == worker.cluster_id,
+        col(ModelInstance.deleted_at).is_(None),
+    )
+    instances = (await session.exec(stmt)).all()
+    for instance in instances:
+        allowed.update(_instance_worker_ports(instance, worker.id))
+    return allowed
+
+
+async def _authorize_model_routed_tunnel(session, principal, target: ProxyTarget):
+    """Verify the tunnel client matched for a model-routed destination belongs to the caller."""
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+        # Leave disconnected tunnels to the proxy's 502 Bad Gateway response.
+        return
+    target_worker = (
+        await session.exec(
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(target.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+        )
+    ).first()
+    if target_worker is None or not _matches_worker_address(target.host, target_worker):
+        raise HTTPException(
+            status_code=403, detail="Tunnel target does not match destination Worker"
+        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != target_worker.id
+            or target_worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
+    if principal.cluster is not None:
+        cluster = await Cluster.one_by_id(
+            session, target_worker.cluster_id, refresh=True
+        )
+        if (
+            cluster is None
+            or cluster.id != principal.cluster.id
+            or cluster.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Cluster"
+            )
+        return
+    raise HTTPException(
+        status_code=403, detail="System principal has no worker or cluster binding"
+    )
+
+
+async def _authorize_worker_uri_target(session, principal, target: ProxyTarget):
+    """Bind non-model URI-routed requests to the Worker's own tunnel and allowed ports."""
+    if principal.worker is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Non-model proxy routing requires a Worker credential",
+        )
+    worker = await Worker.one_by_field(session, "system_principal_id", principal.id)
+    if (
+        worker is None
+        or worker.deleted_at is not None
+        or worker.id != principal.worker.id
+    ):
+        raise HTTPException(
+            status_code=403, detail="Worker credential binding is no longer active"
+        )
+    if not _matches_worker_address(target.host, worker):
+        raise HTTPException(
+            status_code=403, detail="Destination belongs to another Worker"
+        )
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+    elif str(target.client_id) != worker.worker_uuid:
+        raise HTTPException(
+            status_code=403, detail="Tunnel target belongs to another Worker"
+        )
+    if worker.port is not None and target.port == worker.port:
+        return
+    allowed_ports = await _allowed_worker_proxy_ports(session, worker)
+    if target.port not in allowed_ports:
+        raise HTTPException(
+            status_code=403, detail="Target port is not allowed for this Worker"
+        )
+
+
+async def authorize_proxy_request_target(
+    auth_context: Any, target: ProxyTarget
+) -> None:
+    """Enforce caller-to-tunnel binding and port restrictions on forward-proxy requests.
+
+    * The derived gateway token may reach any tunnel target over HTTP (used by
+      the built-in Prometheus scraper).
+    * Model-routed requests (``X-GPUStack-Model-Instance``) have already passed
+      tenant visibility and model/worker binding checks; the matched tunnel
+      client is additionally verified against the caller's worker or cluster.
+    * Non-model HTTP requests require a Worker SYSTEM principal and may only
+      reach that exact Worker's tunnel on its management port or a port
+      allocated to an active ModelInstance on that Worker. Cluster registration
+      tokens are rejected on non-model paths.
+    * ``CONNECT`` is rejected for all non-gateway principals even if enabled.
+    """
+    if not isinstance(auth_context, api_auth.ProxyAuthContext):
+        raise HTTPException(status_code=403, detail="Proxy target authorization failed")
+    if auth_context.is_gateway:
+        if target.routed_by_header:
+            raise HTTPException(
+                status_code=403, detail="Model routing requires internal credentials"
+            )
+        return
+    principal = auth_context.principal
+    if principal is None or principal.kind != PrincipalType.SYSTEM:
+        raise HTTPException(
+            status_code=403, detail="Proxy target requires internal credentials"
+        )
+    if target.method == "CONNECT":
+        raise HTTPException(
+            status_code=403,
+            detail="CONNECT tunneling is not allowed for this credential",
+        )
+    async with async_session() as session:
+        if target.routed_by_header:
+            await _authorize_model_routed_tunnel(session, principal, target)
+            return
+        await _authorize_worker_uri_target(session, principal, target)
 
 
 async def worker_websocket_connect_callback(

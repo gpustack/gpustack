@@ -62,12 +62,30 @@ class StallPolicy:
     )
 
 
+@dataclass(frozen=True)
+class ProxyTarget:
+    """Resolved target metadata passed to a target authorizer."""
+
+    method: str
+    host: str
+    port: int
+    client_id: Optional[Any] = None
+    routed_by_header: bool = False
+    has_tunnel: bool = False
+
+
 # ==================== Handler Functions ====================
 ConnectionManagerGetter: TypeAlias = Callable[[str], Optional[BaseConnectionManager]]
-HeaderAuthenticator: TypeAlias = Callable[[Dict[str, str]], Coroutine[Any, Any, bool]]
+ConnectionManagerResolver: TypeAlias = Callable[
+    [str], Tuple[Optional[Any], Optional[BaseConnectionManager]]
+]
+HeaderAuthenticator: TypeAlias = Callable[[Dict[str, str]], Coroutine[Any, Any, Any]]
 # Takes the request headers, method and URI.
 HeaderRouter: TypeAlias = Callable[
     [Dict[str, str], str, str], Coroutine[Any, Any, Tuple[Optional[str], int]]
+]
+TargetAuthorizer: TypeAlias = Callable[
+    [Any, ProxyTarget], Coroutine[Any, Any, Optional[bool]]
 ]
 
 
@@ -266,22 +284,38 @@ async def _handle_http(
     header_router: Optional[HeaderRouter] = None,
     stall_policy: Optional[StallPolicy] = None,
     resolved_target: Optional[Tuple[Optional[str], int]] = None,
+    *,
+    target_host_port: Optional[Tuple[str, int]] = None,
 ) -> None:
     """Handle HTTP request with full URI"""
     parsed = urlparse(uri)
-    host, port = (
-        resolved_target
-        if resolved_target is not None
-        else (await header_router(headers, method, uri) if header_router else (None, 0))
-    )
-    # Only requests the header router claimed are inference requests. The same
-    # proxy port also carries internal worker APIs -- log following, for one --
-    # where a multi-minute silence is normal and a tight inter-chunk budget
-    # would cut the stream off.
-    routed_by_header = host is not None
-    if host is None:
-        host = parsed.hostname
-        port = parsed.port or (80 if parsed.scheme == "http" else 443)
+    if target_host_port is not None:
+        host, port = target_host_port
+        # Only requests the header router claimed are inference requests. The
+        # same proxy port also carries internal worker APIs -- log following,
+        # for one -- where a multi-minute silence is normal and a tight
+        # inter-chunk budget would cut the stream off.
+        routed_by_header = (
+            resolved_target is not None and resolved_target[0] is not None
+        )
+    else:
+        host, port = (
+            resolved_target
+            if resolved_target is not None
+            else (
+                await header_router(headers, method, uri)
+                if header_router
+                else (None, 0)
+            )
+        )
+        routed_by_header = host is not None
+        if host is None:
+            host = parsed.hostname
+            port = (
+                (80 if parsed.scheme == "http" else 443)
+                if parsed.port is None
+                else parsed.port
+            )
 
     path = parsed.path or "/"
     if parsed.query:
@@ -672,17 +706,23 @@ class HTTPSProxyServer:
         self,
         host: str,
         port: int,
-        connection_manager_getter: ConnectionManagerGetter,
+        connection_manager_getter: Optional[ConnectionManagerGetter] = None,
         authenticator: Optional[HeaderAuthenticator] = None,
         header_router: Optional[HeaderRouter] = None,
         stall_policy: Optional[StallPolicy] = None,
+        connection_manager_resolver: Optional[ConnectionManagerResolver] = None,
+        target_authorizer: Optional[TargetAuthorizer] = None,
+        allow_connect: bool = True,
     ) -> None:
         self.host = host
         self.port = port
         self.server: Optional[asyncio.Server] = None
         self.connection_manager_getter = connection_manager_getter
+        self.connection_manager_resolver = connection_manager_resolver
         self.authenticator = authenticator
         self.header_router = header_router
+        self.target_authorizer = target_authorizer
+        self.allow_connect = allow_connect
         self.stall_policy = stall_policy
 
     async def start(self) -> None:
@@ -701,36 +741,64 @@ class HTTPSProxyServer:
             self.server.close()
             await self.server.wait_closed()
 
-    async def _get_target_ip(
+    def _resolve_target_host_port(
         self,
         method: str,
         uri: str,
-        headers: Dict[str, str],
         resolved_target: Optional[Tuple[Optional[str], int]] = None,
-    ) -> Optional[str]:
-        """Extract target IP/hostname from request"""
+    ) -> Optional[Tuple[str, int]]:
+        """Extract the target ``(host, port)`` that will actually be dialed."""
         if method == "CONNECT":
-            # CONNECT target is the host:port (e.g., "example.com:443" or
-            # "[2001:db8::1]:443")
             try:
-                return _split_authority(uri)[0]
+                host, port = _split_authority(uri)
             except ValueError:
                 return None
-        elif self.header_router:
-            target_ip, _ = (
-                resolved_target
-                if resolved_target is not None
-                else await self.header_router(headers, method, uri)
-            )
-            if target_ip:
-                return target_ip
+            resolved_port = 443 if port is None else port
+            if resolved_port < 1 or resolved_port > 65535:
+                return None
+            return host, resolved_port
 
-        # HTTP request: parse URI (e.g., "http://example.com:8080/path")
+        if resolved_target is not None and resolved_target[0] is not None:
+            return resolved_target[0], resolved_target[1]
+
         parsed = urlparse(uri)
-        if parsed.hostname:
-            return parsed.hostname
-        # Fallback to Host header
-        return headers.get("host", "").split(":")[0] or None
+        if not parsed.hostname:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        resolved_port = (
+            (80 if parsed.scheme == "http" else 443) if port is None else port
+        )
+        if resolved_port < 1 or resolved_port > 65535:
+            return None
+        return parsed.hostname, resolved_port
+
+    def _resolve_connection_manager(
+        self, target_ip: str
+    ) -> Tuple[Optional[Any], Optional[BaseConnectionManager]]:
+        """Resolve the tunnel client identifier and connection manager for ``target_ip``."""
+        if self.connection_manager_resolver is not None:
+            return self.connection_manager_resolver(target_ip)
+        if self.connection_manager_getter is not None:
+            return None, self.connection_manager_getter(target_ip)
+        return None, None
+
+    async def _authorize_target(
+        self,
+        client_connection: AsyncIOConnection,
+        auth_context: Any,
+        target: ProxyTarget,
+    ) -> bool:
+        """Run ``target_authorizer`` if configured; returns True when allowed."""
+        if self.target_authorizer is None:
+            return True
+        allowed = await self.target_authorizer(auth_context, target)
+        if allowed is False:
+            await client_connection.send_error(403, "Forbidden")
+            return False
+        return True
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -759,38 +827,64 @@ class HTTPSProxyServer:
             # exempt: an exemption derived from the client-controlled URI
             # would let an unauthenticated caller reach any host behind a
             # registered tunnel.
+            auth_context: Any = None
             if self.authenticator:
-                if not await self.authenticator(headers):
+                auth_context = await self.authenticator(headers)
+                if not auth_context:
                     await client_connection.send_error(401, "Unauthorized")
                     return
+
+            if method == "CONNECT" and not self.allow_connect:
+                await client_connection.send_error(
+                    405, "Method Not Allowed: CONNECT is disabled"
+                )
+                return
+
             # Extract target address from request
             resolved_target = (
                 await self.header_router(headers, method, uri)
                 if self.header_router
                 else None
             )
-            if (
-                method == "CONNECT"
-                and resolved_target
-                and resolved_target[0] is not None
-            ):
+            routed_by_header = (
+                resolved_target is not None and resolved_target[0] is not None
+            )
+            if method == "CONNECT" and routed_by_header:
                 await client_connection.send_error(
                     400, "Model destinations require an HTTP request"
                 )
                 return
-            target_ip = await self._get_target_ip(method, uri, headers, resolved_target)
-            if not target_ip:
+
+            target_host_port = self._resolve_target_host_port(
+                method, uri, resolved_target
+            )
+            if target_host_port is None:
                 await client_connection.send_error(
                     400, "Bad Request: No target address"
                 )
                 return
+            target_ip, target_port = target_host_port
 
-            # Get connection manager by target IP
-            connection_manager = (
-                self.connection_manager_getter(target_ip)
-                if self.connection_manager_getter
-                else None
+            # Resolve connection manager before authorizing so the authorizer
+            # inspects the exact tunnel client that will carry the request,
+            # while still running authorization before returning 502 so an
+            # unauthorized caller cannot probe which IPs have active tunnels.
+            target_client_id, connection_manager = self._resolve_connection_manager(
+                target_ip
             )
+            proxy_target = ProxyTarget(
+                method=method,
+                host=target_ip,
+                port=target_port,
+                client_id=target_client_id,
+                routed_by_header=routed_by_header,
+                has_tunnel=connection_manager is not None,
+            )
+            if not await self._authorize_target(
+                client_connection, auth_context, proxy_target
+            ):
+                return
+
             if connection_manager is None:
                 # failed to get connection manager, return error.
                 logger.debug(
@@ -813,6 +907,7 @@ class HTTPSProxyServer:
                     self.header_router,
                     self.stall_policy,
                     resolved_target,
+                    target_host_port=(target_ip, target_port),
                 )
 
         except HTTPException as exc:
