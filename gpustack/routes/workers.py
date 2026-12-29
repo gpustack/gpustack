@@ -1,8 +1,6 @@
 import secrets
 import datetime
 import base64
-import functools
-import json
 import uuid
 import logging
 import asyncio
@@ -15,7 +13,7 @@ from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse, RedirectResponse
+from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
 from pydantic import StringConstraints, ValidationError
 
 from gpustack import envs
@@ -1055,24 +1053,6 @@ async def _load_registration_candidate_workers(
     )
 
 
-@functools.lru_cache(maxsize=16384)
-def _validate_worker_host_cached(host: str, field_name: str) -> None:
-    """Validate and memoize valid worker host addresses for hot status syncs.
-
-    ``lru_cache`` does not cache raised exceptions, so invalid inputs are
-    always rejected.
-    """
-    validate_host_address(
-        host,
-        field_name=field_name,
-        block_metadata=True,
-        block_private=False,
-        block_loopback=True,
-        block_unspecified=True,
-        block_multicast=True,
-    )
-
-
 def _validate_worker_network_fields(
     worker_in: WorkerStatusStored,
     *,
@@ -1082,36 +1062,28 @@ def _validate_worker_network_fields(
     fields_set = worker_in.model_fields_set
     try:
         if not partial or "ip" in fields_set:
-            if isinstance(worker_in.ip, str):
-                _validate_worker_host_cached(worker_in.ip, "ip")
-            else:
+            validate_host_address(
+                worker_in.ip,
+                field_name="ip",
+                block_metadata=True,
+                block_private=False,
+                block_loopback=True,
+                block_unspecified=True,
+                block_multicast=True,
+            )
+        if not partial or "advertise_address" in fields_set:
+            if worker_in.advertise_address == "":
+                worker_in.advertise_address = None
+            elif worker_in.advertise_address is not None:
                 validate_host_address(
-                    worker_in.ip,
-                    field_name="ip",
+                    worker_in.advertise_address,
+                    field_name="advertise_address",
                     block_metadata=True,
                     block_private=False,
                     block_loopback=True,
                     block_unspecified=True,
                     block_multicast=True,
                 )
-        if not partial or "advertise_address" in fields_set:
-            if worker_in.advertise_address == "":
-                worker_in.advertise_address = None
-            elif worker_in.advertise_address is not None:
-                if isinstance(worker_in.advertise_address, str):
-                    _validate_worker_host_cached(
-                        worker_in.advertise_address, "advertise_address"
-                    )
-                else:
-                    validate_host_address(
-                        worker_in.advertise_address,
-                        field_name="advertise_address",
-                        block_metadata=True,
-                        block_private=False,
-                        block_loopback=True,
-                        block_unspecified=True,
-                        block_multicast=True,
-                    )
         if not partial or "port" in fields_set:
             validate_port(worker_in.port, field_name="port")
         if (
@@ -1358,29 +1330,6 @@ async def _parse_worker_status(request: Request) -> WorkerStatusStored:
         raise RequestValidationError(exc.errors()) from None
 
 
-def _worker_identity_json_bytes(worker: Worker) -> bytes:
-    """Serialize compact worker identity payload, caching bytes on immutable copies."""
-    if worker.__dict__.get("_eval_cache_immutable", False):
-        cached = worker.__dict__.get("_identity_json_bytes")
-        if cached is not None:
-            return cached
-    payload = json.dumps(
-        {
-            "id": worker.id,
-            "name": worker.name,
-            "ip": worker.ip,
-            "cluster_id": worker.cluster_id,
-            "owner_principal_id": worker.owner_principal_id,
-            "system_principal_id": worker.system_principal_id,
-            "me": True,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
-    if worker.__dict__.get("_eval_cache_immutable", False):
-        worker.__dict__["_identity_json_bytes"] = payload
-    return payload
-
-
 async def create_worker_status(
     user: CurrentUserDep,
     input: WorkerStatusStored = Depends(_parse_worker_status),
@@ -1426,10 +1375,17 @@ async def create_worker_status(
         if worker is None:
             worker = await WorkerService().get_by_id(user.worker.id)
         if worker is not None and worker.deleted_at is None:
-            return Response(
-                content=_worker_identity_json_bytes(worker),
+            return JSONResponse(
                 status_code=200,
-                media_type="application/json",
+                content={
+                    "id": worker.id,
+                    "name": worker.name,
+                    "ip": worker.ip,
+                    "cluster_id": worker.cluster_id,
+                    "owner_principal_id": worker.owner_principal_id,
+                    "system_principal_id": worker.system_principal_id,
+                    "me": True,
+                },
             )
 
     return Response(status_code=204)

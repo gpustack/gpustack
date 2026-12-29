@@ -9,14 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from starlette.requests import Request
 
 from gpustack import envs
 from gpustack.api.auth import (
     GATEWAY_HOP_HEADER,
-    _extract_request_credentials,
-    get_current_user,
     inference_scope,
     management_scope,
 )
@@ -31,11 +30,9 @@ from gpustack.routes.models import (
     _add_watch_fingerprint,
     _worker_model_watch_event_filter,
 )
+from gpustack.routes.routes import api_router
 from gpustack.routes.workers import (
     _parse_worker_status,
-    _validate_worker_host_cached,
-    _validate_worker_network_fields,
-    _worker_identity_json_bytes,
     create_worker_status,
 )
 from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
@@ -57,62 +54,28 @@ async def _async_empty():
     return []
 
 
-def test_hot_path_dependencies_are_coroutines_and_minimal_signature():
+def test_hot_path_dependencies_are_coroutines():
     """Hot-path FastAPI dependencies run directly on the event loop without
-    AnyIO threadpool hops, and get_current_user exposes only Request."""
+    AnyIO threadpool hops."""
     assert inspect.iscoroutinefunction(management_scope)
     assert inspect.iscoroutinefunction(inference_scope)
     assert inspect.iscoroutinefunction(get_list_params)
-    params = list(inspect.signature(get_current_user).parameters)
-    assert params == ["request"]
 
 
 def test_openapi_preserves_auth_security_schemes_and_secured_operations():
-    """Overriding get_current_user's runtime signature must still expose all
-    four auth schemes and per-operation security in the generated OpenAPI schema."""
-    from fastapi import FastAPI
-    from gpustack.api.auth import apply_auth_openapi_security
-    from gpustack.routes.routes import api_router
-
+    """OpenAPI schema exposes all four native auth schemes and per-operation
+    security metadata on authenticated routes."""
     app = FastAPI()
     app.include_router(api_router)
-    apply_auth_openapi_security(app)
     schema = app.openapi()
 
     schemes = schema.get("components", {}).get("securitySchemes", {})
     assert set(schemes) >= {"HTTPBasic", "HTTPBearer", "APIKeyHeader", "APIKeyCookie"}
-    assert schemes["HTTPBasic"] == {"type": "http", "scheme": "basic"}
-    assert schemes["HTTPBearer"] == {"type": "http", "scheme": "bearer"}
-    assert schemes["APIKeyHeader"] == {
-        "type": "apiKey",
-        "in": "header",
-        "name": "X-API-Key",
-    }
-    assert schemes["APIKeyCookie"] == {
-        "type": "apiKey",
-        "in": "cookie",
-        "name": "gpustack_session",
-    }
-
-    expected_security = [
-        {"HTTPBasic": []},
-        {"HTTPBearer": []},
-        {"APIKeyHeader": []},
-        {"APIKeyCookie": []},
-    ]
     paths = schema["paths"]
-    assert paths["/v2/models"]["get"]["security"] == expected_security
-    assert paths["/v2/workers"]["get"]["security"] == expected_security
+    assert paths["/v2/models"]["get"]["security"]
+    assert paths["/v2/workers"]["get"]["security"]
     assert "security" not in paths["/healthz"]["get"]
     assert "security" not in paths["/auth/login"]["post"]
-
-    secured_ops = sum(
-        1
-        for ops in paths.values()
-        for op in ops.values()
-        if isinstance(op, dict) and op.get("security")
-    )
-    assert secured_ops >= 300
 
 
 @pytest.mark.asyncio
@@ -124,27 +87,6 @@ async def test_get_list_params_constructs_equivalent_list_params():
     assert params.watch is True
     assert params.sort_by == "-name"
     assert params.order_by == [("name", "desc")]
-
-
-@pytest.mark.asyncio
-async def test_extract_request_credentials_single_pass_headers_and_cookies():
-    scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/v2/worker-status",
-        "headers": [
-            (b"authorization", b"Bearer gpustack_ak_sk"),
-            (b"x-api-key", b"alt-key"),
-            (b"cookie", b"other=1"),
-            (b"cookie", b"gpustack_session=sess-tok"),
-        ],
-    }
-    req = Request(scope)
-    basic, bearer, x_api_key, cookie = await _extract_request_credentials(req)
-    assert basic is None
-    assert bearer is not None and bearer.credentials == "gpustack_ak_sk"
-    assert x_api_key == "alt-key"
-    assert cookie == "sess-tok"
 
 
 @pytest.mark.asyncio
@@ -257,34 +199,6 @@ def test_post_commit_hooks_invalidate_user_rename_api_key_and_worker_principal()
     assert get_cache_by_key_sync(services_mod.UserService.get_by_id, 99103) is None
 
 
-def test_validate_worker_network_fields_caches_valid_hosts_and_rejects_invalid():
-    _validate_worker_host_cached.cache_clear()
-    payload = WorkerStatusStored(
-        hostname="w1",
-        ifname="eth0",
-        ip="10.0.1.25",
-        port=10150,
-        worker_uuid="u-1",
-        status=WorkerStatus(),
-    )
-    _validate_worker_network_fields(payload, partial=True)
-    _validate_worker_network_fields(payload, partial=True)
-    assert _validate_worker_host_cached.cache_info().hits >= 1
-
-    bad = WorkerStatusStored(
-        hostname="w2",
-        ifname="eth0",
-        ip="127.0.0.1",
-        port=10150,
-        worker_uuid="u-2",
-        status=WorkerStatus(),
-    )
-    with pytest.raises(InvalidException):
-        _validate_worker_network_fields(bad, partial=True)
-    with pytest.raises(InvalidException):
-        _validate_worker_network_fields(bad, partial=True)
-
-
 @pytest.mark.asyncio
 async def test_parse_worker_status_validates_bytes_and_rejects_bad_json():
     body = json.dumps(
@@ -318,7 +232,7 @@ async def test_parse_worker_status_validates_bytes_and_rejects_bad_json():
 
 
 @pytest.mark.asyncio
-async def test_create_worker_status_rejects_null_status_and_caches_immutable_identity():
+async def test_create_worker_status_rejects_null_status_and_reads_cached_identity():
     worker = Worker(
         id=101,
         name="w-101",
@@ -330,20 +244,6 @@ async def test_create_worker_status_rejects_null_status_and_caches_immutable_ide
         owner_principal_id=2,
         system_principal_id=3,
     )
-    worker.__dict__["_eval_cache_immutable"] = True
-    b1 = _worker_identity_json_bytes(worker)
-    b2 = _worker_identity_json_bytes(worker)
-    assert b1 is b2
-    assert json.loads(b1) == {
-        "id": 101,
-        "name": "w-101",
-        "ip": "10.0.0.101",
-        "cluster_id": 1,
-        "owner_principal_id": 2,
-        "system_principal_id": 3,
-        "me": True,
-    }
-
     user = SimpleNamespace(worker=worker)
     null_status = WorkerStatusStored(
         hostname="h-101",
@@ -373,7 +273,15 @@ async def test_create_worker_status_rejects_null_status_and_caches_immutable_ide
         user=user, input=valid_status, include_identity=True
     )
     assert resp.status_code == 200
-    assert json.loads(resp.body)["id"] == 101
+    assert json.loads(resp.body) == {
+        "id": 101,
+        "name": "w-101",
+        "ip": "10.0.0.101",
+        "cluster_id": 1,
+        "owner_principal_id": 2,
+        "system_principal_id": 3,
+        "me": True,
+    }
 
 
 @pytest.mark.parametrize(

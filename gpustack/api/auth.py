@@ -3,15 +3,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache, partial
 import hmac
-import inspect
 import ipaddress
 import logging
 from pathlib import Path
-from fastapi import Depends, FastAPI, Request, WebSocket
-from fastapi.encoders import jsonable_encoder
-from fastapi.routing import APIRoute
+from fastapi import Depends, Request, WebSocket
 from starlette.datastructures import Headers
-from starlette.requests import cookie_parser
 from starlette.types import Scope
 from gpustack.config.config import Config, get_global_config
 from gpustack.schemas.config import GatewayModeEnum
@@ -281,114 +277,21 @@ async def _optional_session(session: Optional[AsyncSession]):
             yield s  # opened here, closed on exit
 
 
-_AUTHORIZATION_HEADER_BYTES = b"authorization"
-_X_API_KEY_HEADER_BYTES = b"x-api-key"
-_COOKIE_HEADER_BYTES = b"cookie"
-_SESSION_COOKIE_BYTES = SESSION_COOKIE_NAME.encode("latin-1")
-
-
-def _scan_scope_headers(
-    raw_headers,
-) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    auth_str: Optional[str] = None
-    x_api_key: Optional[str] = None
-    cookie_token: Optional[str] = None
-    cookie_bytes_parts: Optional[List[bytes]] = None
-    for k, v in raw_headers:
-        kl = k if k.islower() else k.lower()
-        if kl == _AUTHORIZATION_HEADER_BYTES:
-            if auth_str is None:
-                auth_str = v.decode("latin-1")
-        elif kl == _X_API_KEY_HEADER_BYTES:
-            if x_api_key is None and v:
-                x_api_key = v.decode("latin-1")
-        elif kl == _COOKIE_HEADER_BYTES:
-            if cookie_bytes_parts is None:
-                cookie_bytes_parts = [v]
-            else:
-                cookie_bytes_parts.append(v)
-    if cookie_bytes_parts:
-        raw_cookie = (
-            cookie_bytes_parts[0]
-            if len(cookie_bytes_parts) == 1
-            else b"; ".join(cookie_bytes_parts)
-        )
-        if _SESSION_COOKIE_BYTES in raw_cookie:
-            cookie_token = (
-                cookie_parser(raw_cookie.decode("latin-1")).get(SESSION_COOKIE_NAME)
-                or None
-            )
-    return auth_str, x_api_key, cookie_token
-
-
-async def _extract_request_credentials(
-    request: Request,
-) -> Tuple[
-    Optional[HTTPBasicCredentials],
-    Optional[HTTPAuthorizationCredentials],
-    Optional[str],
-    Optional[str],
-]:
-    """Extract auth credentials from ``request`` in a single pass over raw headers.
-
-    Avoids FastAPI invoking four separate security sub-dependencies
-    (``basic_auth``, ``bearer_auth``, ``api_key_header_auth``, ``cookie_auth``)
-    and recursively re-walking them on every authenticated route.
-    """
-    scope = getattr(request, "scope", None)
-    if isinstance(scope, dict):
-        auth_str, x_api_key, cookie_token = _scan_scope_headers(
-            scope.get("headers") or ()
-        )
-    else:
-        auth_str = None
-        x_api_key = None
-        cookie_token = None
-        headers = getattr(request, "headers", None) or {}
-        if hasattr(headers, "get"):
-            auth_str = headers.get("Authorization") or headers.get("authorization")
-            x_api_key = headers.get("X-API-Key") or headers.get("x-api-key") or None
-        cookies = getattr(request, "cookies", None)
-        if cookies and hasattr(cookies, "get"):
-            cookie_token = cookies.get(SESSION_COOKIE_NAME) or None
-
-    basic_credentials: Optional[HTTPBasicCredentials] = None
-    bearer_token: Optional[HTTPAuthorizationCredentials] = None
-    if auth_str:
-        scheme, param = get_authorization_scheme_param(auth_str)
-        scheme_lower = scheme.lower()
-        if scheme_lower == "bearer":
-            if param:
-                bearer_token = HTTPAuthorizationCredentials(
-                    scheme=scheme, credentials=param
-                )
-        elif scheme_lower == "basic":
-            basic_credentials = await basic_auth(request)
-
-    return basic_credentials, bearer_token, x_api_key, cookie_token
-
-
 async def get_current_user(
     request: Request,
-    basic_credentials: Optional[HTTPBasicCredentials] = None,
-    bearer_token: Optional[HTTPAuthorizationCredentials] = None,
-    x_api_key: Optional[str] = None,
-    cookie_token: Optional[str] = None,
+    basic_credentials: Annotated[
+        Optional[HTTPBasicCredentials], Depends(basic_auth)
+    ] = None,
+    bearer_token: Annotated[
+        Optional[HTTPAuthorizationCredentials], Depends(bearer_auth)
+    ] = None,
+    x_api_key: Annotated[Optional[str], Depends(api_key_header_auth)] = None,
+    cookie_token: Annotated[Optional[str], Depends(cookie_auth)] = None,
 ) -> User:
-    if hasattr(request.state, "user"):
-        return request.state.user
-    if (
-        basic_credentials is None
-        and bearer_token is None
-        and x_api_key is None
-        and cookie_token is None
-    ):
-        (
-            basic_credentials,
-            bearer_token,
-            x_api_key,
-            cookie_token,
-        ) = await _extract_request_credentials(request)
+    # FastAPI dependency entry point. Keep the signature free of any
+    # non-``Depends`` parameter (e.g. ``session``) -- FastAPI would try to
+    # build a Pydantic field for it and fail route registration. Callers that
+    # already hold a session should call ``authenticate_request`` directly.
     authenticate = partial(
         authenticate_request,
         request,
@@ -402,21 +305,6 @@ async def get_current_user(
     if in_trace_upload() and not hasattr(request.state, "user"):
         return await read_trace_db("worker_auth", authenticate)
     return await authenticate()
-
-
-# Expose only ``request: Request`` to FastAPI's dependency resolver so every
-# route avoids four recursive security sub-dependencies per request, while
-# direct Python callers (e.g. unit tests) can still pass credential kwargs.
-get_current_user.__signature__ = inspect.Signature(
-    parameters=[
-        inspect.Parameter(
-            "request",
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            annotation=Request,
-        )
-    ],
-    return_annotation=User,
-)
 
 
 async def authenticate_request(
@@ -1011,71 +899,6 @@ async def verify_api_key(api_key: ApiKey, plaintexts: List[str]) -> bool:
     ):
         return False
     return await _verify_secret_against_key(api_key, plaintexts)
-
-
-_OPENAPI_AUTH_SCHEMES = (
-    basic_auth,
-    bearer_auth,
-    api_key_header_auth,
-    cookie_auth,
-)
-
-
-def _dependant_uses_current_user(dependant) -> bool:
-    stack = [dependant]
-    seen = set()
-    while stack:
-        current = stack.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        if getattr(current, "call", None) is get_current_user:
-            return True
-        stack.extend(getattr(current, "dependencies", ()) or ())
-    return False
-
-
-def apply_auth_openapi_security(app: FastAPI) -> None:
-    """Attach HTTPBasic/HTTPBearer/APIKeyHeader/APIKeyCookie OpenAPI security
-    metadata to routes depending on ``get_current_user`` without adding
-    per-request runtime security sub-dependencies."""
-    base_openapi = app.openapi
-
-    def _custom_openapi():
-        if app.openapi_schema is not None:
-            return app.openapi_schema
-        schema = base_openapi()
-        secured_ops = set()
-        for route in app.routes:
-            if not isinstance(route, APIRoute) or not route.include_in_schema:
-                continue
-            if _dependant_uses_current_user(route.dependant):
-                for method in route.methods or ():
-                    secured_ops.add((route.path_format, method.lower()))
-        if secured_ops:
-            security_schemes = schema.setdefault("components", {}).setdefault(
-                "securitySchemes", {}
-            )
-            scheme_requirements = []
-            for scheme in _OPENAPI_AUTH_SCHEMES:
-                security_schemes.setdefault(
-                    scheme.scheme_name,
-                    jsonable_encoder(scheme.model, by_alias=True, exclude_none=True),
-                )
-                scheme_requirements.append({scheme.scheme_name: []})
-            paths = schema.get("paths", {})
-            for path, method in secured_ops:
-                operation = paths.get(path, {}).get(method)
-                if not isinstance(operation, dict):
-                    continue
-                op_security = operation.setdefault("security", [])
-                for req in scheme_requirements:
-                    if req not in op_security:
-                        op_security.append(req)
-        app.openapi_schema = schema
-        return schema
-
-    app.openapi = _custom_openapi
 
 
 async def _get_api_token_candidates(
