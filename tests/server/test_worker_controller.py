@@ -2054,3 +2054,108 @@ async def test_cluster_controller_mcp_bridge_skips_updated_events():
             Event(type=EventType.DELETED, data=cluster)
         )
         assert ensure.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_controller_parent_notify_failure_isolates_siblings_and_retries():
+    """A failure publishing one pool must not drop sibling pools/clusters in
+    the same batch, and the failed pool is re-queued until it succeeds."""
+    from gpustack.schemas.clusters import Cluster, WorkerPool
+
+    controller = WorkerController(MagicMock())
+    controller._parent_notify_debounce_seconds = 0.005
+
+    cm = AsyncMock()
+    cm.__aenter__.return_value = AsyncMock()
+    cm.__aexit__.return_value = False
+
+    pool1_attempts = 0
+    published = []
+
+    async def fake_pool_counts(_session, pool_id):
+        nonlocal pool1_attempts
+        if pool_id == 1:
+            pool1_attempts += 1
+            if pool1_attempts == 1:
+                raise RuntimeError("transient db error")
+        return (4, 4)
+
+    async def fake_publish(topic, ev):
+        published.append((topic, ev.id))
+
+    with (
+        patch("gpustack.server.controllers.async_session", return_value=cm),
+        patch.object(
+            WorkerPool,
+            "one_by_id",
+            AsyncMock(side_effect=lambda _s, pid: WorkerPool(id=pid)),
+        ),
+        patch.object(
+            Cluster,
+            "one_by_id",
+            AsyncMock(side_effect=lambda _s, cid: Cluster(id=cid)),
+        ),
+        patch(
+            "gpustack.server.controllers._load_worker_pool_counts",
+            side_effect=fake_pool_counts,
+        ),
+        patch(
+            "gpustack.server.controllers._load_cluster_summary_counts",
+            AsyncMock(return_value=(10, 8, 80, 2)),
+        ),
+        patch(
+            "gpustack.server.controllers.event_bus.publish", side_effect=fake_publish
+        ),
+    ):
+        controller._schedule_parent_notify(1, 10)
+        controller._schedule_parent_notify(2, None)
+        controller._schedule_parent_notify(3, None)
+        task = controller._parent_notify_task
+        assert task is not None
+        await task
+
+    assert pool1_attempts == 2
+    assert published == [
+        ("workerpool", 2),
+        ("workerpool", 3),
+        ("cluster", 10),
+        ("workerpool", 1),
+    ]
+    assert not controller._parent_notify_failures
+
+
+@pytest.mark.asyncio
+async def test_worker_controller_parent_notify_stops_after_max_retries():
+    """A persistently failing parent notification retries up to the bounded
+    limit and then exits cleanly instead of looping forever."""
+    from gpustack.schemas.clusters import WorkerPool
+
+    controller = WorkerController(MagicMock())
+    controller._parent_notify_debounce_seconds = 0.005
+
+    cm = AsyncMock()
+    cm.__aenter__.return_value = AsyncMock()
+    cm.__aexit__.return_value = False
+
+    pool_counts = AsyncMock(side_effect=RuntimeError("persistent db error"))
+
+    with (
+        patch("gpustack.server.controllers.async_session", return_value=cm),
+        patch.object(
+            WorkerPool,
+            "one_by_id",
+            AsyncMock(side_effect=lambda _s, pid: WorkerPool(id=pid)),
+        ),
+        patch(
+            "gpustack.server.controllers._load_worker_pool_counts",
+            pool_counts,
+        ),
+    ):
+        controller._schedule_parent_notify(9, None)
+        task = controller._parent_notify_task
+        assert task is not None
+        await task
+
+    assert pool_counts.await_count == controller._PARENT_NOTIFY_MAX_RETRIES + 1
+    assert not controller._pending_pool_ids
+    assert not controller._parent_notify_failures

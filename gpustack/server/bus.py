@@ -214,9 +214,7 @@ class Subscriber:
             return False
         return self.event_filter is None or self.event_filter(event)
 
-    def try_enqueue_nowait(
-        self, event: Event, *, filter_passed: Optional[bool] = None
-    ) -> Optional[Any]:
+    def try_enqueue_nowait(self, event: Event) -> Optional[Any]:
         """Synchronously enqueue when the queue has room; otherwise return a
         backpressure coroutine to be awaited or spawned by the caller.
 
@@ -229,13 +227,7 @@ class Subscriber:
 
         self._bump(EventCountKind.RECEIVED, event.type)
 
-        if filter_passed is None:
-            passed = self.should_enqueue(event)
-        else:
-            passed = filter_passed and (
-                self.event_types is None or event.type in self.event_types
-            )
-        if not passed:
+        if not self.should_enqueue(event):
             self._bump(EventCountKind.FILTERED, event.type)
             return None
 
@@ -521,13 +513,14 @@ class EventBus:
     def attach_topic(self, topic: str, subscriber: Subscriber) -> None:
         """Attach an existing subscriber to an additional topic.
 
-        When a distributed coordinator is active, subscribes the auxiliary
-        topic on demand for the first local subscriber so replicas with no
-        active watchers incur no cross-instance traffic.
+        When a coordinator is active (local or distributed), subscribes the
+        auxiliary topic on demand for the first local subscriber so publishes
+        routed through the coordinator reach local subscribers while replicas
+        with no active watchers incur no cross-instance traffic.
         """
         first_subscriber = topic not in self.subscribers
         self._register_subscriber(topic, subscriber)
-        if first_subscriber and self.has_distributed_coordinator():
+        if first_subscriber and self._coordinator:
             self._spawn(self._subscribe_to_coordinator(topic))
 
     def add_remote_event_listener(
@@ -682,8 +675,10 @@ class EventBus:
         else:
             detector.put(event.id, event.data)
 
-    async def _process_worker_status_coordinator_event(self, event: Event, topic: str):
-        """Hydrate a cross-instance telemetry event only when UI watchers exist."""
+    async def _process_stateless_coordinator_event(self, event: Event, topic: str):
+        """Hydrate a cross-instance event without diffing against a topic-local
+        ChangeDetector so synthetic wakeups and status telemetry never carry
+        stale ``changed_fields`` and skip DB fetches when unwatched."""
         from gpustack.server.db import async_session
 
         if not self.subscribers.get(topic):
@@ -740,8 +735,8 @@ class EventBus:
             )
             return
 
-        if topic == WORKER_STATUS_TOPIC:
-            await self._process_worker_status_coordinator_event(event, topic)
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
+            await self._process_stateless_coordinator_event(event, topic)
             return
 
         if not self.subscribers.get(topic) and self._remote_listeners.get(topic):
@@ -852,16 +847,8 @@ class EventBus:
             return
 
     def _deliver_to(self, subscribers: Iterable[Subscriber], event: Event) -> None:
-        filter_cache: Dict[Any, bool] = {}
         for subscriber in subscribers:
-            filter_fn = subscriber.event_filter
-            filter_passed: Optional[bool] = None
-            if filter_fn is not None and getattr(filter_fn, "_cacheable", False):
-                filter_passed = filter_cache.get(filter_fn)
-                if filter_passed is None:
-                    filter_passed = bool(filter_fn(event))
-                    filter_cache[filter_fn] = filter_passed
-            coro = subscriber.try_enqueue_nowait(event, filter_passed=filter_passed)
+            coro = subscriber.try_enqueue_nowait(event)
             if coro is not None:
                 self._spawn(coro)
 

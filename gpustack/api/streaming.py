@@ -85,7 +85,6 @@ def tenant_streaming(
     route_key: Optional[Tuple[str, Any]] = None,
     extra_topics: Optional[Iterable[str]] = None,
     use_cache: bool = True,
-    event_filter: Optional[Callable[[Event], bool]] = None,
 ) -> AsyncGenerator[str, None]:
     """Stream resource events within an explicit tenant context.
 
@@ -128,5 +127,4 @@ def tenant_streaming(
         route_key=route_key,
         extra_topics=extra_topics,
         use_cache=use_cache,
-        **({"event_filter": event_filter} if event_filter is not None else {}),
     )

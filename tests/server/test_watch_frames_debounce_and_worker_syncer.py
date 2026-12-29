@@ -28,9 +28,9 @@ from gpustack.server.bus import (
     MODEL_RECONCILE_TOPIC,
     Event,
     EventBus,
-    EventCountKind,
     EventType,
 )
+from gpustack.server.coordinator.local import LocalCoordinator
 from gpustack.server.coordinator.models import get_model_for_topic
 from gpustack.server.worker_instance_cleaner import WorkerInstanceCleaner
 from gpustack.server.worker_syncer import (
@@ -177,91 +177,104 @@ async def test_streaming_uses_stream_heartbeat_interval_while_controllers_keep_d
 
 
 @pytest.mark.asyncio
-async def test_deliver_to_memoizes_cacheable_event_filter_once_per_event():
-    """A _cacheable event_filter runs once per published event across all
-    subscribers sharing it while keeping RECEIVED and FILTERED metrics accurate."""
+async def test_model_reconcile_topic_delivers_through_local_coordinator(monkeypatch):
+    """Under LocalCoordinator (single-server default), Model.subscribe with
+    extra_topics=(MODEL_RECONCILE_TOPIC,) must register with the coordinator so
+    synthetic wakeups reach ModelController without leaking to public watchers."""
     bus = EventBus()
-    calls = 0
+    coordinator = LocalCoordinator()
+    bus.set_coordinator(coordinator)
+    await bus.start()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(ar, "_HEARTBEAT_WHEELS", ar.weakref.WeakKeyDictionary())
 
-    def cacheable_filter(ev: Event) -> bool:
-        nonlocal calls
-        calls += 1
-        return bool(ev.data.get("keep"))
-
-    cacheable_filter._cacheable = True
-
-    subs = [
-        bus.subscribe("model", source=f"w-{i}", event_filter=cacheable_filter)
-        for i in range(10)
-    ]
-
-    await bus.publish(
-        "model", Event(type=EventType.UPDATED, data={"keep": False}, id=1)
+    public_sub = bus.subscribe("model", source="streaming")
+    ctrl_stream = Model.subscribe(
+        source="model_controller",
+        extra_topics=(MODEL_RECONCILE_TOPIC,),
+        replay_existing=False,
     )
-    assert calls == 1
-    for sub in subs:
-        assert sub.queue.empty()
-        assert sub.event_counts[(EventCountKind.RECEIVED, "UPDATED")] == 1
-        assert sub.event_counts[(EventCountKind.FILTERED, "UPDATED")] == 1
+    ctrl_next = asyncio.create_task(ctrl_stream.__anext__())
+    await asyncio.sleep(0)
+    # Allow the coordinator subscription task spawned by attach_topic to run.
+    await asyncio.sleep(0)
 
-    await bus.publish("model", Event(type=EventType.UPDATED, data={"keep": True}, id=2))
-    assert calls == 2
-    for sub in subs:
-        assert sub.queue.qsize() == 1
-        assert sub.event_counts[(EventCountKind.ENQUEUED, "UPDATED")] == 1
+    model = Model(
+        id=42,
+        name="qwen",
+        replicas=1,
+        cluster_id=1,
+        source="huggingface",
+    )
+    await bus.publish(
+        MODEL_RECONCILE_TOPIC,
+        Event(type=EventType.UPDATED, data=model),
+    )
+
+    received = await asyncio.wait_for(ctrl_next, timeout=2.0)
+    assert received.type == EventType.UPDATED
+    assert received.id == 42
+    assert public_sub.queue.empty()
+
+    await ctrl_stream.aclose()
+    bus.unsubscribe("model", public_sub)
+    await bus.stop()
 
 
 @pytest.mark.asyncio
-async def test_streaming_forwards_event_filter_to_bus_pre_enqueue(monkeypatch):
-    """ActiveRecordMixin.streaming forwards event_filter into EventBus so
-    rejected live events never enter subscriber queues."""
+async def test_model_reconcile_ha_wakeup_emits_empty_changed_fields_after_model_edit():
+    """Cross-instance ID-only MODEL_RECONCILE_TOPIC wakeups always deliver
+    empty changed_fields so unrelated prior Model edits never suppress
+    downstream route or catalogue reconciliation."""
     bus = EventBus()
-    monkeypatch.setattr(ar, "event_bus", bus)
-    monkeypatch.setattr(ar, "_HEARTBEAT_WHEELS", ar.weakref.WeakKeyDictionary())
-    monkeypatch.setattr(
-        Cluster, "cached_all", classmethod(lambda cls, **kw: _async_empty())
+    ctrl_sub = bus.subscribe("model", source="model_controller")
+    bus.attach_topic(MODEL_RECONCILE_TOPIC, ctrl_sub)
+
+    model_v1 = Model(
+        id=7,
+        name="qwen",
+        description="first",
+        replicas=1,
+        cluster_id=1,
+        source="huggingface",
+    )
+    model_v2 = Model(
+        id=7,
+        name="qwen",
+        description="second",
+        replicas=1,
+        cluster_id=1,
+        source="huggingface",
     )
 
-    def only_name_changes(ev: Event) -> bool:
-        if ev.type != EventType.UPDATED:
-            return True
-        return "name" in (ev.changed_fields or {})
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=MagicMock())
+    cm.__aexit__ = AsyncMock(return_value=False)
 
-    only_name_changes._cacheable = True
+    with (
+        patch("gpustack.server.db.async_session", return_value=cm),
+        patch.object(Model, "one_by_id", AsyncMock(side_effect=[model_v1, model_v2])),
+    ):
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": 7}, id=7),
+            MODEL_RECONCILE_TOPIC,
+        )
+        first = await ctrl_sub.receive()
+        assert first.id == 7
+        assert first.data.description == "first"
+        assert first.changed_fields == {}
 
-    now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
-    row = Cluster(
-        id=1,
-        name="c1",
-        provider=ClusterProvider.Docker,
-        state=ClusterStateEnum.READY,
-        created_at=now,
-        updated_at=now,
-    )
+        await bus._process_coordinator_event(
+            Event(type=EventType.UPDATED, data={"id": 7}, id=7),
+            MODEL_RECONCILE_TOPIC,
+        )
+        second = await ctrl_sub.receive()
+        assert second.id == 7
+        assert second.data.description == "second"
+        assert second.changed_fields == {}
 
-    stream = Cluster.streaming(event_filter=only_name_changes)
-    task = asyncio.create_task(stream.__anext__())
-    await asyncio.sleep(0)
-
-    subs = bus.subscribers.get("cluster", [])
-    assert len(subs) == 1
-    assert subs[0].event_filter is only_name_changes
-
-    await bus.publish(
-        "cluster",
-        Event(
-            type=EventType.UPDATED,
-            data=row,
-            changed_fields={"ready_workers": (0, 1)},
-            id=1,
-        ),
-    )
-    assert subs[0].queue.empty()
-    assert subs[0].event_counts[(EventCountKind.FILTERED, "UPDATED")] == 1
-
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    await stream.aclose()
+    bus.detach_topic(MODEL_RECONCILE_TOPIC, ctrl_sub)
+    bus.unsubscribe("model", ctrl_sub)
 
 
 def test_model_reconcile_topic_registered_in_model_registry():

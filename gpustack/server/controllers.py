@@ -6671,12 +6671,14 @@ async def calculate_model_destinations(
 
 class WorkerController:
     _PARENT_NOTIFY_DEBOUNCE_SECONDS = 1.0
+    _PARENT_NOTIFY_MAX_RETRIES = 3
 
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
         self._parent_notify_debounce_seconds = self._PARENT_NOTIFY_DEBOUNCE_SECONDS
         self._pending_pool_ids: Set[int] = set()
         self._pending_cluster_ids: Set[int] = set()
+        self._parent_notify_failures: Dict[Tuple[str, int], int] = {}
         self._parent_notify_task: Optional[asyncio.Task] = None
 
     def _schedule_parent_notify(
@@ -6684,8 +6686,10 @@ class WorkerController:
     ) -> None:
         if pool_id is not None:
             self._pending_pool_ids.add(pool_id)
+            self._parent_notify_failures.pop(("pool", pool_id), None)
         if cluster_id is not None:
             self._pending_cluster_ids.add(cluster_id)
+            self._parent_notify_failures.pop(("cluster", cluster_id), None)
         if not self._pending_pool_ids and not self._pending_cluster_ids:
             return
         if self._parent_notify_task is None or self._parent_notify_task.done():
@@ -6693,25 +6697,74 @@ class WorkerController:
                 self._flush_parent_notifications()
             )
 
+    async def _flush_single_parent(
+        self,
+        kind: str,
+        parent_id: int,
+        pending_ids: Set[int],
+        publish_fn: Callable[[AsyncSession, int], Awaitable[None]],
+    ) -> int:
+        key = (kind, parent_id)
+        try:
+            async with async_session() as session:
+                await publish_fn(session, parent_id)
+            self._parent_notify_failures.pop(key, None)
+            return 0
+        except Exception as e:
+            attempts = self._parent_notify_failures.get(key, 0) + 1
+            if attempts <= self._PARENT_NOTIFY_MAX_RETRIES:
+                self._parent_notify_failures[key] = attempts
+                pending_ids.add(parent_id)
+                logger.error(
+                    f"Failed to flush {kind} {parent_id} notification "
+                    f"(attempt {attempts}/{self._PARENT_NOTIFY_MAX_RETRIES}): {e}"
+                )
+                return attempts
+            self._parent_notify_failures.pop(key, None)
+            logger.error(
+                f"Dropping {kind} {parent_id} notification after "
+                f"{self._PARENT_NOTIFY_MAX_RETRIES} failed retries: {e}"
+            )
+            return 0
+
     async def _flush_parent_notifications(self) -> None:
+        retry_backoff = 0.0
         try:
             while self._pending_pool_ids or self._pending_cluster_ids:
-                if self._parent_notify_debounce_seconds > 0:
-                    await asyncio.sleep(self._parent_notify_debounce_seconds)
+                delay = max(self._parent_notify_debounce_seconds, retry_backoff)
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 pool_ids = sorted(self._pending_pool_ids)
                 cluster_ids = sorted(self._pending_cluster_ids)
                 self._pending_pool_ids.clear()
                 self._pending_cluster_ids.clear()
                 if not pool_ids and not cluster_ids:
+                    retry_backoff = 0.0
                     continue
-                try:
-                    async with async_session() as session:
-                        for pool_id in pool_ids:
-                            await self._publish_worker_pool_update(session, pool_id)
-                        for cluster_id in cluster_ids:
-                            await self._publish_cluster_update(session, cluster_id)
-                except Exception as e:
-                    logger.error(f"Failed to flush parent notifications: {e}")
+                max_failed_attempt = 0
+                for pool_id in pool_ids:
+                    attempt = await self._flush_single_parent(
+                        "pool",
+                        pool_id,
+                        self._pending_pool_ids,
+                        self._publish_worker_pool_update,
+                    )
+                    if attempt > max_failed_attempt:
+                        max_failed_attempt = attempt
+                for cluster_id in cluster_ids:
+                    attempt = await self._flush_single_parent(
+                        "cluster",
+                        cluster_id,
+                        self._pending_cluster_ids,
+                        self._publish_cluster_update,
+                    )
+                    if attempt > max_failed_attempt:
+                        max_failed_attempt = attempt
+                if max_failed_attempt > 0:
+                    base = self._parent_notify_debounce_seconds
+                    retry_backoff = min(5.0, base * (2**max_failed_attempt))
+                else:
+                    retry_backoff = 0.0
         except asyncio.CancelledError:
             raise
         finally:

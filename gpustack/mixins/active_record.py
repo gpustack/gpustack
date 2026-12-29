@@ -481,7 +481,6 @@ def _build_streaming_subscribe_kwargs(
     effective_route_key: Optional[Tuple[str, Any]],
     extra_topics: Optional[Iterable[str]],
     use_cache: bool,
-    event_filter: Optional[Callable[[Event], bool]] = None,
 ) -> dict:
     subscribe_kwargs: dict = {"source": "streaming", "options": options}
     if effective_route_key is not None:
@@ -490,8 +489,6 @@ def _build_streaming_subscribe_kwargs(
         subscribe_kwargs["extra_topics"] = extra_topics
     if not use_cache:
         subscribe_kwargs["use_cache"] = False
-    if event_filter is not None:
-        subscribe_kwargs["event_filter"] = event_filter
     return subscribe_kwargs
 
 
@@ -1651,7 +1648,6 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         route_key: Optional[Tuple[str, Any]] = None,
         extra_topics: Optional[Iterable[str]] = None,
         use_cache: bool = True,
-        event_filter: Optional[Callable[[Event], bool]] = None,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1686,7 +1682,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
         events = cls.subscribe(
             **_build_streaming_subscribe_kwargs(
-                options, effective_route_key, extra_topics, use_cache, event_filter
+                options, effective_route_key, extra_topics, use_cache
             )
         )
 
@@ -1704,7 +1700,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             while has_event:
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"
-                elif event_filter is None or event_filter(event):
+                else:
                     formatted, delivered_type, delivered_id = (
                         await cls._stream_one_event(
                             event,
