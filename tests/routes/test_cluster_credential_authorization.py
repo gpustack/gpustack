@@ -12,6 +12,7 @@ from gpustack.schemas.clusters import (
     CloudCredentialUpdate,
     Cluster,
     ClusterCreate,
+    ClusterPublic,
     ClusterProvider,
     ClusterUpdate,
 )
@@ -29,6 +30,9 @@ def context(admin=False, principal_id=101):
 
 @pytest.fixture
 def binding(monkeypatch):
+    # The routes return the ClusterPublic projection, which requires the
+    # timestamps a persisted row carries.
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     cluster = Cluster(
         id=10,
         name="cloud",
@@ -36,6 +40,8 @@ def binding(monkeypatch):
         provider=ClusterProvider.DigitalOcean,
         credential_id=20,
         server_url="https://example.invalid",
+        created_at=now,
+        updated_at=now,
     )
     credential = CloudCredential(
         id=20,
@@ -142,7 +148,8 @@ async def test_cluster_accepts_credential_of_its_owner(
 ):
     result = await call_cluster_route(binding, operation, context(admin, principal_id))
 
-    assert result is binding.cluster
+    assert isinstance(result, ClusterPublic)
+    assert result.id == binding.cluster.id
     binding.lookup.assert_awaited_once_with(binding.session, 20)
     if operation == "create":
         binding.create.assert_awaited_once()

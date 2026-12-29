@@ -2053,6 +2053,38 @@ class TestWatchIsolation:
         error = render_error("--set-string", "gateway.watchIsolation.enabled=false")
         assert "gateway.watchIsolation.enabled must be a boolean" in error
 
+    @pytest.mark.parametrize(
+        ("override", "expect_watch"),
+        [
+            ("gateway=null", False),
+            ("server.ingress=null", True),
+            ("server.ingress.tls=null", True),
+        ],
+    )
+    def test_null_sections_fall_to_their_defaults(self, override, expect_watch):
+        # A section overridden to null must read as its documented default,
+        # not fail the render on a nil pointer.
+        docs = render("--set", self.ENABLE, "--set", override)
+        watch = [
+            d
+            for d in docs
+            if d["kind"] == "Ingress" and d["metadata"]["name"] == "gpustack-watch"
+        ]
+        assert bool(watch) is expect_watch
+        if expect_watch:
+            (rule,) = watch[0]["spec"]["rules"]
+            assert "host" not in rule
+            assert "tls" not in watch[0]["spec"]
+            assert watch[0]["metadata"].get("annotations", {}) == {
+                "higress.io/match-method": "GET",
+                "higress.io/exact-match-query-watch": "true",
+            }
+
+    def test_a_null_higress_core_is_reported_as_a_missing_bundled_gateway(self):
+        error = render_error("--set", f"{self.ENABLE},higress-core=null")
+        assert "requires the bundled Higress gateway" in error
+        assert "nil pointer" not in error
+
     @pytest.fixture
     def resources(self):
         docs = render(
@@ -2089,7 +2121,13 @@ class TestWatchIsolation:
         assert watch["spec"]["tls"] == anchor["spec"]["tls"]
         (rule,) = watch["spec"]["rules"]
         assert rule["host"] == "api.example.org"
-        (root,) = anchor["spec"]["rules"][0]["http"]["paths"]
+        # The anchor also carries the trace-ingest path when the builtin Tempo
+        # is on; the watch routes shadow its root path only.
+        root = next(
+            path
+            for path in anchor["spec"]["rules"][0]["http"]["paths"]
+            if path["path"] == "/"
+        )
         assert root["path"] == "/" and root["pathType"] == "Prefix"
         assert root["backend"]["service"] == {
             "name": "gpustack-server-cluster-ip",

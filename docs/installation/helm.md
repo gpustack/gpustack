@@ -297,11 +297,15 @@ The gateway then carries only client inference traffic, and a gateway restart no
 
 ### Isolating Watch Requests in Higress
 
-If workers must reach the server through the bundled Higress gateway, set `gateway.watchIsolation.enabled=true` on the server release. This requires `higress-core.global.enableIstioAPI=true`. Long-lived Watch streams skip ten inference Wasm filters, allowing the gateway to release old VMs after a rebuild. Authentication and request header cleanup stay enabled.
+Long-lived Watch streams to the server's `/v2` API used to ride the gateway's `/` route, where every request creates a context in each inference Wasm filter. A context pins the Wasm VM generation it was created in, so Higress could not release old VMs while a stream was open. The server now isolates the whole `/v2` prefix from those filters by default: it creates a `<release>-api` Ingress (`/v2`, `pathType: Prefix`) next to its main Ingress and an EnvoyFilter that disables the inference Wasm filters on that route. Authentication and request header cleanup stay enabled; existing streams keep their original route until they reconnect.
 
-A dedicated Ingress matches only new `GET` requests with `watch=true` on the exact paths `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks`, and `/v2/cache-service-instances`. Existing streams keep their original route until they reconnect. Other requests are unchanged.
+The server's `gateway_watch_isolation` setting (`--gateway-watch-isolation`, `GPUSTACK_GATEWAY_WATCH_ISOLATION`) controls it:
 
-Before enabling this option, check Helm ownership if you manually created the `<release>-watch` Ingress or the `<release>-watch-disable-ai-wasm` EnvoyFilter.
+- `auto` (default): enabled when the gateway is Higress 2.2.8 or newer. The version is read from the `app.kubernetes.io/version` label on the `higress-config` ConfigMap, then the `higress-gateway` Deployment, in the gateway namespace; the embedded gateway uses its bundled version. If the version cannot be determined, the isolation is off and the server logs why.
+- `on`: enabled regardless of the gateway version. Use it only on a gateway known to honor a per-route `FilterConfig.disabled`; an older Envoy rejects the whole route configuration.
+- `off`: the resources are not created, and any created earlier are deleted.
+
+For a server older than this one, `gateway.watchIsolation.enabled=true` on the server release remains the manual switch. It requires `higress-core.global.enableIstioAPI=true` and creates a `<release>-watch` Ingress that matches only new `GET` requests with `watch=true` on the exact paths `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks`, and `/v2/cache-service-instances`, plus a `<release>-watch-disable-ai-wasm` EnvoyFilter that skips ten inference Wasm filters. Before enabling it, check Helm ownership if you manually created those resources.
 
 ### Pulling Images From a Private Registry
 
@@ -365,7 +369,7 @@ The most commonly used parameters are listed below. For the complete and authori
 | `server.environmentConfig`             | `{}`                     | Extra environment variables for the GPUStack server.                      |
 | `server.nodeSelector`                  | `{}`                     | Server pod nodeSelector; replaces `global.nodeSelector` when non-empty.    |
 | `gateway.ingressClassname`             | `higress`                | Higress IngressClass name; enables in-cluster gateway mode when found.     |
-| `gateway.watchIsolation.enabled`       | `false`                  | Skip inference filters for [Watch requests](#isolating-watch-requests-in-higress) on the bundled gateway. |
+| `gateway.watchIsolation.enabled`       | `false`                  | Manual Watch isolation for servers that do not isolate the `/v2` route themselves; see [Isolating Watch Requests in Higress](#isolating-watch-requests-in-higress). |
 | `higress-core.enabled`                 | `true`                   | Deploy the bundled Higress gateway; disable if already installed.          |
 | `higress-core.gateway.replicas`        | `2`                      | Higress gateway replica count; keep >= 2 for availability.                 |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Gateway resources; limits raised over the sub-chart defaults. See [Sizing the Higress Gateway](#sizing-the-higress-gateway). |

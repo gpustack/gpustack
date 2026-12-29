@@ -300,11 +300,15 @@ worker:
 
 ### 在 Higress 中隔离 Watch 请求 { #isolating-watch-requests-in-higress }
 
-如果 Worker 必须通过内置 Higress 网关访问 Server，可在 Server 的 Helm release 中设置 `gateway.watchIsolation.enabled=true`，并确保 `higress-core.global.enableIstioAPI=true`。Watch 长连接会跳过十个推理相关的 Wasm 过滤器，避免在 VM 重建后继续占用旧 VM。鉴权和请求头清洗仍然生效。
+指向 Server `/v2` API 的 Watch 长连接过去走网关的 `/` 路由，每个请求都会在每个推理 Wasm 过滤器里创建一个 context。context 会钉住创建它的 Wasm VM 代际，因此只要流还开着，Higress 就无法释放旧 VM。Server 现在默认把整个 `/v2` 前缀与这些过滤器隔离：它在主 Ingress 旁创建一个 `<release>-api` Ingress（`/v2`，`pathType: Prefix`），以及一个在该路由上禁用推理 Wasm 过滤器的 EnvoyFilter。鉴权和请求头清洗仍然生效；已有的流在重连前继续使用原路由。
 
-专用 Ingress 仅匹配带有 `watch=true` 的新 `GET` 请求，路径必须精确匹配 `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks` 或 `/v2/cache-service-instances`。已有的 Watch 流在重连前继续使用原路由。其他请求不受影响。
+由 Server 的 `gateway_watch_isolation` 配置项（`--gateway-watch-isolation`、`GPUSTACK_GATEWAY_WATCH_ISOLATION`）控制：
 
-如果曾手动创建 `<release>-watch` Ingress 或 `<release>-watch-disable-ai-wasm` EnvoyFilter，请在启用前检查这些资源的 Helm 归属。
+- `auto`（默认）：网关为 Higress 2.2.8 及以上时启用。版本号读取网关命名空间中 `higress-config` ConfigMap、其次 `higress-gateway` Deployment 上的 `app.kubernetes.io/version` 标签；内置网关使用其打包的版本。无法确定版本时隔离关闭，Server 会在日志中说明原因。
+- `on`：无论网关版本都启用。仅用于已知支持按路由 `FilterConfig.disabled` 的网关；旧版 Envoy 会拒绝整个路由配置。
+- `off`：不创建资源，并删除之前创建的资源。
+
+对于更早的 Server，Server release 上的 `gateway.watchIsolation.enabled=true` 仍是手动开关。它要求 `higress-core.global.enableIstioAPI=true`，并创建一个 `<release>-watch` Ingress，仅匹配对 `/v2/models`、`/v2/model-instances`、`/v2/model-files`、`/v2/inference-backends`、`/v2/benchmarks` 和 `/v2/cache-service-instances` 精确路径、带 `watch=true` 的新 `GET` 请求，以及一个跳过十个推理 Wasm 过滤器的 `<release>-watch-disable-ai-wasm` EnvoyFilter。启用前，如果曾手动创建这些资源，请检查其 Helm 归属。
 
 ### 从私有镜像仓库拉取镜像 { #pulling-images-from-a-private-registry }
 
@@ -367,7 +371,7 @@ global:
 | `server.environmentConfig` | `{}` | GPUStack Server 的额外环境变量。 |
 | `server.nodeSelector` | `{}` | Server Pod 的 nodeSelector；非空时替换 `global.nodeSelector`。 |
 | `gateway.ingressClassname` | `higress` | Higress IngressClass 名称；找到对应项时启用集群内网关模式。 |
-| `gateway.watchIsolation.enabled` | `false` | 在内置网关上为 [Watch 请求](#isolating-watch-requests-in-higress)跳过推理过滤器。 |
+| `gateway.watchIsolation.enabled` | `false` | 为不会自行隔离 `/v2` 路由的旧版 Server 提供手动的 Watch 隔离；参见 [在 Higress 中隔离 Watch 请求](#isolating-watch-requests-in-higress)。 |
 | `higress-core.enabled` | `true` | 部署内置 Higress 网关；若已安装，则禁用。 |
 | `higress-core.gateway.replicas` | `2` | Higress 网关副本数；保持 >= 2 以保证可用性。 |
 | `higress-core.gateway.resources` | limits `4` CPU / `4096Mi` | 网关资源；limits 高于子 Chart 默认值。参见 [Higress 网关资源配置](#sizing-the-higress-gateway)。 |

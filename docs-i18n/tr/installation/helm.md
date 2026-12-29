@@ -304,11 +304,15 @@ Böylece ağ geçidi yalnızca istemci çıkarım trafiğini taşır ve ağ geç
 
 ### Higress'te Watch İsteklerini Ayırma { #isolating-watch-requests-in-higress }
 
-Çalışanların sunucuya birlikte gelen Higress ağ geçidi üzerinden erişmesi gerekiyorsa sunucunun Helm sürümünde `gateway.watchIsolation.enabled=true` ayarını kullanın. Bunun için `higress-core.global.enableIstioAPI=true` gerekir. Uzun süre açık kalan Watch akışları çıkarım için kullanılan on Wasm filtresini atlar. Böylece VM'ler yeniden oluşturulduğunda eskileri serbest bırakılabilir. Kimlik doğrulama ve istek başlığı temizliği etkin kalır.
+Sunucunun `/v2` API'sine uzun süre açık kalan Watch akışları daha önce ağ geçidinin `/` rotasını kullanıyordu; bu rotada her istek her çıkarım Wasm filtresinde bir bağlam oluşturur. Bağlam, oluşturulduğu Wasm VM kuşağını sabit tutar, bu yüzden akış açık kaldığı sürece Higress eski VM'leri serbest bırakamazdı. Sunucu artık `/v2` önekünün tamamını bu filtrelerden varsayılan olarak ayırır: ana Ingress'in yanına bir `<release>-api` Ingress (`/v2`, `pathType: Prefix`) ve bu rotada çıkarım Wasm filtrelerini devre dışı bırakan bir EnvoyFilter oluşturur. Kimlik doğrulama ve istek başlığı temizliği etkin kalır; mevcut akışlar yeniden bağlanana kadar özgün rotayı kullanır.
 
-Ayrı Ingress yalnızca `watch=true` içeren ve yolu `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` veya `/v2/cache-service-instances` ile tam eşleşen yeni `GET` isteklerine uygulanır. Açık akışlar yeniden bağlanana kadar eski rotayı kullanır. Diğer istekler etkilenmez.
+Sunucunun `gateway_watch_isolation` ayarı (`--gateway-watch-isolation`, `GPUSTACK_GATEWAY_WATCH_ISOLATION`) bunu kontrol eder:
 
-`<release>-watch` Ingress veya `<release>-watch-disable-ai-wasm` EnvoyFilter kaynağını elle oluşturduysanız bu ayarı etkinleştirmeden önce kaynakların hangi Helm sürümüne ait olduğunu kontrol edin.
+- `auto` (varsayılan): ağ geçidi Higress 2.2.8 veya daha yeniyse etkin. Sürüm, ağ geçidi ad alanındaki `higress-config` ConfigMap, ardından `higress-gateway` Deployment üzerindeki `app.kubernetes.io/version` etiketinden okunur; gömülü ağ geçidi paketlenen sürümünü kullanır. Sürüm belirlenemezse ayırma kapalıdır ve sunucu nedenini günlüğe yazar.
+- `on`: ağ geçidi sürümünden bağımsız olarak etkin. Yalnızca rotaya özgü `FilterConfig.disabled` değerini dikkate aldığı bilinen bir ağ geçidinde kullanın; eski bir Envoy rota yapılandırmasının tamamını reddeder.
+- `off`: kaynaklar oluşturulmaz, daha önce oluşturulanlar silinir.
+
+Bundan daha eski bir sunucu için sunucu sürümünde `gateway.watchIsolation.enabled=true` ayarı elle kullanılan anahtar olarak kalır. `higress-core.global.enableIstioAPI=true` gerektirir ve yalnızca `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` ve `/v2/cache-service-instances` tam yollarına `watch=true` ile yapılan yeni `GET` istekleriyle eşleşen bir `<release>-watch` Ingress ile on çıkarım Wasm filtresini atlayan bir `<release>-watch-disable-ai-wasm` EnvoyFilter oluşturur. Bu kaynakları elle oluşturduysanız etkinleştirmeden önce Helm sahipliğini kontrol edin.
 
 ### Özel Kayıttan İmaj Çekme { #pulling-images-from-a-private-registry }
 
@@ -371,7 +375,7 @@ En sık kullanılan parametreler aşağıda listelenmiştir. Tam ve yetkili list
 | `server.environmentConfig`             | `{}`                     | GPUStack sunucusu için ekstra ortam değişkenleri. |
 | `server.nodeSelector`                  | `{}`                     | Sunucu bölmesi nodeSelector; boş olmadığında `global.nodeSelector`'in yerine geçer. |
 | `gateway.ingressClassname`             | `higress`                | Higress Giriş Sınıfı adı; bulunduğunda küme içi ağ geçidi modunu etkinleştirir. |
-| `gateway.watchIsolation.enabled`       | `false`                  | Birlikte gelen ağ geçidinde [Watch istekleri](#isolating-watch-requests-in-higress) için çıkarım filtrelerini atlar. |
+| `gateway.watchIsolation.enabled`       | `false`                  | `/v2` rotasını kendisi ayırmayan eski sunucular için elle Watch ayırma; bkz. [Higress'te Watch İsteklerini Ayırma](#isolating-watch-requests-in-higress). |
 | `higress-core.enabled`                 | `true`                   | Birlikte verilen Higress ağ geçidini dağıtın; Zaten yüklüyse devre dışı bırakın. |
 | `higress-core.gateway.replicas`        | `2`                      | Higress ağ geçidi kopya sayısı; kullanılabilirlik için >= 2 tutun. |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ağ geçidi kaynakları; limits, alt chart varsayılanlarının üzerine çıkarılmıştır. Bkz. [Higress Ağ Geçidi Kaynak Boyutlandırma](#sizing-the-higress-gateway). |
