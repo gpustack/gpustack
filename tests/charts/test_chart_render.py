@@ -2023,6 +2023,30 @@ class TestGuards:
             ), f"{name} covers the nodes it serves and must not be confined"
 
 
+class TestServerIngressMcpHub:
+    """The aggregate MCP hub rides the control-plane Ingress's catch-all: the
+    server serves ``/mcp-hub`` like every other control-plane path, without a
+    dedicated MCP ingress and without exact routes of its own."""
+
+    def ingress(self, docs: list[dict]) -> dict:
+        for doc in docs:
+            if doc["kind"] == "Ingress" and doc["metadata"]["name"] == "gpustack":
+                return doc
+        pytest.fail("Ingress/gpustack not rendered")
+
+    def test_the_hub_rides_the_catch_all_to_the_server_service(self):
+        docs = render("--set", "server.ingress.hostname=gpustack.example.com")
+        paths = self.ingress(docs)["spec"]["rules"][0]["http"]["paths"]
+
+        assert not [path for path in paths if path["path"].startswith("/mcp-hub")]
+        root = next(path for path in paths if path["path"] == "/")
+        assert root["pathType"] == "Prefix"
+        assert root["backend"]["service"] == {
+            "name": "gpustack-server-cluster-ip",
+            "port": {"number": 30080},
+        }
+
+
 class TestGatewayTLSVersions:
     """The chart's Ingress is the anchor the whole gateway's TLS floor comes from.
 

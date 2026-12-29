@@ -6,16 +6,22 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 from unittest.mock import MagicMock, patch
+from packaging.version import Version
+
 from gpustack.gateway.plugins import (
+    DELEGATED_MCP_PLUGIN_RELEASE,
     HigressPlugin,
+    delegated_mcp_pass_through_supported,
     get_plugin_url_prefix,
     get_plugin_url_with_name_and_version,
+    plugin_release,
     supported_plugins,
     http_path_prefix,
     plugin_spec_overrides,
     get_local_plugin_url,
     published_plugin_urls,
     verify_published_plugin_modules,
+    warn_delegated_mcp_unsupported,
 )
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.schemas.config import GatewayModeEnum
@@ -39,6 +45,7 @@ from gpustack.gateway import (
 )
 from gpustack.gateway.ext_auth import ext_auth_override
 from gpustack.gateway.utils import (
+    MCP_HUB_PATH,
     async_video_regexes,
     fallback_ingress_name,
     model_route_ingress_name,
@@ -296,6 +303,7 @@ class TestSupportedPlugins:
             "ai-statistics",
             "gpustack-ext-auth",
             "gpustack-generic-proxy-router",
+            "gpustack-mcp-provider",
             # the standalone model-mapper module was folded into gpustack-lb
             # (the context role reuses its CR name and behaviour), and the lb
             # capability band ships as separate modules.
@@ -307,6 +315,50 @@ class TestSupportedPlugins:
             "gpustack-set-header-pre-route",
         ]:
             assert expected in names, f"{expected} not found in supported_plugins"
+
+
+class TestPluginRelease:
+    def test_the_bundled_release_carries_the_delegated_pass_through(self):
+        """The manifest names one release beside its per-plugin numbers, and
+        that is the number the pass-through is gated on. The package pyproject
+        pins must carry it: below it the helper's route renders inert."""
+        assert isinstance(plugin_release, Version)
+        assert delegated_mcp_pass_through_supported() is True
+
+    @pytest.mark.parametrize(
+        "release, supported",
+        [
+            (Version(DELEGATED_MCP_PLUGIN_RELEASE), True),
+            (Version("0.7.1"), False),
+            (None, False),
+        ],
+    )
+    def test_the_delegated_pass_through_follows_the_release(
+        self, monkeypatch, release, supported
+    ):
+        """Read at call time, so the rendering follows the package loaded
+        rather than a number pinned here; an unparseable release is too old."""
+        monkeypatch.setattr("gpustack.gateway.plugins.plugin_release", release)
+
+        assert delegated_mcp_pass_through_supported() is supported
+
+    def test_the_warning_is_one_line_and_only_while_a_route_is_inert(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr("gpustack.gateway.plugins.plugin_release", Version("0.7.1"))
+        with caplog.at_level(logging.WARNING, logger="gpustack.gateway.plugins"):
+            warn_delegated_mcp_unsupported(False)
+            warn_delegated_mcp_unsupported(True)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "predates 0.7.2" in warnings[0].getMessage()
+        assert "0.7.1" in warnings[0].getMessage()
+
+        caplog.clear()
+        monkeypatch.setattr("gpustack.gateway.plugins.plugin_release", Version("0.7.2"))
+        with caplog.at_level(logging.WARNING, logger="gpustack.gateway.plugins"):
+            warn_delegated_mcp_unsupported(True)
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
 class TestExtAuthPlugin:
@@ -342,7 +394,8 @@ class TestExtAuthPlugin:
         _, spec = self._build(namespace="default", gateway_namespace="higress-system")
         assert spec.defaultConfigDisable is False
         assert spec.defaultConfig["route_match_regexes"] == [
-            r"^default/ai\-route\-route\-"
+            r"^default/ai\-route\-route\-",
+            r"^default/mcp\-server\-",
         ]
         # No hand-written _rules_ anywhere: it cannot coexist with matchRules,
         # which the controller overwrites it with as soon as they are non-empty.
@@ -352,7 +405,10 @@ class TestExtAuthPlugin:
         _, spec = self._build(
             namespace="higress-system", gateway_namespace="higress-system"
         )
-        assert spec.defaultConfig["route_match_regexes"] == [r"^ai\-route\-route\-"]
+        assert spec.defaultConfig["route_match_regexes"] == [
+            r"^ai\-route\-route\-",
+            r"^mcp\-server\-",
+        ]
 
     def test_access_policy_never_appears_globally(self):
         """In defaultConfig it would declare every route public -- the exact
@@ -780,6 +836,30 @@ class TestGenericProxyRouterVideo:
             fallback_ingress_name(model_route_ingress_name(12)),
         )
 
+    def test_the_mcp_block_is_deployment_level_and_hub_path_only(self):
+        # The router parses one deployment-level config, so a match rule
+        # would not inherit aliasNameMapping / videoRegexes / tokenEstimation.
+        # Keeping mcp in defaultConfig leaves those keys intact, and its exact
+        # hub path is what keeps it off every other route. The block carries
+        # only static shape -- the header name, where public paths live, which
+        # Org is spelled without a prefix -- because the router keeps no table:
+        # every value here is one this module defines, rendered so the plugin
+        # never carries a second copy of the convention.
+        spec = self._spec()
+        assert spec.matchRules == []
+        assert spec.defaultConfig["mcp"] == {
+            "enabled": True,
+            "hubPath": MCP_HUB_PATH,
+            "serverHeader": "x-gpustack-mcp-server",
+            "publicPathPrefix": "/mcp/",
+            "defaultOwner": "default",
+        }
+        assert spec.defaultConfig["aliasNameMapping"] == {}
+        assert spec.defaultConfig["videoRegexes"] == async_video_regexes
+        assert spec.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
+            model_route_ingress_prefix
+        ]
+
     def test_video_paths_are_body_driven_too(self):
         # The create has no regex: it is an ordinary model request whose
         # body names the route, which is what ``enableOnPathSuffix`` gates.
@@ -820,6 +900,20 @@ class TestGenericProxyRouterOverride:
         # route's contextTokens / hasImage group works with nothing set here.
         # The block is only for tuning or turning it off.
         assert "tokenEstimation" not in self._default_config({})
+
+    def test_the_mcp_block_keeps_the_operator_token_estimation(self):
+        # Both keys live in the one deployment-level config, so a match rule
+        # cannot drop one while carrying the other.
+        cfg = make_cfg(
+            "http://127.0.0.1:30080",
+            {self.ROUTER: {"config": {"tokenEstimation": {"encoding": "o200k_base"}}}},
+        )
+
+        spec = generic_proxy_router_plugin(cfg=cfg)[1]
+
+        assert spec.matchRules == []
+        assert spec.defaultConfig["mcp"]["hubPath"] == MCP_HUB_PATH
+        assert spec.defaultConfig["tokenEstimation"] == {"encoding": "o200k_base"}
 
     def test_an_empty_block_is_the_plugin_default_spelt_out(self):
         # Renders as {}, which the plugin reads the same as absent: on with
