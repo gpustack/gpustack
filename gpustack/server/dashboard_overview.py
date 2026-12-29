@@ -50,7 +50,7 @@ from gpustack.server.bus import event_bus
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
     _instance_worker_ids,
-    fresh_worker_cache_session,
+    prepare_worker_cache_read,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -574,15 +574,12 @@ async def _load_overview_worker_stats(
         ).where(Worker.deleted_at.is_(None))
         if owner_id is not None:
             stmt = stmt.where(Worker.owner_principal_id == owner_id)
-        async with fresh_worker_cache_session(session) as (
-            read_session,
-            captured_version,
-        ):
-            res = await read_session.exec(stmt.execution_options(autoflush=False))
-            light_rows = list(res.all()) if res is not None else []
-            statuses_by_id = await resolve_worker_statuses(
-                read_session, [(row[0], row[1]) for row in light_rows]
-            )
+        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
+        res = await session.exec(stmt.execution_options(autoflush=False))
+        light_rows = list(res.all()) if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
         rows = [
             (row[0], row[2], row[3], row[4], statuses_by_id.get(row[0]))
             for row in light_rows

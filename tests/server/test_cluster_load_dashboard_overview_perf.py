@@ -346,7 +346,7 @@ async def test_dashboard_overview_raw_projection_tenant_isolation_and_version_gu
             org_role=None,
         )
 
-        async with AsyncSession(engine) as session:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
             summary_all = await dashboard_overview.get_resource_summary(
                 session, admin_ctx, owner_id=None
             )
@@ -656,7 +656,7 @@ async def test_cluster_streaming_replays_live_counts_and_recovers_after_count_fa
 async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasses_cache(
     monkeypatch, tmp_path
 ):
-    from sqlalchemy import text
+    from sqlalchemy import event as sa_event, text
     from gpustack.schemas.principals import PrincipalType
 
     await cache.clear()
@@ -669,6 +669,20 @@ async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasse
 
     db_path = tmp_path / "rr_snapshot.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+
+    # Enable WAL and emit explicit BEGIN on SQLAlchemy transaction start so
+    # SELECT queries genuinely hold a REPEATABLE READ snapshot until commit().
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_wal(dbapi_conn, _record):
+        dbapi_conn.isolation_level = None
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.close()
+
+    @sa_event.listens_for(engine.sync_engine, "begin")
+    def _emit_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Cluster.__table__.create)
@@ -676,7 +690,7 @@ async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasse
             await conn.run_sync(Model.__table__.create)
             await conn.run_sync(ModelInstance.__table__.create)
 
-        async with AsyncSession(engine) as session:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
             session.add(
                 Cluster(
                     id=1,
@@ -697,26 +711,32 @@ async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasse
             org_role=None,
         )
 
-        # Open a caller session whose transaction snapshot is fixed at 2 workers
-        # (simulating MySQL/OceanBase REPEATABLE READ after an earlier SELECT).
-        async with AsyncSession(engine) as caller_session:
-            await caller_session.exec(text("SELECT id FROM clusters"))
-
-            # Another connection commits a 3rd worker with a new vendor after the
-            # caller's snapshot was established, before any cache fill runs.
-            async with AsyncSession(engine) as writer_session:
-                writer_session.add(_make_worker(3, cluster_id=1, vendor="AMD"))
-                await writer_session.commit()
+        async def _pin_snapshot_and_commit_worker(wid: int, vendor: str):
+            """Return an AsyncSession pinned to the pre-commit snapshot while
+            another connection commits worker ``wid``."""
+            caller = AsyncSession(engine, expire_on_commit=False)
+            await caller.exec(text("SELECT id FROM clusters"))
+            async with AsyncSession(engine, expire_on_commit=False) as writer:
+                writer.add(_make_worker(wid, cluster_id=1, vendor=vendor))
+                await writer.commit()
             cluster_load._invalidate_cluster_load_on_worker_event(
                 Event(
                     type=EventType.CREATED,
-                    id=3,
+                    id=wid,
                     data=SimpleNamespace(cluster_id=1),
                 )
             )
+            # Prove the caller's open transaction really sees the old snapshot
+            # before prepare_worker_cache_read runs.
+            pre_count = (
+                await caller.exec(text("SELECT COUNT(*) FROM workers"))
+            ).scalar_one()
+            return caller, pre_count
 
-            # All four cache paths must read from a fresh session and see 3 workers
-            # (never pinning the caller's 2-worker REPEATABLE READ snapshot).
+        # 1. cluster_load (allow_commit=True): ends old snapshot and caches 3.
+        caller, pre_count = await _pin_snapshot_and_commit_worker(3, "NVIDIA")
+        try:
+            assert pre_count == 2
             c1 = Cluster(
                 id=1,
                 name="c1",
@@ -724,37 +744,145 @@ async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasse
                 state=ClusterStateEnum.READY,
                 owner_principal_id=1,
             )
-            await cluster_load.populate_clusters_summary_and_load(caller_session, [c1])
+            await cluster_load.populate_clusters_summary_and_load(caller, [c1])
             assert c1._workers == 3
             assert cluster_load._CLUSTER_WORKER_BUCKET_CACHE[1][1]["workers"] == 3
+        finally:
+            await caller.close()
 
+        # 2. dashboard (allow_commit=True): ends old snapshot and caches 4.
+        caller, pre_count = await _pin_snapshot_and_commit_worker(4, "NVIDIA")
+        try:
+            assert pre_count == 3
             with dashboard_route._dashboard_worker_summary_scope():
                 w_cnt, g_cnt, _ = await dashboard_route._load_dashboard_worker_summary(
-                    caller_session, cluster_id=1
+                    caller, cluster_id=1
                 )
-                assert (w_cnt, g_cnt) == (3, 3)
-
-            overview = await dashboard_overview.get_resource_summary(
-                caller_session, admin_ctx, owner_id=None
+                assert (w_cnt, g_cnt) == (4, 4)
+            assert (
+                dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE[(1, None)][1][0]
+                == 4
             )
-            assert overview.workers.total == 3
+        finally:
+            await caller.close()
 
-            vendors = await cluster_accelerators.cluster_vendors(caller_session, 1)
-            assert vendors == {"nvidia", "amd"}
+        # 3. dashboard_overview (allow_commit=True): ends old snapshot and caches 5.
+        caller, pre_count = await _pin_snapshot_and_commit_worker(5, "NVIDIA")
+        try:
+            assert pre_count == 4
+            overview = await dashboard_overview.get_resource_summary(
+                caller, admin_ctx, owner_id=None
+            )
+            assert overview.workers.total == 5
+            assert (
+                dashboard_overview._OVERVIEW_WORKER_STATS_TTL_CACHE[None][
+                    1
+                ].worker_group.total
+                == 5
+            )
+        finally:
+            await caller.close()
 
-        # Verify use_cache=False bypasses stale _CLUSTER_WORKER_BUCKET_CACHE
+        # 4. cluster_vendors (allow_commit=False): keeps caller's transaction
+        # untouched and skips caching the old snapshot so fresh sessions see AMD.
+        caller, pre_count = await _pin_snapshot_and_commit_worker(6, "AMD")
+        try:
+            assert pre_count == 5
+            stale_vendors = await cluster_accelerators.cluster_vendors(caller, 1)
+            assert stale_vendors == {"nvidia"}
+            assert 1 not in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
+        finally:
+            await caller.close()
+
+        async with AsyncSession(engine, expire_on_commit=False) as fresh_session:
+            fresh_vendors = await cluster_accelerators.cluster_vendors(fresh_session, 1)
+            assert fresh_vendors == {"nvidia", "amd"}
+            assert 1 in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
+
+        # 5. use_cache=False bypasses _CLUSTER_WORKER_BUCKET_CACHE
         # (used by WorkerController._publish_cluster_update).
         cluster_load._CLUSTER_WORKER_BUCKET_CACHE[1] = (
             cluster_load.monotonic(),
             {"workers": 99, "ready_workers": 99, "gpus": 999},
         )
-        async with AsyncSession(engine) as session:
+        async with AsyncSession(engine, expire_on_commit=False) as session:
             assert await cluster_load.load_cluster_summary_counts(
                 session, 1, use_cache=True
             ) == (99, 99, 999, 0)
             assert await cluster_load.load_cluster_summary_counts(
                 session, 1, use_cache=False
-            ) == (3, 3, 3, 0)
+            ) == (6, 6, 6, 0)
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    from sqlalchemy import text
+    from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+    await cache.clear()
+    monkeypatch.setattr(cluster_load, "_CLUSTER_LOAD_CACHE_MIN_WORKERS", 0)
+    monkeypatch.setattr(cluster_accelerators, "_CLUSTER_VENDORS_CACHE_THRESHOLD", 0)
+
+    db_path = tmp_path / "small_pool.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=3,
+        max_overflow=0,
+        pool_timeout=1.5,
+    )
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+            await conn.run_sync(ModelInstance.__table__.create)
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(_make_worker(1, cluster_id=1, vendor="NVIDIA"))
+            await session.commit()
+
+        # Run 5 concurrent callers over a 3-connection pool; holding a second
+        # connection per caller would deadlock and hit pool_timeout=1.5s.
+        async def _run_cluster_load():
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await session.exec(text("SELECT 1"))
+                c1 = Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+                await cluster_load.populate_clusters_summary_and_load(session, [c1])
+                return c1._workers
+
+        async def _run_vendors():
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await session.exec(text("SELECT 1"))
+                return await cluster_accelerators.cluster_vendors(session, 1)
+
+        counts = await asyncio.gather(*[_run_cluster_load() for _ in range(5)])
+        assert counts == [1] * 5
+
+        cluster_accelerators.invalidate_cluster_vendors_cache()
+        vendor_sets = await asyncio.gather(*[_run_vendors() for _ in range(5)])
+        assert vendor_sets == [{"nvidia"}] * 5
     finally:
         await cache.clear()
         await engine.dispose()

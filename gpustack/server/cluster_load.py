@@ -1,17 +1,15 @@
 """Live cluster-level resource load aggregation over READY workers."""
 
 import asyncio
-from contextlib import asynccontextmanager
 import json
 import logging
 import math
 from datetime import datetime, timezone
 from time import monotonic
-from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from cachetools import LRUCache
 from sqlalchemy import Text, case, cast, func
-from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -53,35 +51,45 @@ def worker_cache_version() -> int:
     return _worker_cache_version
 
 
-@asynccontextmanager
-async def fresh_worker_cache_session(
+async def prepare_worker_cache_read(
     session: Any,
-) -> AsyncIterator[Tuple[Any, Optional[int]]]:
-    """Yield ``(read_session, captured_version)`` for a version-guarded cache fill.
+    *,
+    allow_commit: bool = False,
+) -> Optional[int]:
+    """Return a ``worker_cache_version()`` safe to guard a TTL cache fill on
+    ``session``, or ``None`` if the caller must skip writing to the cache.
 
-    When ``session`` is a clean ``AsyncSession`` bound to an ``AsyncEngine``,
-    captures ``worker_cache_version()`` before opening a short-lived read
-    session on that engine so ``REPEATABLE READ`` snapshots fixed by earlier
-    queries on ``session`` (e.g. MySQL/OceanBase) cannot populate process caches
-    with pre-commit worker rows.
-
-    Returns ``captured_version=None`` when the read must stay on ``session``
-    (mocks, connection-bound transactions, or sessions with uncommitted writes),
-    signalling callers not to store the result in process-local TTL caches.
+    Always reuses ``session`` (never checking out a second connection from the
+    shared DB pool, which would deadlock under concurrency when the pool is full):
+    - PostgreSQL / openGauss run at READ COMMITTED by default, so a clean
+      session observes committed worker rows without ending its transaction.
+    - MySQL / OceanBase (REPEATABLE READ) and SQLite snapshot transactions keep
+      the snapshot from an earlier query until that transaction ends. Clean
+      read-only callers with ``allow_commit=True`` end the prior transaction via
+      ``await session.commit()`` when ``expire_on_commit`` is False (or no ORM
+      objects are loaded in ``identity_map``), then capture the version. Callers
+      that cannot end their transaction (``allow_commit=False``, e.g.
+      ``cluster_vendors``) read on ``session`` and skip caching.
     """
-    if (
-        isinstance(session, AsyncSession)
-        and not session.new
-        and not session.dirty
-        and not session.deleted
-    ):
-        bind = getattr(session, "bind", None)
-        if isinstance(bind, AsyncEngine):
-            captured_version = worker_cache_version()
-            async with AsyncSession(bind, expire_on_commit=False) as read_session:
-                yield read_session, captured_version
-                return
-    yield session, None
+    if not isinstance(session, AsyncSession):
+        return None
+    if session.new or session.dirty or session.deleted:
+        return None
+    dialect = session_dialect_name(session)
+    if dialect == "postgresql":
+        return worker_cache_version()
+    if dialect in ("mysql", "sqlite"):
+        if not session.in_transaction():
+            return worker_cache_version()
+        sync_session = getattr(session, "sync_session", session)
+        if allow_commit and (
+            not getattr(sync_session, "expire_on_commit", True)
+            or not session.identity_map
+        ):
+            await session.commit()
+            return worker_cache_version()
+        return None
+    return None
 
 
 def _cluster_load_lock(key: Tuple[int, ...]) -> asyncio.Lock:
@@ -1165,13 +1173,8 @@ async def _load_cluster_worker_buckets(
         if not still_uncached:
             return buckets
 
-        async with fresh_worker_cache_session(session) as (
-            read_session,
-            captured_version,
-        ):
-            fetched = await _fetch_uncached_cluster_buckets(
-                read_session, still_uncached
-            )
+        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
+        fetched = await _fetch_uncached_cluster_buckets(session, still_uncached)
 
         fill_ts = monotonic()
         can_store = (

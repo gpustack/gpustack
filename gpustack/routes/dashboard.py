@@ -36,8 +36,8 @@ from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import event_bus
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
-    fresh_worker_cache_session,
     has_warm_worker_cache,
+    prepare_worker_cache_read,
     raw_worker_status_text_column,
     resolve_worker_statuses,
     session_dialect_name,
@@ -144,41 +144,29 @@ async def _load_dashboard_worker_summary(
                 cache[cache_key] = summary
             return summary
 
-        async with fresh_worker_cache_session(session) as (
-            read_session,
-            captured_version,
-        ):
-            if (
-                session_dialect_name(read_session) is not None
-                and has_warm_worker_cache()
-            ):
-                stmt = select(
-                    Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state
-                )
-                if cluster_id is not None:
-                    stmt = stmt.where(Worker.cluster_id == cluster_id)
-                if owner_principal_id is not None:
-                    stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
-                light_rows = (
-                    await read_session.exec(stmt.execution_options(autoflush=False))
-                ).all()
-                statuses_by_id = await resolve_worker_statuses(
-                    read_session, [(row[0], row[1]) for row in light_rows]
-                )
-                rows = [
-                    (row[2], row[3], statuses_by_id.get(row[0])) for row in light_rows
-                ]
-            else:
-                stmt = select(
-                    Worker.cluster_id, Worker.state, raw_worker_status_text_column()
-                )
-                if cluster_id is not None:
-                    stmt = stmt.where(Worker.cluster_id == cluster_id)
-                if owner_principal_id is not None:
-                    stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
-                rows = (
-                    await read_session.exec(stmt.execution_options(autoflush=False))
-                ).all()
+        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
+        if session_dialect_name(session) is not None and has_warm_worker_cache():
+            stmt = select(Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state)
+            if cluster_id is not None:
+                stmt = stmt.where(Worker.cluster_id == cluster_id)
+            if owner_principal_id is not None:
+                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+            light_rows = (
+                await session.exec(stmt.execution_options(autoflush=False))
+            ).all()
+            statuses_by_id = await resolve_worker_statuses(
+                session, [(row[0], row[1]) for row in light_rows]
+            )
+            rows = [(row[2], row[3], statuses_by_id.get(row[0])) for row in light_rows]
+        else:
+            stmt = select(
+                Worker.cluster_id, Worker.state, raw_worker_status_text_column()
+            )
+            if cluster_id is not None:
+                stmt = stmt.where(Worker.cluster_id == cluster_id)
+            if owner_principal_id is not None:
+                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+            rows = (await session.exec(stmt.execution_options(autoflush=False))).all()
         if len(rows) > 100:
             summary = await asyncio.to_thread(summarize_worker_rows, rows)
         else:

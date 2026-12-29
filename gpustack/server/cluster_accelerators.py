@@ -12,7 +12,7 @@ from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import event_bus, event_field
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
-    fresh_worker_cache_session,
+    prepare_worker_cache_read,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -111,27 +111,24 @@ async def cluster_vendors(session: AsyncSession, cluster_id: Optional[int]) -> S
             and (now - cached[0]) < _CLUSTER_VENDORS_CACHE_TTL_SECONDS
         ):
             return set(cached[1])
-        async with fresh_worker_cache_session(session) as (
-            read_session,
-            captured_version,
-        ):
-            res = await read_session.exec(
-                select(
-                    Worker.id,
-                    Worker.updated_at,
-                    Worker.gpu_device_configs,
-                )
-                .where(
-                    Worker.cluster_id == cluster_id,
-                    Worker.state == WorkerStateEnum.READY,
-                    Worker.deleted_at.is_(None),
-                )
-                .execution_options(autoflush=False)
+        captured_version = await prepare_worker_cache_read(session, allow_commit=False)
+        res = await session.exec(
+            select(
+                Worker.id,
+                Worker.updated_at,
+                Worker.gpu_device_configs,
             )
-            light_rows = list(res.all()) if res is not None else []
-            statuses_by_id = await resolve_worker_statuses(
-                read_session, [(row[0], row[1]) for row in light_rows]
+            .where(
+                Worker.cluster_id == cluster_id,
+                Worker.state == WorkerStateEnum.READY,
+                Worker.deleted_at.is_(None),
             )
+            .execution_options(autoflush=False)
+        )
+        light_rows = list(res.all()) if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
         rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
         if len(rows) > _CLUSTER_VENDORS_CACHE_THRESHOLD:
             vendors = await asyncio.to_thread(_extract_vendors_from_raw_rows, rows)
