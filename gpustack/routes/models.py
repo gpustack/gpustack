@@ -122,10 +122,11 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
     assert_resource_visible,
+    cluster_scoped_system,
     tenant_list_conditions,
 )
 from gpustack.server.db import async_session
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType, changed_scalar
 from gpustack.server.deps import (
     ListParamsDep,
     SessionDep,
@@ -302,6 +303,9 @@ async def get_models(
         fields["backend"] = backend
 
     if params.watch:
+        stream_kwargs = {}
+        if cluster_scoped_system(ctx):
+            stream_kwargs["event_filter"] = _worker_model_watch_event_filter
         return StreamingResponse(
             tenant_streaming(
                 Model,
@@ -310,6 +314,7 @@ async def get_models(
                 fuzzy_fields=fuzzy_fields,
                 filter_func=_make_model_watch_filter(categories, state),
                 event_transform=_add_watch_fingerprint,
+                **stream_kwargs,
             ),
             media_type="text/event-stream",
         )
@@ -400,9 +405,53 @@ def _with_fingerprint(public: ModelPublic) -> ModelPublic:
 ModelWriteResponse = Annotated[ModelPublic, AfterValidator(_with_fingerprint)]
 
 
+_MODEL_UI_ONLY_WATCH_FIELDS = frozenset(
+    {
+        "ready_replicas",
+        "state",
+        "state_message",
+        "role_status",
+        "degradations",
+        "has_stale_lora_instances",
+        "pd_revision_state",
+        "updated_at",
+    }
+)
+
+
+def _worker_model_watch_event_filter(event: Event) -> bool:
+    """Skip UI-only model status updates on worker watch streams.
+
+    Workers only consume model specification fields, creation, and deletion;
+    skipping controller-maintained status counter updates avoids fanning out
+    every deployment state transition to every worker watch connection.
+    """
+    if event.type != EventType.UPDATED:
+        return True
+    changed = event.changed_fields
+    if not changed:
+        return bool(event.changes_unknown)
+    for field, delta in changed.items():
+        if field in _MODEL_UI_ONLY_WATCH_FIELDS:
+            continue
+        if field == "stale" and isinstance(delta, tuple) and len(delta) == 2:
+            old_val = changed_scalar(delta[0])
+            new_val = changed_scalar(delta[1])
+            if not old_val and not new_val:
+                continue
+        return True
+    return False
+
+
+_worker_model_watch_event_filter._cacheable = True
+
+
 async def _add_watch_fingerprint(event: Event) -> None:
     if isinstance(event.data, ModelPublic):
         _with_fingerprint(event.data)
+
+
+_add_watch_fingerprint._cacheable = True
 
 
 def _check_configuration(request: Optional[Request], model: Model) -> None:

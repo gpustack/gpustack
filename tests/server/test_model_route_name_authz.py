@@ -176,9 +176,12 @@ def caller(monkeypatch):
     async def _no_priority(*args, **kwargs):
         return None
 
+    async def _allow_scope(request, user):
+        return None
+
     monkeypatch.setattr(token_route, "_resolve_caller", _resolve_caller)
     monkeypatch.setattr(token_route, "gateway_token_auth", lambda request: None)
-    monkeypatch.setattr(token_route, "inference_scope", lambda request, user: None)
+    monkeypatch.setattr(token_route, "inference_scope", _allow_scope)
     monkeypatch.setattr(token_route, "_caller_priority", _no_priority)
     return state
 

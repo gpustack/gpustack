@@ -57,7 +57,7 @@ from gpustack.security import (
     verify_secret_key_digest,
     get_key_pair,
 )
-from gpustack.server.cache import delete_cache_by_key
+from gpustack.server.cache import delete_cache_by_key, get_cache_by_key_sync
 from gpustack.server.passwords import verify_password
 from gpustack.server.services import APIKeyService, RevokedSessionService, UserService
 from gpustack.server.trace_db import (
@@ -905,11 +905,15 @@ async def _get_api_token_candidates(
     session: Optional[AsyncSession], access_key: str
 ) -> List[ApiKey]:
     """An exact key owns its credential; legacy markers are independent candidates."""
-    service = APIKeyService(session)
     if access_key and parse_hyphen_uuid(access_key) is None:
-        api_key = await service.get_by_access_key(access_key)
+        cached_key = get_cache_by_key_sync(APIKeyService.get_by_access_key, access_key)
+        if cached_key is not None:
+            return [cached_key]
+        api_key = await APIKeyService(session).get_by_access_key(access_key)
         if api_key is not None:
             return [api_key]
+
+    service = APIKeyService(session)
 
     # Both representations can coexist, so a lookup hit alone cannot choose
     # which deployment-token row owns the presented secret.
@@ -953,9 +957,13 @@ async def get_user_from_api_token(
                     plaintexts.append(token)
 
             if await verify_api_key(api_key, plaintexts):
-                user: Optional[User] = await UserService(session).get_by_id(
-                    user_id=api_key.user_id,
+                user: Optional[User] = get_cache_by_key_sync(
+                    UserService.get_by_id, api_key.user_id
                 )
+                if user is None:
+                    user = await UserService(session).get_by_id(
+                        user_id=api_key.user_id,
+                    )
                 if user is None:
                     return None, None
                 return user, api_key
@@ -1143,7 +1151,7 @@ def get_scopes(
     return [PermissionScope.ALL]
 
 
-def inference_scope(
+async def inference_scope(
     request: Request, _current_user: Annotated[User, Depends(get_current_user)]
 ):
     scopes = get_scopes(request, _current_user)
@@ -1153,7 +1161,7 @@ def inference_scope(
         )
 
 
-def management_scope(
+async def management_scope(
     request: Request, _current_user: Annotated[User, Depends(get_current_user)]
 ):
     scopes = get_scopes(request, _current_user)

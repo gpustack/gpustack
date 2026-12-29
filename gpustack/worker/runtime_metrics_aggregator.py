@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from time import monotonic
+from types import SimpleNamespace
 from typing import Callable, Iterator, Tuple
 from cachetools import LRUCache, TTLCache
 from prometheus_client.core import (  # noqa: F401
@@ -136,6 +137,7 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
 
 _WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
 _MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS = 60.0
+_ASSIGNED_MODEL_CACHE_TTL_SECONDS = 60.0
 
 
 # sgl-router counts every HTTP route at ingress, including probes and scrapes.
@@ -189,6 +191,11 @@ class RuntimeMetricsAggregator:
         self._force_worker_refresh = False
 
         self._runtime_version_cache = TTLCache(maxsize=1024, ttl=300)
+        # Per-worker TTL cache for Models referenced by locally assigned
+        # ModelInstances so workers avoid watching all cluster Models.
+        self._assigned_model_cache = TTLCache(
+            maxsize=256, ttl=_ASSIGNED_MODEL_CACHE_TTL_SECONDS
+        )
         # A revision is immutable. Only keep the engine names, never its launch inputs.
         self._pd_families = LRUCache(maxsize=1024)
 
@@ -445,8 +452,12 @@ class RuntimeMetricsAggregator:
         ):
             return backend
         if model is None:
+            model = self._assigned_model_cache.get(model_id)
+        if model is None:
             try:
                 model = self._clientset.models.get(model_id)
+                if model is not None and model_id is not None:
+                    self._assigned_model_cache[model_id] = model
             except Exception as e:
                 logger.warning(
                     "Cannot resolve backend family owner for model %s: %s",
@@ -653,8 +664,44 @@ class RuntimeMetricsAggregator:
             },
             use_cache=True,
         )
-        models = self._clientset.models.list(use_cache=True)
+        models = self._load_models_for_instances(model_instances)
         return model_instances, models
+
+    def _load_models_for_instances(self, model_instances):
+        items = getattr(model_instances, "items", None) if model_instances else None
+        if not items:
+            self._assigned_model_cache.clear()
+            return SimpleNamespace(items=[])
+        models_client = self._clientset.models
+        if getattr(models_client, "_watch_started", False) or not callable(
+            getattr(models_client, "get", None)
+        ):
+            return models_client.list(use_cache=True)
+
+        model_ids = {
+            mi.model_id for mi in items if getattr(mi, "model_id", None) is not None
+        }
+        for stale_id in list(self._assigned_model_cache.keys()):
+            if stale_id not in model_ids:
+                self._assigned_model_cache.pop(stale_id, None)
+
+        resolved = []
+        for mid in sorted(model_ids):
+            model = self._assigned_model_cache.get(mid)
+            if model is None:
+                try:
+                    model = models_client.get(id=mid, use_cache=False)
+                except Exception as exc:
+                    self._warn_once(
+                        ("model_fetch", mid),
+                        f"Failed to fetch assigned model {mid} for runtime metrics: {exc}",
+                    )
+                    continue
+                if model is not None:
+                    self._assigned_model_cache[mid] = model
+            if model is not None:
+                resolved.append(model)
+        return SimpleNamespace(items=resolved)
 
     def _update_model_instance(self, id: int, expected_instance=None, **kwargs):
         try:

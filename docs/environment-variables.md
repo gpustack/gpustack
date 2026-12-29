@@ -95,6 +95,7 @@ Set these on the server container and restart it. Empty values leave the corresp
 | Variable                            | Description                  | Default | Applies to |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Server cache TTL in seconds. | `600`   | Server     |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | TTL in seconds for post-commit-invalidated authentication caches (`UserService.get_by_id`, `APIKeyService.get_by_access_key`) on single-node servers. Multi-replica deployments continue to use `GPUSTACK_SERVER_CACHE_TTL_SECONDS`. Credential edits made directly in the database (bypassing ORM hooks) can take up to this TTL (1 hour by default) to apply on a single node. | `3600`  | Server     |
 
 ### Authentication & Security
 

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Query
@@ -281,6 +282,7 @@ async def create_api_key(
     class_id = await ensure_key_class_allowed(
         session, user, key_in.request_priority_class_id
     )
+    hashed_secret_key = await asyncio.to_thread(get_secret_hash, secret_key)
     try:
         api_key = ApiKey(
             name=key_in.name,
@@ -288,7 +290,7 @@ async def create_api_key(
             user_id=user.id,
             owner_principal_id=target_org_id,
             access_key=access_key,
-            hashed_secret_key=get_secret_hash(secret_key),
+            hashed_secret_key=hashed_secret_key,
             # None whenever the eligibility test refuses -- for a custom key,
             # that is what ``GATEWAY_AUTH_ALLOW_CUSTOM_KEYS`` decides. A key
             # created while the switch was off is not stranded: it has no

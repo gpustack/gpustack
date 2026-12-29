@@ -99,6 +99,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | 变量                            | 说明                  | 默认值 | 适用对象 |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Server 缓存 TTL，单位为秒。 | `600`   | Server     |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | 单节点 Server 上提交后主动失效的认证缓存（`UserService.get_by_id`、`APIKeyService.get_by_access_key`）TTL，单位为秒。多副本部署继续使用 `GPUSTACK_SERVER_CACHE_TTL_SECONDS`。直接修改数据库中的凭据（绕过 ORM 钩子）在单节点上最多可能需要等待该 TTL（默认 1 小时）才会生效。 | `3600`  | Server     |
 
 ### 身份认证与安全 { #authentication-security }
 

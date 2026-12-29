@@ -74,6 +74,9 @@ _VLLM_PD_RESPONSE_ID = re.compile(
 )
 
 
+_GATEWAY_HOP_HEADER_BYTES = GATEWAY_HOP_HEADER.lower().encode("latin-1")
+
+
 class GatewayHopMiddleware:
     """Trust and remove the gateway tracing marker at the server boundary."""
 
@@ -83,6 +86,18 @@ class GatewayHopMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        # Fast path: skip Starlette Header/MutableHeaders allocation when the
+        # gateway hop header is absent (the common case for direct worker traffic).
+        raw_headers = scope.get("headers") or ()
+        has_hop_header = any(
+            k == _GATEWAY_HOP_HEADER_BYTES or k.lower() == _GATEWAY_HOP_HEADER_BYTES
+            for k, _ in raw_headers
+        )
+        if not has_hop_header:
+            scope.setdefault("state", {})[GATEWAY_HOP_TRUSTED_STATE] = False
             await self.app(scope, receive, send)
             return
 
@@ -1038,6 +1053,11 @@ class RefreshTokenMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = scope.get("headers") or ()
+        if not any(k == b"cookie" or k.lower() == b"cookie" for k, _ in raw_headers):
             await self.app(scope, receive, send)
             return
 

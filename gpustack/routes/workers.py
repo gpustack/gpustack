@@ -12,8 +12,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
-from pydantic import StringConstraints
+from pydantic import StringConstraints, ValidationError
 
 from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
@@ -1183,11 +1184,16 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 else None
             )
             existing_api_key = _existing_api_key(existing_principal)
+            hashed_secret_key = (
+                await asyncio.to_thread(get_secret_hash, secret_key)
+                if existing_api_key is None
+                else None
+            )
             to_create_apikey = (
                 ApiKey(
                     name=f'{system_name_prefix}-{hashed_suffix}',
                     access_key=access_key,
-                    hashed_secret_key=get_secret_hash(secret_key),
+                    hashed_secret_key=hashed_secret_key,
                     secret_key_digest=new_secret_key_digest(
                         secret_key=secret_key, is_custom=False, access_key=access_key
                     ),
@@ -1315,9 +1321,18 @@ async def delete_worker(
                 )
 
 
+async def _parse_worker_status(request: Request) -> WorkerStatusStored:
+    """Validate worker status directly from JSON bytes via pydantic-core."""
+    body = await request.body()
+    try:
+        return WorkerStatusStored.model_validate_json(body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from None
+
+
 async def create_worker_status(
     user: CurrentUserDep,
-    input: WorkerStatusStored,
+    input: WorkerStatusStored = Depends(_parse_worker_status),
     include_identity: bool = False,
 ):
     if user.worker is None:

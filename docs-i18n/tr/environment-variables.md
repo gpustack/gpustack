@@ -99,6 +99,7 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Saniyeler içinde sunucu önbelleği TTL. | `600`   | Sunucu |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | Tek düğümlü sunucularda commit sonrası geçersiz kılınan kimlik doğrulama önbellekleri (`UserService.get_by_id`, `APIKeyService.get_by_access_key`) için saniye cinsinden TTL. Çoklu replika dağıtımları `GPUSTACK_SERVER_CACHE_TTL_SECONDS` değerini kullanmaya devam eder. Doğrudan veritabanında yapılan (ORM kancalarını atlayan) kimlik bilgisi düzenlemelerinin tek bir düğümde uygulanması bu TTL süresine kadar (varsayılan olarak 1 saat) sürebilir. | `3600`  | Sunucu |
 
 ### Kimlik Doğrulama ve Güvenlik { #authentication-security }
 

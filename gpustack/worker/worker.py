@@ -454,7 +454,8 @@ class Worker:
             # what those loops launch and probe.
             run_periodically_in_thread(self._cache_provider_manager.sync, 60)
 
-            self._create_async_task(self._serve_manager.watch_models())
+            # Models referenced by locally assigned instances are fetched on demand
+            # and cached per worker by ServeManager and RuntimeMetricsAggregator.
             self._create_async_task(self._serve_manager.watch_model_instances_event())
             self._create_async_task(self._serve_manager.watch_model_instances())
             self._create_async_task(self._benchmark_manager.watch_benchmarks_event())

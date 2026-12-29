@@ -83,7 +83,7 @@ from gpustack.server.cache import (
     locked_cached,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event, event_bus
+from gpustack.server.bus import Event, EventType, changed_scalar, event_bus
 from gpustack.server.db import async_session
 from gpustack.server.cache_services import (
     report_cache_warnings,
@@ -137,6 +137,14 @@ class RouteTargetResolution(NamedTuple):
     weight: int
 
 
+def _auth_cache_ttl() -> int:
+    """Use a longer TTL for post-commit-invalidated auth caches on single-node
+    servers so thousands of worker credentials do not churn the DB every 10m."""
+    if is_distributed_cache_enabled():
+        return envs.SERVER_CACHE_TTL_SECONDS
+    return envs.AUTH_CACHE_TTL_SECONDS
+
+
 class UserService:
 
     def __init__(self, session: Optional[AsyncSession] = None):
@@ -144,9 +152,12 @@ class UserService:
         lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=_auth_cache_ttl)
     async def get_by_id(self, user_id: int) -> Optional[User]:
-        options = [selectinload(User.worker), selectinload(User.cluster)]
+        options = [
+            selectinload(User.worker).defer(Worker.status),
+            selectinload(User.cluster),
+        ]
         if self.session is not None:
             result = await User.one_by_id(self.session, user_id, options=options)
             if result is None:
@@ -614,7 +625,7 @@ class APIKeyService:
         lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=_auth_cache_ttl)
     async def get_by_access_key(self, access_key: str) -> Optional[ApiKey]:
         """Look up a live key by its access key, for authentication.
 
@@ -955,6 +966,44 @@ def get_worker_commit_gen(worker_id: int) -> int:
     return _worker_commit_gen.get(worker_id, 0)
 
 
+def _invalidate_user_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            UserService.get_by_id, event.id, sync_coordinator=False
+        )
+    data = getattr(event, "data", None)
+    username = getattr(data, "username", None) or getattr(data, "name", None)
+    if username:
+        invalidate_cache_by_key_sync(
+            UserService.get_by_username, username, sync_coordinator=False
+        )
+    changed = getattr(event, "changed_fields", None)
+    if isinstance(changed, dict):
+        for field in ("username", "name"):
+            raw = changed.get(field)
+            if isinstance(raw, tuple) and len(raw) == 2:
+                old_name = changed_scalar(raw[0])
+                if old_name and old_name != username:
+                    invalidate_cache_by_key_sync(
+                        UserService.get_by_username,
+                        old_name,
+                        sync_coordinator=False,
+                    )
+
+
+def _invalidate_api_key_cache_on_commit(event: Event) -> None:
+    data = getattr(event, "data", None)
+    access_key = getattr(data, "access_key", None)
+    if access_key:
+        invalidate_cache_by_key_sync(
+            APIKeyService.get_by_access_key, access_key, sync_coordinator=False
+        )
+
+
+register_post_commit_hook("principal", _invalidate_user_cache_on_commit)
+register_post_commit_hook("apikey", _invalidate_api_key_cache_on_commit)
+
+
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
     if event.id is None:
         return
@@ -965,6 +1014,26 @@ def _invalidate_worker_cache_on_commit(event: Event) -> None:
         WorkerService.get_by_id, event.id, sync_coordinator=False
     )
     invalidate_worker_status_snapshot(event.id)
+    data = getattr(event, "data", None)
+    changed = getattr(event, "changed_fields", None)
+    principal_id = getattr(data, "system_principal_id", None)
+    should_evict_principal = event.type in (EventType.CREATED, EventType.DELETED) or (
+        isinstance(changed, dict)
+        and ("deleted_at" in changed or "system_principal_id" in changed)
+    )
+    if should_evict_principal:
+        if principal_id is not None:
+            invalidate_cache_by_key_sync(
+                UserService.get_by_id, principal_id, sync_coordinator=False
+            )
+        if isinstance(changed, dict):
+            raw = changed.get("system_principal_id")
+            if isinstance(raw, tuple) and len(raw) == 2:
+                old_pid = changed_scalar(raw[0])
+                if old_pid is not None and old_pid != principal_id:
+                    invalidate_cache_by_key_sync(
+                        UserService.get_by_id, old_pid, sync_coordinator=False
+                    )
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
