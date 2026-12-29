@@ -643,3 +643,268 @@ def test_rdma_port_info_falls_back_to_worker_name_getter_and_keeps_init_port(
     assert info.labels["pci_bdf"] == ""
     assert info.labels["rate_gbps"] == "200"
     assert samples_by_name["gpustack:worker_rdma_port_state"].value == 2.0
+
+
+def test_cache_service_metrics_proxy_relays_loopback_metrics(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    captured = {}
+
+    class _FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/plain; version=0.0.4"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_bytes(self):
+            yield b"lmcache_mp_l1_usage_ratio 0.5\n"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            captured["client_kwargs"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url):
+            captured["method"] = method
+            captured["url"] = url
+            return _FakeResponse()
+
+    monkeypatch.setattr(exporter_module.httpx, "Client", _FakeClient)
+
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda instance_id: (
+            (40011, "/metrics") if instance_id == 31 else None
+        ),
+    )
+    client = TestClient(exporter._build_app())
+
+    resp = client.get("/cache-service-metrics/31")
+    assert resp.status_code == 200
+    assert resp.text == "lmcache_mp_l1_usage_ratio 0.5\n"
+    assert captured["method"] == "GET"
+    assert captured["url"] == "http://127.0.0.1:40011/metrics"
+    assert captured["client_kwargs"]["follow_redirects"] is False
+    assert captured["client_kwargs"]["trust_env"] is False
+
+    # Unknown instances return 404 without making any upstream call.
+    assert client.get("/cache-service-metrics/999").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        None,
+        (True, "/metrics"),
+        (0, "/metrics"),
+        (70000, "/metrics"),
+        (40011, "/../env"),
+        (40011, "/./metrics"),
+        (40011, "//metrics"),
+        (40011, "/%2e%2e/env"),
+        (40011, "/metrics foo"),
+        (40011, "/metrics\x7f"),
+        (40011, "/metrics?x=1"),
+        (40011, "http://127.0.0.1/env"),
+    ],
+)
+def test_cache_service_metrics_proxy_rejects_invalid_targets(target):
+    from fastapi.testclient import TestClient
+
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda _instance_id: target,
+    )
+    client = TestClient(exporter._build_app())
+
+    assert client.get("/cache-service-metrics/31").status_code == 404
+
+
+@pytest.mark.parametrize("status_code", [302, 401, 500])
+def test_cache_service_metrics_proxy_rejects_non_200_responses(
+    monkeypatch, status_code
+):
+    from fastapi.testclient import TestClient
+
+    class _FakeResponse:
+        def __init__(self):
+            self.status_code = status_code
+            self.headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_bytes(self):
+            yield b"secret"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url):
+            return _FakeResponse()
+
+    monkeypatch.setattr(exporter_module.httpx, "Client", _FakeClient)
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda _id: (40011, "/metrics"),
+    )
+    client = TestClient(exporter._build_app())
+
+    resp = client.get("/cache-service-metrics/31")
+    assert resp.status_code == 502
+    assert resp.content == b""
+
+
+def test_cache_service_metrics_proxy_caps_oversized_responses(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(exporter_module, "MAX_CACHE_SERVICE_METRICS_BYTES", 8)
+
+    class _FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/plain"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_bytes(self):
+            yield b"0123456789"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url):
+            return _FakeResponse()
+
+    monkeypatch.setattr(exporter_module.httpx, "Client", _FakeClient)
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda _id: (40011, "/metrics"),
+    )
+    client = TestClient(exporter._build_app())
+
+    assert client.get("/cache-service-metrics/31").status_code == 502
+
+
+def test_cache_service_metrics_proxy_returns_503_on_connect_error(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url):
+            raise exporter_module.httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(exporter_module.httpx, "Client", _FakeClient)
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda _id: (40011, "/metrics"),
+    )
+    client = TestClient(exporter._build_app())
+
+    assert client.get("/cache-service-metrics/31").status_code == 503
+
+
+def test_cache_service_metrics_proxy_enforces_overall_deadline(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    clock = [100.0]
+    monkeypatch.setattr(exporter_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(exporter_module, "CACHE_SERVICE_METRICS_TIMEOUT_SECONDS", 5.0)
+
+    class _FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/plain"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def iter_bytes(self):
+            yield b"first\n"
+            clock[0] += 6.0
+            yield b"second\n"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url):
+            return _FakeResponse()
+
+    monkeypatch.setattr(exporter_module.httpx, "Client", _FakeClient)
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=True),
+        collector=None,
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        cache_service_metrics_target_getter=lambda _id: (40011, "/metrics"),
+    )
+    client = TestClient(exporter._build_app())
+
+    assert client.get("/cache-service-metrics/31").status_code == 503

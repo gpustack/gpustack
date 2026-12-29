@@ -520,8 +520,9 @@ async def test_managed_cache_service_yields_direct_target_per_instance(monkeypat
                 "gpustack_target_type": "cache-service",
                 "worker_name": "worker-2",
                 "cache_service_instance_id": "31",
+                "__metrics_path__": "/cache-service-metrics/31",
             },
-            "targets": ["10.0.0.5:40011"],
+            "targets": ["10.0.0.5:10151"],
         }
     ]
     # Only running services are considered; the state filter lives in the
@@ -558,12 +559,13 @@ async def test_managed_cache_service_emits_group_per_instance(monkeypatch):
         (
             g["labels"]["worker_name"],
             g["labels"]["cache_service_instance_id"],
+            g["labels"]["__metrics_path__"],
             g["targets"],
         )
         for g in groups
     ] == [
-        ("node-a", "31", ["10.0.0.5:40011"]),
-        ("node-b", "32", ["10.0.0.6:40021"]),
+        ("node-a", "31", "/cache-service-metrics/31", ["10.0.0.5:10151"]),
+        ("node-b", "32", "/cache-service-metrics/32", ["10.0.0.6:10151"]),
     ]
     for group in groups:
         assert group["labels"]["cache_service_id"] == "3"
@@ -596,11 +598,13 @@ async def test_managed_cache_service_instance_follows_its_workers_proxy_split(
     proxied = await _metrics_targets(session=SimpleNamespace(), is_proxy=True)
 
     (direct_group,) = _cache_groups(direct)
-    assert direct_group["targets"] == ["10.0.0.5:40011"]
+    assert direct_group["targets"] == ["10.0.0.5:10151"]
+    assert direct_group["labels"]["__metrics_path__"] == "/cache-service-metrics/31"
     (proxy_group,) = _cache_groups(proxied)
     # Proxied scrapes go through the server tunnel, which addresses the
     # worker by its private IP.
-    assert proxy_group["targets"] == ["192.168.1.6:40021"]
+    assert proxy_group["targets"] == ["192.168.1.6:10151"]
+    assert proxy_group["labels"]["__metrics_path__"] == "/cache-service-metrics/32"
     assert proxy_group["labels"]["cache_service_instance_id"] == "32"
 
 
@@ -707,6 +711,22 @@ async def test_l2_metrics_target_accepts_full_url(monkeypatch):
     assert group["targets"] == ["store.example.com:9443"]
     assert group["labels"]["__metrics_path__"] == "/store/metrics"
     assert group["labels"]["__scheme__"] == "https"
+
+
+@pytest.mark.asyncio
+async def test_managed_cache_service_excluded_when_worker_metrics_disabled(monkeypatch):
+    """A worker with its metrics exporter disabled cannot relay local cache
+    service metrics."""
+    _patch_target_sources(
+        monkeypatch,
+        workers=[_worker(metrics_port=-1)],
+        services=[_cache_service()],
+        instances=[_instance()],
+    )
+
+    for is_proxy in (False, True):
+        targets = await _metrics_targets(session=SimpleNamespace(), is_proxy=is_proxy)
+        assert _cache_groups(targets) == []
 
 
 @pytest.mark.asyncio
