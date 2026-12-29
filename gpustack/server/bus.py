@@ -214,7 +214,9 @@ class Subscriber:
             return False
         return self.event_filter is None or self.event_filter(event)
 
-    def try_enqueue_nowait(self, event: Event) -> Optional[Any]:
+    def try_enqueue_nowait(
+        self, event: Event, *, filter_passed: Optional[bool] = None
+    ) -> Optional[Any]:
         """Synchronously enqueue when the queue has room; otherwise return a
         backpressure coroutine to be awaited or spawned by the caller.
 
@@ -227,7 +229,13 @@ class Subscriber:
 
         self._bump(EventCountKind.RECEIVED, event.type)
 
-        if not self.should_enqueue(event):
+        if filter_passed is None:
+            passed = self.should_enqueue(event)
+        else:
+            passed = filter_passed and (
+                self.event_types is None or event.type in self.event_types
+            )
+        if not passed:
             self._bump(EventCountKind.FILTERED, event.type)
             return None
 
@@ -847,8 +855,16 @@ class EventBus:
             return
 
     def _deliver_to(self, subscribers: Iterable[Subscriber], event: Event) -> None:
+        filter_cache: Dict[Any, bool] = {}
         for subscriber in subscribers:
-            coro = subscriber.try_enqueue_nowait(event)
+            filter_fn = subscriber.event_filter
+            filter_passed: Optional[bool] = None
+            if filter_fn is not None and getattr(filter_fn, "_cacheable", False):
+                filter_passed = filter_cache.get(filter_fn)
+                if filter_passed is None:
+                    filter_passed = bool(filter_fn(event))
+                    filter_cache[filter_fn] = filter_passed
+            coro = subscriber.try_enqueue_nowait(event, filter_passed=filter_passed)
             if coro is not None:
                 self._spawn(coro)
 

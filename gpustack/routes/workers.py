@@ -1,6 +1,8 @@
 import secrets
 import datetime
 import base64
+import functools
+import json
 import uuid
 import logging
 import asyncio
@@ -12,8 +14,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
-from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
-from pydantic import StringConstraints
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse, RedirectResponse
+from pydantic import StringConstraints, ValidationError
 
 from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
@@ -66,7 +69,7 @@ from gpustack.schemas.workers import (
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
 from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_field
-from gpustack.server.cache import is_distributed_cache_enabled
+from gpustack.server.cache import get_cache_by_key_sync, is_distributed_cache_enabled
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
@@ -1052,6 +1055,24 @@ async def _load_registration_candidate_workers(
     )
 
 
+@functools.lru_cache(maxsize=16384)
+def _validate_worker_host_cached(host: str, field_name: str) -> None:
+    """Validate and memoize valid worker host addresses for hot status syncs.
+
+    ``lru_cache`` does not cache raised exceptions, so invalid inputs are
+    always rejected.
+    """
+    validate_host_address(
+        host,
+        field_name=field_name,
+        block_metadata=True,
+        block_private=False,
+        block_loopback=True,
+        block_unspecified=True,
+        block_multicast=True,
+    )
+
+
 def _validate_worker_network_fields(
     worker_in: WorkerStatusStored,
     *,
@@ -1061,28 +1082,36 @@ def _validate_worker_network_fields(
     fields_set = worker_in.model_fields_set
     try:
         if not partial or "ip" in fields_set:
-            validate_host_address(
-                worker_in.ip,
-                field_name="ip",
-                block_metadata=True,
-                block_private=False,
-                block_loopback=True,
-                block_unspecified=True,
-                block_multicast=True,
-            )
-        if not partial or "advertise_address" in fields_set:
-            if worker_in.advertise_address == "":
-                worker_in.advertise_address = None
-            elif worker_in.advertise_address is not None:
+            if isinstance(worker_in.ip, str):
+                _validate_worker_host_cached(worker_in.ip, "ip")
+            else:
                 validate_host_address(
-                    worker_in.advertise_address,
-                    field_name="advertise_address",
+                    worker_in.ip,
+                    field_name="ip",
                     block_metadata=True,
                     block_private=False,
                     block_loopback=True,
                     block_unspecified=True,
                     block_multicast=True,
                 )
+        if not partial or "advertise_address" in fields_set:
+            if worker_in.advertise_address == "":
+                worker_in.advertise_address = None
+            elif worker_in.advertise_address is not None:
+                if isinstance(worker_in.advertise_address, str):
+                    _validate_worker_host_cached(
+                        worker_in.advertise_address, "advertise_address"
+                    )
+                else:
+                    validate_host_address(
+                        worker_in.advertise_address,
+                        field_name="advertise_address",
+                        block_metadata=True,
+                        block_private=False,
+                        block_loopback=True,
+                        block_unspecified=True,
+                        block_multicast=True,
+                    )
         if not partial or "port" in fields_set:
             validate_port(worker_in.port, field_name="port")
         if (
@@ -1183,11 +1212,16 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 else None
             )
             existing_api_key = _existing_api_key(existing_principal)
+            hashed_secret_key = (
+                await asyncio.to_thread(get_secret_hash, secret_key)
+                if existing_api_key is None
+                else None
+            )
             to_create_apikey = (
                 ApiKey(
                     name=f'{system_name_prefix}-{hashed_suffix}',
                     access_key=access_key,
-                    hashed_secret_key=get_secret_hash(secret_key),
+                    hashed_secret_key=hashed_secret_key,
                     secret_key_digest=new_secret_key_digest(
                         secret_key=secret_key, is_custom=False, access_key=access_key
                     ),
@@ -1315,9 +1349,41 @@ async def delete_worker(
                 )
 
 
+async def _parse_worker_status(request: Request) -> WorkerStatusStored:
+    """Validate worker status directly from JSON bytes via pydantic-core."""
+    body = await request.body()
+    try:
+        return WorkerStatusStored.model_validate_json(body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from None
+
+
+def _worker_identity_json_bytes(worker: Worker) -> bytes:
+    """Serialize compact worker identity payload, caching bytes on immutable copies."""
+    if worker.__dict__.get("_eval_cache_immutable", False):
+        cached = worker.__dict__.get("_identity_json_bytes")
+        if cached is not None:
+            return cached
+    payload = json.dumps(
+        {
+            "id": worker.id,
+            "name": worker.name,
+            "ip": worker.ip,
+            "cluster_id": worker.cluster_id,
+            "owner_principal_id": worker.owner_principal_id,
+            "system_principal_id": worker.system_principal_id,
+            "me": True,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if worker.__dict__.get("_eval_cache_immutable", False):
+        worker.__dict__["_identity_json_bytes"] = payload
+    return payload
+
+
 async def create_worker_status(
     user: CurrentUserDep,
-    input: WorkerStatusStored,
+    input: WorkerStatusStored = Depends(_parse_worker_status),
     include_identity: bool = False,
 ):
     if user.worker is None:
@@ -1348,19 +1414,25 @@ async def create_worker_status(
         worker_status_flush_buffer[user.worker.id] = input_dict
 
     if include_identity:
-        worker = await WorkerService().get_by_id(user.worker.id)
+        get_by_id = getattr(WorkerService, "get_by_id", None)
+        worker = None
+        if callable(get_by_id) and getattr(get_by_id, "__qualname__", None):
+            from gpustack.server.cache import fast_memory_cache_dict_and_affixes
+
+            fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(
+                get_by_id
+            )
+            if fast_dict is not None:
+                worker = fast_dict.get(f"{key_prefix}{user.worker.id}{key_suffix}")
+            else:
+                worker = get_cache_by_key_sync(get_by_id, user.worker.id)
+        if worker is None:
+            worker = await WorkerService().get_by_id(user.worker.id)
         if worker is not None and worker.deleted_at is None:
-            return JSONResponse(
+            return Response(
+                content=_worker_identity_json_bytes(worker),
                 status_code=200,
-                content={
-                    "id": worker.id,
-                    "name": worker.name,
-                    "ip": worker.ip,
-                    "cluster_id": worker.cluster_id,
-                    "owner_principal_id": worker.owner_principal_id,
-                    "system_principal_id": worker.system_principal_id,
-                    "me": True,
-                },
+                media_type="application/json",
             )
 
     return Response(status_code=204)

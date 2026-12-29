@@ -175,18 +175,6 @@ api_router = APIRouter(responses=error_responses)
 management_router = APIRouter(
     dependencies=[Depends(_system_route_access), Depends(management_scope)]
 )
-management_router.include_router(
-    grafana.router,
-    prefix="/grafana",
-    dependencies=[Depends(get_admin_user)],
-    include_in_schema=False,
-)
-management_router.include_router(
-    prometheus.router,
-    prefix="/prometheus",
-    dependencies=[Depends(get_admin_user)],
-    include_in_schema=False,
-)
 
 # authed routes
 
@@ -375,11 +363,6 @@ model_routers = [
 ]
 # Worker-only paths complement the shared runtime routes on v1_base_router.
 worker_client_router = APIRouter(dependencies=[Depends(_system_route_access)])
-worker_client_router.include_router(
-    model_instance_ports.router,
-    prefix="/model-instances",
-    include_in_schema=False,
-)
 worker_client_router.add_api_route(
     path="/worker-status",
     endpoint=workers.create_worker_status,
@@ -390,6 +373,11 @@ worker_client_router.add_api_route(
     path="/worker-heartbeat",
     endpoint=workers.heartbeat,
     methods=["POST"],
+    include_in_schema=False,
+)
+worker_client_router.include_router(
+    model_instance_ports.router,
+    prefix="/model-instances",
     include_in_schema=False,
 )
 worker_client_router.add_api_route(
@@ -601,6 +589,18 @@ management_router.include_router(
     dependencies=[Depends(get_current_user)],
     prefix="/proxy",
     tags=["Server-Side Proxy"],
+    include_in_schema=False,
+)
+management_router.include_router(
+    grafana.router,
+    prefix="/grafana",
+    dependencies=[Depends(get_admin_user)],
+    include_in_schema=False,
+)
+management_router.include_router(
+    prometheus.router,
+    prefix="/prometheus",
+    dependencies=[Depends(get_admin_user)],
     include_in_schema=False,
 )
 

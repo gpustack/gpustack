@@ -454,7 +454,10 @@ class Worker:
             # what those loops launch and probe.
             run_periodically_in_thread(self._cache_provider_manager.sync, 60)
 
-            self._create_async_task(self._serve_manager.watch_models())
+            # Workers fetch only the specific Model rows referenced by their own
+            # assigned ModelInstances on demand instead of maintaining a
+            # cluster-wide Model watch stream (eliminating O(N_workers * M_models)
+            # watch connections and deploy/delete fanout on the control plane).
             self._create_async_task(self._serve_manager.watch_model_instances_event())
             self._create_async_task(self._serve_manager.watch_model_instances())
             self._create_async_task(self._benchmark_manager.watch_benchmarks_event())
