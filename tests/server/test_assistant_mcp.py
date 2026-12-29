@@ -491,7 +491,7 @@ async def test_mcp_diagnostics_and_source_tools(app_factory, monkeypatch):
 async def test_cookie_and_reverse_proxy_headers(app_factory):
     create, _ = app_factory
     app = create(server_external_url="https://stack.example")
-    cookie = app.state.jwt_manager.create_jwt_token("owner")
+    cookie = app.state.jwt_manager.create_jwt_token("owner", user_id=11)
     async with (
         app.router.lifespan_context(app),
         _http(app, cookies={auth.SESSION_COOKIE_NAME: cookie}) as client,

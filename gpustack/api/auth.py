@@ -47,10 +47,12 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.security import (
     JWTManager,
     LEGACY_TOKEN_ACCESS_KEY,
+    LOCAL_ADMIN_JWT_PURPOSE,
     is_legacy_token_access_key,
     is_valid_format,
     new_secret_key_digest,
     parse_hyphen_uuid,
+    parse_session_jwt_claims,
     secret_key_digest_usable,
     session_revocation_key,
     verify_hashed_secret,
@@ -720,26 +722,49 @@ def get_access_token(
         raise credentials_exception()
 
 
+def _is_matching_user_principal(user: Optional[User], username: str) -> bool:
+    return (
+        user is not None
+        and user.kind == PrincipalType.USER
+        and user.deleted_at is None
+        and user.name == username
+    )
+
+
 async def get_user_from_jwt_token(
     session: Optional[AsyncSession], jwt_manager: JWTManager, access_token: str
 ) -> Optional[User]:
     try:
         payload = jwt_manager.decode_jwt_token(access_token)
-        username = payload.get("sub")
     except Exception:
         logger.debug("Failed to decode JWT token")
         return None
 
-    if username is None:
+    parsed = parse_session_jwt_claims(payload)
+    if parsed is None:
         return None
+    username, uid, purpose = parsed
 
     revocation_key = session_revocation_key(payload, access_token)
     try:
         if await RevokedSessionService(session).is_revoked(revocation_key):
             return None
-        user = await UserService(session).get_by_username(username)
+        user_service = UserService(session)
+        if purpose == LOCAL_ADMIN_JWT_PURPOSE:
+            user = await user_service.get_by_username(username)
+            if (
+                not _is_matching_user_principal(user, username)
+                or not user.is_admin
+                or (uid is not None and user.id != uid)
+            ):
+                return None
+            return user
+        user = await user_service.get_by_id(uid)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to get user: {e}")
+
+    if not _is_matching_user_principal(user, username):
+        return None
 
     return user
 

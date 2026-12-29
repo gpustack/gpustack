@@ -28,7 +28,11 @@ from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
-from gpustack.security import JWTManager, session_revocation_key
+from gpustack.security import (
+    JWTManager,
+    parse_session_jwt_claims,
+    session_revocation_key,
+)
 from gpustack.api.auth import (
     SESSION_COOKIE_NAME,
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -952,7 +956,8 @@ async def saml_callback(request: Request, session: SessionDep):
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
-        username=username,
+        username=user.name,
+        user_id=user.id,
     )
     response = RedirectResponse(url='/', status_code=303)
     response.set_cookie(
@@ -1268,7 +1273,8 @@ async def oidc_callback(request: Request, session: SessionDep):
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
-        username=username,
+        username=user.name,
+        user_id=user.id,
     )
     response = RedirectResponse(url='/')
     response.delete_cookie(key=OIDC_STATE_COOKIE_NAME)
@@ -1561,7 +1567,10 @@ async def cas_callback(request: Request, session: SessionDep):
 
     await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
-    access_token = jwt_manager.create_jwt_token(username=username)
+    access_token = jwt_manager.create_jwt_token(
+        username=user.name,
+        user_id=user.id,
+    )
     response = RedirectResponse(url="/")
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -1600,6 +1609,7 @@ async def login(
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,
+        user_id=user.id,
     )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -1634,10 +1644,7 @@ async def _revoke_session_cookie(request: Request) -> None:
         payload = jwt_manager.decode_jwt_token(token)
     except Exception:
         return
-    if not isinstance(payload, dict):
-        return
-    subject = payload.get("sub")
-    if not isinstance(subject, str) or not subject:
+    if parse_session_jwt_claims(payload) is None:
         return
 
     now = datetime.now(timezone.utc)

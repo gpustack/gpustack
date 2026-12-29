@@ -43,8 +43,13 @@ from gpustack.schemas.images import (
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
+from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.users import User
-from gpustack.security import JWTManager, session_revocation_key
+from gpustack.security import (
+    JWTManager,
+    parse_session_jwt_claims,
+    session_revocation_key,
+)
 from gpustack.api.auth import (
     GATEWAY_HOP_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -57,7 +62,7 @@ from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
 )
-from gpustack.server.services import RevokedSessionService
+from gpustack.server.services import RevokedSessionService, UserService
 from gpustack.server.worker_request import is_event_stream
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 from gpustack.utils.asgi import get_route_path
@@ -979,6 +984,35 @@ def _response_sets_cookie(set_cookies: list[str], name: str) -> bool:
 _LOGOUT_PATHS = frozenset({"/auth/logout", "/auth/saml/logout/callback"})
 
 
+def _is_renewable_session_user(user: Optional[User], uid: int, username: str) -> bool:
+    return (
+        user is not None
+        and user.id == uid
+        and user.kind == PrincipalType.USER
+        and user.deleted_at is None
+        and user.is_active
+        and user.name == username
+    )
+
+
+async def _verify_refreshable_session(
+    revocation_key: str, uid: int, username: str
+) -> Optional[User]:
+    try:
+        if await RevokedSessionService().is_revoked(revocation_key):
+            return None
+        user = await UserService().get_by_id(uid)
+    except Exception:
+        logger.warning(
+            "Failed to verify session state during cookie refresh; skipping renewal",
+            exc_info=True,
+        )
+        return None
+    if not _is_renewable_session_user(user, uid, username):
+        return None
+    return user
+
+
 async def _maybe_refresh_session_cookies(
     scope: Scope, cookies: dict[str, str], token: str
 ) -> Optional[list[tuple[str, bytes]]]:
@@ -990,7 +1024,11 @@ async def _maybe_refresh_session_cookies(
         return None
     try:
         payload = jwt_manager.decode_jwt_token(token)
-        if not payload:
+        parsed = parse_session_jwt_claims(payload)
+        if parsed is None:
+            return None
+        username, uid, purpose = parsed
+        if purpose is not None or uid is None:
             return None
         # Renew once remaining lifetime falls below 15 minutes, or half the
         # configured lifetime for shorter sessions so fresh tokens are not
@@ -999,20 +1037,14 @@ async def _maybe_refresh_session_cookies(
         renewal_window = min(15 * 60, max_age / 2)
         if payload['exp'] - time.time() < renewal_window:
             revocation_key = session_revocation_key(payload, token)
-            try:
-                if await RevokedSessionService().is_revoked(revocation_key):
-                    return None
-            except Exception:
-                logger.warning(
-                    "Failed to check session revocation state during cookie refresh; "
-                    "skipping renewal",
-                    exc_info=True,
-                )
+            user = await _verify_refreshable_session(revocation_key, uid, username)
+            if user is None:
                 return None
             secure = scope.get("scheme") == "https"
             new_token = jwt_manager.create_jwt_token(
-                username=payload['sub'],
+                username=user.name,
                 sid=revocation_key,
+                user_id=user.id,
             )
             refreshed = [
                 (

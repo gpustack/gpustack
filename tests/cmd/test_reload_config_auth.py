@@ -16,7 +16,7 @@ from gpustack.cmd.reload_config import (
     resolve_scope_headers,
 )
 from gpustack.config.config import Config
-from gpustack.security import JWTManager
+from gpustack.security import JWTManager, LOCAL_ADMIN_JWT_PURPOSE
 
 
 def _args(data_dir, api_key=None, jwt_secret_key=None, admin_username="admin"):
@@ -213,6 +213,8 @@ def test_minted_jwt_decodes_with_same_secret():
     token = mint_admin_jwt("shared-secret", "admin")
     payload = JWTManager(secret_key="shared-secret").decode_jwt_token(token)
     assert payload["sub"] == "admin"
+    assert payload["purpose"] == LOCAL_ADMIN_JWT_PURPOSE
+    assert "uid" not in payload
 
 
 def test_minted_jwt_uses_admin_username_override(tmp_path):
@@ -223,3 +225,4 @@ def test_minted_jwt_uses_admin_username_override(tmp_path):
     token = cookie.split("=", 1)[1]
     payload = JWTManager(secret_key="jwt-secret").decode_jwt_token(token)
     assert payload["sub"] == "root"
+    assert payload["purpose"] == LOCAL_ADMIN_JWT_PURPOSE

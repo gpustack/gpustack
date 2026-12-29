@@ -1284,7 +1284,14 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
     from gpustack.schemas.users import AuthProviderEnum
 
     existing_oidc_user = type(
-        "User", (), {"is_active": True, "source": AuthProviderEnum.OIDC}
+        "User",
+        (),
+        {
+            "id": 1,
+            "name": "user@example.com",
+            "is_active": True,
+            "source": AuthProviderEnum.OIDC,
+        },
     )()
     monkeypatch.setattr(
         "gpustack.routes.auth.User.first_by_fields",
@@ -2503,7 +2510,7 @@ def _auth_hook_session(monkeypatch):
 def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, status):
     from gpustack.server.db import get_session
 
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     calls = []
 
@@ -2573,7 +2580,7 @@ async def test_login_skips_policy_without_app():
 async def test_sso_checks_policy_before_group_sync_and_session(
     monkeypatch, caplog, provider, policy_error
 ):
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     seen = []
 
@@ -2638,7 +2645,7 @@ async def test_sso_checks_policy_before_group_sync_and_session(
     assert seen == [(user, session, None)]
     if policy_error is None:
         assert sync.await_count == (0 if provider == "cas" else 1)
-        issue.assert_called_once_with(username=user.name)
+        issue.assert_called_once_with(username=user.name, user_id=user.id)
         assert response.headers["location"] == "/"
         assert any(
             cookie.startswith(f"{SESSION_COOKIE_NAME}=test-session;")

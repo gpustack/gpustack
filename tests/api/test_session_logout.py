@@ -27,6 +27,7 @@ from gpustack.api.auth import (
 from gpustack.cmd.local_auth import mint_admin_jwt
 from gpustack.config.config import Config
 from gpustack.routes import auth as auth_route
+from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.revoked_sessions import RevokedSession
 from gpustack.security import JWTManager, session_revocation_key
 from gpustack.server import cache as cache_module
@@ -65,6 +66,8 @@ def _make_test_app(monkeypatch, tmp_path, engine, *, expire_minutes: int = 120):
         id=1,
         name="admin",
         username="admin",
+        kind=PrincipalType.USER,
+        deleted_at=None,
         is_admin=True,
         is_active=True,
     )
@@ -78,6 +81,9 @@ def _make_test_app(monkeypatch, tmp_path, engine, *, expire_minutes: int = 120):
     async def fake_get_by_username(self, username):
         return user if username == "admin" else None
 
+    async def fake_get_by_id(self, user_id):
+        return user if user_id == 1 else None
+
     async def fake_get_user_from_api_token(session, token):
         if token == "gpustack_ak_test_secret":
             return user, api_key
@@ -85,6 +91,7 @@ def _make_test_app(monkeypatch, tmp_path, engine, *, expire_minutes: int = 120):
 
     monkeypatch.setattr(auth_route, "authenticate_user", fake_authenticate_user)
     monkeypatch.setattr(UserService, "get_by_username", fake_get_by_username)
+    monkeypatch.setattr(UserService, "get_by_id", fake_get_by_id)
     monkeypatch.setattr(
         "gpustack.api.auth.get_user_from_api_token", fake_get_user_from_api_token
     )
@@ -174,7 +181,7 @@ async def test_logout_near_expiry_does_not_reissue_cookie_and_rejects_reuse(
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
     expiring_token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5)
+        "admin", expires_delta=timedelta(minutes=5), user_id=1
     )
 
     with TestClient(app, base_url="https://localhost") as client:
@@ -236,7 +243,7 @@ async def test_refresh_preserves_sid_and_concurrent_refresh_is_revoked_after_log
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
     original_token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5), sid="shared-sid-1"
+        "admin", expires_delta=timedelta(minutes=5), sid="shared-sid-1", user_id=1
     )
 
     with TestClient(app, base_url="https://localhost") as client:
@@ -275,7 +282,7 @@ async def test_api_key_request_with_ambient_expiring_cookie_does_not_refresh_coo
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
     expiring_token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5)
+        "admin", expires_delta=timedelta(minutes=5), user_id=1
     )
 
     with TestClient(app, base_url="https://localhost") as client:
@@ -298,7 +305,7 @@ async def test_legacy_token_without_sid_revoked_on_logout_and_cli_jwt_works(
     jwt_manager = app.state.jwt_manager
 
     legacy_token = pyjwt.encode(
-        {"sub": "admin", "exp": int(time.time()) + 3600},
+        {"sub": "admin", "uid": 1, "exp": int(time.time()) + 3600},
         jwt_manager.secret_key,
         algorithm=jwt_manager.algorithm,
     )
@@ -334,11 +341,11 @@ async def test_legacy_token_refresh_shares_revocation_key_both_directions(
     jwt_manager = app.state.jwt_manager
 
     legacy_token = pyjwt.encode(
-        {"sub": "admin", "exp": int(time.time()) + 5 * 60},
+        {"sub": "admin", "uid": 1, "exp": int(time.time()) + 5 * 60},
         jwt_manager.secret_key,
         algorithm=jwt_manager.algorithm,
     )
-    expected_key = session_revocation_key({"sub": "admin"}, legacy_token)
+    expected_key = session_revocation_key({"sub": "admin", "uid": 1}, legacy_token)
 
     with TestClient(app, base_url="https://localhost") as client:
         refreshed_resp = client.get(
@@ -371,7 +378,16 @@ async def test_legacy_token_refresh_shares_revocation_key_both_directions(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cookie_case", ["missing", "invalid", "expired", "missing_sub"]
+    "cookie_case",
+    [
+        "missing",
+        "invalid",
+        "expired",
+        "missing_sub",
+        "missing_uid",
+        "malformed_uid",
+        "unknown_purpose",
+    ],
 )
 async def test_logout_ignores_unusable_cookies_without_db_writes(
     monkeypatch, tmp_path, revoked_session_db, cookie_case
@@ -384,12 +400,44 @@ async def test_logout_ignores_unusable_cookies_without_db_writes(
         headers = _cookie_header("not-a-valid-jwt")
     elif cookie_case == "expired":
         expired = jwt_manager.create_jwt_token(
-            "admin", expires_delta=timedelta(seconds=-30)
+            "admin", expires_delta=timedelta(seconds=-30), user_id=1
         )
         headers = _cookie_header(expired)
     elif cookie_case == "missing_sub":
         non_session = jwt_manager.create_token({"consumer": "gpustack-1"})
         headers = _cookie_header(non_session)
+    elif cookie_case == "missing_uid":
+        missing_uid = pyjwt.encode(
+            {"sub": "admin", "sid": "no-uid-sid", "exp": int(time.time()) + 3600},
+            jwt_manager.secret_key,
+            algorithm=jwt_manager.algorithm,
+        )
+        headers = _cookie_header(missing_uid)
+    elif cookie_case == "malformed_uid":
+        malformed_uid = pyjwt.encode(
+            {
+                "sub": "admin",
+                "uid": True,
+                "sid": "bad-uid-sid",
+                "exp": int(time.time()) + 3600,
+            },
+            jwt_manager.secret_key,
+            algorithm=jwt_manager.algorithm,
+        )
+        headers = _cookie_header(malformed_uid)
+    elif cookie_case == "unknown_purpose":
+        unknown_purpose = pyjwt.encode(
+            {
+                "sub": "admin",
+                "uid": 1,
+                "purpose": "other",
+                "sid": "bad-purpose-sid",
+                "exp": int(time.time()) + 3600,
+            },
+            jwt_manager.secret_key,
+            algorithm=jwt_manager.algorithm,
+        )
+        headers = _cookie_header(unknown_purpose)
 
     with TestClient(app, base_url="https://localhost") as client:
         resp = client.post("/auth/logout", headers=headers)
@@ -419,7 +467,9 @@ async def test_saml_logout_callback_revokes_session(
     saml_auth = MagicMock()
     monkeypatch.setattr(auth_route, "init_saml_auth", AsyncMock(return_value=saml_auth))
 
-    token = app.state.jwt_manager.create_jwt_token("admin", sid=f"saml-sid-{method}")
+    token = app.state.jwt_manager.create_jwt_token(
+        "admin", sid=f"saml-sid-{method}", user_id=1
+    )
 
     with TestClient(
         app, base_url="https://localhost", follow_redirects=False
@@ -572,7 +622,9 @@ async def test_logout_clears_cookies_and_returns_500_on_revocation_failure(
     monkeypatch, tmp_path, revoked_session_db, caplog
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db)
-    token = app.state.jwt_manager.create_jwt_token("admin", sid="logout-err-sid")
+    token = app.state.jwt_manager.create_jwt_token(
+        "admin", sid="logout-err-sid", user_id=1
+    )
     monkeypatch.setattr(
         RevokedSessionService,
         "revoke",
@@ -627,7 +679,9 @@ async def test_saml_logout_callback_clears_cookies_and_redirects_on_revocation_f
         "revoke",
         AsyncMock(side_effect=RuntimeError("database unavailable")),
     )
-    token = app.state.jwt_manager.create_jwt_token("admin", sid=f"saml-err-{method}")
+    token = app.state.jwt_manager.create_jwt_token(
+        "admin", sid=f"saml-err-{method}", user_id=1
+    )
 
     with (
         caplog.at_level(logging.ERROR, logger="gpustack.routes.auth"),
@@ -662,7 +716,7 @@ async def test_inflight_refresh_skips_cookies_when_session_logged_out_mid_reques
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
     expiring_token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5), sid="inflight-sid-1"
+        "admin", expires_delta=timedelta(minutes=5), sid="inflight-sid-1", user_id=1
     )
 
     @app.get("/v2/slow-auth")
@@ -695,7 +749,7 @@ async def test_refresh_middleware_skips_renewal_on_revocation_lookup_error(
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
     expiring_token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5), sid="lookup-err-sid"
+        "admin", expires_delta=timedelta(minutes=5), sid="lookup-err-sid", user_id=1
     )
 
     # Allow authentication to succeed, then fail during middleware renewal check.
@@ -734,7 +788,7 @@ async def test_logout_records_revocation_expiry_with_margin(
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=10)
     token = app.state.jwt_manager.create_jwt_token(
-        "admin", expires_delta=timedelta(minutes=5), sid="margin-sid-1"
+        "admin", expires_delta=timedelta(minutes=5), sid="margin-sid-1", user_id=1
     )
     before = datetime.now(timezone.utc)
 

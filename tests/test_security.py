@@ -11,12 +11,15 @@ from gpustack.security import (
     GENERATED_SECRET_KEY_BYTES,
     JWTManager,
     LEGACY_TOKEN_ACCESS_KEY,
+    LOCAL_ADMIN_JWT_PURPOSE,
     SECRET_KEY_DIGEST_ALGORITHM,
     SESSION_ID_MAX_LENGTH,
+    extract_jwt_user_id,
     gateway_digest,
     generate_access_key,
     generate_secret_key,
     new_secret_key_digest,
+    parse_session_jwt_claims,
     secret_key_digest_eligible,
     secret_key_digest_usable,
     session_revocation_key,
@@ -35,9 +38,11 @@ def test_jwt_data_round_trip(payload):
 def test_jwt_session_round_trip():
     manager = JWTManager(secret_key=generate_secret_key())
 
-    claims = manager.decode_jwt_token(manager.create_jwt_token("alice"))
+    claims = manager.decode_jwt_token(manager.create_jwt_token("alice", user_id=7))
 
     assert claims["sub"] == "alice"
+    assert claims["uid"] == 7
+    assert "purpose" not in claims
     assert isinstance(claims["sid"], str) and len(claims["sid"]) == 32
     assert "exp" in claims
 
@@ -49,11 +54,93 @@ def test_jwt_session_preserves_explicit_sid():
         "alice",
         expires_delta=timedelta(minutes=10),
         sid="explicit-session-id",
+        user_id=12,
     )
     claims = manager.decode_jwt_token(token)
 
     assert claims["sub"] == "alice"
+    assert claims["uid"] == 12
     assert claims["sid"] == "explicit-session-id"
+
+
+@pytest.mark.parametrize("invalid_uid", [0, -1, True, False, "7"])
+def test_jwt_create_rejects_invalid_user_id(invalid_uid):
+    manager = JWTManager(secret_key=generate_secret_key())
+
+    with pytest.raises(ValueError, match="user_id must be a positive integer"):
+        manager.create_jwt_token("alice", user_id=invalid_uid)
+
+
+def test_jwt_create_requires_user_id_for_standard_sessions():
+    manager = JWTManager(secret_key=generate_secret_key())
+
+    with pytest.raises(ValueError, match="user_id is required for session JWTs"):
+        manager.create_jwt_token("alice")
+
+
+def test_jwt_create_rejects_unsupported_purpose():
+    manager = JWTManager(secret_key=generate_secret_key())
+
+    with pytest.raises(ValueError, match="Unsupported JWT purpose"):
+        manager.create_jwt_token("alice", user_id=1, purpose="other")
+
+
+def test_jwt_local_admin_purpose_claim():
+    manager = JWTManager(secret_key=generate_secret_key())
+
+    token = manager.create_jwt_token("admin", purpose=LOCAL_ADMIN_JWT_PURPOSE)
+    claims = manager.decode_jwt_token(token)
+
+    assert claims["sub"] == "admin"
+    assert claims["purpose"] == LOCAL_ADMIN_JWT_PURPOSE
+    assert "uid" not in claims
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"sub": "alice", "uid": 5}, ("alice", 5, None)),
+        (
+            {"sub": "admin", "purpose": LOCAL_ADMIN_JWT_PURPOSE},
+            ("admin", None, LOCAL_ADMIN_JWT_PURPOSE),
+        ),
+        (
+            {"sub": "admin", "uid": 1, "purpose": LOCAL_ADMIN_JWT_PURPOSE},
+            ("admin", 1, LOCAL_ADMIN_JWT_PURPOSE),
+        ),
+        ({"sub": "alice"}, None),
+        ({"sub": "alice", "uid": True}, None),
+        ({"sub": "alice", "uid": 0}, None),
+        ({"sub": "alice", "uid": -3}, None),
+        ({"sub": "alice", "uid": "5"}, None),
+        (
+            {"sub": "admin", "uid": "bad", "purpose": LOCAL_ADMIN_JWT_PURPOSE},
+            None,
+        ),
+        ({"sub": "alice", "uid": 5, "purpose": "unknown"}, None),
+        ({"sub": "", "uid": 5}, None),
+        ({"uid": 5}, None),
+        ("not-a-dict", None),
+    ],
+)
+def test_parse_session_jwt_claims(payload, expected):
+    assert parse_session_jwt_claims(payload) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"uid": 1}, 1),
+        ({"uid": 0}, None),
+        ({"uid": -1}, None),
+        ({"uid": True}, None),
+        ({"uid": False}, None),
+        ({"uid": "1"}, None),
+        ({}, None),
+    ],
+)
+def test_extract_jwt_user_id(payload, expected):
+    assert extract_jwt_user_id(payload) == expected
 
 
 def test_session_revocation_key_uses_sid_or_bounded_legacy_digest():
@@ -84,7 +171,7 @@ def test_jwt_rejects_token_signed_with_another_key():
     verifier = JWTManager(secret_key=generate_secret_key())
 
     with pytest.raises(jwt.InvalidSignatureError):
-        verifier.decode_jwt_token(issuer.create_jwt_token("alice"))
+        verifier.decode_jwt_token(issuer.create_jwt_token("alice", user_id=1))
 
 
 @pytest.mark.parametrize("algorithm", ["none", "HS384"])
@@ -99,7 +186,7 @@ def test_jwt_rejects_unconfigured_algorithm(algorithm):
 
 def test_jwt_rejects_header_recursion_as_invalid_token(monkeypatch):
     manager = JWTManager(secret_key=generate_secret_key())
-    token = manager.create_jwt_token("alice")
+    token = manager.create_jwt_token("alice", user_id=1)
     parse_error = RecursionError("JSON nesting exceeds the decoder limit")
 
     def decode_header(data):
