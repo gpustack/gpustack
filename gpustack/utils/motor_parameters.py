@@ -94,7 +94,9 @@ def validate_motor_environment(env: Dict[str, str]) -> None:
         )
 
 
-def validate_motor_engine_parameters(parameters: Optional[List[str]]) -> None:
+def validate_motor_engine_parameters(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> None:
     """Accept one engine endpoint on one Worker for each Motor member."""
     from gpustack.utils.command import find_last_parameter
 
@@ -102,6 +104,6 @@ def validate_motor_engine_parameters(parameters: Optional[List[str]]) -> None:
         ["data-parallel-size", "data_parallel_size", "dp", "dp-size"],
         ["pipeline-parallel-size", "pipeline_parallel_size", "pp", "pp-size"],
     ):
-        value = find_last_parameter(parameters or [], names)
+        value = find_last_parameter(parameters or [], names, tokenized=tokenized)
         if value is not None and value != "1":
             raise ValueError("Motor requires DP1 and PP1 per engine.")
