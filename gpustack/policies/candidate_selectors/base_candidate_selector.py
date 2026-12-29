@@ -500,12 +500,13 @@ class ScheduleCandidatesSelector(ABC):
         except (EngineCompatibilityError, PDPairingError):
             raise
         except Exception as e:
-            if (
-                self._model.source == SourceEnum.HUGGING_FACE
-                and transient_metadata_error(e) is not None
-            ):
+            hub = {
+                SourceEnum.HUGGING_FACE: "Hugging Face",
+                SourceEnum.MODEL_SCOPE: "ModelScope",
+            }.get(self._model.source)
+            if hub and transient_metadata_error(e) is not None:
                 raise ValueError(
-                    "Unable to fetch config.json from Hugging Face for model "
+                    f"Unable to fetch config.json from {hub} for model "
                     f"{self._model.name}. Please retry."
                 ) from e
             raise ValueError(

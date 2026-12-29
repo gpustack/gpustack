@@ -315,6 +315,19 @@ async def test_legacy_vllm_propagates_transient_metadata_errors(
 
 
 @pytest.mark.parametrize(
+    "source,hub",
+    [
+        (
+            dict(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="Qwen/Qwen3-0.6B"),
+            "Hugging Face",
+        ),
+        (
+            dict(source=SourceEnum.MODEL_SCOPE, model_scope_model_id="Qwen/Qwen3-0.6B"),
+            "ModelScope",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "error,retryable",
     [
         (TimeoutError(), True),
@@ -323,13 +336,8 @@ async def test_legacy_vllm_propagates_transient_metadata_errors(
     ],
 )
 @pytest.mark.asyncio
-async def test_hugging_face_config_errors(config, monkeypatch, error, retryable):
-    model = Model(
-        name="test-model",
-        source=SourceEnum.HUGGING_FACE,
-        huggingface_repo_id="Qwen/Qwen3-0.6B",
-        backend=BackendEnum.VLLM,
-    )
+async def test_hub_config_errors(config, monkeypatch, source, hub, error, retryable):
+    model = Model(name="test-model", backend=BackendEnum.VLLM, **source)
 
     def read_config(model):
         raise error
@@ -338,7 +346,7 @@ async def test_hugging_face_config_errors(config, monkeypatch, error, retryable)
     selector = scheduler.build_candidate_selector(
         config, model, [], resource_view=ResourceView([])
     )
-    message = r"config\.json from Hugging Face" if retryable else "Unknown architecture"
+    message = rf"config\.json from {hub}" if retryable else "Unknown architecture"
     with pytest.raises(ValueError, match=message) as exc:
         await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
     assert (transient_metadata_error(exc.value) is not None) == retryable
