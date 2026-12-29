@@ -154,6 +154,30 @@ def test_bound_sglang_checks_only_runner_images(
             assert not selector._validation.warnings
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ['--chat-template="it\'s"'],
+        ['--chat-template="some --dp=2 --attn-dp-size=2"'],
+        ["--chat-template", "it's"],
+    ],
+)
+def test_sglang_admission_preserves_bound_role_values(role, parameters):
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    engine = next(r for r in model.roles if r.name == role)
+    engine.backend_parameters = parameters
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert resolution_can_commit(result), result.reasons
+    warnings = []
+    _validate_sglang_smg_policy(
+        model, pd_plan=result.plan, validation_warnings=warnings
+    )
+    assert not warnings
+
+
 def test_sglang_admission_uses_bound_role_command_and_entrypoint():
     from gpustack.api.exceptions import BadRequestException
     from gpustack.routes.models import _validate_sglang_smg_policy
