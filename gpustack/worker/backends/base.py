@@ -1865,6 +1865,11 @@ class InferenceServer(ABC):
                 )
                 declared.add(model_dir)
 
+        chat_templates_mount = self._get_chat_templates_mount(declared)
+        if chat_templates_mount is not None:
+            mounts.append(chat_templates_mount)
+            declared.add(chat_templates_mount.path)
+
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
         if pd_injection and pd_injection.host_mounts:
@@ -1880,6 +1885,29 @@ class InferenceServer(ABC):
                 )
                 declared.add(norm_path)
         return mounts
+
+    def _get_chat_templates_mount(self, declared: set) -> Optional[ContainerMount]:
+        """Mount the worker's bundled chat_templates directory read-only in
+        non-mirrored deployments when backend parameters reference it."""
+        import posixpath
+
+        if runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
+            return None
+        config = getattr(self, "_config", None)
+        data_dir = getattr(config, "data_dir", None)
+        if not data_dir:
+            return None
+        raw_dir = f"{data_dir}/chat_templates"
+        chat_templates_dir = posixpath.normpath(raw_dir)
+        if chat_templates_dir in declared:
+            return None
+        params = getattr(self._model, "backend_parameters", None) or []
+        if not any(chat_templates_dir in p or raw_dir in p for p in params):
+            return None
+        return ContainerMount(
+            path=chat_templates_dir,
+            mode=ContainerMountModeEnum.ROX,
+        )
 
     def _get_configured_files(self) -> List[ContainerFile]:
         """Bind the PD role's host files read-only, including in mirrored deployments.
