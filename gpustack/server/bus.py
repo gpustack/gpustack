@@ -396,6 +396,11 @@ class EventBus:
         self._indexed_subscribers: Dict[str, Dict[str, Dict[Any, List[Subscriber]]]] = (
             {}
         )
+        # Lightweight synchronous callbacks notified when cross-instance
+        # coordinator events arrive for a topic (e.g. process-local cache
+        # invalidation in HA). Kept outside ``self.subscribers`` so they do not
+        # inflate subscriber metrics or enqueue backpressure.
+        self._remote_listeners: Dict[str, List[Callable[[Event], None]]] = {}
         self._coordinator = None
         self._listen_task: Optional[asyncio.Task] = None
         self._subscribed_channels: set = set()
@@ -433,7 +438,7 @@ class EventBus:
         """Start the EventBus listener."""
         if self._coordinator:
             # Register ourselves as a subscriber to coordinator
-            for topic in self.subscribers:
+            for topic in set(self.subscribers) | set(self._remote_listeners):
                 await self._subscribe_to_coordinator(topic)
             logger.info("EventBus started with coordinator")
 
@@ -511,6 +516,49 @@ class EventBus:
         if first_subscriber and self.has_distributed_coordinator():
             self._spawn(self._subscribe_to_coordinator(topic))
 
+    def add_remote_event_listener(
+        self, topic: str, callback: Callable[[Event], None]
+    ) -> None:
+        """Register a lightweight callback for cross-instance coordinator events
+        on ``topic`` without creating a queued subscriber."""
+        listeners = self._remote_listeners.setdefault(topic, [])
+        if callback not in listeners:
+            listeners.append(callback)
+        if self._coordinator and topic not in self._subscribed_channels:
+            try:
+                self._spawn(self._subscribe_to_coordinator(topic))
+            except RuntimeError:
+                # No running loop during module import; start() subscribes all topics.
+                pass
+
+    def remove_remote_event_listener(
+        self, topic: str, callback: Callable[[Event], None]
+    ) -> None:
+        """Unregister a previously registered remote event listener."""
+        listeners = self._remote_listeners.get(topic)
+        if not listeners:
+            return
+        try:
+            listeners.remove(callback)
+        except ValueError:
+            return
+        if not listeners:
+            del self._remote_listeners[topic]
+            if not self.subscribers.get(topic):
+                self._unsubscribe_from_coordinator(topic)
+
+    def _notify_remote_listeners(self, topic: str, event: Event) -> None:
+        listeners = self._remote_listeners.get(topic)
+        if not listeners:
+            return
+        for callback in list(listeners):
+            try:
+                callback(event)
+            except Exception as e:
+                logger.warning(
+                    "Remote event listener failed for topic %s: %s", topic, e
+                )
+
     def detach_topic(self, topic: str, subscriber: Subscriber) -> None:
         """Detach a subscriber from an auxiliary topic without closing it."""
         subs = self.subscribers.get(topic)
@@ -521,7 +569,8 @@ class EventBus:
                 return
             if not subs:
                 del self.subscribers[topic]
-                self._unsubscribe_from_coordinator(topic)
+                if not self._remote_listeners.get(topic):
+                    self._unsubscribe_from_coordinator(topic)
             self._remove_from_routing_index(topic, subscriber)
 
     def publish_local(self, topic: str, event: Event) -> None:
@@ -541,7 +590,9 @@ class EventBus:
 
     async def _subscribe_to_coordinator(self, topic: str):
         """Subscribe to coordinator for a topic."""
-        if topic in self._subscribed_channels or not self.subscribers.get(topic):
+        if topic in self._subscribed_channels or (
+            not self.subscribers.get(topic) and not self._remote_listeners.get(topic)
+        ):
             return
 
         try:
@@ -679,6 +730,12 @@ class EventBus:
             await self._process_worker_status_coordinator_event(event, topic)
             return
 
+        if not self.subscribers.get(topic) and self._remote_listeners.get(topic):
+            # Standby replicas with no watch subscribers on this topic still
+            # invalidate process-local caches without incurring a DB fetch.
+            self._notify_remote_listeners(topic, event)
+            return
+
         try:
             model_class = get_model_for_topic(topic)
             if model_class is None:
@@ -724,6 +781,7 @@ class EventBus:
                             f"Enriched DELETED event for topic {topic}: id={event.id}, "
                             f"using cached {type(old_obj).__name__}"
                         )
+                        self._notify_remote_listeners(topic, enriched_event)
                         self._route_event(enriched_event, topic)
                     else:
                         # No cached object, route ID-only event for DELETED
@@ -732,6 +790,7 @@ class EventBus:
                             f"Routing ID-only DELETED event for topic {topic}: id={event.id}, "
                             f"no cached object available"
                         )
+                        self._notify_remote_listeners(topic, event)
                         self._route_event(event, topic)
                     # Always remove from cache on DELETE
                     detector.remove(event.id)
@@ -742,6 +801,7 @@ class EventBus:
                     logger.debug(
                         f"Skipping event for topic {topic}: object {event.id} not found in database."
                     )
+                    self._notify_remote_listeners(topic, event)
                     return
 
                 await _enrich_coordinator_object(session, topic, obj)
@@ -765,6 +825,7 @@ class EventBus:
                     f"model={type(obj).__name__}, changed_fields={list(changed_fields.keys())}"
                 )
 
+                self._notify_remote_listeners(topic, enriched_event)
                 self._route_event(enriched_event, topic)
 
         except Exception as e:
@@ -772,6 +833,7 @@ class EventBus:
                 f"Failed to enrich coordinator event for {topic}: {e}. "
                 f"Skipping event to avoid sending incomplete data."
             )
+            self._notify_remote_listeners(topic, event)
             # Skip the event rather than sending incomplete data
             return
 

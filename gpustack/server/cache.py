@@ -1,5 +1,6 @@
 import inspect
 import asyncio
+import random
 from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
@@ -20,6 +21,27 @@ logger = logging.getLogger(__name__)
 
 # Cache keys can contain authentication credentials and must not appear in logs.
 cache = Cache(Cache.MEMORY)
+_cache_clear_hooks: list[Callable[[], None]] = []
+_orig_cache_clear = cache.clear
+
+
+def register_cache_clear_hook(callback: Callable[[], None]) -> None:
+    """Register a synchronous callback invoked whenever ``cache.clear()`` runs."""
+    if callback not in _cache_clear_hooks:
+        _cache_clear_hooks.append(callback)
+
+
+async def _cache_clear_with_hooks(*args, **kwargs):
+    result = await _orig_cache_clear(*args, **kwargs)
+    for hook in list(_cache_clear_hooks):
+        try:
+            hook()
+        except Exception:
+            logger.debug("Cache clear hook failed", exc_info=True)
+    return result
+
+
+cache.clear = _cache_clear_with_hooks
 # Cache locks for locked_cached decorator
 # Locks are created per cache key and should be cleaned up when cache expires
 # Using LRUCache from cachetools for automatic LRU eviction
@@ -144,15 +166,22 @@ def _get_cached_signature(func: Callable):
         )
         for p in params
     )
-    entry = (sig, func.__qualname__, len(params), allow_fast)
+    single_param_name = params[0].name if allow_fast and len(params) == 1 else None
+    entry = (sig, func.__qualname__, len(params), allow_fast, single_param_name)
     _SIG_CACHE[cache_id] = entry
     return entry
 
 
 def build_cache_key(func: Callable, *args, **kwargs):
-    sig, qualname, param_count, allow_fast = _get_cached_signature(func)
-    if allow_fast and not kwargs and len(args) == param_count:
-        return qualname + str(args)
+    sig, qualname, param_count, allow_fast, single_param_name = _get_cached_signature(
+        func
+    )
+    if allow_fast:
+        if not kwargs and len(args) == param_count:
+            return qualname + str(args)
+        if not args and single_param_name is not None and len(kwargs) == 1:
+            if single_param_name in kwargs:
+                return qualname + str((kwargs[single_param_name],))
     try:
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
@@ -211,6 +240,12 @@ def _fast_delete_memory_cache_key(key: str) -> bool:
     """Synchronously evict ``key`` from the default in-memory cache."""
     if not _is_fast_memory_cache(cache):
         return False
+    if (
+        key not in cache._cache
+        and key not in _cache_locks
+        and key not in cache._handlers
+    ):
+        return True
     _bump_cache_version(key)
     cache._cache.pop(key, None)
     handler = cache._handlers.pop(key, None)
@@ -224,6 +259,87 @@ def _expire_memory_cache_key(key: str) -> None:
     """Timer callback matching ``SimpleMemoryCache`` TTL expiration."""
     cache._cache.pop(key, None)
     cache._handlers.pop(key, None)
+
+
+def has_cached_instance_of(cls: type) -> bool:
+    """Return True when the default in-memory cache holds at least one entry of ``cls``."""
+    if _bypass_locked_cache.get() or not _is_fast_memory_cache(cache):
+        return False
+    raw = cache._cache
+    if not raw:
+        return False
+    return any(isinstance(v, cls) for v in raw.values())
+
+
+_SINGLE_ARG_KEY_AFFIXES_CACHE: dict[tuple[Any, type], Optional[tuple[str, str]]] = {}
+
+
+def fast_memory_cache_dict_and_affixes(
+    func: Any,
+    *,
+    arg_type: type = int,
+) -> tuple[Optional[dict[str, Any]], Optional[str], Optional[str]]:
+    """Return ``(cache._cache, prefix, suffix)`` for single-argument
+    ``@locked_cached`` callables backed by the default in-memory cache.
+
+    Callers can perform ``fast_dict.get(f"{prefix}{arg}{suffix}")`` in tight
+    loops without rebuilding cache keys via ``inspect.signature`` on every item.
+    Returns ``(None, None, None)`` when bypass is active, a custom cache key
+    builder is configured, or a non-memory backend is active.
+    """
+    if _bypass_locked_cache.get():
+        return None, None, None
+    target_cache = getattr(func, "cache", cache)
+    if (
+        not _is_fast_memory_cache(target_cache)
+        or getattr(func, "cache_key", None) is not None
+    ):
+        return None, None, None
+    cache_slot = (func, arg_type)
+    affixes = _SINGLE_ARG_KEY_AFFIXES_CACHE.get(cache_slot)
+    if affixes is None and cache_slot not in _SINGLE_ARG_KEY_AFFIXES_CACHE:
+        try:
+            if arg_type is str:
+                s0, s1 = "__k0__", "__k1__"
+                k0 = build_cache_key(func, s0)
+                k1 = build_cache_key(func, s1)
+                idx = k0.rfind(s0)
+                if idx >= 0:
+                    prefix, suffix = k0[:idx], k0[idx + len(s0) :]
+                    affixes = (
+                        (prefix, suffix) if k1 == f"{prefix}{s1}{suffix}" else None
+                    )
+            else:
+                k0 = build_cache_key(func, 0)
+                k1 = build_cache_key(func, 1)
+                idx = k0.rfind("0")
+                if idx >= 0:
+                    prefix, suffix = k0[:idx], k0[idx + 1 :]
+                    affixes = (prefix, suffix) if k1 == f"{prefix}1{suffix}" else None
+        except Exception:
+            affixes = None
+        if len(_SINGLE_ARG_KEY_AFFIXES_CACHE) >= 256:
+            _SINGLE_ARG_KEY_AFFIXES_CACHE.clear()
+        _SINGLE_ARG_KEY_AFFIXES_CACHE[cache_slot] = affixes
+    if affixes is None:
+        return None, None, None
+    return target_cache._cache, affixes[0], affixes[1]
+
+
+def get_cache_by_key_sync(func=None, *args, **kwargs) -> Any:
+    """Synchronously read a warm entry from the default in-memory cache.
+
+    Returns ``None`` on a cache miss, when cache bypass is active, or when a
+    non-memory cache backend is active.
+    """
+    if _bypass_locked_cache.get() or not _is_fast_memory_cache(cache):
+        return None
+    key = kwargs.pop("_key", None)
+    if key is None:
+        if func is None:
+            raise ValueError("Either func or key must be provided")
+        key = build_cache_key(func, *args, **kwargs)
+    return cache._cache.get(key)
 
 
 def set_cache_by_key_sync(
@@ -333,6 +449,20 @@ def bypass_locked_cache() -> Iterator[None]:
         _bypass_locked_cache.reset(token)
 
 
+_CACHE_TTL_JITTER_MIN_SECONDS = 60
+_CACHE_TTL_JITTER_MIN_RATIO = 0.8
+
+
+def _jittered_ttl(ttl: Optional[Union[int, float]]) -> Optional[Union[int, float]]:
+    """Spread long-lived cache expirations below ``ttl`` so bulk-populated
+    entries do not expire together in a thundering herd."""
+    if isinstance(ttl, (int, float)) and ttl >= _CACHE_TTL_JITTER_MIN_SECONDS:
+        return max(
+            1, int(round(ttl * random.uniform(_CACHE_TTL_JITTER_MIN_RATIO, 1.0)))
+        )
+    return ttl
+
+
 class locked_cached:
     def __init__(
         self,
@@ -361,7 +491,7 @@ class locked_cached:
 
     async def set_in_cache(self, key: str, value: Any):
         ttl = self.ttl() if callable(self.ttl) else self.ttl
-        await self.cache.set(key, value, ttl=ttl)
+        await self.cache.set(key, value, ttl=_jittered_ttl(ttl))
 
     async def decorator(self, f, *args, **kwargs):
         if _bypass_locked_cache.get():

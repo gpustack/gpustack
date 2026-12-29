@@ -34,7 +34,7 @@ from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session, SessionTransaction
-from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.attributes import get_history, set_committed_value
 from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
@@ -251,25 +251,25 @@ def find_history(session: Session, flush_context, instances):
         if obj_id not in dirty_obj_ids:
             continue
         obj = event.data
-        relationship_keys = set(rel.key for rel in obj.__mapper__.relationships)
+        relationship_keys = {rel.key for rel in obj.__mapper__.relationships}
         state = inspect(obj)
-        for attr in state.attrs:
-            hist = attr.history
+        for key in list(state.committed_state.keys()):
+            hist = get_history(obj, key)
             if hist.has_changes():
-                if attr.key in relationship_keys:
+                if key in relationship_keys:
                     added_dump = [
-                        obj.__class__.model_validate(obj.model_dump())
-                        for obj in hist.added
-                        if obj is not None
+                        rel_obj.__class__.model_validate(rel_obj.model_dump())
+                        for rel_obj in hist.added
+                        if rel_obj is not None
                     ]
                     deleted_dump = [
-                        obj.__class__.model_validate(obj.model_dump())
-                        for obj in hist.deleted
-                        if obj is not None
+                        rel_obj.__class__.model_validate(rel_obj.model_dump())
+                        for rel_obj in hist.deleted
+                        if rel_obj is not None
                     ]
-                    event.event.changed_fields[attr.key] = (deleted_dump, added_dump)
+                    event.event.changed_fields[key] = (deleted_dump, added_dump)
                 else:
-                    event.event.changed_fields[attr.key] = (hist.deleted, hist.added)
+                    event.event.changed_fields[key] = (hist.deleted, hist.added)
 
 
 _POST_COMMIT_HOOKS: dict[str, List[Callable[[Event], None]]] = {}
@@ -1114,16 +1114,19 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         rtn = [self]
         state: InstanceState = inspect(self)
         dirty_objs = [obj for obj in session.dirty]
+        committed = state.committed_state
         for rel in self.__mapper__.relationships:
             if rel.direction.name != "MANYTOMANY":
                 continue
-            attr = state.attrs[rel.key]
-            if not attr.history.has_changes():
+            if rel.key not in committed:
                 continue
-            for obj in attr.value:
+            hist = get_history(self, rel.key)
+            if not hist.has_changes():
+                continue
+            for obj in getattr(self, rel.key, ()) or ():
                 if obj in dirty_objs:
                     rtn.append(obj)
-            for obj in attr.history.deleted:
+            for obj in hist.deleted:
                 if obj in dirty_objs:
                     rtn.append(obj)
         return rtn

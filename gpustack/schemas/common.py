@@ -175,6 +175,50 @@ class NullToEmptyString(sa.TypeDecorator):
         return value
 
 
+class PreSerializedJSON:
+    """Wrapper for a JSON string already serialized off the event loop via pydantic-core."""
+
+    __slots__ = ("raw_json",)
+
+    def __init__(self, raw_json: str):
+        self.raw_json = raw_json
+
+
+def _dump_pydantic_column_json(
+    adapter: TypeAdapter,
+    value: Any,
+    pydantic_type: Any,
+    is_direct_type: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    exclude_unset: bool,
+) -> Optional[str]:
+    """Serialize directly to a JSON string via pydantic-core, avoiding
+    intermediate Python dicts/lists and pure-Python ``json.dumps``."""
+    value_to_dump = (
+        value
+        if (is_direct_type and isinstance(value, pydantic_type))
+        else adapter.validate_python(value)
+    )
+    try:
+        if isinstance(value_to_dump, BaseModel):
+            return value_to_dump.model_dump_json(
+                by_alias=True,
+                exclude_defaults=exclude_defaults,
+                exclude_none=exclude_none,
+                exclude_unset=exclude_unset,
+            )
+        return adapter.dump_json(
+            value_to_dump,
+            by_alias=True,
+            exclude_defaults=exclude_defaults,
+            exclude_none=exclude_none,
+            exclude_unset=exclude_unset,
+        ).decode("utf-8")
+    except (TypeError, ValueError):
+        return None
+
+
 def _dump_pydantic_column_value(
     adapter: TypeAdapter,
     value: Any,
@@ -245,10 +289,21 @@ def pydantic_column_type(  # noqa: C901
         def bind_processor(self, dialect):
             impl_processor = self.impl.bind_processor(dialect)
             dumps = self.json_encoder.dumps
+            use_direct_json = (
+                self.json_encoder is json
+                and getattr(dialect, "_json_serializer", None) is None
+            )
 
             def process(value: T):
-                if value is not None:
-                    value = _dump_pydantic_column_value(
+                if value is None or value is JSON.NULL:
+                    return impl_processor(value) if impl_processor else dumps(value)
+                if isinstance(value, PreSerializedJSON):
+                    if use_direct_json:
+                        return value.raw_json
+                    dumped = json.loads(value.raw_json)
+                    return impl_processor(dumped) if impl_processor else dumps(dumped)
+                if use_direct_json:
+                    serialized = _dump_pydantic_column_json(
                         _get_adapter(),
                         value,
                         pydantic_type,
@@ -257,7 +312,18 @@ def pydantic_column_type(  # noqa: C901
                         exclude_none,
                         exclude_unset,
                     )
-                return impl_processor(value) if impl_processor else dumps(value)
+                    if serialized is not None:
+                        return serialized
+                dumped = _dump_pydantic_column_value(
+                    _get_adapter(),
+                    value,
+                    pydantic_type,
+                    _is_direct_type,
+                    exclude_defaults,
+                    exclude_none,
+                    exclude_unset,
+                )
+                return impl_processor(dumped) if impl_processor else dumps(dumped)
 
             return process
 
