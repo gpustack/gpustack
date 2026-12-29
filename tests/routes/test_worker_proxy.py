@@ -2754,3 +2754,68 @@ async def test_tunnel_request_to_a_removed_instance_is_retryable(
             )
     assert response.status_code == expected_status
     connections.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_strips_credentials_and_internal_headers_from_backend():
+    """The worker relay must not forward worker auth tokens, client credentials,
+    hop-by-hop headers, or GPUStack internal headers to the inference backend."""
+    app = FastAPI()
+    app.include_router(worker_proxy.router)
+    app.dependency_overrides[worker_proxy_auth] = lambda: None
+    app.state.worker_ip_getter = lambda: "127.0.0.1"
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(
+        return_value=ModelInstanceEndpoint(
+            model_id=1, instance_id=7, worker_id=1, port=40007
+        )
+    )
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "application/json"},
+        content=SimpleNamespace(iter_chunked=lambda _size: ScriptedBody([(0, b"{}")])),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen3"},
+            headers={
+                "Authorization": "Bearer worker-secret-token",
+                "Cookie": "gpustack_session=leaked-jwt",
+                "X-API-Key": "gpustack_leaked_key",
+                "Proxy-Authorization": "Basic cHJveHk=",
+                "X-GPUStack-Auth-Token": "gateway-token",
+                "X-GPUStack-Gateway-Hop": "hop-marker",
+                router_header_key: "model-1-7.static",
+                "Connection": "X-Hop-Secret",
+                "X-Hop-Secret": "drop-me",
+                "X-Request-Id": "req-1",
+                "X-SMG-Routing-Key": "conv-1",
+                "X-Data-Parallel-Rank": "2",
+            },
+        )
+
+    assert response.status_code == 200
+    sent_headers = session.request.await_args.kwargs["headers"]
+    sent_lower = {k.lower(): v for k, v in sent_headers.items()}
+    assert sent_lower["x-request-id"] == "req-1"
+    assert sent_lower["x-smg-routing-key"] == "conv-1"
+    assert sent_lower["x-data-parallel-rank"] == "2"
+    for forbidden in (
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "proxy-authorization",
+        "x-gpustack-auth-token",
+        "x-gpustack-gateway-hop",
+        "x-gpustack-model-instance",
+        "x-hop-secret",
+    ):
+        assert forbidden not in sent_lower

@@ -109,6 +109,11 @@ from gpustack.config.config import (
 )
 from gpustack.utils.certificates import read_server_ca_bundle, server_ca_checksum
 from gpustack.utils.grafana import resolve_grafana_base_url
+from gpustack.utils.http_headers import (
+    CREDENTIAL_REQUEST_HEADERS,
+    HOP_BY_HOP_HEADERS,
+    filter_proxy_request_headers,
+)
 from gpustack.cloud_providers.common import validate_cluster_credential
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -1444,25 +1449,18 @@ async def get_cluster_dashboard(
 # Hop-by-hop headers and other things we should not forward to the worker; the
 # worker layer will inject its own Authorization, and the worker→k8s leg will
 # inject the in-pod ServiceAccount token.
-_CLUSTER_PROXY_REQUEST_HEADER_SKIP = {
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "upgrade",
-    "authorization",
-    "cookie",
-    "x-api-key",
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "x-forwarded-proto",
-    "x-gpustack-gateway-hop",
-}
+_CLUSTER_PROXY_REQUEST_HEADER_SKIP = (
+    CREDENTIAL_REQUEST_HEADERS
+    | HOP_BY_HOP_HEADERS
+    | {
+        "host",
+        "content-length",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-gpustack-gateway-hop",
+    }
+)
 
 
 # Non-manager callers (usage-grant users, Org members) reach the proxy only
@@ -1609,11 +1607,11 @@ async def cluster_apiserver_proxy(
         worker = random.choice(workers)
         session.expunge(worker)
 
-    headers = {
-        k: v
-        for k, v in request.headers.items()
-        if k.lower() not in _CLUSTER_PROXY_REQUEST_HEADER_SKIP
-    }
+    headers = filter_proxy_request_headers(
+        request.headers,
+        extra_excluded=_CLUSTER_PROXY_REQUEST_HEADER_SKIP,
+        strip_internal_prefix=True,
+    )
 
     body = None
     if request.method not in ("GET", "HEAD", "OPTIONS"):

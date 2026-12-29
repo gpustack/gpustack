@@ -901,3 +901,64 @@ async def test_stream_response_chunks_rejects_truncated_utf8(ending):
     resp = SimpleNamespace(content=SimpleNamespace(iter_chunked=chunks))
     with pytest.raises(UnicodeDecodeError):
         await anext(worker_request._stream_response_chunks(resp))
+
+
+@pytest.mark.asyncio
+async def test_request_to_worker_strips_caller_credentials_and_pins_worker_auth():
+    captured = {}
+
+    async def fake_request(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            status=200, read=AsyncMock(return_value=b"ok"), close=Mock()
+        )
+
+    client = SimpleNamespace(request=AsyncMock(side_effect=fake_request))
+    await worker_request.request_to_worker(
+        worker=_worker(),
+        method="POST",
+        path="v1/chat/completions",
+        proxy_client=client,
+        no_proxy_client=client,
+        headers={
+            "authorization": "Bearer caller-token",
+            "Cookie": "gpustack_session=admin-jwt",
+            "X-API-Key": "gpustack_caller_key",
+            "Proxy-Authorization": "Basic proxy",
+            "X-GPUStack-Auth-Token": "gateway-token",
+            "X-GPUStack-Gateway-Hop": "hop-marker",
+            "X-GPUStack-Trace-Token": "trace-secret",
+            "X-GPUStack-Request-Priority": "high",
+            "X-GPUStack-Future-Internal": "internal-value",
+            "Connection": "X-Hop-Only, keep-alive",
+            "X-Hop-Only": "drop-me",
+            "Keep-Alive": "timeout=5",
+            "Upgrade": "websocket",
+            "X-GPUStack-Model-Instance": "model-1-1.static",
+            "X-GPUStack-Request-Id": "internal-req-1",
+            "X-Request-Id": "req-1",
+        },
+    )
+
+    sent = captured["headers"]
+    sent_lower = {k.lower(): v for k, v in sent.items()}
+    assert sent["Authorization"] == "Bearer secret-token"
+    assert sum(1 for k in sent if k.lower() == "authorization") == 1
+    assert sent_lower["x-gpustack-model-instance"] == "model-1-1.static"
+    assert sent_lower["x-gpustack-request-id"] == "internal-req-1"
+    assert sent_lower["x-request-id"] == "req-1"
+    for forbidden in (
+        "cookie",
+        "x-api-key",
+        "proxy-authorization",
+        "x-gpustack-auth-token",
+        "x-gpustack-gateway-hop",
+        "x-gpustack-trace-token",
+        "x-gpustack-request-priority",
+        "x-gpustack-future-internal",
+        "connection",
+        "x-hop-only",
+        "keep-alive",
+        "upgrade",
+    ):
+        assert forbidden not in sent_lower

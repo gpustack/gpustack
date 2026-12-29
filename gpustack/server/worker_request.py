@@ -22,12 +22,14 @@ from yarl import URL
 from gpustack import envs
 from gpustack.api.exceptions import ErrorResponse
 from gpustack.api.responses import StreamInterrupted
+from gpustack.gateway.utils import router_header_key
 from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
+from gpustack.utils.http_headers import filter_proxy_request_headers
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.url_security import (
     URLSecurityError,
@@ -44,6 +46,10 @@ _TIMEOUT = 15
 _HEALTHZ_ATTEMPT_TIMEOUT = 5
 _LOG_READ_IDLE_TIMEOUT = 120
 _DEFAULT_LOG_STREAM_IDLE_TIMEOUT = 1800
+
+# Only these X-GPUStack-* internal headers are legitimately sent from the
+# server to a worker host; all other X-GPUStack-* headers are stripped.
+_ALLOWED_WORKER_INTERNAL_HEADERS = (router_header_key, "x-gpustack-request-id")
 
 
 def _format_exception(exc: Exception) -> str:
@@ -475,9 +481,16 @@ async def _request_to_worker(
             f"proxy_client={proxy_client}, no_proxy_client={no_proxy_client}"
         )
 
-    req_headers = {"Authorization": f"Bearer {worker.token}"}
-    if headers:
-        req_headers.update(headers)
+    req_headers: Dict[str, str] = (
+        filter_proxy_request_headers(
+            headers,
+            strip_internal_prefix=True,
+            allowed_internal_headers=_ALLOWED_WORKER_INTERNAL_HEADERS,
+        )
+        if headers
+        else {}
+    )
+    req_headers["Authorization"] = f"Bearer {worker.token}"
 
     if timeout is None:
         timeout = aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5)

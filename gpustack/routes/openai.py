@@ -66,6 +66,7 @@ from gpustack.server.worker_request import (
     request_to_worker,
     stream_to_worker,
 )
+from gpustack.utils.http_headers import filter_proxy_request_headers
 from gpustack.gateway.utils import (
     model_instance_prefix,
     openai_model_prefixes,
@@ -707,6 +708,15 @@ def _prepare_proxy_request(
         request.headers,
         internal_inference=getattr(request.state, "internal_inference", False),
     )
+    # Restore the server-assigned X-Request-Id if a client-supplied Connection
+    # header nominated it as hop-by-hop, preserving correlation with worker spans.
+    inference_request_id = getattr(request.state, "inference_request_id", None)
+    if (
+        inference_request_id
+        and request.headers.get("x-request-id") == inference_request_id
+        and not any(key.lower() == "x-request-id" for key in headers)
+    ):
+        headers["x-request-id"] = inference_request_id
     if extra_headers:
         headers.update(extra_headers)
 
@@ -798,20 +808,19 @@ def _error_chunk(error_response: OpenAIAPIErrorResponse, mid_stream: bool) -> st
 
 
 def filter_headers(headers, *, internal_inference: bool = False):
-    excluded = {
-        "content-length",
-        "host",
-        "content-type",
-        "transfer-encoding",
-        "authorization",
-        "x-api-key",
-        "cookie",
-        "x-gpustack-gateway-hop",
-    }
-    if not internal_inference:
+    extra_excluded = ["content-length", "host", "content-type"]
+    allowed_internal = None
+    if internal_inference:
+        allowed_internal = ("x-gpustack-request-id",)
+    else:
         # The Worker leg gets its trace context from the platform.
-        excluded.update(("traceparent", "tracestate", "x-gpustack-request-id"))
-    return {key: value for key, value in headers.items() if key.lower() not in excluded}
+        extra_excluded.extend(("traceparent", "tracestate"))
+    return filter_proxy_request_headers(
+        headers,
+        extra_excluded=extra_excluded,
+        strip_internal_prefix=True,
+        allowed_internal_headers=allowed_internal,
+    )
 
 
 # Headers that describe the worker-to-server transfer of the body. They must be

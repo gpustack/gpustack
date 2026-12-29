@@ -766,3 +766,154 @@ async def test_worker_connect_is_bounded(monkeypatch):
     timeout = _proxy.session.request.call_args.kwargs["timeout"]
     assert timeout.sock_connect is not None
     assert timeout.sock_connect < timeout.total
+
+
+def test_filter_headers_strips_credentials_internal_and_hop_by_hop_headers():
+    headers = {
+        "Authorization": "Bearer user-key",
+        "Proxy-Authorization": "Basic cHJveHk=",
+        "Cookie": "gpustack_session=admin-jwt",
+        "X-API-Key": "gpustack_abc_secret",
+        "X-Hi-Original-Auth": "Bearer copied-key",
+        "X-GPUStack-Auth-Token": "gateway-secret",
+        "X-GPUStack-Auth-Cache": "signed-marker",
+        "X-GPUStack-Access-Key": "access-key",
+        "X-GPUStack-Key-Ref": "key-ref",
+        "X-GPUStack-Gateway-Hop": "hop-marker",
+        "X-GPUStack-Model-Instance": "spoofed.static",
+        "X-GPUStack-Request-Id": "req-123",
+        "Connection": "X-Hop-Only",
+        "X-Hop-Only": "hop-value",
+        "Accept": "application/json",
+        "X-SMG-Routing-Key": "conv-42",
+        "X-Data-Parallel-Rank": "3",
+        "OpenAI-Beta": "assistants=v2",
+    }
+
+    assert openai_route.filter_headers(headers) == {
+        "Accept": "application/json",
+        "X-SMG-Routing-Key": "conv-42",
+        "X-Data-Parallel-Rank": "3",
+        "OpenAI-Beta": "assistants=v2",
+    }
+    assert openai_route.filter_headers(headers, internal_inference=True) == {
+        "X-GPUStack-Request-Id": "req-123",
+        "Accept": "application/json",
+        "X-SMG-Routing-Key": "conv-42",
+        "X-Data-Parallel-Rank": "3",
+        "OpenAI-Beta": "assistants=v2",
+    }
+
+
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1-openai/chat/completions"]
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_native_inference_proxy_does_not_forward_caller_credentials_to_worker(
+    _native_proxy_apps, monkeypatch, path, stream
+):
+    """Caller session cookies, API keys, and gateway auth headers must never
+    reach the worker host on the native (--gateway-mode disabled) proxy path."""
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    app = _native_proxy_apps(trace_otlp_endpoint=None, log_otlp_endpoint=None)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    async def authenticate(request: Request):
+        user = SimpleNamespace(id=1)
+        request.state.user = user
+        return user
+
+    app.dependency_overrides[get_current_user] = authenticate
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", AsyncMock())
+    _stub_pipeline(monkeypatch)
+    body = (
+        b'data: {"id":"1","choices":[]}\n\ndata: [DONE]\n\n'
+        if stream
+        else b'{"id":"1","choices":[]}'
+    )
+    content_type = "text/event-stream" if stream else "application/json"
+    _patch_http_session(
+        SimpleNamespace(app=app),
+        monkeypatch,
+        response=_FakeWorkerResponse(200, body, {"content-type": content_type}),
+    )
+
+    response = TestClient(app).post(
+        path,
+        json={"model": "qwen3", "stream": stream},
+        headers={
+            "Cookie": "gpustack_session=admin-jwt-secret",
+            "X-API-Key": "gpustack_user_api_key",
+            "Proxy-Authorization": "Basic cHJveHk=",
+            "X-GPUStack-Auth-Token": "derived-gateway-token",
+            "X-GPUStack-Gateway-Hop": "derived-hop-marker",
+            "Connection": "X-Hop-Only",
+            "X-Hop-Only": "drop-me",
+            "X-SMG-Routing-Key": "session-1",
+            "Accept": "application/json",
+        },
+    )
+
+    assert response.status_code == 200
+    outbound = app.state.http_client.request.await_args.kwargs["headers"]
+    outbound_lower = {k.lower(): v for k, v in outbound.items()}
+    assert outbound_lower["authorization"] == "Bearer worker-token"
+    assert outbound_lower["x-gpustack-model-instance"] == "model-1-11.static"
+    assert outbound_lower["x-smg-routing-key"] == "session-1"
+    for forbidden in (
+        "cookie",
+        "x-api-key",
+        "proxy-authorization",
+        "x-gpustack-auth-token",
+        "x-gpustack-gateway-hop",
+        "x-hop-only",
+    ):
+        assert forbidden not in outbound_lower
+
+
+def test_connection_header_cannot_strip_server_assigned_request_id(
+    _native_proxy_apps, monkeypatch
+):
+    """A client-supplied ``Connection: X-Request-Id`` header must not strip the
+    server-assigned X-Request-Id needed to correlate server and worker spans."""
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    app = _native_proxy_apps(
+        trace_otlp_endpoint="collector:4317",
+        log_otlp_endpoint="http://collector:4318/v1/logs",
+    )
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    async def authenticate(request: Request):
+        user = SimpleNamespace(id=1)
+        request.state.user = user
+        return user
+
+    app.dependency_overrides[get_current_user] = authenticate
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", AsyncMock())
+    _stub_pipeline(monkeypatch)
+    _patch_http_session(
+        SimpleNamespace(app=app),
+        monkeypatch,
+        response=_FakeWorkerResponse(
+            200, b'{"id":"1","choices":[]}', {"content-type": "application/json"}
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        json={"model": "qwen3", "stream": False},
+        headers={
+            "X-Request-Id": "client-spoofed-id",
+            "Connection": "X-Request-Id, X-Hop-Only",
+            "X-Hop-Only": "drop-me",
+        },
+    )
+
+    assert response.status_code == 200
+    request_id = response.headers["X-GPUStack-Request-Id"]
+    assert request_id != "client-spoofed-id"
+    outbound = app.state.http_client.request.await_args.kwargs["headers"]
+    outbound_lower = {k.lower(): v for k, v in outbound.items()}
+    assert outbound_lower["x-request-id"] == request_id
+    assert "connection" not in outbound_lower
+    assert "x-hop-only" not in outbound_lower
