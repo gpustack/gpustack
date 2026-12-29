@@ -13,6 +13,7 @@ import logging
 import pytest
 
 from gpustack.utils.template import (
+    command_variables,
     deployment_variables,
     placeholders,
     render,
@@ -91,6 +92,24 @@ def test_placeholders_lists_names_in_order():
 
 
 # --- env values ---------------------------------------------------------
+
+
+def test_command_variables_expand_only_deployment_names_in_referenced_values():
+    command = "--tp={{TP}} --label={{LABEL}} --count={{gpu_count}}"
+    env = {"TP": "{{gpu_count}}", "LABEL": "{{TP}}", "gpu_count": "8", "UNUSED": "x"}
+    variables = command_variables(command, env, {"gpu_count": 2})
+
+    assert variables == {"TP": "2", "LABEL": "{{TP}}", "gpu_count": 2}
+    assert render(command, variables) == "--tp=2 --label={{TP}} --count=2"
+
+
+@pytest.mark.parametrize("value,expected", [(None, ""), (0, "0"), (False, "False")])
+def test_command_variables_keep_non_string_values_until_render(value, expected):
+    command = "--value={{VALUE}}"
+    variables = command_variables(command, {"VALUE": value}, {})
+
+    assert variables["VALUE"] is value
+    assert render(command, variables) == f"--value={expected}"
 
 
 def test_render_values_renders_values_not_keys():
