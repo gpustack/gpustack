@@ -1550,6 +1550,42 @@ def test_request_priority_respects_quoted_engine_values(pd, backend, parameters)
     assert request_priority_warnings(model) == []
 
 
+@pytest.mark.parametrize(
+    "backend,command,parameters,target",
+    [
+        (
+            "SGLang",
+            "--schedule-low-priority-values-first",
+            ['--chat-template="some --schedule-low-priority-values-first=false"'],
+            "vllm",
+        ),
+        (
+            "vLLM",
+            "--scheduling-policy=fcfs",
+            [
+                '--scheduling-policy priority --chat-template="some --scheduling-policy=fcfs"'
+            ],
+            "vllm",
+        ),
+        (
+            "SGLang",
+            "--enable-priority-scheduling=false",
+            [
+                "--enable-priority-scheduling",
+                '--chat-template="some --enable-priority-scheduling=false"',
+            ],
+            "sglang",
+        ),
+    ],
+)
+def test_request_priority_respects_quoted_values_after_real_flags(
+    backend, command, parameters, target
+):
+    model = _managed(backend, run_command=command, backend_parameters=parameters)
+    assert request_priority_target(model) == target
+    assert not request_priority_warnings(model)
+
+
 def test_a_pd_deployment_reads_the_seeds_of_each_of_its_engines():
     """A PD plan resolves each role with its backend version's defaults
     before the role's own parameters, and the worker starts the role with

@@ -449,7 +449,10 @@ def _sglang_engines(engines: List[_Engine], inverted: bool) -> List[_Engine]:
         engine
         for engine in engines
         if engine.family == "sglang"
-        and sglang_low_priority_values_first(engine.parameters, engine.argv) is inverted
+        and sglang_low_priority_values_first(
+            engine.parameters, engine.argv, tokenized=True
+        )
+        is inverted
     ]
 
 
@@ -581,7 +584,7 @@ def _state(engine: _Engine) -> Optional[bool]:
     nothing and GPUStack's own flag is what would turn it on.
     """
     kind = _PRIORITY_ENGINES[engine.family]
-    return kind.state(engine.parameters, engine.argv)
+    return kind.state(engine.parameters, engine.argv, tokenized=True)
 
 
 def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
