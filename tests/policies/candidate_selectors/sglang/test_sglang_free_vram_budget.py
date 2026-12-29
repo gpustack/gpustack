@@ -925,6 +925,100 @@ async def test_multi_worker_pairs_any_two_workers_with_similar_free_vram(config)
     assert placed == [[{"a", "b"}], [{"b", "c"}], []]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--tp=2", "--pp-size=2", "--dp-size=2", "--enable-dp-attention"],
+        ["--attn-dp-size=2"],
+    ],
+    ids=["fixed", "inferred"],
+)
+@pytest.mark.parametrize(
+    "sizes, low_ram, managed, expected",
+    [
+        ([48, 48], "", True, "ab"),
+        ([48, 48], "a", True, "ba"),
+        ([48, 48, 44], "ab", True, "ca"),
+        ([48, 48, 64, 64], "ab", True, "cd"),
+        ([48, 48], "ab", True, None),
+        ([48, 48], "a", False, "ab"),
+    ],
+)
+async def test_auto_multi_worker_selects_a_primary_with_router_ram(
+    config, parameters, sizes, low_ram, managed, expected
+):
+    workers = _workers_of({name: (2, size) for name, size in zip("abcd", sizes)})
+    for worker in workers:
+        if worker.name in low_ram:
+            worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        0.5,
+        parameters=parameters,
+        distributed_inference_across_workers=True,
+    )
+    selector._managed_sglang = managed
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    candidates = await selector.select_candidates(workers)
+    if expected is None:
+        assert not candidates
+        assert "RAM for SMG" in " ".join(selector.get_messages())
+        return
+
+    [candidate] = candidates
+    assert candidate.worker.name == expected[0]
+    [follower] = candidate.subordinate_workers
+    assert follower.worker_name == expected[1]
+    assert candidate.computed_resource_claim.ram == GIB + (
+        ROUTER_DEFAULT_MEMORY if managed else 0
+    )
+    assert follower.computed_resource_claim.ram == GIB
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters, claim_gib, placed",
+    [
+        (["--tp=2", "--pp-size=2", "--attn-dp-size=2"], 90, False),
+        (["--attn-dp-size=2"], 90, True),
+        (["--tp=2", "--dp-size=2"], 45, False),
+    ],
+    ids=["fixed", "grow-to-three", "per-copy"],
+)
+async def test_auto_router_primary_limits_vram(
+    config, dense_model, parameters, claim_gib, placed
+):
+    # Only c can host SMG. Its 22 GiB per GPU limits a pair to 88 GiB,
+    # or 44 GiB per copy with independent DP.
+    workers = _workers_of({"a": (2, 48), "b": (2, 48), "c": (2, 44)})
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        claim_gib * GIB,
+        0.5,
+        parameters=parameters,
+        scheduler_validation="warn",
+        distributed_inference_across_workers=True,
+    )
+    selector._managed_sglang = True
+    candidates = await selector.select_candidates(workers)
+    if not placed:
+        assert not candidates
+        return
+    [candidate] = candidates
+    assert candidate.worker.name == "c"
+    assert set(_placement(candidate)) == {"a", "b", "c"}
+    assert candidate.usable_vram_per_gpu == 22 * GIB
+
+
 @pytest.mark.parametrize(
     "sizes, claim_gib, placed",
     [

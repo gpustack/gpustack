@@ -1579,7 +1579,21 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             for pool in self._split_by_gpu_count(workers)
             if not self._requires_similar_vram(len(pool[0].status.gpu_devices))
         )
-        return pools
+        if not self._managed_sglang:
+            return pools
+
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        can_host = {}
+        ranked, blocked = [], []
+        for pool in pools:
+            ordered, lead = self._rank_router_pool(pool, fraction, gpu_type, can_host)
+            if ordered:
+                ranked.append(ordered)
+            # Try engine-only prefixes last so the final reservation reports
+            # an SMG shortage only for an otherwise valid combination.
+            if lead > 1:
+                blocked.append(pool[:lead])
+        return ranked + blocked
 
     def _worker_gpu_budget(self, worker: Worker, gpu_type: Optional[str]) -> int:
         """The VRAM SGLang can use on each GPU when it takes the whole worker."""
@@ -1684,15 +1698,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """How many workers of the pool to take, and the VRAM they provide together.
 
         Args:
-            pool: Workers with the same number of GPUs, those with most VRAM first.
+            pool: Workers with the same number of GPUs, primary first.
             gpu_type: The GPU type being placed.
         """
         gpu_count = len(pool[0].status.gpu_devices)
-        return [
-            (size, size * gpu_count * self._worker_gpu_budget(worker, gpu_type))
-            for size, worker in enumerate(pool, start=1)
-            if not self._gpu_count or size * gpu_count <= self._gpu_count
-        ]
+        combinations = []
+        lowest = None
+        for size, worker in enumerate(pool, start=1):
+            if self._gpu_count and size * gpu_count > self._gpu_count:
+                break
+            # An SMG primary can have less free VRAM than its followers.
+            budget = self._worker_gpu_budget(worker, gpu_type)
+            lowest = budget if lowest is None else min(lowest, budget)
+            combinations.append((size, size * gpu_count * lowest))
+        return combinations
 
     def _is_full_combination(self, pool: List[Worker], size: int) -> bool:
         """Whether that many workers of the pool have all GPUs a replica needs."""
