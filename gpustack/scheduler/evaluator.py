@@ -156,6 +156,7 @@ from gpustack.utils.context_length import (
     recommend_context_length,
     resolve_kv_cache_dtype_from_parameters,
     split_command_arguments,
+    vllm_placement_arguments,
 )
 from gpustack.utils.template import (
     command_variables,
@@ -3137,8 +3138,12 @@ async def vllm_version_placement_model(
     *,
     cached_catalog: bool = False,
 ) -> ModelSpecBase:
-    """Expose the launch entrypoint and command only to ordinary vLLM placement."""
-    from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
+    """Project ordinary vLLM commands and check managed rank sizes before placement."""
+    from gpustack.utils.vllm_topology import (
+        manual_dp_enabled,
+        validate_managed_lb_command,
+        vllm_lb_mode,
+    )
 
     if (
         family != BackendEnum.VLLM
@@ -3147,10 +3152,6 @@ async def vllm_version_placement_model(
         or model.disaggregation
         or getattr(model, "_frozen_pd_mode", None)
         or is_omni_model(model, backend_family=BackendEnum.VLLM)
-        or (
-            not manual_dp_enabled(model.env)
-            and vllm_lb_mode(model.backend_parameters) != "internal"
-        )
     ):
         return model
 
@@ -3174,6 +3175,14 @@ async def vllm_version_placement_model(
     placement = model.model_copy(update={"run_command": template.run_command})
     placement._vllm_entrypoint_args = template.entrypoint_args
     placement._vllm_command_env = template.render_env
+    if (
+        not manual_dp_enabled(model.env)
+        and vllm_lb_mode(model.backend_parameters) != "internal"
+    ):
+        validate_managed_lb_command(
+            vllm_placement_arguments(placement), template.backend_parameters
+        )
+        return model
     return placement
 
 

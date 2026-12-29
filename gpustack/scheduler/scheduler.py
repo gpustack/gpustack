@@ -2824,6 +2824,29 @@ async def _sglang_placement_model(
     return projected, None
 
 
+async def _placement_models(
+    session: Optional[AsyncSession],
+    model: Union[Model, ModelSpec],
+    family: str,
+    role: Optional[str],
+) -> Tuple[
+    Union[Model, ModelSpec], Optional[Union[Model, ModelSpec]], Optional[int], List[str]
+]:
+    """Resolve the launch model and any selector-only projection before placement."""
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
+
+    try:
+        launch = await vllm_version_placement_model(session, model, family, role)
+    except ValueError as exc:
+        # Invalid command flags are a placement refusal. A catalog lookup
+        # failure still propagates as VLLMBackendUnavailable for retry.
+        return model, None, None, [str(exc)]
+    selector, stages, errors = await _sglang_selector_model(
+        session, launch, family, role
+    )
+    return launch, selector, stages, errors
+
+
 async def _sglang_selector_model(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
@@ -3508,20 +3531,14 @@ async def find_candidate(
     if len(workers) == 0:
         return None, messages
 
-    from gpustack.scheduler.evaluator import vllm_version_placement_model
-
-    model = await vllm_version_placement_model(session, model, backend_family, role)
-    whole_card_width = await omni_whole_card_width(
-        model, backend_family, cpu_only=cpu_only
-    )
-
-    # Initialize candidate selector.
-    launch_model = model
-    model, stages, errors = await _sglang_selector_model(
+    launch_model, model, stages, errors = await _placement_models(
         session, model, backend_family, role
     )
     if model is None:
         return None, errors
+    whole_card_width = await omni_whole_card_width(
+        launch_model, backend_family, cpu_only=cpu_only
+    )
 
     try:
         candidates_selector = build_candidate_selector(

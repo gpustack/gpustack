@@ -1,14 +1,16 @@
 """Check vLLM placement and Worker arguments against the same deployment."""
 
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
 from gpustack.schemas.inference_backend import InferenceBackend
-from gpustack.schemas.models import BackendEnum, GPUSelector
+from gpustack.schemas.models import BackendEnum, GPUSelector, PortBand
 from gpustack.utils.command import find_last_parameter
 from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
 from tests.scheduler.test_vllm_version_placement import _find_candidate
+from tests.worker.backends.test_backend import _external_backend
 from tests.worker.backends.test_multinode_topology import _vllm_server
 
 
@@ -148,6 +150,59 @@ async def test_entrypoint_placement_matches_worker(
         assert int(value or 1) == dimension, argv
     if manual:
         assert "--tensor-parallel-size" not in argv
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["external", "hybrid", "multi_port_external"])
+async def test_managed_lb_uses_backend_override_for_placement_and_launch(
+    config, monkeypatch, mode
+):
+    worker = linux_nvidia_19_4090_24gx2()
+    server = _vllm_server(None, worker.id)
+    model = server._model
+    backend = server.inference_backend
+    version = backend.version_configs.root[model.backend_version]
+    version.custom_framework = "cuda"
+    version.run_command = "serve {{model_path}} --tensor-parallel-size=2"
+    model.backend_parameters = [
+        f'--data-parallel-{mode.replace("_", "-")}-lb',
+        "--dp=2",
+        "-tp 1",
+    ]
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
+    )
+    candidate, messages = await _find_candidate(config, monkeypatch, model, worker)
+    assert candidate is not None, messages
+    assert len(candidate.gpu_indexes) == 2
+    argv = _launch_argv(server, worker, candidate)
+    assert "--tensor-parallel-size=2" in argv
+
+    launcher, plan = _external_backend()
+    launcher._model = model
+    launcher._get_selected_gpu_devices = server._get_selected_gpu_devices
+    instance = launcher._model_instance
+    instance.gpu_indexes = candidate.gpu_indexes
+    instance.named_ports["_vllm_external_api"] = PortBand(
+        base=40000, count=1 if mode == "hybrid" else 2
+    )
+    instance.named_ports["_vllm_multi_port_external_supervisor"] = PortBand(base=40030)
+    launcher._override_entrypoint = lambda command, args, script: (command, args)
+    configure = getattr(launcher, f"_configure_{mode}_workload")
+    configure(plan, argv[:1], argv[1:])
+    container = plan.containers[0]
+    if mode == "external":
+        tasks = next(f for f in container.files if f.path.endswith("tasks.json"))
+        commands = [t["argv"] for t in json.loads(tasks.content)["tasks"]]
+        assert len(commands) == 2
+    else:
+        execution = container.execution
+        commands = [(execution.command or []) + (execution.args or [])]
+    for command in commands:
+        assert (
+            find_last_parameter(command, "tensor-parallel-size", tokenized=True) == "1"
+        )
+        assert find_last_parameter(command, "data-parallel-size", tokenized=True) == "2"
 
 
 def _launch_argv(server, worker, candidate):

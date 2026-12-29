@@ -854,6 +854,9 @@ async def test_replacement_preview_reuses_only_retiring_ports(
     mode = "external" if pd else "multi-port-external"
     model, worker = _local_vllm_evaluation(monkeypatch, tmp_path, mode, pd, True, False)
     monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
         evaluator.WorkerFilesystemClient,
         "path_exists",
         AsyncMock(return_value=SimpleNamespace(exists=True)),
