@@ -7034,6 +7034,7 @@ def test_sglang_run_command_accepts_rendered_tp_template():
         ("--dp=2", []),
         ("--dp-size=1", ["--tp-size"]),
         ("--data-parallel-size 2 --enable-dp-attention", ["--tp-size"]),
+        ("--dp=2 --enable-dp-attention --attn-dp-size=1", ["--tp-size"]),
         ("--attn-dp-size=2", ["--tp-size"]),
         ("--dp=2 --attn-dp-size=2", []),
         ("--chat-template 'text --tp=1'", ["--tp-size"]),

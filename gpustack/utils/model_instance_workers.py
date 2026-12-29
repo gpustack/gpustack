@@ -1187,7 +1187,7 @@ def explicit_sglang_runner(model: Model) -> Optional[Runner]:
     return matches[0] if len(signatures) == 1 else None
 
 
-def _sglang_runner_version(model: Model) -> Optional[str]:
+def sglang_runner_version(model: Model) -> Optional[str]:
     """Use the explicit image's version without changing the deployment spec."""
     if runner := explicit_sglang_runner(model):
         return runner.service_version
@@ -1214,7 +1214,7 @@ def uses_native_sglang_router(model: Model) -> bool:
     return (
         model.disaggregation is None
         and not is_image_or_video_model(model)
-        and is_native_sglang_version(_sglang_runner_version(model))
+        and is_native_sglang_version(sglang_runner_version(model))
     )
 
 
@@ -1223,7 +1223,7 @@ def validate_sglang_diffusion_version(
 ) -> None:
     from gpustack.utils.version import version_in_range
 
-    version = _sglang_runner_version(model)
+    version = sglang_runner_version(model)
     if version is not None and version_in_range(version, "<0.5.5") is True:
         validation.check(
             "SGLang versions before 0.5.5 do not support Diffusion models."
@@ -1244,7 +1244,7 @@ def validate_sglang_dpa_version(
     family = require_backend_family(get_backend(model), backend_family)
     if family != BackendEnum.SGLANG:
         return
-    engine_version = _sglang_runner_version(model)
+    engine_version = sglang_runner_version(model)
     if not engine_version:
         return
     if uses_native_sglang_router(model):

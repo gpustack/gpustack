@@ -158,9 +158,12 @@ from gpustack.schemas.model_sets import ModelSpec
 from gpustack.utils.unit import byte_to_gib, cores_to_millicores
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    is_native_sglang_version,
     model_instance_legacy_stop,
     model_requires_managed_worker_binding,
     router_cpu_rejection,
+    sglang_parallelism,
+    sglang_runner_version,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
 )
@@ -200,9 +203,8 @@ from gpustack.utils.command import (
     find_parameter,
     sglang_command_parallelism,
     sglang_diffusion_width,
+    sglang_run_command_args,
 )
-from gpustack.utils.context_length import split_command_arguments
-from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
@@ -213,6 +215,7 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.name import router_recovery_workload_name
+from gpustack.utils.version import version_in_range
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 from sqlalchemy.orm.attributes import flag_modified
@@ -2691,6 +2694,67 @@ def _project_sglang_diffusion_placement(
     return projected
 
 
+async def _sglang_placement_command(
+    session, model, role
+) -> Tuple[List[str], Optional[int]]:
+    """Read a PD role's saved command without consulting a newer catalog."""
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    if role is not None:
+        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role) or []
+        command = model.run_command
+        variables = model.env
+    else:
+        # Only image resolution replaces an empty version with the catalog default.
+        spec = (
+            model.model_copy(update={"backend_version": None})
+            if model.backend_version == "" and not model.image_name
+            else model
+        )
+        template = await _load_launch_template(session, spec)
+        if not template.resolvable:
+            raise SGLangLaunchUnavailable()
+        entrypoint = template.entrypoint_args
+        command = template.run_command
+        variables = template.render_env
+    command_args = sglang_run_command_args(command, variables)
+    stages = get_local_tp_stages(
+        model, command_args=command_args, entrypoint_args=entrypoint
+    )
+    return [*entrypoint, *command_args], stages
+
+
+def _sglang_command_constraints(model, argv, inherited) -> List[str]:
+    """Keep command attention widths alongside inherited weight dimensions."""
+    overrides = model.backend_parameters or []
+    parameters = []
+    if any(arg.partition("=")[0] == "--enable-dp-attention" for arg in argv):
+        parameters.append("--enable-dp-attention")
+    aliases = ("attn-dp-size", "attention-data-parallel-size")
+    size = find_last_int_parameter(argv, aliases, tokenized=True)
+    if size is not None and find_last_parameter(overrides, aliases) is None:
+        parameters.append(f"--{aliases[0]}={size}")
+    # A symbolic TP can hide the outer DP count from the static weight layout.
+    # A legacy command can instead use that count for attention inside TP.
+    aliases = ("dp-size", "data-parallel-size", "dp")
+    dp = find_last_int_parameter(argv, aliases, tokenized=True)
+    if (
+        (dp or 1) > 1
+        and "dp-size" not in inherited
+        and find_last_parameter(overrides, aliases) is None
+    ):
+        attention_dp, _, attention = sglang_parallelism([*parameters, *overrides])
+        if not attention:
+            return parameters
+        version = sglang_runner_version(model)
+        if attention_dp > 1 or is_native_sglang_version(version):
+            parameters.append(f"--dp-size={dp}")
+        elif version and version_in_range(version, ">=0.5.22"):
+            # Do not suppress automatic TP by declaring a weight dimension.
+            parameters.append(f"--attn-dp-size={dp}")
+    return parameters
+
+
 async def _sglang_placement_model(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
@@ -2700,60 +2764,40 @@ async def _sglang_placement_model(
     for_selection: bool = False,
 ) -> Tuple[Union[Model, ModelSpec], Optional[int]]:
     """Resolve static placement and Worker-local TP stages from one command."""
-    if family != BackendEnum.SGLANG or role is not None:
+    if (
+        family != BackendEnum.SGLANG
+        or (role is not None and is_image_or_video_model(model))
+        or is_gguf_model(model)
+    ):
         return model, None
-    if model.roles or is_gguf_model(model):
+    if role is None and model.roles:
         return model, None
-
-    from gpustack.scheduler.evaluator import _load_launch_template
-
-    # Only image resolution replaces an empty version with the catalog default.
-    spec = (
-        model.model_copy(update={"backend_version": None})
-        if model.backend_version == "" and not model.image_name
-        else model
-    )
-    template = await _load_launch_template(session, spec)
-    if not template.resolvable:
-        raise SGLangLaunchUnavailable()
-    # The Worker supplies these variables after placement. In particular, an env
-    # entry named gpu_count cannot choose the size of its own allocation.
-    variables = dict(template.render_env)
-    for name in deployment_variables():
-        variables[name] = "{{" + name + "}}"
-    command = render(template.run_command, variables, context="run command")
-    command_args = split_command_arguments(command)
-    argv = [*template.entrypoint_args, *command_args]
+    if role_takes_no_accelerator(model, role):
+        return model, None
+    argv, stages = await _sglang_placement_command(session, model, role)
+    overrides = model.backend_parameters or []
     if is_image_or_video_model(model):
         return (
             _project_sglang_diffusion_placement(
-                model, argv, template.backend_parameters, for_selection=for_selection
+                model, argv, overrides, for_selection=for_selection
             ),
             None,
         )
-    stages = get_local_tp_stages(
-        model, command_args=command_args, entrypoint_args=template.entrypoint_args
-    )
     if stages is not None:
-        return _sglang_local_tp_pool(model, stages), stages
+        model = _sglang_local_tp_pool(model, stages)
 
-    inherited = sglang_command_parallelism(argv, template.backend_parameters)
-    if not inherited:
-        return model, None
+    inherited = sglang_command_parallelism(argv, overrides, pd_role=role is not None)
+    if not inherited and not for_selection:
+        return model, stages
     parameters = [f"--{key}={value}" for key, value in inherited.items()]
-    # An explicit DP override can still be attention-only inside inherited TP.
-    # Keep the command's DPA qualifiers alongside the inherited dimensions.
-    if "--enable-dp-attention" in argv:
-        parameters.append("--enable-dp-attention")
-    attention_aliases = ("attn-dp-size", "attention-data-parallel-size")
-    attention = find_last_int_parameter(argv, attention_aliases, tokenized=True)
-    if attention and not find_last_parameter(
-        template.backend_parameters, attention_aliases
-    ):
-        parameters.append(f"--attn-dp-size={attention}")
+    parameters.extend(_sglang_command_constraints(model, argv, inherited))
+    if not parameters:
+        return model, stages
     projected = model.model_copy(
-        update={"backend_parameters": [*parameters, *template.backend_parameters]}
+        update={"backend_parameters": [*parameters, *overrides]}
     )
+    if not inherited or role is not None:
+        return projected, stages
     selector = model.gpu_selector
     if (
         for_selection
@@ -2765,7 +2809,7 @@ async def _sglang_placement_model(
         # to selection and never shrink an unclassified diffusion allocation.
         if not model.categories and (
             find_last_parameter(argv, ["num-gpus"], tokenized=True)
-            or find_last_parameter(template.backend_parameters, ["num-gpus"])
+            or find_last_parameter(overrides, ["num-gpus"])
         ):
             return projected, None
         width = model_gpus_per_replica(projected, backend_family=family)
