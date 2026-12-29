@@ -1479,6 +1479,31 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 similar_sets.append(members)
         return [[workers[position] for position in members] for members in similar_sets]
 
+    def _rank_router_pool(
+        self,
+        pool: List[Worker],
+        fraction: float,
+        gpu_type: Optional[str],
+        can_host: Dict[int, bool],
+    ) -> Tuple[List[Worker], int]:
+        """Promote the first feasible primary in an equal-width pool.
+
+        Return the launch order and the number of leading Workers that fit
+        only the engine. Pools can overlap, so share RAM checks across them.
+        """
+        if not self._managed_sglang:
+            return pool, 0
+        for index, worker in enumerate(pool):
+            if worker.id not in can_host:
+                can_host[worker.id] = self._manual_worker_ram_fits(
+                    worker, fraction, gpu_type, reserve_router=True
+                )
+            if can_host[worker.id]:
+                if not index:
+                    return pool, 0
+                return [worker, *pool[:index], *pool[index + 1 :]], index
+        return [], len(pool)
+
     @staticmethod
     def _split_by_gpu_count(workers: List[Worker]) -> List[List[Worker]]:
         """Split workers by their number of GPUs, the highest number first."""
@@ -1510,7 +1535,21 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             for pool in self._split_by_gpu_count(workers)
             if not self._requires_similar_vram(len(pool[0].status.gpu_devices))
         )
-        return pools
+        if not self._managed_sglang:
+            return pools
+
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        can_host = {}
+        ranked, blocked = [], []
+        for pool in pools:
+            ordered, lead = self._rank_router_pool(pool, fraction, gpu_type, can_host)
+            if ordered:
+                ranked.append(ordered)
+            # Try engine-only prefixes last so the final reservation reports
+            # an SMG shortage only for an otherwise valid combination.
+            if lead > 1:
+                blocked.append(pool[:lead])
+        return ranked + blocked
 
     def _worker_gpu_budget(self, worker: Worker, gpu_type: Optional[str]) -> int:
         """The VRAM SGLang can use on each GPU when it takes the whole worker."""
@@ -1615,15 +1654,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """How many workers of the pool to take, and the VRAM they provide together.
 
         Args:
-            pool: Workers with the same number of GPUs, those with most VRAM first.
+            pool: Workers with the same number of GPUs, primary first.
             gpu_type: The GPU type being placed.
         """
         gpu_count = len(pool[0].status.gpu_devices)
-        return [
-            (size, size * gpu_count * self._worker_gpu_budget(worker, gpu_type))
-            for size, worker in enumerate(pool, start=1)
-            if not self._gpu_count or size * gpu_count <= self._gpu_count
-        ]
+        combinations = []
+        lowest = None
+        for size, worker in enumerate(pool, start=1):
+            if self._gpu_count and size * gpu_count > self._gpu_count:
+                break
+            # An SMG primary can have less free VRAM than its followers.
+            budget = self._worker_gpu_budget(worker, gpu_type)
+            lowest = budget if lowest is None else min(lowest, budget)
+            combinations.append((size, size * gpu_count * lowest))
+        return combinations
 
     def _is_full_combination(self, pool: List[Worker], size: int) -> bool:
         """Whether that many workers of the pool have all GPUs a replica needs."""
