@@ -40,6 +40,13 @@ from gpustack.schemas.images import (
     finished_image_indexes,
     terminal_image_count,
 )
+from gpustack.schemas.audio import (
+    compute_audio_speech_usage,
+    compute_audio_transcription_usage,
+    parse_audio_subtitle_duration_ms,
+    parse_audio_transcription_duration_ms,
+)
+from gpustack.schemas.videos import compute_video_usage
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
@@ -273,8 +280,14 @@ _MODEL_USAGE_PATHS = {
         OperationEnum.AUDIO_TRANSCRIPTION,
     ),
     "/v1/audio/transcriptions": (Transcription, OperationEnum.AUDIO_TRANSCRIPTION),
+    "/v1-openai/audio/translations": (
+        Transcription,
+        OperationEnum.AUDIO_TRANSCRIPTION,
+    ),
+    "/v1/audio/translations": (Transcription, OperationEnum.AUDIO_TRANSCRIPTION),
     "/v1/rerank": (RerankResponse, OperationEnum.RERANK),
 }
+_VIDEO_SYNC_PATHS = frozenset({"/v1/videos/sync", "/v1-openai/videos/sync"})
 
 
 class RequestTimeMiddleware:
@@ -345,23 +358,34 @@ async def _record_non_streaming_usage(
     try:
         usage = None
         generated_image_count = None
+        audio_duration_ms = None
         response_id = None
         if content_type.lower().startswith("application/json"):
             response_dict = json.loads(response_body)
             _capture_pd_coordinator_id(request, response_dict)
             response_id = _response_id(response_dict)
+            if operation == OperationEnum.AUDIO_TRANSCRIPTION:
+                audio_duration_ms = parse_audio_transcription_duration_ms(response_dict)
             response_instance = response_class(**response_dict)
             if hasattr(response_instance, "usage"):
                 usage = response_instance.usage
             if isinstance(response_instance, ImagesResponse):
                 if response_instance.data is not None:
                     generated_image_count = len(response_instance.data)
+        elif operation == OperationEnum.AUDIO_TRANSCRIPTION and response_body:
+            # SRT / WebVTT subtitle responses carry timestamps from which we can
+            # approximate duration when the caller did not request verbose_json.
+            tail_bytes = response_body[-16384:]
+            audio_duration_ms = parse_audio_subtitle_duration_ms(
+                tail_bytes.decode("utf-8", errors="ignore")
+            )
 
         await record_model_usage(
             request,
             usage,
             operation,
             generated_image_count=generated_image_count,
+            audio_duration_ms=audio_duration_ms,
             upstream_response_id=response_id,
         )
     except Exception as e:
@@ -545,6 +569,44 @@ class _ModelUsageResponder:
             await self._finish_non_streaming(send_body=True)
 
 
+class _VideoSyncUsageResponder:
+    """Pass through a sync video stream without buffering its binary payload.
+
+    Usage is recorded right before forwarding the terminal ASGI body frame
+    (``more_body=False``) on 2xx responses, mirroring streamed image metering:
+    a mid-stream client disconnect or non-2xx response never reaches the
+    terminal frame and is therefore not metered.
+    """
+
+    def __init__(self, scope: Scope, send: Send):
+        self._scope = scope
+        self._send = send
+        self._track = False
+
+    async def __call__(self, message: Message) -> None:
+        msg_type = message["type"]
+        if msg_type == "http.response.start":
+            status_code = message.get("status", 0)
+            self._track = 200 <= status_code < 300
+            await self._send(message)
+            return
+        if msg_type == "http.response.body":
+            if self._track and not message.get("more_body", False):
+                self._track = False
+                try:
+                    await record_model_usage(
+                        Request(self._scope),
+                        None,
+                        OperationEnum.VIDEO_GENERATION,
+                        completed=True,
+                    )
+                except Exception:
+                    logger.exception("Error recording sync video usage")
+            await self._send(message)
+            return
+        await self._send(message)
+
+
 class ModelUsageMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -554,7 +616,13 @@ class ModelUsageMiddleware:
             await self.app(scope, receive, send)
             return
 
-        route_info = _MODEL_USAGE_PATHS.get(get_route_path(scope))
+        path = get_route_path(scope)
+        if scope.get("method", "").upper() == "POST" and path in _VIDEO_SYNC_PATHS:
+            responder = _VideoSyncUsageResponder(scope, send)
+            await self.app(scope, receive, responder)
+            return
+
+        route_info = _MODEL_USAGE_PATHS.get(path)
         if route_info is None:
             await self.app(scope, receive, send)
             return
@@ -625,6 +693,7 @@ async def record_model_usage(
     usage: Union[CompletionUsage, EmbeddingUsage, RerankUsage, None],
     operation: OperationEnum,
     generated_image_count: Optional[int] = None,
+    audio_duration_ms: Optional[int] = None,
     completed: bool = True,
     upstream_response_id: Optional[str] = None,
 ):
@@ -734,10 +803,23 @@ async def record_model_usage(
         organization_id=organization_id,
     )
     if operation == OperationEnum.IMAGE_GENERATION:
-        metric.image_count, metric.image_pixel_count = compute_image_usage(
+        metric.media_count, metric.media_pixels = compute_image_usage(
             getattr(request.state, "image_request_params", None),
             generated_image_count,
         )
+    elif operation == OperationEnum.VIDEO_GENERATION:
+        (
+            metric.media_count,
+            metric.output_duration_ms,
+            metric.media_width,
+            metric.media_height,
+        ) = compute_video_usage(getattr(request.state, "video_request_params", None))
+    elif operation == OperationEnum.AUDIO_SPEECH:
+        metric.input_characters = compute_audio_speech_usage(
+            getattr(request.state, "audio_speech_characters", None)
+        )
+    elif operation == OperationEnum.AUDIO_TRANSCRIPTION:
+        metric.input_duration_ms = compute_audio_transcription_usage(audio_duration_ms)
     await accumulate_gateway_metrics([metric])
 
 

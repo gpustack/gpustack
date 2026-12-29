@@ -51,8 +51,10 @@ def migration(monkeypatch):
     # The rest of the bundle, each with its own test: stubbed so that what
     # they add to the mock is not taken for the grant's.
     for step in (
-        "_upgrade_image_usage_columns",
-        "_downgrade_image_usage_columns",
+        "_upgrade_media_usage_columns",
+        "_downgrade_media_usage_columns",
+        "_upgrade_video_usage_schema",
+        "_downgrade_video_usage_schema",
         "_upgrade_usage_details_status_code",
         "_downgrade_usage_details_status_code",
         "_upgrade_usage_details_request_path",

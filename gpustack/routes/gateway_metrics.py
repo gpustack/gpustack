@@ -7,7 +7,7 @@ from pydantic import Field
 from gpustack.api.auth import gateway_token_auth
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
-    accumulate_gateway_metrics,
+    ingest_gateway_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,4 +60,4 @@ async def report_gateway_metrics(
                     item.total_token,
                     item.ttft_ms,
                 )
-        await accumulate_gateway_metrics(items)
+        await ingest_gateway_metrics(items)

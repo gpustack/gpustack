@@ -65,6 +65,12 @@ ITEM_KEYS = {
     "total_tokens",
     "image_count",
     "image_pixels",
+    "video_count",
+    "video_seconds",
+    "video_width",
+    "video_height",
+    "audio_characters",
+    "audio_seconds",
     "ttft_ms",
 }
 
@@ -187,8 +193,8 @@ async def app_and_engine():
                         status=200,
                         tokens=0,
                         operation="image_generation",
-                        image_count=4,
-                        image_pixel_count=4 * 1024 * 1024,
+                        media_count=4,
+                        media_pixels=4 * 1024 * 1024,
                     )
                 ),
                 # Alice's request to an offline worker: Envoy's 503 is kept
@@ -280,6 +286,12 @@ async def test_a_user_sees_their_own_rows_across_the_hot_table_and_the_archive(
         "total_tokens": 51,
         "image_count": 4,
         "image_pixels": 4 * 1024 * 1024,
+        "video_count": 0,
+        "video_seconds": 0.0,
+        "video_unknown_duration_requests": 0,
+        "audio_characters": 0,
+        "audio_seconds": 0.0,
+        "audio_unknown_duration_requests": 0,
     }
 
     _, by_request = await _page(client, FULL_RANGE)

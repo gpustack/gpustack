@@ -6,10 +6,10 @@ import logging
 import time
 from datetime import date, datetime
 from math import ceil
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Annotated, Any, AsyncIterator, Dict, List, Optional
 
-from fastapi import APIRouter
-from sqlalchemy import Date, Select, and_, asc, cast, desc
+from fastapi import APIRouter, Query
+from sqlalchemy import Date, Select, and_, asc, case, cast, desc
 from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
 from sqlmodel import func, or_, select
 
@@ -17,7 +17,9 @@ from gpustack import envs
 from gpustack.api.exceptions import ForbiddenException, InvalidException
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.audio import audio_ms_to_seconds
 from gpustack.schemas.model_usage import ModelUsage, OperationEnum
+from gpustack.schemas.videos import video_ms_to_seconds
 from gpustack.schemas.users import User
 from gpustack.schemas.principals import (
     OrgRole,
@@ -32,6 +34,7 @@ from gpustack.schemas.usage import (
     USAGE_GRANULARITY_WEEK,
     USAGE_GROUP_BY_API_KEY,
     USAGE_GROUP_BY_DATE,
+    USAGE_GROUP_BY_OPERATION,
     USAGE_GROUP_BY_ORGANIZATION,
     USAGE_GROUP_BY_ROUTE,
     USAGE_GROUP_BY_USER,
@@ -45,6 +48,12 @@ from gpustack.schemas.usage import (
     USAGE_METRIC_DATE,
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
+    USAGE_METRIC_VIDEO_COUNT,
+    USAGE_METRIC_VIDEO_SECONDS,
+    USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS,
+    USAGE_METRIC_AUDIO_CHARACTERS,
+    USAGE_METRIC_AUDIO_SECONDS,
+    USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS,
     USAGE_METRIC_INPUT_TOKENS,
     USAGE_METRIC_LAST_ACTIVE,
     USAGE_METRIC_MODELS_CALLED,
@@ -55,6 +64,7 @@ from gpustack.schemas.usage import (
     UsageBreakdownDateDimension,
     UsageBreakdownDimension,
     UsageBreakdownItem,
+    UsageBreakdownOperationDimension,
     UsageBreakdownRequest,
     UsageBreakdownResponse,
     UsageExportEstimateResponse,
@@ -117,19 +127,59 @@ METRIC_OPTIONS = [
     UsageOption(key=USAGE_METRIC_API_REQUESTS, label="API Requests"),
     UsageOption(key=USAGE_METRIC_IMAGE_COUNT, label="Images Generated"),
     UsageOption(key=USAGE_METRIC_IMAGE_PIXELS, label="Image Pixels"),
+    UsageOption(key=USAGE_METRIC_VIDEO_COUNT, label="Videos Generated"),
+    UsageOption(key=USAGE_METRIC_VIDEO_SECONDS, label="Video Seconds"),
+    UsageOption(key=USAGE_METRIC_AUDIO_CHARACTERS, label="Audio Characters"),
+    UsageOption(key=USAGE_METRIC_AUDIO_SECONDS, label="Audio Seconds"),
 ]
 
 # Operations a caller can scope usage to. Labels follow the operation, not
 # the endpoint: ``image_generation`` covers both generations and edits.
+# ``domain`` partitions operations into ``tokens`` vs ``media`` so clients
+# don't hardcode which operations belong to which Usage tab.
 OPERATION_OPTIONS = [
-    UsageOption(key=OperationEnum.CHAT_COMPLETION.value, label="Chat Completion"),
-    UsageOption(key=OperationEnum.COMPLETION.value, label="Completion"),
-    UsageOption(key=OperationEnum.EMBEDDING.value, label="Embedding"),
-    UsageOption(key=OperationEnum.RERANK.value, label="Rerank"),
-    UsageOption(key=OperationEnum.IMAGE_GENERATION.value, label="Image Generation"),
-    UsageOption(key=OperationEnum.AUDIO_SPEECH.value, label="Text to Speech"),
-    UsageOption(key=OperationEnum.AUDIO_TRANSCRIPTION.value, label="Speech to Text"),
+    UsageOption(
+        key=OperationEnum.CHAT_COMPLETION.value,
+        label="Chat Completion",
+        domain="tokens",
+    ),
+    UsageOption(
+        key=OperationEnum.COMPLETION.value,
+        label="Completion",
+        domain="tokens",
+    ),
+    UsageOption(
+        key=OperationEnum.EMBEDDING.value,
+        label="Embedding",
+        domain="tokens",
+    ),
+    UsageOption(
+        key=OperationEnum.RERANK.value,
+        label="Rerank",
+        domain="tokens",
+    ),
+    UsageOption(
+        key=OperationEnum.IMAGE_GENERATION.value,
+        label="Image Generation",
+        domain="media",
+    ),
+    UsageOption(
+        key=OperationEnum.VIDEO_GENERATION.value,
+        label="Video Generation",
+        domain="media",
+    ),
+    UsageOption(
+        key=OperationEnum.AUDIO_SPEECH.value,
+        label="Text to Speech",
+        domain="media",
+    ),
+    UsageOption(
+        key=OperationEnum.AUDIO_TRANSCRIPTION.value,
+        label="Speech to Text",
+        domain="media",
+    ),
 ]
+_OPERATION_LABELS = {opt.key: opt.label for opt in OPERATION_OPTIONS}
 GRANULARITY_OPTIONS = [
     UsageOption(key=USAGE_GRANULARITY_DAY, label="Day"),
     UsageOption(key=USAGE_GRANULARITY_WEEK, label="Week"),
@@ -139,12 +189,14 @@ SELF_GROUP_BY_OPTIONS = [
     UsageOption(key=USAGE_GROUP_BY_DATE, label="Date"),
     UsageOption(key=USAGE_GROUP_BY_API_KEY, label="API Key"),
     UsageOption(key=USAGE_GROUP_BY_ROUTE, label="Route"),
+    UsageOption(key=USAGE_GROUP_BY_OPERATION, label="Operation"),
 ]
 ADMIN_GROUP_BY_OPTIONS = [
     UsageOption(key=USAGE_GROUP_BY_DATE, label="Date"),
     UsageOption(key=USAGE_GROUP_BY_USER, label="User"),
     UsageOption(key=USAGE_GROUP_BY_API_KEY, label="API Key"),
     UsageOption(key=USAGE_GROUP_BY_ROUTE, label="Route"),
+    UsageOption(key=USAGE_GROUP_BY_OPERATION, label="Operation"),
 ]
 
 
@@ -170,9 +222,121 @@ def _metric_columns() -> Dict[str, Any]:
             0,
         ),
         USAGE_METRIC_API_REQUESTS: func.coalesce(func.sum(ModelUsage.request_count), 0),
-        USAGE_METRIC_IMAGE_COUNT: func.coalesce(func.sum(ModelUsage.image_count), 0),
+        USAGE_METRIC_IMAGE_COUNT: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        or_(
+                            ModelUsage.operation == OperationEnum.IMAGE_GENERATION,
+                            and_(
+                                ModelUsage.operation.is_(None),
+                                ModelUsage.output_duration_ms == 0,
+                                ModelUsage.input_duration_ms == 0,
+                                ModelUsage.input_characters == 0,
+                            ),
+                        ),
+                        ModelUsage.media_count,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
         USAGE_METRIC_IMAGE_PIXELS: func.coalesce(
-            func.sum(ModelUsage.image_pixel_count), 0
+            func.sum(
+                case(
+                    (
+                        or_(
+                            ModelUsage.operation == OperationEnum.IMAGE_GENERATION,
+                            and_(
+                                ModelUsage.operation.is_(None),
+                                ModelUsage.output_duration_ms == 0,
+                                ModelUsage.input_duration_ms == 0,
+                                ModelUsage.input_characters == 0,
+                            ),
+                        ),
+                        ModelUsage.media_pixels,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        USAGE_METRIC_VIDEO_COUNT: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.VIDEO_GENERATION,
+                        ModelUsage.media_count,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        # Sort and aggregate directly on integer milliseconds; response mapping
+        # converts to seconds (2 decimal places).
+        USAGE_METRIC_VIDEO_SECONDS: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.VIDEO_GENERATION,
+                        ModelUsage.output_duration_ms,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.VIDEO_GENERATION,
+                        ModelUsage.unknown_duration_requests,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        USAGE_METRIC_AUDIO_CHARACTERS: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.AUDIO_SPEECH,
+                        ModelUsage.input_characters,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        # Sort and aggregate directly on integer milliseconds; response mapping
+        # converts to seconds (2 decimal places).
+        USAGE_METRIC_AUDIO_SECONDS: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.AUDIO_TRANSCRIPTION,
+                        ModelUsage.input_duration_ms,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
+        USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS: func.coalesce(
+            func.sum(
+                case(
+                    (
+                        ModelUsage.operation == OperationEnum.AUDIO_TRANSCRIPTION,
+                        ModelUsage.unknown_duration_requests,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
         ),
         # "Models called" counts distinct logical model endpoints — i.e.
         # distinct routes the caller hit. Untracked usage (NULL
@@ -229,6 +393,8 @@ def _group_columns(group_by: str, *, date_bucket_expr=None):
         return [
             ModelUsage.consumer_principal_id.label("group_organization_id"),
         ], [ModelUsage.consumer_principal_id]
+    if group_by == USAGE_GROUP_BY_OPERATION:
+        return [ModelUsage.operation.label("group_operation")], [ModelUsage.operation]
     return [
         ModelUsage.user_name.label("group_user_name"),
         ModelUsage.api_key_name.label("group_api_key_name"),
@@ -701,6 +867,27 @@ def _self_scope_consumer_condition(user_id: int, org_id: int, model=ModelUsage):
     return model.consumer_principal_id == org_id
 
 
+def _apply_operation_filter(
+    statement: Select,
+    operations: Optional[List[OperationEnum]],
+    exclude_operations: Optional[List[OperationEnum]],
+) -> Select:
+    if operations and exclude_operations:
+        raise InvalidException(
+            message="operations and exclude_operations cannot both be set"
+        )
+    if operations:
+        return statement.where(ModelUsage.operation.in_(operations))
+    if exclude_operations:
+        return statement.where(
+            or_(
+                ModelUsage.operation.is_(None),
+                ModelUsage.operation.not_in(exclude_operations),
+            )
+        )
+    return statement
+
+
 def _apply_usage_scope_and_filters(
     statement: Select,
     *,
@@ -747,10 +934,11 @@ def _apply_usage_scope_and_filters(
         statement = statement.where(ModelUsage.user_id.in_(group_member_user_ids))
     # Operation narrows *what* was consumed, never *whose* usage is visible,
     # so it is open to every scope.
-    operations = getattr(filters, "operations", None)
-    if operations:
-        statement = statement.where(ModelUsage.operation.in_(operations))
-    return statement
+    return _apply_operation_filter(
+        statement,
+        getattr(filters, "operations", None),
+        getattr(filters, "exclude_operations", None),
+    )
 
 
 def _base_statement() -> Select:
@@ -818,6 +1006,20 @@ def _summary_from_row(row: Any) -> UsageSummary:
         models_called=int(getattr(row, USAGE_METRIC_MODELS_CALLED, 0) or 0),
         image_count=int(getattr(row, USAGE_METRIC_IMAGE_COUNT, 0) or 0),
         image_pixels=int(getattr(row, USAGE_METRIC_IMAGE_PIXELS, 0) or 0),
+        video_count=int(getattr(row, USAGE_METRIC_VIDEO_COUNT, 0) or 0),
+        video_seconds=video_ms_to_seconds(
+            int(getattr(row, USAGE_METRIC_VIDEO_SECONDS, 0) or 0)
+        ),
+        video_unknown_duration_requests=int(
+            getattr(row, USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS, 0) or 0
+        ),
+        audio_characters=int(getattr(row, USAGE_METRIC_AUDIO_CHARACTERS, 0) or 0),
+        audio_seconds=audio_ms_to_seconds(
+            int(getattr(row, USAGE_METRIC_AUDIO_SECONDS, 0) or 0)
+        ),
+        audio_unknown_duration_requests=int(
+            getattr(row, USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS, 0) or 0
+        ),
     )
 
 
@@ -957,6 +1159,8 @@ async def get_usage_meta(  # noqa: C901
     user: CurrentUserDep,
     ctx: TenantContextDep,
     scope: str = USAGE_SCOPE_ALL,
+    operations: Annotated[Optional[List[OperationEnum]], Query()] = None,
+    exclude_operations: Annotated[Optional[List[OperationEnum]], Query()] = None,
 ):
     # Default scope is "all"; downgrades to "self" for non-managers so
     # the page works without an explicit scope param.
@@ -964,8 +1168,9 @@ async def get_usage_meta(  # noqa: C901
         scope = USAGE_SCOPE_SELF
     elif scope not in (USAGE_SCOPE_SELF, USAGE_SCOPE_ALL):
         raise InvalidException(message=f"Unsupported scope: {scope}")
-
-    base_statement = _base_statement()
+    base_statement = _apply_operation_filter(
+        _base_statement(), operations, exclude_operations
+    )
     if scope == USAGE_SCOPE_SELF:
         base_statement = base_statement.where(ModelUsage.user_id == user.id)
         if ctx.current_principal_id is not None:
@@ -1143,6 +1348,20 @@ def _build_breakdown_item(
         avg_tokens_per_request=total_tokens / api_requests if api_requests else 0,
         image_count=int(getattr(row, USAGE_METRIC_IMAGE_COUNT, 0) or 0),
         image_pixels=int(getattr(row, USAGE_METRIC_IMAGE_PIXELS, 0) or 0),
+        video_count=int(getattr(row, USAGE_METRIC_VIDEO_COUNT, 0) or 0),
+        video_seconds=video_ms_to_seconds(
+            int(getattr(row, USAGE_METRIC_VIDEO_SECONDS, 0) or 0)
+        ),
+        video_unknown_duration_requests=int(
+            getattr(row, USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS, 0) or 0
+        ),
+        audio_characters=int(getattr(row, USAGE_METRIC_AUDIO_CHARACTERS, 0) or 0),
+        audio_seconds=audio_ms_to_seconds(
+            int(getattr(row, USAGE_METRIC_AUDIO_SECONDS, 0) or 0)
+        ),
+        audio_unknown_duration_requests=int(
+            getattr(row, USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS, 0) or 0
+        ),
         last_active=getattr(row, USAGE_METRIC_LAST_ACTIVE, None),
     )
     if USAGE_GROUP_BY_DATE in group_bys:
@@ -1165,6 +1384,13 @@ def _build_breakdown_item(
     # row belongs to. One organization, one representation.
     if USAGE_GROUP_BY_ORGANIZATION in group_bys or carries_organization:
         breakdown_item.organization = _row_org_dimension(row, org_info_by_id)
+    if USAGE_GROUP_BY_OPERATION in group_bys:
+        raw_op = getattr(row, "group_operation", None)
+        op_value = raw_op.value if isinstance(raw_op, OperationEnum) else raw_op
+        breakdown_item.operation = UsageBreakdownOperationDimension(
+            value=op_value,
+            label=_OPERATION_LABELS.get(op_value, op_value or "Unknown"),
+        )
 
     if _single_group_by(group_bys, USAGE_GROUP_BY_USER):
         breakdown_item.models_called = int(
@@ -1293,6 +1519,18 @@ async def _build_breakdown_statement(
         metric_columns[USAGE_METRIC_API_REQUESTS].label(USAGE_METRIC_API_REQUESTS),
         metric_columns[USAGE_METRIC_IMAGE_COUNT].label(USAGE_METRIC_IMAGE_COUNT),
         metric_columns[USAGE_METRIC_IMAGE_PIXELS].label(USAGE_METRIC_IMAGE_PIXELS),
+        metric_columns[USAGE_METRIC_VIDEO_COUNT].label(USAGE_METRIC_VIDEO_COUNT),
+        metric_columns[USAGE_METRIC_VIDEO_SECONDS].label(USAGE_METRIC_VIDEO_SECONDS),
+        metric_columns[USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS].label(
+            USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS
+        ),
+        metric_columns[USAGE_METRIC_AUDIO_CHARACTERS].label(
+            USAGE_METRIC_AUDIO_CHARACTERS
+        ),
+        metric_columns[USAGE_METRIC_AUDIO_SECONDS].label(USAGE_METRIC_AUDIO_SECONDS),
+        metric_columns[USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS].label(
+            USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS
+        ),
         metric_columns[USAGE_METRIC_MODELS_CALLED].label(USAGE_METRIC_MODELS_CALLED),
         func.count(func.distinct(ModelUsage.access_key)).label(
             USAGE_METRIC_API_KEYS_USED

@@ -15,7 +15,7 @@ schemas is the whole definition of what a user may see of their own traffic.
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
@@ -60,8 +60,18 @@ class UsageRequestsFilters(UsageRequestsParams, RequestAttributeValidators):
     model_name: Optional[str] = None
     # Exact match on the gateway's ``x-request-id``.
     request_id: Optional[str] = None
-    operation: Optional[OperationEnum] = None
+    operation: Optional[List[OperationEnum]] = None
     status_code: Optional[int] = None
+
+    @field_validator("operation", mode="before")
+    @classmethod
+    def _coerce_operation_list(cls, value):
+        if value is None or isinstance(value, list):
+            return value
+        if isinstance(value, (tuple, set)):
+            return list(value)
+        return [value]
+
     # The outcome by class: ``success`` is 2xx, ``failure`` anything from 4xx
     # up. Intersects with ``status_code``.
     status: Optional[str] = None
@@ -125,9 +135,15 @@ class UsageRequestItem(BaseModel):
     input_cached_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    # An image request is metered in these rather than in tokens.
+    # Media requests are metered in native physical units rather than tokens.
     image_count: int = 0
     image_pixels: int = 0
+    video_count: int = 0
+    video_seconds: Optional[float] = None
+    video_width: Optional[int] = None
+    video_height: Optional[int] = None
+    audio_characters: int = 0
+    audio_seconds: Optional[float] = None
     # Streaming only; null on the non-streaming path.
     ttft_ms: Optional[int] = None
 

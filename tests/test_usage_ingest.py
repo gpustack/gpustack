@@ -39,7 +39,7 @@ def ingest(config, monkeypatch):
 @pytest.mark.asyncio
 async def test_usage_ingest_app_accepts_gateway_reports(ingest, monkeypatch):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
     token = ingest.app.state.server_config.get_derived_gateway_token()
 
     async with ingest.client() as client:
@@ -214,7 +214,7 @@ async def test_a_received_report_is_logged_at_debug_only(ingest, monkeypatch, ca
     """The receipt line is one per report, so at the request rates this
     endpoint is built for it is the noise an operator has to read the failures
     through."""
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", AsyncMock())
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", AsyncMock())
     token = ingest.app.state.server_config.get_derived_gateway_token()
 
     async with ingest.client() as client:

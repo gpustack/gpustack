@@ -64,7 +64,7 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
 )
 from gpustack.schemas.gpu_instances import GPUInstance
-from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.principals import (
     Principal,
     PrincipalType,
@@ -2407,6 +2407,7 @@ async def usage_summary(
     creator_ids: Optional[str] = None,
     organization_ids: Optional[str] = None,
     user_group_ids: Optional[str] = None,
+    exclude_operations: Optional[str] = None,
 ):
     effective_scope = _resolve_effective_scope(user, ctx, scope)
     org_id = ctx.current_principal_id if ctx is not None else None
@@ -2469,6 +2470,25 @@ async def usage_summary(
         tu = tu.where(ModelUsage.consumer_principal_id.in_(organization_id_list))
     if group_member_ids is not None:
         tu = tu.where(ModelUsage.user_id.in_(group_member_ids))
+    if exclude_operations:
+        excluded_ops: List[OperationEnum] = []
+        for raw_op in exclude_operations.split(","):
+            raw_op = raw_op.strip()
+            if not raw_op:
+                continue
+            try:
+                excluded_ops.append(OperationEnum(raw_op))
+            except ValueError as exc:
+                raise InvalidException(
+                    message=f"Invalid exclude_operations value: {raw_op}"
+                ) from exc
+        if excluded_ops:
+            tu = tu.where(
+                or_(
+                    ModelUsage.operation.is_(None),
+                    ModelUsage.operation.notin_(excluded_ops),
+                )
+            )
     tu = tu.where(ModelUsage.date >= start_date).where(ModelUsage.date <= end_date)
     tu_row = (
         await session.exec(

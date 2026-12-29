@@ -87,8 +87,8 @@ def _detail(
     provider_name=None,
     cluster_name=None,
     operation="chat_completion",
-    image_count=0,
-    image_pixel_count=0,
+    media_count=0,
+    media_pixels=0,
     completed=None,
 ):
     stamp = datetime(2026, day.month, day.day, 12)
@@ -117,8 +117,8 @@ def _detail(
         completed=(status == 200) if completed is None else completed,
         status_code=status,
         operation=operation,
-        image_count=image_count,
-        image_pixel_count=image_pixel_count,
+        media_count=media_count,
+        media_pixels=media_pixels,
         started_at=stamp,
         completed_at=stamp,
         ttft_ms=100,
@@ -218,8 +218,8 @@ async def app_and_engine():
                         # the images it produced and the pixels they cover.
                         tokens=0,
                         operation="image_generation",
-                        image_count=4,
-                        image_pixel_count=4 * 1024 * 1024,
+                        media_count=4,
+                        media_pixels=4 * 1024 * 1024,
                         request_path="/v1/images/generations",
                     )
                 ),
@@ -369,6 +369,12 @@ async def test_a_range_reads_hot_and_archive_without_duplicates(
         "total_tokens": 180,
         "image_count": 4,
         "image_pixels": 4 * 1024 * 1024,
+        "video_count": 0,
+        "video_seconds": 0.0,
+        "video_unknown_duration_requests": 0,
+        "audio_characters": 0,
+        "audio_seconds": 0.0,
+        "audio_unknown_duration_requests": 0,
     }
     # The archived row is the image request; its units survive the archive.
     archived = page2["items"][1]
@@ -798,3 +804,30 @@ async def test_request_method_filter_is_exact_and_folded_to_upper_case(
     assert [item["id"] for item in body["items"]] == expected_ids
     for item in body["items"]:
         assert item["request_method"] == ("POST" if item["id"] == 1 else None)
+
+
+@pytest.mark.asyncio
+async def test_operation_filter_accepts_single_and_multiple_values(app_and_engine):
+    client, state = app_and_engine
+    state["ctx"] = _org_owner_ctx(1, "alice", org_id=10)
+
+    single = (
+        await client.get(
+            "/usage/details",
+            params={**FULL_RANGE, "operation": "image_generation"},
+        )
+    ).json()
+    assert [item["id"] for item in single["items"]] == [3]
+
+    multi = (
+        await client.get(
+            "/usage/details",
+            params=[
+                ("start_date", FULL_RANGE["start_date"]),
+                ("end_date", FULL_RANGE["end_date"]),
+                ("operation", "chat_completion"),
+                ("operation", "image_generation"),
+            ],
+        )
+    ).json()
+    assert [item["id"] for item in multi["items"]] == [1, 2, 3]

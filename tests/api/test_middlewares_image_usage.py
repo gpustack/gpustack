@@ -108,8 +108,8 @@ async def test_non_streaming_response_meters_the_images_returned(captured_metric
     assert json.loads(b"".join(chunks)) == payload
     (metric,) = captured_metrics
     assert metric.operation == OperationEnum.IMAGE_GENERATION
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 512 * 512
     assert metric.request_count == 1
     assert metric.completed is True
 
@@ -125,8 +125,8 @@ async def test_without_a_response_count_the_requested_n_is_metered(
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 3
-    assert metric.image_pixel_count == 3 * 1024 * 1024
+    assert metric.media_count == 3
+    assert metric.media_pixels == 3 * 1024 * 1024
 
 
 @pytest.mark.asyncio
@@ -136,8 +136,8 @@ async def test_text_operations_carry_no_image_units(captured_metrics):
     await middlewares.record_model_usage(request, None, OperationEnum.CHAT_COMPLETION)
 
     (metric,) = captured_metrics
-    assert metric.image_count == 0
-    assert metric.image_pixel_count == 0
+    assert metric.media_count == 0
+    assert metric.media_pixels == 0
 
 
 class _SSEStream:
@@ -188,8 +188,8 @@ async def test_image_stream_without_usage_event_meters_finished_images(
 
     # Two of the three requested images finished.
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 512 * 512
 
 
 @pytest.mark.asyncio
@@ -202,8 +202,8 @@ async def test_image_stream_with_usage_event_is_metered_once(captured_metrics):
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 1
-    assert metric.image_pixel_count == 1024 * 1024
+    assert metric.media_count == 1
+    assert metric.media_pixels == 1024 * 1024
 
 
 @pytest.mark.asyncio
@@ -297,8 +297,8 @@ async def test_failed_image_stream_meters_only_finished_images(captured_metrics)
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 1
-    assert metric.image_pixel_count == 1024 * 1024
+    assert metric.media_count == 1
+    assert metric.media_pixels == 1024 * 1024
     assert metric.completed is False
 
 
@@ -325,7 +325,7 @@ async def test_unterminated_stream_meters_finished_images_as_incomplete(
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 1
+    assert metric.media_count == 1
     assert metric.completed is False
 
 
@@ -341,7 +341,7 @@ async def test_usage_event_without_done_is_metered(captured_metrics):
 
     (metric,) = captured_metrics
     assert metric.request_count == 1
-    assert metric.image_count == 2
+    assert metric.media_count == 2
     assert metric.completed is True
 
 
@@ -368,8 +368,8 @@ async def test_clean_image_stream_without_image_chunks_meters_requested_n(
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 512 * 512
 
 
 @pytest.mark.asyncio
@@ -381,8 +381,8 @@ async def test_clean_progress_only_image_stream_meters_requested_n(captured_metr
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 512 * 512
     assert metric.completed is True
 
 
@@ -409,7 +409,7 @@ async def test_progress_only_image_chunks_are_not_parsed(captured_metrics, monke
 
     assert len(parsed) == 1
     (metric,) = captured_metrics
-    assert metric.image_count == 1
+    assert metric.media_count == 1
 
 
 def _omni_final_frame(images):
@@ -445,8 +445,8 @@ async def test_omni_final_frame_counts_its_images(captured_metrics):
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 512 * 512
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 512 * 512
     assert metric.completed is True
 
 
@@ -458,7 +458,7 @@ async def test_error_after_omni_final_frame_meters_its_images(captured_metrics):
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
+    assert metric.media_count == 2
     assert metric.completed is False
 
 
@@ -490,8 +490,8 @@ async def test_openai_completed_events_count_one_image_each(captured_metrics):
     chunks = await _meter(ImageRequestParams(n=4, size="1024x1024"), events)
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 2 * 1024 * 1024
+    assert metric.media_count == 2
+    assert metric.media_pixels == 2 * 1024 * 1024
     assert metric.completed is True
     # Passed through once each, untouched.
     assert len(chunks) == len(events)
@@ -508,7 +508,7 @@ async def test_error_after_an_openai_completed_event_is_incomplete(
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 1
+    assert metric.media_count == 1
     assert metric.completed is False
 
 
@@ -523,7 +523,7 @@ async def test_null_error_does_not_fail_a_clean_stream(captured_metrics):
     await _meter(ImageRequestParams(n=2, size="512x512"), [progress, "[DONE]"])
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
+    assert metric.media_count == 2
     assert metric.completed is True
 
 
@@ -533,7 +533,7 @@ async def test_null_error_on_finished_images_keeps_them_complete(captured_metric
     await _meter(ImageRequestParams(n=1, size="512x512"), [finished, "[DONE]"])
 
     (metric,) = captured_metrics
-    assert metric.image_count == 1
+    assert metric.media_count == 1
     assert metric.completed is True
 
 
@@ -558,7 +558,7 @@ async def test_final_frame_items_with_finish_reason_count_once(captured_metrics)
     await _meter(ImageRequestParams(n=3, size="512x512"), [frame, "[DONE]"])
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
+    assert metric.media_count == 2
 
 
 @pytest.mark.asyncio
@@ -571,8 +571,8 @@ async def test_request_without_any_size_meters_no_pixels(captured_metrics):
     )
 
     (metric,) = captured_metrics
-    assert metric.image_count == 2
-    assert metric.image_pixel_count == 0
+    assert metric.media_count == 2
+    assert metric.media_pixels == 0
 
 
 @pytest.mark.asyncio
@@ -627,5 +627,5 @@ async def test_completed_image_stream_with_org_header_is_not_cancelled_on_discon
     assert response_finished.is_set()
     (metric,) = captured_metrics
     assert metric.organization_id == "7"
-    assert metric.image_count == 1
+    assert metric.media_count == 1
     assert metric.completed is True

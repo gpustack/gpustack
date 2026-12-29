@@ -43,7 +43,7 @@ def test_report_gateway_metrics_accepts_single_and_batch_payloads(
     config, monkeypatch, payload, expected_count
 ):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
 
     app = FastAPI()
     app.state.server_config = config
@@ -69,7 +69,7 @@ def test_report_gateway_metrics_accepts_single_and_batch_payloads(
 
 def test_report_gateway_metrics_rejects_oversized_batch(config, monkeypatch):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
 
     app = FastAPI()
     app.state.server_config = config
@@ -153,7 +153,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
     third = mc.ModelUsageMetrics(model="qwen3-4b", input_token=30, output_token=9)
     # Fail normalization on the second item, after the first has already been
     # prepared: the shared buffers may not keep that partial work.
-    real_sanitize = mc._sanitize_image_units
+    real_sanitize = mc._sanitize_media_units
     sanitized = SimpleNamespace(count=0)
 
     def failing_sanitize(metric):
@@ -162,7 +162,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
             raise ValueError("normalization failed")
         real_sanitize(metric)
 
-    monkeypatch.setattr(mc, "_sanitize_image_units", failing_sanitize)
+    monkeypatch.setattr(mc, "_sanitize_media_units", failing_sanitize)
 
     with pytest.raises(ValueError, match="normalization failed"):
         await mc.accumulate_gateway_metrics([first, second, third])

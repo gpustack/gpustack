@@ -92,15 +92,34 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
     )
-    # Media generation units, same meaning as on ``ModelUsage``.
-    image_count: int = Field(
+    # Generic physical-unit media columns, disambiguated by ``operation``.
+    # ``output_duration_ms`` (e.g. generated video) and ``input_duration_ms``
+    # (e.g. transcribed audio) are nullable so unknown durations stay distinct
+    # from measured zero. ``media_width`` and ``media_height`` preserve exact
+    # pixel dimensions for audit and downstream billing without hardcoding
+    # resolution tier boundaries in storage.
+    media_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    image_pixel_count: int = Field(
+    media_pixels: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
+    output_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_characters: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    media_width: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    media_height: Optional[int] = Field(default=None, sa_column=Column(Integer))
     # True iff the gateway saw a 2xx response reach its normal terminus
     # (token counts above are authoritative). False means the request either
     # failed (a reported non-2xx) or was interrupted; a report with no
@@ -246,15 +265,34 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     prompt_cached_token_count: int = Field(
         default=0, sa_column=Column(BigInteger, nullable=False, default=0)
     )
-    # Media generation units, same meaning as on ``ModelUsage``.
-    image_count: int = Field(
+    # Generic physical-unit media columns, disambiguated by ``operation``.
+    # ``output_duration_ms`` (e.g. generated video) and ``input_duration_ms``
+    # (e.g. transcribed audio) are nullable so unknown durations stay distinct
+    # from measured zero. ``media_width`` and ``media_height`` preserve exact
+    # pixel dimensions for audit and downstream billing without hardcoding
+    # resolution tier boundaries in storage.
+    media_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    image_pixel_count: int = Field(
+    media_pixels: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
+    output_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_duration_ms: Optional[int] = Field(
+        default=None,
+        sa_column=Column(BigInteger, nullable=True),
+    )
+    input_characters: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    media_width: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    media_height: Optional[int] = Field(default=None, sa_column=Column(Integer))
     # True iff the gateway saw a 2xx response reach its normal terminus
     # (token counts above are authoritative). False means the request either
     # failed (a reported non-2xx) or was interrupted; a report with no

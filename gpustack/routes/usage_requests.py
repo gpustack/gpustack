@@ -54,7 +54,7 @@ from gpustack.schemas.usage_requests import (
 )
 from gpustack.schemas.users import User
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
-from gpustack.routes.usage import _existing_entity_ids, _get_first_row, _get_rows
+from gpustack.routes.usage import _existing_entity_ids, _get_rows
 from gpustack.routes.usage_details import (
     DetailsQuery,
     _build_statements,
@@ -63,7 +63,7 @@ from gpustack.routes.usage_details import (
     _operation_from_label,
     _outcome_filters,
     _stream_rows,
-    _summary_from_row,
+    _summary_from_rows,
     _tag_options,
 )
 from gpustack.utils.export_delivery import trailer_context
@@ -71,7 +71,10 @@ from gpustack.utils.export_limits import (
     build_export_estimate,
     export_columns_payload,
 )
-from gpustack.utils.usage_details_export import duration_ms as _duration_ms
+from gpustack.utils.usage_details_export import (
+    duration_ms as _duration_ms,
+    media_fields_from_row as _media_fields_from_row,
+)
 from gpustack.utils.usage_requests_export import (
     REQUESTS_EXPORT_SHEET_KEY,
     build_requests_export_columns,
@@ -189,6 +192,17 @@ def _build_request_item(row: Any) -> UsageRequestItem:
     duration_ms = _duration_ms(started_at, completed_at)
     input_tokens = int(row.prompt_token_count or 0)
     output_tokens = int(row.completion_token_count or 0)
+    operation = _operation_from_label(row.operation)
+    (
+        image_count,
+        image_pixels,
+        video_count,
+        video_seconds,
+        video_width,
+        video_height,
+        audio_characters,
+        audio_seconds,
+    ) = _media_fields_from_row(row, operation)
     return UsageRequestItem(
         request_id=row.request_id,
         upstream_response_id=row.upstream_response_id,
@@ -198,7 +212,7 @@ def _build_request_item(row: Any) -> UsageRequestItem:
         duration_ms=duration_ms,
         status_code=row.status_code,
         completed=bool(row.completed),
-        operation=_operation_from_label(row.operation),
+        operation=operation,
         request_path=row.request_path,
         request_method=row.request_method,
         tags=dict(row.tags) if row.tags else {},
@@ -212,8 +226,14 @@ def _build_request_item(row: Any) -> UsageRequestItem:
         input_cached_tokens=int(row.prompt_cached_token_count or 0),
         output_tokens=output_tokens,
         total_tokens=input_tokens + output_tokens,
-        image_count=int(row.image_count or 0),
-        image_pixels=int(row.image_pixel_count or 0),
+        image_count=image_count,
+        image_pixels=image_pixels,
+        video_count=video_count,
+        video_seconds=video_seconds,
+        video_width=video_width,
+        video_height=video_height,
+        audio_characters=audio_characters,
+        audio_seconds=audio_seconds,
         ttft_ms=row.ttft_ms,
     )
 
@@ -271,7 +291,7 @@ async def get_usage_requests(
 ):
     """One page of the caller's own requests."""
     query = _build_requests_query(user, ctx, params)
-    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+    summary = _summary_from_rows(await _get_rows(session, query.summary_statement))
 
     total = summary.requests
     offset = (params.page - 1) * params.perPage
@@ -355,7 +375,7 @@ async def _export_plan(
 ) -> tuple:
     """The sized query behind an export; the door check is the list's own."""
     query = _build_requests_query(user, ctx, request)
-    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+    summary = _summary_from_rows(await _get_rows(session, query.summary_statement))
     return query, summary
 
 
