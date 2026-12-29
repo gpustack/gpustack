@@ -6,7 +6,7 @@ import yaml
 from fastapi import APIRouter, Body
 from gpustack_runner.runner import ServiceVersionedRunner
 from pydantic import ValidationError
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, StatementError
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.responses import StreamingResponse
 
@@ -17,6 +17,7 @@ from gpustack.api.exceptions import (
     ClientFacingValidationError,
     HTTPException,
     InternalServerErrorException,
+    InvalidException,
     NotFoundException,
 )
 from gpustack.api.tenant import (
@@ -31,8 +32,13 @@ from gpustack.api.tenant import (
 from gpustack.schemas import Worker
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import DatabaseIdOrAll, Pagination
-from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.common import (
+    MAX_DATABASE_ID,
+    MIN_DATABASE_ID,
+    DatabaseIdOrAll,
+    Pagination,
+)
+from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     InferenceBackendCreate,
@@ -1284,6 +1290,7 @@ async def create_inference_backend(
     )
 
     _reject_reserved_backend_name(backend_in.backend_name, target_org_id)
+    await _ensure_owner_exists(session, ctx, target_org_id)
 
     backend_in.backend_source = BackendSourceEnum.CUSTOM
     backend_in.enabled = True
@@ -1648,7 +1655,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         if not isinstance(req_yaml_data["backend_name"], str):
             raise BadRequestException(message="backend_name must be a string")
 
-        target_org_id = req_yaml_data.get("owner_principal_id")
+        target_org_id = _yaml_owner_principal_id(req_yaml_data)
         validate_owner_principal(
             target_org_id,
             ctx,
@@ -1656,6 +1663,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         )
 
         _reject_reserved_backend_name(req_yaml_data["backend_name"], target_org_id)
+        await _ensure_owner_exists(session, ctx, target_org_id)
         req_yaml_data["backend_source"] = BackendSourceEnum.CUSTOM
         req_yaml_data["enabled"] = True
 
@@ -1716,8 +1724,9 @@ async def create_inference_backend_from_yaml(  # noqa: C901
     except HTTPException:
         raise
     except Exception as e:
+        _log_yaml_route_failure("create", e)
         raise InternalServerErrorException(
-            message=f"Failed to create inference backend from YAML: {e.__str__()}"
+            message="Failed to create inference backend from YAML"
         )
 
 
@@ -1755,6 +1764,8 @@ async def update_inference_backend_from_yaml(  # noqa: C901
             raise BadRequestException(
                 message="The name of inference-backend can not be modified",
             )
+        # The owner cannot be changed here, but a malformed one is still an error.
+        _yaml_owner_principal_id(req_yaml_data)
 
         allowed_keys = [
             "backend_name",
@@ -1812,8 +1823,9 @@ async def update_inference_backend_from_yaml(  # noqa: C901
     except HTTPException:
         raise
     except Exception as e:
+        _log_yaml_route_failure("update", e)
         raise InternalServerErrorException(
-            message=f"Failed to update inference backend from YAML: {e}"
+            message="Failed to update inference backend from YAML"
         )
 
 
@@ -1848,6 +1860,44 @@ def _load_yaml_mapping(payload: dict) -> dict:
     if not isinstance(parsed, dict):
         raise BadRequestException(message="YAML content must be a mapping")
     return parsed
+
+
+def _yaml_owner_principal_id(yaml_data: dict) -> Optional[int]:
+    """Return the owner from the YAML mapping, which must be an integer or null."""
+    owner_id = yaml_data.get("owner_principal_id")
+    # bool is a subclass of int, and ``true`` would select principal 1.
+    if owner_id is not None and (
+        isinstance(owner_id, bool) or not isinstance(owner_id, int)
+    ):
+        raise BadRequestException(
+            message="owner_principal_id must be an integer or null"
+        )
+    return owner_id
+
+
+async def _ensure_owner_exists(
+    session: AsyncSession, ctx: TenantContext, owner_principal_id: Optional[int]
+) -> None:
+    """Reject an owner that is not a live principal.
+
+    Only a platform admin can name any owner. ``validate_owner_principal`` holds
+    everyone else to their current one.
+    """
+    if owner_principal_id is None or not ctx.is_platform_admin:
+        return
+    owner = None
+    if MIN_DATABASE_ID <= owner_principal_id <= MAX_DATABASE_ID:
+        owner = await Principal.one_by_id(session, owner_principal_id)
+    if owner is None or owner.deleted_at is not None:
+        raise InvalidException(message=f"Principal {owner_principal_id} not found")
+
+
+def _log_yaml_route_failure(action: str, exc: Exception) -> None:
+    """Log an unexpected failure without the bound SQL parameters, which can hold
+    environment values from the YAML."""
+    if isinstance(exc, StatementError):
+        exc.hide_parameters = True
+    logger.exception(f"Failed to {action} inference backend from YAML")
 
 
 def _process_version_configs(
