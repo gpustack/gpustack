@@ -270,6 +270,17 @@ VALUE_TAKING_BOOL_FLAGS = {
 }
 
 
+_GGUF_REMOTE_NETWORK_PROPERTIES = frozenset(
+    {
+        "header",
+        "skip_dns_cache",
+        "skip_proxy",
+        "skip_range_download_detect",
+        "skip_tls_verify",
+    }
+)
+
+
 @dataclass
 class GGUFParserCommandMutableParameters:
     # NB(thxCode): Partial options are not applied to backend, but to the parser.
@@ -619,14 +630,18 @@ class GGUFParserCommandMutableParameters:
         if self.gpu_layers_draft == -1:
             self.gpu_layers_draft = None
 
-    def extend_command(self, command: List[str]):
-        internal_properties = [
+    def extend_command(
+        self, command: List[str], *, include_remote_network_flags: bool = True
+    ):
+        skipped_properties = {
             "backend_version",
-        ]
+        }
+        if not include_remote_network_flags:
+            skipped_properties |= _GGUF_REMOTE_NETWORK_PROPERTIES
 
         for attr_name in [attr.name for attr in dataclasses.fields(self.__class__)]:
-            if attr_name in internal_properties:
-                # Skip internal properties.
+            if attr_name in skipped_properties:
+                # Skip internal or disallowed properties.
                 continue
 
             attr_value = getattr(self, attr_name, None)
@@ -662,7 +677,13 @@ async def _gguf_parser_command(
     # Extend the command with mutable arguments.
     params = GGUFParserCommandMutableParameters(backend_version=model.backend_version)
     params.from_args(model.backend_parameters)
-    params.extend_command(command)
+    include_remote_network_flags = getattr(model, "source", None) in (
+        SourceEnum.HUGGING_FACE,
+        SourceEnum.MODEL_SCOPE,
+    )
+    params.extend_command(
+        command, include_remote_network_flags=include_remote_network_flags
+    )
     # Extend the command with controlled arguments.
     cache_dir = kwargs.get("cache_dir")
     if cache_dir:

@@ -9,6 +9,7 @@ from gpustack.scheduler.calculator import (
     GGUFParserCommandMutableParameters,
     GPUOffloadEnum,
 )
+from gpustack.schemas.models import SourceEnum
 
 
 def _parse(backend_parameters):
@@ -277,3 +278,75 @@ def test_per_slot_context_estimate(backend_parameters, ctx_size, parallel_size):
     assert f'--ctx-size={ctx_size}' in command
     assert f'--parallel-size={parallel_size}' in command
     assert not any(arg.startswith('--kv-unified-per-slot') for arg in command)
+
+
+@pytest.mark.asyncio
+async def test_gguf_parser_command_strips_remote_network_flags_for_local_path(
+    monkeypatch,
+):
+    """LOCAL_PATH models omit remote HTTP/TLS/proxy flags when building gguf-parser args."""
+    monkeypatch.setattr(
+        calculator.pkg_resources, 'files', lambda _: Path('/opt/gguf-parser')
+    )
+    model = SimpleNamespace(
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/models/example.gguf',
+        backend_version=None,
+        backend_parameters=[
+            '--ctx-size=16384',
+            '--header',
+            'X-Test: secret',
+            '--skip-tls-verify',
+            '--skip-proxy',
+            '--skip-dns-cache',
+            '--skip-range-download-detect',
+        ],
+    )
+
+    command = await calculator._gguf_parser_command(model, GPUOffloadEnum.Full)
+
+    assert '--ctx-size=16384' in command
+    assert command[-2:] == ['--path', '/models/example.gguf']
+    for forbidden in (
+        '--header',
+        '--skip-tls-verify',
+        '--skip-proxy',
+        '--skip-dns-cache',
+        '--skip-range-download-detect',
+    ):
+        assert not any(str(arg).startswith(forbidden) for arg in command)
+
+
+@pytest.mark.asyncio
+async def test_gguf_parser_command_retains_remote_network_flags_for_remote_source(
+    monkeypatch,
+):
+    """Remote sources preserve explicit HTTP/TLS/proxy flags for gguf-parser."""
+    monkeypatch.setattr(
+        calculator.pkg_resources, 'files', lambda _: Path('/opt/gguf-parser')
+    )
+    monkeypatch.setattr(
+        calculator,
+        '_gguf_parser_command_args_from_source',
+        AsyncMock(return_value=['--hf-repo', 'org/repo', '--hf-file', 'm.gguf']),
+    )
+    model = SimpleNamespace(
+        source=SourceEnum.HUGGING_FACE,
+        backend_version=None,
+        backend_parameters=[
+            '--header',
+            'X-Custom: value',
+            '--skip-tls-verify',
+            '--skip-proxy',
+            '--skip-dns-cache',
+            '--skip-range-download-detect',
+        ],
+    )
+
+    command = await calculator._gguf_parser_command(model, GPUOffloadEnum.Full)
+
+    assert '--header=X-Custom: value' in command
+    assert '--skip-tls-verify=true' in command
+    assert '--skip-proxy=true' in command
+    assert '--skip-dns-cache=true' in command
+    assert '--skip-range-download-detect=true' in command

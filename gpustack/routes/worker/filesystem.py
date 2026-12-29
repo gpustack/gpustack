@@ -15,7 +15,7 @@ from gpustack.schemas.filesystem import (
     GGUFParseRequest,
     GGUFParseResponse,
 )
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, SourceEnum
 from gpustack.scheduler.calculator import (
     _gguf_parser_command,
     _gguf_parser_env,
@@ -298,13 +298,19 @@ async def parse_gguf_file(http_request: Request, body: GGUFParseRequest):
     Parse a GGUF file using gguf-parser binary on the worker.
 
     Security:
+    - Enforces model.source == SourceEnum.LOCAL_PATH to prevent remote fetching
     - Uses os.path.realpath to resolve symlinks and prevent directory traversal
     - Only allow parsing of existing files
     - 60 second timeout to prevent long-running processes
     """
     try:
-        # 1. Deserialize Model object
+        # 1. Deserialize Model object and enforce LOCAL_PATH source
         model = Model.model_validate(body.model_dict)
+        if model.source != SourceEnum.LOCAL_PATH:
+            raise HTTPException(
+                status_code=400,
+                detail="Only LOCAL_PATH model source is permitted on /files/parse-gguf",
+            )
 
         # 2. Path validation - use validate_path_security for robust security
         validated_path = validate_path_security(model.local_path)
