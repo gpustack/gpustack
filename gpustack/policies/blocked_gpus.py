@@ -148,7 +148,9 @@ def find_blocked_gpus(
             selected = (selected_gpus or {}).get(gpu_type, {}).get(worker.name, [])
             allocatable = view.allocatable(worker, gpu_type).vram
             blocked = []
-            for gpu in worker.status.gpu_devices or []:
+            for gpu in (
+                worker.status.gpu_devices if worker.status is not None else None
+            ) or []:
                 if not gpu.memory or not gpu.memory.total:
                     continue
                 if selected_gpus and gpu.index not in selected:

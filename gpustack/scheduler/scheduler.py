@@ -121,7 +121,10 @@ from gpustack.scheduler.pd_artifact_platform import (
     worker_for_bound_engine,
     worker_matches_kv_conductor,
 )
-from gpustack.policies.worker_filters.status_filter import StatusFilter
+from gpustack.policies.worker_filters.status_filter import (
+    ReportedStatusFilter,
+    StatusFilter,
+)
 from gpustack import envs
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.server.pd.mode_catalog import pd_mode_for_model
@@ -1924,7 +1927,9 @@ async def _load_vram_reservations(
     unified = sorted(
         worker_id
         for worker_id in worker_ids
-        if workers[worker_id].status.memory.is_unified_memory
+        if workers[worker_id].status is not None
+        and workers[worker_id].status.memory is not None
+        and workers[worker_id].status.memory.is_unified_memory
     )
     return await load_resource_view(
         session, [], cluster_id=model.cluster_id, worker_ids=unified
@@ -3009,6 +3014,7 @@ def placement_worker_filters(
     common = [
         LabelMatchingFilter(model, backend_family=family),
         StatusFilter(model, require_managed_worker),
+        ReportedStatusFilter(),
     ]
     if role == RoleNameEnum.KV_CONDUCTOR:
         return [ClusterFilter(model), *common]
