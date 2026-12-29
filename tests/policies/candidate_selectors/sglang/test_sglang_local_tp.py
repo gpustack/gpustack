@@ -786,6 +786,26 @@ async def test_manual_stage_pool_distributed_guidance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, None])
+async def test_manual_stage_pool_missing_worker_guidance(
+    config, monkeypatch, catalog, enabled
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2],
+        distributed=enabled,
+        gpu_selector=_stage_pool([2, 2], 2),
+        run_command=COMMAND,
+    )
+    assert candidate is None
+    message = " ".join(messages)
+    assert "Check that the pinned GPUs are available" in message
+    assert "gpus_per_replica" not in message
+    assert "distributed_inference_across_workers" not in message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "distributed,claim_gib,can_place",
     [(True, 50, True), (False, 50, False), (True, 90, False)],

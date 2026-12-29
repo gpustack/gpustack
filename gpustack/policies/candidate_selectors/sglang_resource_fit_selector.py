@@ -531,10 +531,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not remainder:
             if len(self._selected_gpu_workers) < stages:
                 return f"Pin GPUs on {stages} different workers."
-            if self._model.distributed_inference_across_workers is False and any(
+            if any(
                 sum(len(indexes) >= width for indexes in workers.values()) >= stages
                 for workers in self._selected_gpu_indexes_by_gpu_type_and_worker.values()
             ):
+                if self._model.distributed_inference_across_workers is not False:
+                    return "Check that the pinned GPUs are available on each worker."
                 return (
                     "Set distributed_inference_across_workers=true to split "
                     "the replica across workers."
