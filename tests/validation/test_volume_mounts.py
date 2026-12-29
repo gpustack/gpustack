@@ -718,6 +718,62 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
         ):
             server._get_configured_mounts()
 
+    @pytest.mark.parametrize(
+        "mirrored,backend_parameters,expect_chat_templates_mount",
+        [
+            (
+                False,
+                [
+                    "--chat-template=/var/lib/gpustack/chat_templates/qwen3_reranker.jinja"
+                ],
+                True,
+            ),
+            (
+                True,
+                [
+                    "--chat-template=/var/lib/gpustack/chat_templates/qwen3_reranker.jinja"
+                ],
+                False,
+            ),
+            (
+                False,
+                ["--max-model-len=8192"],
+                False,
+            ),
+        ],
+    )
+    def test_worker_get_configured_mounts_chat_templates(
+        self,
+        monkeypatch,
+        mirrored,
+        backend_parameters,
+        expect_chat_templates_mount,
+    ):
+        class _StubServer(InferenceServer):
+            def start(self):
+                pass
+
+        monkeypatch.setattr(
+            "gpustack.worker.backends.base.runtime_envs."
+            "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT",
+            mirrored,
+        )
+        server = object.__new__(_StubServer)
+        server._config = SimpleNamespace(data_dir="/var/lib/gpustack")
+        model = _make_model()
+        model.backend_parameters = backend_parameters
+        server._model = model
+        server._model_path = None
+        server._pd_injection = MagicMock(return_value=None)
+
+        mounts = server._get_configured_mounts()
+        if expect_chat_templates_mount:
+            assert len(mounts) == 1
+            assert mounts[0].path == "/var/lib/gpustack/chat_templates"
+            assert mounts[0].mode == ContainerMountModeEnum.ROX
+        else:
+            assert mounts == []
+
     @pytest.mark.asyncio
     async def test_system_worker_update_preserves_admin_volume_mounts(
         self, monkeypatch
