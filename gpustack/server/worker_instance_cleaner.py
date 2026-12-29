@@ -3,7 +3,7 @@ from collections import defaultdict
 import logging
 from typing import Dict, List
 
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import load_only
 
 from gpustack import envs
 from gpustack.schemas.models import ModelInstance
@@ -67,7 +67,16 @@ class WorkerInstanceCleaner:
             workers = await Worker.all_by_fields(
                 session,
                 fields={"state": WorkerStateEnum.NOT_READY},
-                options=[defer(Worker.status)],
+                options=[
+                    load_only(
+                        Worker.id,
+                        Worker.name,
+                        Worker.cluster_id,
+                        Worker.state,
+                        Worker.heartbeat_time,
+                        Worker.maintenance,
+                    )
+                ],
             )
             if not workers:
                 return

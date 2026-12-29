@@ -29,6 +29,7 @@ class _ModelRegistry:
         'worker_status': lambda: _import_model('gpustack.schemas.workers', 'Worker'),
         'gpudevice': lambda: _import_model('gpustack.schemas.gpu_devices', 'GPUDevice'),
         'model': lambda: _import_model('gpustack.schemas.models', 'Model'),
+        'model_reconcile': lambda: _import_model('gpustack.schemas.models', 'Model'),
         'modelinstance': lambda: _import_model(
             'gpustack.schemas.models', 'ModelInstance'
         ),

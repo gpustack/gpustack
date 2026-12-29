@@ -443,7 +443,7 @@ async def test_notify_model_ai_proxy_change_publishes_model_events(monkeypatch):
 
     assert publish.await_count == 1
     topic, event = publish.await_args.args
-    assert topic == "model"
+    assert topic == "model_reconcile"
     assert event.data.id == MODEL_ID
 
 

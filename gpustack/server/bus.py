@@ -26,6 +26,10 @@ _MISSING = object()
 # Local telemetry topic carrying status-only Worker updates for UI watch streams
 # without waking control-plane controllers or triggering coordinator broadcasts.
 WORKER_STATUS_TOPIC = "worker_status"
+# Internal topic for synthetic ModelController wakeups (e.g. from instance,
+# route, or worker controllers) so controller triggers do not fan out empty
+# Model UPDATED frames to every worker watch stream.
+MODEL_RECONCILE_TOPIC = "model_reconcile"
 
 
 class EventCountKind(Enum):
@@ -48,6 +52,8 @@ class EventCountKind(Enum):
 
 # Re-export for backward compatibility
 __all__ = [
+    'WORKER_STATUS_TOPIC',
+    'MODEL_RECONCILE_TOPIC',
     'Event',
     'EventType',
     'EventCountKind',
@@ -208,7 +214,9 @@ class Subscriber:
             return False
         return self.event_filter is None or self.event_filter(event)
 
-    def try_enqueue_nowait(self, event: Event) -> Optional[Any]:
+    def try_enqueue_nowait(
+        self, event: Event, *, filter_passed: Optional[bool] = None
+    ) -> Optional[Any]:
         """Synchronously enqueue when the queue has room; otherwise return a
         backpressure coroutine to be awaited or spawned by the caller.
 
@@ -221,7 +229,13 @@ class Subscriber:
 
         self._bump(EventCountKind.RECEIVED, event.type)
 
-        if not self.should_enqueue(event):
+        if filter_passed is None:
+            passed = self.should_enqueue(event)
+        else:
+            passed = filter_passed and (
+                self.event_types is None or event.type in self.event_types
+            )
+        if not passed:
             self._bump(EventCountKind.FILTERED, event.type)
             return None
 
@@ -655,7 +669,7 @@ class EventBus:
         # pay for a distributed-mode optimisation.
         if self._coordinator is None or not self._coordinator.is_distributed:
             return
-        if topic == WORKER_STATUS_TOPIC:
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
             return
         # Unregistered topics return before the lookup in every mode.
         if get_model_for_topic(topic) is None:
@@ -838,8 +852,16 @@ class EventBus:
             return
 
     def _deliver_to(self, subscribers: Iterable[Subscriber], event: Event) -> None:
+        filter_cache: Dict[Any, bool] = {}
         for subscriber in subscribers:
-            coro = subscriber.try_enqueue_nowait(event)
+            filter_fn = subscriber.event_filter
+            filter_passed: Optional[bool] = None
+            if filter_fn is not None and getattr(filter_fn, "_cacheable", False):
+                filter_passed = filter_cache.get(filter_fn)
+                if filter_passed is None:
+                    filter_passed = bool(filter_fn(event))
+                    filter_cache[filter_fn] = filter_passed
+            coro = subscriber.try_enqueue_nowait(event, filter_passed=filter_passed)
             if coro is not None:
                 self._spawn(coro)
 

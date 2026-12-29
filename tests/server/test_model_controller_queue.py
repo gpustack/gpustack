@@ -918,7 +918,7 @@ async def test_legacy_failure_events_persist_stop_confirmations_and_next_round(
             await ModelInstanceService(session).create(source)
 
         instance_events = bus.subscribe('modelinstance', source='test')
-        model_events = bus.subscribe('model', source='test')
+        model_events = bus.subscribe('model_reconcile', source='test')
         async with session_factory() as session:
             current = await ModelInstance.one_by_id(session, instance.id)
             if failed_worker == 1:
@@ -1875,7 +1875,7 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
     assert publish.await_count == int(runtime_changed)
     if runtime_changed:
         topic, event = publish.call_args.args
-        assert topic == "model"
+        assert topic == "model_reconcile"
         assert event.data.id == ctx.model.id
         assert event.type == EventType.UPDATED
     assert ensure_files.await_count == int(initializing and not guarded_legacy)

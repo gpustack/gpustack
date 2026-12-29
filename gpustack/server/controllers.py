@@ -29,7 +29,7 @@ from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy import delete, func, inspect as sa_inspect
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from gpustack.server.cache_service_resources import load_resource_view
@@ -37,6 +37,7 @@ from gpustack.server.cluster_load import (
     load_cluster_summary_counts as _load_cluster_summary_counts,
     load_worker_pool_counts as _load_worker_pool_counts,
     populate_cluster_summary_counts,
+    session_dialect_name,
 )
 from gpustack.server.cluster_load import (  # noqa: F401
     raw_gpu_device_count as _raw_gpu_device_count,
@@ -242,6 +243,7 @@ from gpustack.server.catalog_recipes import (
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
+    MODEL_RECONCILE_TOPIC,
     Event,
     EventType,
     changed_scalar,
@@ -392,6 +394,7 @@ async def _model_gateway_registry_inputs(session: AsyncSession, model: Model):
             extra_conditions=[
                 Worker.id.in_(worker_ids),
             ],
+            options=[defer(Worker.status)],
         )
         worker_by_id = {worker.id: worker for worker in workers}
 
@@ -527,7 +530,10 @@ class ModelController:
 
         self._dispatch_task = asyncio.create_task(self._dispatch())
         try:
-            async for event in Model.subscribe(source="model_controller"):
+            async for event in Model.subscribe(
+                source="model_controller",
+                extra_topics=(MODEL_RECONCILE_TOPIC,),
+            ):
                 if event.type == EventType.HEARTBEAT:
                     continue
                 model_id = resolve_event_id(event)
@@ -1088,7 +1094,7 @@ class ModelInstanceController:
                         copied_model = model.model_copy(deep=True)
                         asyncio.create_task(
                             event_bus.publish(
-                                Model.__name__.lower(),
+                                MODEL_RECONCILE_TOPIC,
                                 Event(type=EventType.UPDATED, data=copied_model),
                             )
                         )
@@ -4730,7 +4736,17 @@ async def _gather_unmet(
         return False
 
     cluster = await Cluster.one_by_id(session, model.cluster_id)
-    workers = await Worker.all_by_field(session, "cluster_id", model.cluster_id)
+    if session_dialect_name(session) is not None:
+        from gpustack.scheduler.scheduler import _load_topology_workers
+
+        light_workers = await Worker.all_by_fields(
+            session,
+            fields={"cluster_id": model.cluster_id},
+            options=[defer(Worker.status)],
+        )
+        workers = await _load_topology_workers(session, light_workers, {})
+    else:
+        workers = await Worker.all_by_field(session, "cluster_id", model.cluster_id)
     try:
         view = build_view(getattr(cluster, "topology", None), workers)
     except Exception:
@@ -6589,6 +6605,7 @@ async def _load_model_destination_inputs(
                 "deleted_at": None,
             },
             extra_conditions=[Worker.id.in_(worker_ids)],
+            options=[defer(Worker.status)],
         )
         if worker_ids
         else []
@@ -6653,34 +6670,145 @@ async def calculate_model_destinations(
 
 
 class WorkerController:
+    _PARENT_NOTIFY_DEBOUNCE_SECONDS = 1.0
+
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
+        self._parent_notify_debounce_seconds = self._PARENT_NOTIFY_DEBOUNCE_SECONDS
+        self._pending_pool_ids: Set[int] = set()
+        self._pending_cluster_ids: Set[int] = set()
+        self._parent_notify_task: Optional[asyncio.Task] = None
+
+    def _schedule_parent_notify(
+        self, pool_id: Optional[int], cluster_id: Optional[int]
+    ) -> None:
+        if pool_id is not None:
+            self._pending_pool_ids.add(pool_id)
+        if cluster_id is not None:
+            self._pending_cluster_ids.add(cluster_id)
+        if not self._pending_pool_ids and not self._pending_cluster_ids:
+            return
+        if self._parent_notify_task is None or self._parent_notify_task.done():
+            self._parent_notify_task = asyncio.create_task(
+                self._flush_parent_notifications()
+            )
+
+    async def _flush_parent_notifications(self) -> None:
+        try:
+            while self._pending_pool_ids or self._pending_cluster_ids:
+                if self._parent_notify_debounce_seconds > 0:
+                    await asyncio.sleep(self._parent_notify_debounce_seconds)
+                pool_ids = sorted(self._pending_pool_ids)
+                cluster_ids = sorted(self._pending_cluster_ids)
+                self._pending_pool_ids.clear()
+                self._pending_cluster_ids.clear()
+                if not pool_ids and not cluster_ids:
+                    continue
+                try:
+                    async with async_session() as session:
+                        for pool_id in pool_ids:
+                            await self._publish_worker_pool_update(session, pool_id)
+                        for cluster_id in cluster_ids:
+                            await self._publish_cluster_update(session, cluster_id)
+                except Exception as e:
+                    logger.error(f"Failed to flush parent notifications: {e}")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._parent_notify_task = None
+
+    @staticmethod
+    async def _publish_worker_pool_update(
+        session: AsyncSession, worker_pool_id: int
+    ) -> None:
+        worker_pool = await WorkerPool.one_by_id(session, worker_pool_id)
+        if worker_pool is None:
+            return
+        pool_workers, pool_ready = await _load_worker_pool_counts(
+            session, worker_pool_id
+        )
+        copied_pool = WorkerPool(
+            **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
+            workers=pool_workers,
+            ready_workers=pool_ready,
+        )
+        await event_bus.publish(
+            copied_pool.__class__.__name__.lower(),
+            Event(
+                type=EventType.UPDATED,
+                data=copied_pool,
+            ),
+        )
+
+    @staticmethod
+    async def _publish_cluster_update(session: AsyncSession, cluster_id: int) -> None:
+        cluster = await Cluster.one_by_id(session, cluster_id)
+        if cluster is None:
+            return
+        (
+            cluster_workers,
+            cluster_ready,
+            cluster_gpus,
+            cluster_models,
+        ) = await _load_cluster_summary_counts(session, cluster_id)
+        copied_cluster = Cluster(
+            **cluster.model_dump(
+                exclude={"workers", "ready_workers", "gpus", "models"}
+            ),
+            workers=cluster_workers,
+            ready_workers=cluster_ready,
+            gpus=cluster_gpus,
+            models=cluster_models,
+        )
+        await event_bus.publish(
+            copied_cluster.__class__.__name__.lower(),
+            Event(
+                type=EventType.UPDATED,
+                data=copied_cluster,
+            ),
+        )
+
+    @classmethod
+    async def _publish_parent_updates(
+        cls, session: AsyncSession, worker: Worker
+    ) -> None:
+        if worker.worker_pool_id is not None:
+            await cls._publish_worker_pool_update(session, worker.worker_pool_id)
+        if worker.cluster_id is not None:
+            await cls._publish_cluster_update(session, worker.cluster_id)
 
     async def start(self):
         """
         Start the controller.
         """
-
-        async for event in Worker.subscribe(source="worker_controller"):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            # All three handlers below branch on worker fields (state,
-            # cluster_id, name), none of which survive an unhydrated payload
-            # (see Event). Guarding once keeps one the first handler cannot
-            # read from costing the other two as well.
-            if not isinstance(event.data, Worker):
-                logger.warning(
-                    f"Worker {resolve_event_id(event)} {event.type} not "
-                    f"reconciled: the event carries only an id and the row is "
-                    f"gone"
-                )
-                continue
-            try:
-                await self._reconcile(event)
-                await self._provisioning._reconcile(event)
-                await self._notify_relatives(event)
-            except Exception as e:
-                logger.error(f"Failed to reconcile worker: {e}")
+        try:
+            async for event in Worker.subscribe(source="worker_controller"):
+                if event.type == EventType.HEARTBEAT:
+                    continue
+                # All three handlers below branch on worker fields (state,
+                # cluster_id, name), none of which survive an unhydrated payload
+                # (see Event). Guarding once keeps one the first handler cannot
+                # read from costing the other two as well.
+                if not isinstance(event.data, Worker):
+                    logger.warning(
+                        f"Worker {resolve_event_id(event)} {event.type} not "
+                        f"reconciled: the event carries only an id and the row is "
+                        f"gone"
+                    )
+                    continue
+                try:
+                    await self._reconcile(event)
+                    await self._provisioning._reconcile(event)
+                    await self._notify_relatives(event, defer_parents=True)
+                except Exception as e:
+                    logger.error(f"Failed to reconcile worker: {e}")
+        finally:
+            if (
+                self._parent_notify_task is not None
+                and not self._parent_notify_task.done()
+            ):
+                self._parent_notify_task.cancel()
+                await asyncio.gather(self._parent_notify_task, return_exceptions=True)
 
     def _reconcile_needs(
         self, event: Event, worker: Worker
@@ -7033,7 +7161,7 @@ class WorkerController:
                 f"since worker {worker_name} is unreachable from the server"
             )
 
-    async def _notify_relatives(self, event: Event):
+    async def _notify_relatives(self, event: Event, *, defer_parents: bool = False):
         if event.type not in (EventType.UPDATED, EventType.DELETED):
             return
         worker: Worker = event.data
@@ -7078,56 +7206,13 @@ class WorkerController:
 
         if not should_notify_parents and not should_notify_children:
             return
+        if should_notify_parents and defer_parents:
+            self._schedule_parent_notify(worker.worker_pool_id, worker.cluster_id)
+            if not should_notify_children:
+                return
         async with async_session() as session:
-            if should_notify_parents and worker.worker_pool_id is not None:
-                worker_pool = await WorkerPool.one_by_id(
-                    session,
-                    worker.worker_pool_id,
-                )
-                if worker_pool is not None:
-                    pool_workers, pool_ready = await _load_worker_pool_counts(
-                        session, worker.worker_pool_id
-                    )
-                    copied_pool = WorkerPool(
-                        **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
-                        workers=pool_workers,
-                        ready_workers=pool_ready,
-                    )
-                    await event_bus.publish(
-                        copied_pool.__class__.__name__.lower(),
-                        Event(
-                            type=EventType.UPDATED,
-                            data=copied_pool,
-                        ),
-                    )
-            if should_notify_parents and worker.cluster_id is not None:
-                cluster = await Cluster.one_by_id(
-                    session,
-                    worker.cluster_id,
-                )
-                if cluster is not None:
-                    (
-                        cluster_workers,
-                        cluster_ready,
-                        cluster_gpus,
-                        cluster_models,
-                    ) = await _load_cluster_summary_counts(session, worker.cluster_id)
-                    copied_cluster = Cluster(
-                        **cluster.model_dump(
-                            exclude={"workers", "ready_workers", "gpus", "models"}
-                        ),
-                        workers=cluster_workers,
-                        ready_workers=cluster_ready,
-                        gpus=cluster_gpus,
-                        models=cluster_models,
-                    )
-                    await event_bus.publish(
-                        copied_cluster.__class__.__name__.lower(),
-                        Event(
-                            type=EventType.UPDATED,
-                            data=copied_cluster,
-                        ),
-                    )
+            if should_notify_parents and not defer_parents:
+                await self._publish_parent_updates(session, worker)
 
             if should_notify_children:
                 instances = await ModelInstance.all_by_fields(
@@ -7178,7 +7263,7 @@ class WorkerController:
                 for model in models:
                     copied_model = Model(**model.model_dump())
                     await event_bus.publish(
-                        copied_model.__class__.__name__.lower(),
+                        MODEL_RECONCILE_TOPIC,
                         Event(
                             type=EventType.UPDATED,
                             data=copied_model,
@@ -8333,6 +8418,7 @@ async def _get_worker_tenant_scopes(
         session,
         {"deleted_at": None},
         extra_conditions=[Worker.id.in_(unique_worker_ids)],
+        options=[defer(Worker.status)],
     )
     for worker in workers:
         scopes[worker.id] = (
@@ -8898,6 +8984,8 @@ class ClusterController:
         """
         if self._cfg.gateway_mode == GatewayModeEnum.disabled:
             return
+        if event.type not in (EventType.CREATED, EventType.DELETED):
+            return
         # This runs on DELETED too -- cleaning up after a deleted cluster is
         # the point -- and the id is all it needs, so an id-only payload
         # (see Event) serves it just as well as a hydrated row.
@@ -8943,7 +9031,7 @@ async def notify_model_ai_proxy_change(
             continue
         copied = Model.model_validate(model.model_dump())
         await event_bus.publish(
-            Model.__name__.lower(),
+            MODEL_RECONCILE_TOPIC,
             Event(type=EventType.UPDATED, data=copied),
         )
 

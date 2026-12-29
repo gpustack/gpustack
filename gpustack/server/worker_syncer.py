@@ -1,12 +1,21 @@
 import asyncio
 import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
+
 import aiohttp
-from typing import Callable, Optional
+from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import load_only
+from sqlmodel import select
 
-from sqlalchemy.orm import defer
-
-from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.workers import Maintenance, Worker, WorkerStateEnum
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
+from gpustack.server.cluster_load import (
+    parse_raw_maintenance,
+    raw_worker_maintenance_text_column,
+    session_dialect_name,
+)
 from gpustack.server.db import async_session
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_request import is_worker_reachable
@@ -14,6 +23,173 @@ from gpustack import envs
 from gpustack.utils.network import is_heartbeat_offline
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _SyncWorkerRow:
+    """Lightweight projection of Worker columns inspected by WorkerSyncer.
+
+    Avoids instantiating full SQLModel Worker ORM objects for every worker in
+    the fleet on each periodic state-sync pass; rows that actually change state
+    are reloaded as locked Worker ORM instances before writing.
+    """
+
+    id: int
+    name: str
+    cluster_id: Optional[int]
+    system_principal_id: Optional[int]
+    worker_uuid: Optional[str]
+    ip: Optional[str]
+    advertise_address: Optional[str]
+    port: Optional[int]
+    proxy_mode: Optional[ModelInstanceProxyModeEnum]
+    proxy_address: Optional[str]
+    token: Optional[str]
+    state: WorkerStateEnum
+    state_message: Optional[str]
+    heartbeat_time: Optional[datetime]
+    unreachable: bool
+    maintenance: Optional[Maintenance]
+    deleted_at: Optional[datetime]
+
+    def get_dial_address(self) -> Optional[str]:
+        return Worker.get_dial_address(self)
+
+    def get_proxy_address(self) -> Optional[str]:
+        return Worker.get_proxy_address(self)
+
+    def compute_state(self) -> None:
+        Worker.compute_state(self)
+
+
+def _build_sync_worker_rows(rows) -> list[_SyncWorkerRow]:
+    return [
+        _SyncWorkerRow(
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            row[7],
+            row[8],
+            row[9],
+            row[10],
+            row[11],
+            row[12],
+            row[13],
+            row[14],
+            parse_raw_maintenance(row[15]),
+            row[16],
+        )
+        for row in rows
+    ]
+
+
+_HEARTBEAT_SQL_SAFETY_MARGIN_SECONDS = 2
+
+
+def _build_sync_worker_stmt(*, candidates_only: bool = False):
+    stmt = select(
+        Worker.id,
+        Worker.name,
+        Worker.cluster_id,
+        Worker.system_principal_id,
+        Worker.worker_uuid,
+        Worker.ip,
+        Worker.advertise_address,
+        Worker.port,
+        Worker.proxy_mode,
+        Worker.proxy_address,
+        Worker.token,
+        Worker.state,
+        Worker.state_message,
+        Worker.heartbeat_time,
+        Worker.unreachable,
+        raw_worker_maintenance_text_column(),
+        Worker.deleted_at,
+    )
+    if candidates_only:
+        grace = max(
+            0,
+            envs.WORKER_HEARTBEAT_GRACE_PERIOD - _HEARTBEAT_SQL_SAFETY_MARGIN_SECONDS,
+        )
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=grace)
+        raw_maint = raw_worker_maintenance_text_column()
+        stmt = stmt.where(
+            or_(
+                Worker.state != WorkerStateEnum.READY,
+                Worker.state_message.is_not(None),
+                Worker.unreachable.is_(True),
+                and_(Worker.maintenance.is_not(None), raw_maint != "null"),
+                Worker.heartbeat_time.is_(None),
+                Worker.heartbeat_time <= cutoff,
+            )
+        )
+    return stmt
+
+
+async def _load_sync_workers(
+    session,
+    *,
+    should_check_unreachable: Optional[Callable[[int], bool]] = None,
+) -> tuple[list[Any], Optional[bool]]:
+    """Load the columns needed for reachability and heartbeat state checks.
+
+    When active reachability probing is disabled (explicitly or via the ``auto``
+    fleet-size threshold), push the conservative state-transition filter into
+    SQL so steady-state READY workers with fresh heartbeats are skipped without
+    transferring or materializing the full fleet every tick.
+    """
+    if not session_dialect_name(session):
+        workers = await Worker.all(
+            session,
+            options=[
+                load_only(
+                    Worker.id,
+                    Worker.name,
+                    Worker.cluster_id,
+                    Worker.system_principal_id,
+                    Worker.worker_uuid,
+                    Worker.ip,
+                    Worker.advertise_address,
+                    Worker.port,
+                    Worker.proxy_mode,
+                    Worker.proxy_address,
+                    Worker.token,
+                    Worker.state,
+                    Worker.state_message,
+                    Worker.heartbeat_time,
+                    Worker.unreachable,
+                    Worker.maintenance,
+                    Worker.deleted_at,
+                )
+            ],
+        )
+        return workers, None
+
+    conn = await session.connection()
+    check_unreachable: Optional[bool] = None
+    if should_check_unreachable is not None:
+        mode = envs.WORKER_UNREACHABLE_CHECK_MODE
+        if mode in ("disabled", "enabled"):
+            check_unreachable = should_check_unreachable(0)
+        else:
+            total_count = int(
+                (await conn.execute(select(func.count(Worker.id)))).scalar_one() or 0
+            )
+            if total_count == 0:
+                return [], False
+            check_unreachable = should_check_unreachable(total_count)
+
+    stmt = _build_sync_worker_stmt(candidates_only=(check_unreachable is False))
+    rows = (await conn.execute(stmt)).fetchall()
+    if not rows:
+        return [], check_unreachable
+    if len(rows) > 100:
+        return await asyncio.to_thread(_build_sync_worker_rows, rows), check_unreachable
+    return _build_sync_worker_rows(rows), check_unreachable
 
 
 class WorkerSyncer:
@@ -57,9 +233,10 @@ class WorkerSyncer:
         Sync workers' states by checking their reachability and readiness.
         """
         async with async_session() as session:
-            # Defer heavy JSON status; rows are detached after exit and this
-            # pass only inspects state/heartbeat/reachability/token fields.
-            all_workers = await Worker.all(session, options=[defer(Worker.status)])
+            all_workers, check_unreachable = await _load_sync_workers(
+                session,
+                should_check_unreachable=self._should_check_unreachable,
+            )
 
         if not all_workers:
             return
@@ -68,7 +245,8 @@ class WorkerSyncer:
 
         original_unreachable = {worker.id: worker.unreachable for worker in all_workers}
 
-        check_unreachable = self._should_check_unreachable(len(all_workers))
+        if check_unreachable is None:
+            check_unreachable = self._should_check_unreachable(len(all_workers))
         if check_unreachable:
             tasks = [
                 self._set_worker_unreachable(worker)
