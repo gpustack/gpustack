@@ -883,6 +883,94 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         return fits, fits_ratio, budget
 
+    def _prefer_balanced_manual_pool(
+        self,
+        workers: List[Worker],
+        fraction: float,
+        gpu_type: Optional[str],
+        *,
+        split_stages: bool = False,
+    ) -> List[Worker]:
+        """Prefer a complete, usable TP group without invalidating a pinned pool."""
+        width = max((len(w.status.gpu_devices) for w in workers), default=0)
+        if not width or self._is_diffusion:
+            return workers
+        count, remainder = divmod(self._gpu_count, width)
+        if (
+            remainder
+            or count < 2
+            or count >= len(workers)
+            or not self._requires_similar_vram(width)
+        ):
+            return workers
+
+        pins = self._selected_gpu_indexes_by_gpu_type_and_worker.get(gpu_type, {})
+        layout = placement_parallelism(
+            self._model, self._backend_family, [width] * count
+        )
+        eligible = []
+        for worker in workers:
+            if len(worker.status.gpu_devices) != width:
+                continue
+            # The base selector takes the primary's original pins. Never promote
+            # a Worker whose pinned devices were filtered out by maintenance.
+            if not split_stages and len(pins.get(worker.name, [])) != width:
+                continue
+            if not self._worker_gpus_meet_ratio(worker, gpu_type, fraction):
+                continue
+            budget = self._worker_gpu_budget(worker, gpu_type)
+            if (
+                budget * self._gpu_count >= self._vram_claim
+                and not self._copy_vram_shortage(layout, [budget])
+                and self._manual_worker_ram_fits(worker, fraction, gpu_type)
+            ):
+                eligible.append(worker)
+
+        # Manual placement prefers the group with the largest per-rank budget.
+        if not split_stages and len(eligible) >= count:
+            eligible = self._available_manual_workers(eligible)
+        eligible.sort(key=lambda w: self._worker_gpu_budget(w, gpu_type), reverse=True)
+        for pool in reversed(self._similar_worker_sets(eligible, gpu_type)):
+            if len(pool) < count:
+                continue
+            if self._managed_sglang and not self._manual_worker_ram_fits(
+                pool[0], fraction, gpu_type, reserve_router=True
+            ):
+                continue
+            return pool
+        return workers
+
+    def _manual_worker_ram_fits(
+        self,
+        worker: Worker,
+        fraction: float,
+        gpu_type: Optional[str],
+        *,
+        reserve_router: bool = False,
+    ) -> bool:
+        vram = {
+            gpu.index: int(gpu.memory.total * fraction)
+            for gpu in worker.status.gpu_devices
+        }
+        ram = get_computed_ram_claim(
+            self._model, vram, offloaded_ram=self._offloaded_ram
+        )
+        if reserve_router:
+            ram = (ram or 0) + ROUTER_DEFAULT_MEMORY
+        return not self._worker_ram_overcommit_message(worker, ram, gpu_type)
+
+    def _available_manual_workers(self, workers: List[Worker]) -> List[Worker]:
+        # Speculative checks must not replace the final placement's diagnostics.
+        messages = self._messages
+        try:
+            return [
+                worker
+                for worker in workers
+                if self._validate_distributed_limit_per_worker(worker)
+            ]
+        finally:
+            self._messages = messages
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -892,6 +980,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> List[ModelInstanceScheduleCandidate]:
         width = self._manual_stage_width()
         if not width or all(len(w.status.gpu_devices) <= width for w in workers):
+            workers = self._prefer_balanced_manual_pool(
+                workers, gpu_memory_utilization, gpu_type
+            )
             return super()._manual_select_multi_worker_multi_gpu_candidates(
                 workers, gpu_memory_utilization, request, gpu_type
             )
@@ -914,6 +1005,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         ]
         if len(available) < self._local_tp_stages:
             return []
+        available = self._prefer_balanced_manual_pool(
+            available, gpu_memory_utilization, gpu_type, split_stages=True
+        )
         available.sort(
             key=lambda worker: self._manual_stage_sort_key(
                 worker, gpu_memory_utilization, gpu_type
