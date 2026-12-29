@@ -104,7 +104,11 @@ def _selector(
         "model",
         huggingface_repo_id="deepseek-ai/DeepSeek-R1",
         backend=backend,
-        backend_parameters=[f"{parameter}={fraction}", *parameters],
+        backend_parameters=(
+            [f"{parameter}={fraction}", *parameters]
+            if fraction is not None
+            else list(parameters)
+        ),
         env={"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim)},
         **kwargs,
     )
@@ -449,10 +453,11 @@ async def test_manual_data_parallel_refuses_gpus_too_small_when_idle(
 
 
 @pytest.mark.parametrize("cause", ["missing", "maintenance"])
+@pytest.mark.parametrize("fraction", [None, 0.5])
 @pytest.mark.parametrize("names, placed", [("abc", True), ("bac", True), ("ab", False)])
 @pytest.mark.asyncio
 async def test_manual_multi_worker_skips_a_worker_without_usable_gpus(
-    config, names, placed, cause
+    config, names, placed, cause, fraction, text_model
 ):
     """Worker "b" keeps other GPUs, but none of those selected on it."""
     workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate(names, 1)]
@@ -465,6 +470,8 @@ async def test_manual_multi_worker_skips_a_worker_without_usable_gpus(
         gpus_per_replica=4,
     )
     blocked = next(worker for worker in workers if worker.name == "b")
+    for gpu in blocked.status.gpu_devices:
+        gpu.uuid = f"gpu-{gpu.index}"
     if cause == "missing":
         blocked.status.gpu_devices = blocked.status.gpu_devices[2:]
     else:
@@ -474,12 +481,14 @@ async def test_manual_multi_worker_skips_a_worker_without_usable_gpus(
             )
             for gpu in blocked.status.gpu_devices[:2]
         }
-    model = _selector(config, workers, {}, 130 * GIB, 0.5, gpu_selector=selector)._model
+    model = _selector(
+        config, workers, {}, 130 * GIB, fraction, gpu_selector=selector
+    )._model
     workers, _ = await GPUSchedulabilityFilter(model).filter(workers)
     assert {worker.name for worker in workers} == set(names)
 
     candidates = await _select(
-        config, workers, {}, 130 * GIB, 0.5, gpu_selector=selector
+        config, workers, {}, 130 * GIB, fraction, gpu_selector=selector
     )
 
     assert [set(_placement(c)) for c in candidates] == ([{"a", "c"}] if placed else [])
@@ -493,6 +502,813 @@ def _workers_of(sizes):
         worker.status.gpu_devices = worker.status.gpu_devices[:count]
         workers.append(worker)
     return workers
+
+
+@pytest.fixture
+def text_model(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        "gpustack.policies.candidate_selectors.base_candidate_selector."
+        "get_pretrained_config_with_workers",
+        AsyncMock(return_value=SimpleNamespace(num_attention_heads=32)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "width,large,claim,expected",
+    [(1, 80, 60, 0.830), (1, 48, 36, 0.849), (4, 80, 100, 0.707)],
+)
+@pytest.mark.parametrize("manual", [False, True])
+async def test_unselected_small_gpu_does_not_reprice_a_replica(
+    config, text_model, width, large, claim, expected, manual
+):
+    workers = _workers_of({"small": (width, 24), "large": (width, large)})
+    parameters = (
+        ["--tp=4", "--attn-dp-size=4", "--cuda-graph-max-bs-decode=512"]
+        if width == 4
+        else []
+    )
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=width)
+        if manual
+        else None
+    )
+    candidates = await _select(
+        config,
+        workers,
+        {},
+        claim * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=pins,
+    )
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert not candidate.overcommit
+    assert candidate.computed_resource_claim.vram_utilization == expected
+    assert candidate.usable_vram_per_gpu == int(large * GIB * expected)
+    assert _placement(candidate) == {
+        "large": _reserved(workers[1], expected, range(width))
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_each_single_gpu_candidate_keeps_its_own_fraction(
+    config, text_model, manual
+):
+    worker = _worker(total=24 * GIB)
+    worker.status.gpu_devices[1].memory.total = 48 * GIB
+    worker.status.gpu_devices[2].memory.total = 80 * GIB
+    worker.status.gpu_devices = worker.status.gpu_devices[:3]
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids([worker]), gpus_per_replica=1) if manual else None
+    )
+    candidates = await _select(
+        config, [worker], {}, 2 * GIB, None, backend_version="1.0.0", gpu_selector=pins
+    )
+    assert {
+        c.gpu_indexes[0]: c.computed_resource_claim.vram_utilization for c in candidates
+    } == {
+        0: 0.704,
+        1: 0.849,
+        2: 0.830,
+    }
+
+
+@pytest.mark.asyncio
+async def test_budget_window_cannot_borrow_a_lower_ratio(config, text_model):
+    # 64 GiB free can cover the weights, but the 80 GiB card needs 66.4 GiB
+    # free for the reservation. A nearby 24 GiB card cannot relax that gate.
+    workers = _workers_of({"a": (1, 24), "b": (1, 80)})
+    selector = _selector(
+        config,
+        workers,
+        {"b": [0.2]},
+        30 * GIB,
+        None,
+        parameters=["--tp=1"],
+        backend_version="1.0.0",
+    )
+    assert await selector.select_candidates(workers) == []
+    assert "1/2 of GPUs do not have enough" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("distributed", [False, True])
+async def test_budget_window_includes_its_minimum_capacity(
+    config, text_model, manual, distributed
+):
+    # The 48 GiB cards have more free memory but neither meets its own 84.6%
+    # threshold. The 81.5% budget applies only to pairs including the 40 GiB card.
+    if distributed:
+        workers = _workers_of({"a": (1, 48), "b": (1, 48), "c": (1, 40)})
+        used = {"a": [8 / 48], "b": [8 / 48], "c": [2 / 40]}
+    else:
+        workers = _workers_of({"a": (3, 48)})
+        workers[0].status.gpu_devices[2].memory.total = 40 * GIB
+        used = {"a": [8 / 48, 8 / 48, 2 / 40]}
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2) if manual else None
+    )
+    candidates = await _select(
+        config,
+        workers,
+        used,
+        61 * GIB,
+        None,
+        parameters=["--tp=2"],
+        backend_version="1.0.0",
+        gpu_selector=pins,
+    )
+    assert len(candidates) == 1
+    assert not candidates[0].overcommit
+    if distributed:
+        assert "c" in _placement(candidates[0])
+    else:
+        assert 2 in candidates[0].gpu_indexes
+    assert candidates[0].computed_resource_claim.vram_utilization == 0.815
+    assert candidates[0].usable_vram_per_gpu == int(38 * GIB * 0.815)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fraction", [None, 0.5])
+async def test_pinned_replica_uses_its_own_minimum_capacity(
+    config, text_model, fraction
+):
+    workers = _workers_of({"other": (1, 24), "one": (1, 48), "two": (1, 80)})
+    pins = GPUSelector(gpu_ids=_gpu_ids(workers[1:]), gpus_per_replica=2)
+    candidates = await _select(
+        config,
+        workers,
+        {},
+        10 * GIB,
+        fraction,
+        gpu_selector=pins,
+        backend_version="1.0.0",
+        parameters=["--tp=2"],
+    )
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert set(_placement(candidate)) == {"one", "two"}
+    # The smaller participating card sets the fraction even when its fraction
+    # is greater than the one computed for the larger card.
+    for member in [candidate, *candidate.subordinate_workers]:
+        assert member.computed_resource_claim.vram_utilization == (fraction or 0.846)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fraction", [None, 0.846])
+async def test_single_worker_tries_overlapping_free_vram_windows(
+    config, text_model, fraction
+):
+    workers = _workers_of({"a": (3, 48)})
+    # 41 and 45 GiB fit the balance check but cannot host 72 GiB. 45 and 48 can.
+    candidates = await _select(
+        config,
+        workers,
+        {"a": [7 / 48, 3 / 48, 0]},
+        72 * GIB,
+        fraction,
+        parameters=["--tp=2"],
+        backend_version="1.0.0",
+    )
+    assert [_placement(c) for c in candidates] == [
+        {"a": _reserved(workers[0], 0.846, [1, 2])}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,workers_per_replica,gpus_per_worker", [(50, 1, 1), (100, 1, 2), (200, 2, 2)]
+)
+async def test_auto_stops_at_first_feasible_strategy(
+    config, text_model, claim, workers_per_replica, gpus_per_worker
+):
+    workers = _workers_of({"a": (2, 80), "b": (2, 80)})
+    candidates = await _select(config, workers, {}, claim * GIB, 0.8)
+    assert candidates
+    for candidate in candidates:
+        placement = _placement(candidate)
+        assert len(placement) == workers_per_replica
+        assert all(len(cards) == gpus_per_worker for cards in placement.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual,small_width", [(False, 2), (False, 4), (True, 2)])
+async def test_multi_worker_fraction_uses_only_selected_workers(
+    config, text_model, manual, small_width
+):
+    workers = _workers_of({"small": (small_width, 24), "b": (2, 80), "c": (2, 80)})
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4) if manual else None
+    )
+    candidates = await _select(
+        config,
+        workers,
+        {},
+        100 * GIB,
+        None,
+        gpu_selector=pins,
+        backend_version="1.0.0",
+        parameters=["--tp=4", "--attn-dp-size=4", "--cuda-graph-max-bs-decode=512"],
+    )
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert not candidate.overcommit
+    assert set(_placement(candidate)) == {"b", "c"}
+    for member in [candidate, *candidate.subordinate_workers]:
+        assert member.computed_resource_claim.vram_utilization == 0.707
+        assert set(member.computed_resource_claim.vram.values()) == {
+            int(80 * GIB * 0.707)
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other_widths,parameters,expected",
+    [
+        ((2,), ["--tp=4"], 0.679),
+        ((2, 2), ["--tp=4"], 0.679),
+        (
+            (2, 2),
+            ["--tp=4", "--attn-dp-size=4", "--cuda-graph-max-bs-decode=512"],
+            0.275,
+        ),
+        ((3, 1), ["--tp=4"], 0.679),
+        ((3, 1), [], 0.679),
+    ],
+)
+async def test_manual_pool_keeps_local_overcommit_before_distributed_selection(
+    config, text_model, other_widths, parameters, expected
+):
+    sizes = {"small": (4, 24)}
+    sizes.update({name: (width, 80) for name, width in zip("bc", other_widths)})
+    workers = _workers_of(sizes)
+    selector = _selector(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        None,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+        backend_version="1.0.0",
+        parameters=parameters,
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert candidate.overcommit
+    assert _placement(candidate) == {"small": _reserved(workers[0], expected)}
+    assert "Manual GPU selection resulted in resource overcommit" in " ".join(
+        selector.get_messages()
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_pool_preserves_local_pins_on_a_mixed_worker(config, text_model):
+    workers = _workers_of({"a": (4, 80), "b": (1, 80)})
+    workers[0].status.gpu_devices[0].memory.total = 24 * GIB
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        100 * GIB,
+        None,
+        parameters=["--tp=4"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+        backend_version="1.0.0",
+    )
+    assert candidate.overcommit
+    assert _placement(candidate) == {"a": _reserved(workers[0], 0.679)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual,expected", [(True, [2, 3]), (False, [0, 1])])
+async def test_manual_and_auto_keep_their_gpu_preferences(
+    config, text_model, manual, expected
+):
+    workers = _workers_of({"a": (4, 80)})
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2) if manual else None
+    )
+    [candidate] = await _select(
+        config,
+        workers,
+        {"a": [0.45, 0.45]},
+        30 * GIB,
+        0.5,
+        parameters=["--tp=2"],
+        gpu_selector=pins,
+    )
+    assert candidate.gpu_indexes == expected
+    assert candidate.usable_vram_per_gpu == (40 if manual else 22) * GIB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", list(PlacementStrategyEnum))
+async def test_manual_pool_uses_idle_gpus_for_a_second_replica(
+    config, text_model, strategy
+):
+    workers = _workers_of({"a": (4, 80)})
+    options = dict(
+        parameters=["--tp=2"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+        placement_strategy=strategy,
+        replicas=2,
+    )
+    [first] = await _select(config, workers, {}, 30 * GIB, 0.5, **options)
+    assert first.gpu_indexes == [0, 1]
+    used = [
+        first.computed_resource_claim.vram[i] / (80 * GIB) for i in first.gpu_indexes
+    ]
+    [second] = await _select(config, workers, {"a": used}, 30 * GIB, 0.5, **options)
+    assert second.gpu_indexes == [2, 3]
+    assert second.usable_vram_per_gpu == first.usable_vram_per_gpu == 40 * GIB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters,disable_check,expected",
+    [
+        (["--tp=2"], False, 0.829),
+        (["--tp=2"], True, 0.829),
+        (["--pp-size=2"], False, 0.834),
+    ],
+)
+async def test_manual_pool_prefers_free_pins_across_capacities(
+    config, text_model, parameters, disable_check, expected
+):
+    workers = _workers_of({"a": (4, 80)})
+    for gpu in workers[0].status.gpu_devices[2:]:
+        gpu.memory.total = 24 * GIB
+    selector = _selector(
+        config,
+        workers,
+        {"a": [0, 0, 1 / 6, 1 / 6]},
+        20 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+    )
+    if disable_check:
+        selector._model.env.update(CHECK_OFF)
+    [candidate] = await selector.select_candidates(workers)
+    assert candidate.gpu_indexes == [0, 1]
+    assert candidate.computed_resource_claim.vram_utilization == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters,used,expected",
+    [
+        (["--tp=4"], {"c": [0.3, 0.3]}, "ab"),
+        (["--pp-size=4"], {}, "ca"),
+    ],
+)
+@pytest.mark.parametrize("spares", [False, True], ids=["two-per-node", "with-singles"])
+async def test_manual_distributed_overcommit_keeps_a_legal_group_and_warning(
+    config, text_model, parameters, used, expected, spares
+):
+    # The 80 GiB devices can supply four ranks only as 2+1+1. Adding
+    # the two single-GPU Workers must not displace a valid 2+2 fallback.
+    sizes = {"a": (2, 24), "b": (2, 24), "c": (2, 80)}
+    if spares:
+        sizes.update({"d": (1, 80), "e": (1, 80)})
+    workers = _workers_of(sizes)
+    selector = _selector(
+        config,
+        workers,
+        used,
+        80 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit
+    message = " ".join(selector.get_messages())
+    assert "Manual GPU selection resulted in resource overcommit" in message
+    assert "nnodes" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,mode,replicas,expected,overcommit",
+    [
+        (30, "strict", 1, "ab", False),
+        (80, "strict", 1, "ab", True),
+        (80, "warn", 1, "cd", False),
+        (80, "strict", 2, "cd", False),
+    ],
+)
+async def test_manual_distributed_balance_respects_overcommit_policy(
+    config, text_model, claim, mode, replicas, expected, overcommit
+):
+    # c+d has ample VRAM but fails SGLang's 90% TP balance check.
+    # Only a single strict replica can prefer an overcommitted a+b to c+d.
+    workers = _workers_of({"a": (2, 24), "b": (2, 24), "c": (2, 48), "d": (2, 80)})
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        claim * GIB,
+        None,
+        parameters=["--tp=4"],
+        backend_version="1.0.0",
+        scheduler_validation=mode,
+        replicas=replicas,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit is overcommit
+
+
+@pytest.mark.asyncio
+async def test_manual_distributed_overcommit_can_still_host_the_router(
+    config, text_model
+):
+    workers = _workers_of({name: (2, 80) for name in "abcd"})
+    # Only a+b have enough VRAM for the estimate. Only c+d have room for SMG.
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {"c": [0.18] * 2, "d": [0.18] * 2},
+        220 * GIB,
+        None,
+        parameters=["--tp=4", "--attn-dp-size=2"],
+        backend_version="1.0.0",
+        managed_sglang=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    [candidate] = await selector.select_candidates(workers)
+    assert set(_placement(candidate)) == {"c", "d"}
+    assert candidate.overcommit
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [[], ["--tp=4"]])
+@pytest.mark.parametrize("fraction", [None, 0.8])
+async def test_manual_distributed_skips_an_unusable_worker_width(
+    config, text_model, parameters, fraction
+):
+    workers = _workers_of({"wide": (3, 80), "a": (2, 80), "b": (2, 80)})
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        fraction,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert set(_placement(candidate)) == {"a", "b"}
+    assert not candidate.overcommit
+    assert candidate.computed_resource_claim.vram_utilization == (
+        fraction or (0.819 if parameters else 0.831)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters,expected", [([], 0.831), (["--tp=4"], 0.819)])
+async def test_manual_layout_counts_only_participating_pins(
+    config, text_model, parameters, expected
+):
+    workers = _workers_of({"a": (3, 80), "b": (2, 80)})
+    workers[0].status.gpu_devices[0].memory.total = 24 * GIB
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        100 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert _placement(candidate) == {
+        "a": _reserved(workers[0], expected, [1, 2]),
+        "b": _reserved(workers[1], expected, [0, 1]),
+    }
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "nnodes,expected,overcommit",
+    [(None, "cdef", False), (2, "ab", True), (4, "cdef", False), (1, "", None)],
+)
+async def test_manual_distributed_compares_only_permitted_layouts(
+    config, text_model, nnodes, expected, overcommit
+):
+    workers = _workers_of(
+        {**{"a": (2, 24), "b": (2, 24)}, **{name: (1, 80) for name in "cdef"}}
+    )
+    parameters = ["--tp=4"]
+    if nnodes:
+        parameters.append(f"--nnodes={nnodes}")
+    selector = _selector(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    candidates = await selector.select_candidates(workers)
+    message = " ".join(selector.get_messages())
+    if not expected:
+        assert not candidates
+        assert "nnodes" in message
+        return
+    [candidate] = candidates
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit is overcommit
+    assert (
+        "Manual GPU selection resulted in resource overcommit" in message
+    ) is overcommit
+    assert "nnodes" not in message
+
+
+@pytest.mark.asyncio
+async def test_manual_distributed_pool_prefers_largest_rank_budget(config, text_model):
+    workers = _workers_of({"a": (2, 80), "b": (2, 80), "c": (2, 48), "d": (2, 48)})
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        90 * GIB,
+        None,
+        parameters=["--tp=4"],
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert set(_placement(candidate)) == {"a", "b"}
+    assert candidate.usable_vram_per_gpu == int(80 * GIB * 0.819)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "used,claim,expected",
+    [
+        # Prefer the smallest suitable group, then the freest GPUs within it.
+        ([8, 8, 0, 0], 70, [2, 3]),
+        ([36, 36, 0, 0], 42, [0, 1]),
+        ([40, 40, 40, 40, 0, 0], 70, [0, 1, 2, 3]),
+    ],
+)
+async def test_auto_gpu_group_order(config, text_model, used, claim, expected):
+    worker = _worker(total=80 * GIB)
+    devices = worker.status.gpu_devices
+    for i in range(len(devices), len(used)):
+        devices.append(devices[0].model_copy(update={"index": i, "uuid": f"gpu-{i}"}))
+    [candidate] = await _select(
+        config,
+        [worker],
+        {"a": [n / 80 for n in used]},
+        claim * GIB,
+        0.5,
+    )
+    assert candidate.gpu_indexes == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("parameters", [[], ["--tp=2"]])
+async def test_auto_drops_unusable_gpus_before_grouping(
+    config, text_model, distributed, parameters
+):
+    # The 65 GiB card would split 67/69/74 GiB into two groups but cannot
+    # meet the reservation of any eligible layout.
+    shares = [n / 80 for n in (15, 13, 11, 6)]
+    if distributed:
+        workers = _workers_of({name: (1, 80) for name in "abcd"})
+        used = {w.name: [share] for w, share in zip(workers, shares)}
+    else:
+        workers = _workers_of({"a": (4, 80)})
+        used = {"a": shares}
+    [candidate] = await _select(
+        config,
+        workers,
+        used,
+        80 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+    )
+    if distributed:
+        assert set(_placement(candidate)) == {"c", "d"}
+    else:
+        assert candidate.gpu_indexes == [3, 2]
+
+
+@pytest.mark.asyncio
+async def test_implicit_tp_can_lower_the_group_reservation(config, text_model):
+    workers = _workers_of({"a": (4, 24)})
+    [candidate] = await _select(
+        config, workers, {"a": [0.3] * 4}, 44 * GIB, None, backend_version="1.0.0"
+    )
+    assert candidate.gpu_indexes == [0, 1, 2, 3]
+    assert candidate.computed_resource_claim.vram_utilization == 0.679
+
+
+@pytest.mark.asyncio
+async def test_auto_distributed_prefers_smaller_free_vram_pool_before_width(
+    config, text_model
+):
+    workers = _workers_of({name: (1 if name in "abcd" else 2, 80) for name in "abcdef"})
+    [candidate] = await _select(
+        config,
+        workers,
+        {name: [0.15] for name in "abcd"},
+        110 * GIB,
+        0.8,
+        parameters=["--tp=4"],
+    )
+    assert set(_placement(candidate)) == set("abcd")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", list(PlacementStrategyEnum))
+@pytest.mark.parametrize("fraction", [None, 0.75])
+async def test_manual_pool_prefers_balanced_tp_before_scoring(
+    config, text_model, strategy, fraction
+):
+    workers = _workers_of({"a": (3, 80)})
+    workers[0].status.gpu_devices[2].memory.total = 48 * GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        50 * GIB,
+        fraction,
+        parameters=["--tp=2"],
+        placement_strategy=strategy,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+        backend_version="1.0.0",
+    )
+    candidates = await selector.select_candidates(workers)
+    scored = await PlacementScorer(
+        selector._model, [], workers=workers, resource_view=selector._resource_view
+    ).score(candidates)
+    winner = max(scored, key=lambda c: c.score)
+    assert set(winner.gpu_indexes) == {0, 1}
+    assert winner.computed_resource_claim.vram_utilization == (fraction or 0.829)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_check", [False, True])
+async def test_manual_pool_prefers_balanced_worker_when_available(
+    config, text_model, disable_check
+):
+    workers = _workers_of({"mixed": (2, 80), "balanced": (2, 80)})
+    workers[0].status.gpu_devices[1].memory.total = 48 * GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        50 * GIB,
+        None,
+        parameters=["--tp=2"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+        backend_version="1.0.0",
+    )
+    if disable_check:
+        selector._model.env.update(CHECK_OFF)
+    candidates = await selector.select_candidates(workers)
+    assert {c.worker.name for c in candidates} == (
+        {"mixed", "balanced"} if disable_check else {"balanced"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("balanced", [True, False])
+async def test_manual_pool_can_reuse_a_gpu_in_a_balanced_window(
+    config, text_model, balanced
+):
+    workers = _workers_of({"a": (3, 48)})
+    # The first two GPUs have the highest free ratios but cannot run TP together.
+    used = {"a": [0, 7 / 48, 8 / 48]}
+    if not balanced:
+        used["a"][2] = 0.7
+    [candidate] = await _select(
+        config,
+        workers,
+        used,
+        50 * GIB,
+        0.8,
+        parameters=["--tp=2"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+    )
+    assert set(candidate.gpu_indexes) == ({1, 2} if balanced else {0, 1})
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters,expected,too_large",
+    [
+        ([], 0.679, 66),
+        (["--attn-dp-size=4"], 0.601, 60),
+    ],
+)
+async def test_implicit_tp_budget_matches_launch_width(
+    config, text_model, parameters, expected, too_large
+):
+    workers = _workers_of({"a": (4, 24)})
+    for options in (parameters, [*parameters, "--tp=4"]):
+        kwargs = dict(parameters=options, backend_version="1.0.0")
+        [candidate] = await _select(config, workers, {}, 54 * GIB, None, **kwargs)
+        assert candidate.parallelism["tp"] == 4
+        assert candidate.computed_resource_claim.vram_utilization == expected
+        assert candidate.computed_resource_claim.vram == _reserved(workers[0], expected)
+        assert not await _select(config, workers, {}, too_large * GIB, None, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_implicit_tp_reports_exhausted_graph_budget(config, text_model):
+    workers = _workers_of({"a": (4, 16)})
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        None,
+        parameters=["--attn-dp-size=4", "--cuda-graph-max-bs-decode=598"],
+        backend_version="1.0.0",
+    )
+    assert await selector.select_candidates(workers) == []
+    message = " ".join(selector.get_messages())
+    assert "no VRAM" in message and "CUDA Graph" in message
+    assert "must be divisible" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["auto", "pinned", "pool"])
+async def test_implicit_distributed_budget_matches_launch_layout(
+    config, text_model, selection
+):
+    sizes = {"a": (4, 80), "b": (4, 80)}
+    if selection == "pool":
+        sizes["c"] = (4, 80)
+    workers = _workers_of(sizes)
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=8)
+        if selection != "auto"
+        else None
+    )
+    fractions = []
+    for parameters in ([], ["--tp=4", "--pp-size=2"]):
+        [candidate] = await _select(
+            config,
+            workers,
+            {},
+            300 * GIB,
+            None,
+            parameters=parameters,
+            backend_version="1.0.0",
+            gpu_selector=pins,
+        )
+        assert (candidate.parallelism["tp"], candidate.parallelism["pp"]) == (4, 2)
+        fractions.append(candidate.computed_resource_claim.vram_utilization)
+        assert (
+            candidate.subordinate_workers[0].computed_resource_claim.vram_utilization
+            == fractions[-1]
+        )
+    assert fractions[0] == fractions[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fraction", [None, 0.846])
+async def test_smaller_window_leaves_room_for_second_replica(
+    config, text_model, fraction
+):
+    workers = _workers_of({"a": (4, 48)})
+    used = {"a": [7 / 48, 7 / 48, 0, 0]}
+    options = dict(
+        parameters=["--tp=2"],
+        backend_version="1.0.0",
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+    )
+    [first] = await _select(config, workers, used, 60 * GIB, fraction, **options)
+    assert set(first.gpu_indexes) == {0, 1}
+    for index, reserved in first.computed_resource_claim.vram.items():
+        used["a"][index] += reserved / (48 * GIB)
+    [second] = await _select(config, workers, used, 74 * GIB, fraction, **options)
+    assert set(second.gpu_indexes) == {2, 3}
 
 
 CHECK_OFF = {"SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false"}
@@ -596,7 +1412,7 @@ async def test_manual_router_keeps_engine_only_workers_as_followers(
     router_ram = ROUTER_DEFAULT_MEMORY if managed else 0
     assert candidate.computed_resource_claim.ram == GIB + router_ram
     assert follower.computed_resource_claim.ram == GIB
-    assert candidate.computed_resource_claim.vram_utilization is None
+    assert candidate.computed_resource_claim.vram_utilization == 0.5
     assert follower.computed_resource_claim.vram_utilization == 0.5
     assert not candidate.overcommit
 
@@ -1084,3 +1900,65 @@ async def test_a_vram_shortage_is_not_blamed_on_different_free_vram(config):
     message = "".join(selector.get_messages())
     assert "similar allocatable VRAM" not in message
     assert "Cannot find a suitable worker combination" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_router_promotion_keeps_the_participating_gpu_budget(
+    config, text_model, manual
+):
+    # Both larger Workers can run the engine, but only the smaller one can
+    # host the router. Its free VRAM limits every rank in the replica.
+    workers = _workers_of({"a": (2, 48), "b": (2, 48), "c": (2, 44)})
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total - GIB
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4) if manual else None
+    )
+    selector = _selector(
+        config,
+        workers,
+        {},
+        120 * GIB,
+        None,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        backend_version="1.0.0",
+        gpu_selector=pins,
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    [candidate] = await selector.select_candidates(workers)
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.name == "c"
+    assert follower.worker_name == "a"
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+    assert follower.computed_resource_claim.ram == GIB
+    fraction = candidate.computed_resource_claim.vram_utilization
+    assert fraction == follower.computed_resource_claim.vram_utilization == 0.818
+    assert candidate.usable_vram_per_gpu == int(44 * GIB * fraction)
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+async def test_auto_router_retries_larger_capacity_after_engine_only_pool(
+    config, text_model
+):
+    workers = _workers_of({"a": (2, 48), "b": (2, 48), "c": (2, 80), "d": (2, 80)})
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        100 * GIB,
+        None,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        backend_version="1.0.0",
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    [candidate] = await selector.select_candidates(workers)
+    assert set(_placement(candidate)) == {"c", "d"}
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY

@@ -215,6 +215,7 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.name import router_recovery_workload_name
+from gpustack.utils.sglang_cuda_graph import sglang_memory_parameters
 from gpustack.utils.version import version_in_range
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
@@ -2758,6 +2759,11 @@ def _sglang_command_constraints(model, argv, inherited) -> List[str]:
         elif version and version_in_range(version, ">=0.5.22"):
             # Do not suppress automatic TP by declaring a weight dimension.
             parameters.append(f"--attn-dp-size={dp}")
+        elif "tp-size" in inherited or find_last_parameter(
+            overrides, ["tp", "tp-size", "tensor-parallel-size"]
+        ):
+            # With fixed TP, keep the legacy width for graph padding.
+            parameters.append(f"--dp-size={dp}")
     return parameters
 
 
@@ -2797,6 +2803,12 @@ async def _sglang_placement_model(
         return model, stages
     parameters = [f"--{key}={value}" for key, value in inherited.items()]
     parameters.extend(_sglang_command_constraints(model, argv, inherited))
+    if for_selection:
+        # The PD recipe can supply the role only at launch. Explicit arguments
+        # still win in their original order: entrypoint, command, user options.
+        if role in ("prefill", "decode"):
+            parameters.append(f"--disaggregation-mode={role}")
+        parameters.extend(sglang_memory_parameters(argv))
     if not parameters:
         return model, stages
     projected = model.model_copy(

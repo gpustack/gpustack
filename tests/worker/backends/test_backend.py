@@ -7111,6 +7111,46 @@ def test_sglang_single_node_template_cp_requires_reserved_ports(version_template
         backend._build_command_args(40000, False, True)
 
 
+@pytest.mark.parametrize(
+    'entrypoint,command,parameters,expected',
+    [
+        ([], '--tp=2', [], '0.638'),
+        ([], "--chat-template 'text --mem-fraction-static=0.5'", [], '0.638'),
+        (['--mem-fraction-static=0.75'], '--tp=2', [], '0.75'),
+        ([], '--mem-fraction-static 0.75', [], '0.75'),
+        ([], '--tp=2', ['--mem-fraction-static=0.75'], '0.75'),
+    ],
+)
+def test_sglang_injects_only_implicit_memory_fraction(
+    entrypoint, command, parameters, expected
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+    from gpustack.utils.command import find_last_parameter
+
+    backend = _sglang_command_contract_backend(command, parameters)
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram_utilization=0.638
+    )
+    argv, _ = backend._build_command_args(40000, True, True, entrypoint=entrypoint)
+    argv = [*entrypoint, *argv]
+    assert sum(arg.partition('=')[0] == '--mem-fraction-static' for arg in argv) == 1
+    assert (
+        find_last_parameter(argv, ['mem-fraction-static'], tokenized=True) == expected
+    )
+
+
+@pytest.mark.parametrize('fraction', [None, 0.0, -0.521])
+def test_sglang_skips_unusable_claim_fraction(fraction):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    backend = _sglang_command_contract_backend('--tp=2')
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram_utilization=fraction
+    )
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert not any(arg.partition('=')[0] == '--mem-fraction-static' for arg in argv)
+
+
 def test_sglang_run_command_accepts_rendered_tp_template():
     from gpustack.utils.command import find_last_parameter
 

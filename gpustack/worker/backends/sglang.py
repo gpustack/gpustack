@@ -739,23 +739,6 @@ class SGLangServer(InferenceServer):
         hicache_arguments = self._get_hicache_arguments()
         arguments.extend(hicache_arguments)
 
-        if (
-            self._model_instance.computed_resource_claim
-            and self._model_instance.computed_resource_claim.vram_utilization
-        ):
-            input_utilization = find_parameter(
-                self._model.backend_parameters, ["mem-fraction-static"]
-            )
-            if not input_utilization:
-                arguments.extend(
-                    [
-                        "--mem-fraction-static",
-                        str(
-                            self._model_instance.computed_resource_claim.vram_utilization
-                        ),
-                    ]
-                )
-
         extend_sglang_mounted_lora_arguments(
             arguments,
             self._model_instance.mounted_loras,
@@ -797,6 +780,19 @@ class SGLangServer(InferenceServer):
             user_backend_parameters, _ = split_sglang_smg_parameters(
                 user_backend_parameters, self._smg_router_version, tokenized=True
             )
+        # A command or entrypoint can already set the fraction used for placement.
+        claim = self._model_instance.computed_resource_claim
+        if (
+            claim
+            and (claim.vram_utilization or 0) > 0
+            and find_last_parameter(
+                [*(entrypoint or []), *arguments, *user_backend_parameters],
+                ["mem-fraction-static"],
+                tokenized=True,
+            )
+            is None
+        ):
+            arguments.extend(["--mem-fraction-static", str(claim.vram_utilization)])
         if (
             env is not None
             and entrypoint == ["sglang", "serve"]
