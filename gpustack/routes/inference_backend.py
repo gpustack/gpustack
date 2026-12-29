@@ -1718,8 +1718,6 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
         return backend
 
-    except yaml.YAMLError as e:
-        raise BadRequestException(message=_format_yaml_syntax_error(e))
     except ValidationError as e:
         raise BadRequestException(message=_format_yaml_validation_error(e))
     except HTTPException:
@@ -1817,8 +1815,6 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         return backend
 
-    except yaml.YAMLError as e:
-        raise BadRequestException(message=_format_yaml_syntax_error(e))
     except ValidationError as e:
         raise BadRequestException(message=_format_yaml_validation_error(e))
     except HTTPException:
@@ -1884,7 +1880,23 @@ def _load_yaml_mapping(payload: dict) -> dict:
     yaml_content = payload["content"]
     if not isinstance(yaml_content, str):
         raise BadRequestException(message="'content' field must be a string")
-    parsed = yaml.safe_load(yaml_content)
+    try:
+        parsed = yaml.safe_load(yaml_content)
+    except yaml.YAMLError as e:
+        raise BadRequestException(message=_format_yaml_syntax_error(e))
+    except RecursionError:
+        raise BadRequestException(
+            message="Invalid YAML format: the content is nested too deeply"
+        )
+    except Exception:
+        # PyYAML lets the errors of the conversions it runs (int(), datetime(),
+        # chr(), ...) through as they are. Their text can hold the value.
+        raise BadRequestException(
+            message=(
+                "Invalid YAML format: a date, number or explicitly tagged value "
+                "is not valid. Put it in quotes if it is meant to be text."
+            )
+        )
     if not isinstance(parsed, dict):
         raise BadRequestException(message="YAML content must be a mapping")
     return parsed
