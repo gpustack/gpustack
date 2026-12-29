@@ -422,18 +422,24 @@ async def test_removed_family_version_uses_default_command_env(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
 @pytest.mark.parametrize("image", [None, "example/pinned"])
 async def test_removed_family_version_saves_manual_width_before_filtering(
-    monkeypatch, removed_family_version, image
+    monkeypatch, removed_family_version, family, image
 ):
-    model, _, _ = removed_family_version
+    model, backend, latest = removed_family_version
+    if family == BackendEnum.SGLANG:
+        backend.backend_family = family
+        backend.default_run_command = "--tp={{TP}}"
+        latest.entrypoint = "sglang"
+        latest.run_command = "--tp=4"
     model.image_name = image
     model.gpu_selector = GPUSelector(gpu_ids=["worker:cuda:0", "worker:cuda:1"])
     monkeypatch.setattr(
         evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
     )
     await evaluator.set_default_spec(
-        object(), model, [], backend_families={"vendor": BackendEnum.VLLM}
+        object(), model, [], backend_families={"vendor": family}
     )
     assert model.gpu_selector.gpus_per_replica == 1
     assert model.backend_version == "removed"

@@ -23,6 +23,14 @@ from tests.worker.backends.test_multinode_topology import _vllm_server
         ("--tp=1 --pp=2", {}, None, [], 1, 2),
         ("--tp={{gpu_count}}", {"gpu_count": "4"}, None, [], 1, 1),
     ],
+    ids=[
+        "version-env",
+        "deployment-env",
+        "deployment-command",
+        "backend-parameters",
+        "version-pipeline",
+        "worker-gpu-count",
+    ],
 )
 async def test_version_placement_matches_worker_arguments(
     config, monkeypatch, options, env, command, parameters, tp, pp
@@ -41,7 +49,11 @@ async def test_version_placement_matches_worker_arguments(
     backend.version_configs.root[model.backend_version] = selected
     backend.default_version = "stable"
     backend.version_configs.root["stable"] = selected.model_copy(
-        update={"env": {"TP": "1"}, "image_name": "vendor/vllm:stable"}
+        update={
+            "env": {"TP": "1"},
+            "image_name": "vendor/vllm:stable",
+            "run_command": "serve {{model_path}} --tp=1",
+        }
     )
     monkeypatch.setattr(
         InferenceBackend, "cached_all", AsyncMock(return_value=[backend])
