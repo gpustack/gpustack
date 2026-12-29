@@ -67,7 +67,7 @@ from gpustack.schemas.workers import (
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
 from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_field
-from gpustack.server.cache import get_cache_by_key_sync, is_distributed_cache_enabled
+from gpustack.server.cache import is_distributed_cache_enabled
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
@@ -1363,17 +1363,7 @@ async def create_worker_status(
         worker_status_flush_buffer[user.worker.id] = input_dict
 
     if include_identity:
-        from gpustack.server.cache import fast_memory_cache_dict_and_affixes
-
-        fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(
-            WorkerService.get_by_id
-        )
-        if fast_dict is not None:
-            worker = fast_dict.get(f"{key_prefix}{user.worker.id}{key_suffix}")
-        else:
-            worker = get_cache_by_key_sync(WorkerService.get_by_id, user.worker.id)
-        if worker is None:
-            worker = await WorkerService().get_by_id(user.worker.id)
+        worker = await WorkerService().get_by_id(user.worker.id)
         if worker is not None and worker.deleted_at is None:
             return JSONResponse(
                 status_code=200,

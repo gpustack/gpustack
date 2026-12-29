@@ -99,6 +99,7 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | 変数 | 説明 | デフォルト | 適用先 |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | サーバーキャッシュの TTL（秒）。 | `600`   | サーバー |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | シングルノードサーバーでコミット後に無効化される認証キャッシュ（`UserService.get_by_id`、`APIKeyService.get_by_access_key`）の TTL（秒）。マルチレプリカ構成では引き続き `GPUSTACK_SERVER_CACHE_TTL_SECONDS` を使用します。ORM フックを経由せずにデータベースの認証情報を直接編集した場合、シングルノードではこの TTL（デフォルト 1 時間）まで反映が遅れることがあります。 | `3600`  | サーバー |
 
 ### 認証とセキュリティ { #authentication-security }
 
