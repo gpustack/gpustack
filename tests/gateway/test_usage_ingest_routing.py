@@ -268,7 +268,10 @@ async def test_worker_trace_route_is_exact_and_removed_when_ingest_is_disabled(
     ]
     assert len(ingresses) == 2
     root, trace = ingresses
-    assert root.spec.rules[0].http.paths[0].path == "/"
+    root_paths = [p.path for p in root.spec.rules[0].http.paths]
+    # The mirror Ingress carries the exact MCP hub paths beside its root
+    # catch-all, and the catch-all stays last so it cannot shadow them.
+    assert root_paths == [gateway.MCP_HUB_PATH, f"{gateway.MCP_HUB_PATH}/", "/"]
     assert (
         trace.metadata.annotations["higress.io/destination"]
         == "gpustack-trace.static:80"

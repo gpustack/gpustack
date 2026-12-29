@@ -10,6 +10,7 @@ from importlib.resources import files
 from typing import Any, Dict, Optional, List, Tuple
 
 import aiohttp
+from packaging.version import Version
 
 from gpustack.config.config import Config, GatewayPluginEntry
 from gpustack.schemas.config import GatewayModeEnum
@@ -40,20 +41,87 @@ class HigressPlugin:
         return _plugins_dir / self.name / self.version / "plugin.wasm"
 
 
-def _load_plugins_from_manifest() -> List[HigressPlugin]:
+def _load_manifest() -> Dict[str, Any]:
     manifest_text = (
         files("gpustack_higress_plugins")
         .joinpath("manifest.json")
         .read_text(encoding="utf-8")
     )
-    manifest = json.loads(manifest_text)
+    return json.loads(manifest_text)
+
+
+def _load_plugins_from_manifest(manifest: Dict[str, Any]) -> List[HigressPlugin]:
     return [
         HigressPlugin(name=name, version=info["latest"])
         for name, info in manifest["plugins"].items()
     ]
 
 
-supported_plugins: List[HigressPlugin] = _load_plugins_from_manifest()
+def _manifest_release(manifest: Dict[str, Any]) -> Optional[Version]:
+    """The bundled package's release: the manifest's top-level ``version``.
+
+    ``None`` when it names none that parses. A release-gated rendering reads
+    that as "too old", the one direction that leaves a route inert rather
+    than trusting a plugin build it cannot vouch for.
+    """
+    try:
+        return Version(manifest["version"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+_manifest = _load_manifest()
+
+supported_plugins: List[HigressPlugin] = _load_plugins_from_manifest(_manifest)
+
+# The release of the plugin package this process bundled, beside the per-plugin
+# numbers above. A rendering that depends on a behaviour shared by several
+# plugins keys on this rather than on any one plugin's number, because a
+# plugin's number does not move with every change the release carries.
+plugin_release: Optional[Version] = _manifest_release(_manifest)
+
+
+# The first release whose plugins honour the delegated MCP pass-through.
+# ext-auth 0.7.0 scopes a ``delegated_mcp_servers`` entry's empty removal list
+# to the server ids it names; 0.6.0 handed that list to every MCP route the
+# entry's prefix matched, which forwards the caller's credential to every MCP
+# server. The mcp-provider 1.2.0 this release ships carries
+# ``delegate_authorization``; an earlier build already numbered 1.2.0 carried
+# only the upstream-path rewrite. Hence the release, not either plugin number.
+DELEGATED_MCP_PLUGIN_RELEASE = "0.7.2"
+
+
+def delegated_mcp_pass_through_supported() -> bool:
+    """Whether the bundled plugins honour the delegated MCP pass-through.
+
+    Read from the manifest at call time, so the rendering follows the package
+    this process actually loaded. ``False`` keeps a delegated server's route
+    inert: the gateway strips the caller's credential and denies every tool,
+    and the server behind the route is never reached with one.
+    """
+    if plugin_release is None:
+        return False
+    return plugin_release >= Version(DELEGATED_MCP_PLUGIN_RELEASE)
+
+
+def warn_delegated_mcp_unsupported(has_delegated: bool) -> None:
+    """One warning per reconcile that had a delegated server to render.
+
+    For the two reconcilers that render the pass-through -- the ext-auth CR
+    and the mcp-provider CR -- to call with whether this pass holds one.
+    Silent when it does not, or when the release honours the config, so the
+    line appears only while a delegated server's route is actually inert.
+    """
+    if not has_delegated or delegated_mcp_pass_through_supported():
+        return
+    logger.warning(
+        "The bundled gpustack-higress-plugins %s predates %s, which honours the "
+        "delegated MCP pass-through. The pass-through is not rendered, so a "
+        "delegated MCP server's route stays inert -- its caller's credential is "
+        "stripped and every tool denied -- until the package is upgraded.",
+        plugin_release,
+        DELEGATED_MCP_PLUGIN_RELEASE,
+    )
 
 
 def get_plugin_url_with_name_and_version(

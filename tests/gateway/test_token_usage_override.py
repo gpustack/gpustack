@@ -66,6 +66,23 @@ def test_a_header_that_only_names_the_caller_is_attribution():
     ) == [{"header": "X-Mse-Consumer"}]
 
 
+def test_the_cr_meters_the_hub_and_every_provider_path():
+    """The MCP paths the plugin meters come from the hub and public-path
+    constants, not the plugin's own default: that default predates the hub
+    moving off /mcp, so a hub-dispatched tools/call would never be metered.
+    The plugin appends the segment boundary itself, so the provider prefix is
+    spelled without its trailing slash."""
+    from gpustack.gateway import token_usage_plugin
+    from gpustack.gateway.utils import MCP_HUB_PATH, MCP_PUBLIC_PATH_PREFIX
+
+    _, spec = token_usage_plugin(_cfg(None))
+    assert spec.defaultConfig["mcp"] == {
+        "enabled": True,
+        "pathPrefixes": [MCP_PUBLIC_PATH_PREFIX.rstrip("/"), MCP_HUB_PATH],
+    }
+    assert spec.defaultConfig["mcp"]["pathPrefixes"] == ["/mcp", "/mcp-hub"]
+
+
 @pytest.mark.parametrize(
     "config",
     [

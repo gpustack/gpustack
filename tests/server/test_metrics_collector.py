@@ -18,10 +18,12 @@ from gpustack.server.metrics_collector import (
     _build_metric_snapshot,
     _estimate_partial_usage,
     _make_buffer_key,
+    _namespace_mcp_tool_names,
     _oversized_reported_id_suppressed,
     _oversized_reported_id_warned_at,
     _resolve_metric_datetime,
     _resolve_usage_tokens,
+    _rollups_from_details,
     _validate_usage_metric,
     accumulate_gateway_metrics,
     create_or_update_model_usage,
@@ -212,14 +214,15 @@ def test_make_buffer_key():
         model_route_id=9,
         completed_at=_FIXED_COMPLETED_AT_MS,
     )
-    # Segment order: model_id, provider_id, model, user_id, access_key,
-    # organization_id, model_route_id, cluster_id, operation, date.
-    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
+    # Segment order: call_type, mcp_server_id, tool_name, model_id,
+    # provider_id, model, user_id, access_key, organization_id, model_route_id,
+    # cluster_id, operation, date.
+    assert _make_buffer_key(m) == f"model...1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_none_fields():
     m = ModelUsageMetrics(model="qwen3-0.6b", completed_at=_FIXED_COMPLETED_AT_MS)
-    assert _make_buffer_key(m) == f"..qwen3-0.6b.......{_FIXED_DATE_ISO}"
+    assert _make_buffer_key(m) == f"model.....qwen3-0.6b.......{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_route_separates_otherwise_identical_metrics():
@@ -1217,6 +1220,216 @@ def test_validate_usage_metric_base_model_matches():
     assert _validate_usage_metric(metric, models, {}, {2}, {}, {}) is True
 
 
+def test_an_mcp_metric_needs_no_model_or_provider():
+    """The model and provider columns are empty on an MCP row; its server and
+    tool are audit dimensions, not entities the row has to resolve."""
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=2,
+    )
+
+    assert _validate_usage_metric(metric, {}, {}, {2}, {}, {}) is True
+
+
+def test_an_mcp_metric_with_an_unknown_user_is_rejected():
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=2,
+    )
+
+    assert _validate_usage_metric(metric, {}, {}, set(), {}, {}) is False
+
+
+def test_an_mcp_metric_snapshots_the_server_name_and_owner():
+    server = SimpleNamespace(id=7, name="Docs MCP", owner_principal_id=42)
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=5,
+    )
+
+    snapshot = _build_metric_snapshot(
+        metric, {}, {}, {5: user}, {}, {}, {}, {}, {7: server}
+    )
+
+    assert snapshot["model_id"] is None
+    assert snapshot["model_name"] == "Docs MCP"
+    assert snapshot["owner_principal_id"] == 42
+    assert snapshot["consumer_principal_id"] == 5
+
+
+def test_an_mcp_metric_with_no_server_row_keeps_the_reported_name():
+    """A deleted server leaves its reported slug and no owner, the same way a
+    deleted model leaves its name and id."""
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=5,
+    )
+
+    snapshot = _build_metric_snapshot(metric, {}, {}, {5: user}, {}, {}, {}, {}, {})
+
+    assert snapshot["model_name"] == "docs"
+    assert "owner_principal_id" not in snapshot
+
+
+def test_a_bare_hub_tool_name_is_namespaced_from_the_server_row():
+    """A hub tools/call reaches the provider route with ``:path`` still
+    ``/mcp-hub`` -- the router dispatches it by the asserted server header and
+    leaves the path alone -- so the gateway can read no namespace from the
+    path and reports the bare tool. The control plane owns the spelling -- the
+    bare slug in the default Org, ``{owner}_{slug}`` elsewhere -- and
+    namespaces the bare form from the server row and its owner, so the rollup
+    keys it together with the same tool called directly. A name that already
+    carries a namespace, a model row, and a row whose server is gone are left
+    exactly as reported."""
+    default_server = SimpleNamespace(id=7, slug="docs", owner_principal_id=1)
+    org_a_server = SimpleNamespace(id=9, slug="docs", owner_principal_id=5)
+    servers = {7: default_server, 9: org_a_server}
+    owners = {1: "default", 5: "org-a"}
+
+    bare = ModelUsageMetrics(
+        model="mcp-server-7", call_type="mcp_tool", mcp_server_id=7, tool_name="weather"
+    )
+    bare_org_a = ModelUsageMetrics(
+        model="mcp-server-9", call_type="mcp_tool", mcp_server_id=9, tool_name="weather"
+    )
+    namespaced = ModelUsageMetrics(
+        model="docs", call_type="mcp_tool", mcp_server_id=7, tool_name="docs___weather"
+    )
+    # A direct call outside the default Org: the gateway read the slug from
+    # the path, so the reported prefix is not the canonical namespace.
+    direct_org_a = ModelUsageMetrics(
+        model="docs", call_type="mcp_tool", mcp_server_id=9, tool_name="docs___weather"
+    )
+    # A tool whose own name contains the separator keeps it: only the
+    # server's prefix is stripped, on the first occurrence.
+    sepy_tool = ModelUsageMetrics(
+        model="docs", call_type="mcp_tool", mcp_server_id=7, tool_name="docs___a___b"
+    )
+    model_row = ModelUsageMetrics(model="docs", tool_name="weather")
+    dead = ModelUsageMetrics(
+        model="mcp-server-8", call_type="mcp_tool", mcp_server_id=8, tool_name="weather"
+    )
+    _namespace_mcp_tool_names(
+        [bare, bare_org_a, namespaced, direct_org_a, sepy_tool, model_row, dead],
+        servers,
+        owners,
+    )
+
+    # Same slug, two Orgs: every entry path lands on the hub's canonical
+    # spelling for the server that owns the row.
+    assert bare.tool_name == "docs___weather"
+    assert bare_org_a.tool_name == "org-a_docs___weather"
+    assert namespaced.tool_name == "docs___weather"
+    assert direct_org_a.tool_name == "org-a_docs___weather"
+    assert sepy_tool.tool_name == "docs___a___b"
+    assert model_row.tool_name == "weather"
+    assert dead.tool_name == "weather"
+
+    # With no server rows at all there is nothing to namespace from.
+    unlooked = ModelUsageMetrics(
+        model="mcp-server-7", call_type="mcp_tool", mcp_server_id=7, tool_name="weather"
+    )
+    _namespace_mcp_tool_names([unlooked], None)
+    assert unlooked.tool_name == "weather"
+
+
+def test_a_namespaced_tool_name_is_bounded_again():
+    """The ingest bound covers the reported name alone, and the namespace is
+    prepended at flush, so the canonical spelling is bounded once more on its
+    way to the column. Over the bound it is dropped like any other reported
+    id, so the rollup and the detail row carry the same value and neither
+    can hold what the column refuses."""
+    server = SimpleNamespace(id=7, slug="docs", owner_principal_id=1)
+    # ``docs___`` is seven characters: 249 is one over the column once it is
+    # prepended, 248 lands exactly on it.
+    over = ModelUsageMetrics(
+        model="mcp-server-7",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="y" * 249,
+    )
+    exact = ModelUsageMetrics(
+        model="mcp-server-7",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="x" * 248,
+    )
+
+    _namespace_mcp_tool_names([over, exact], {7: server}, {1: "default"})
+
+    assert over.tool_name is None
+    assert exact.tool_name == "docs___" + "x" * 248
+    assert len(exact.tool_name) == 255
+
+
+def test_mcp_rollups_split_by_server_and_tool():
+    """The aggregation key grows by the MCP dimensions so two tools on one
+    server never merge, and a model row never merges with either."""
+    details = [
+        ModelUsageMetrics(
+            model="docs",
+            call_type="mcp_tool",
+            mcp_server_id=7,
+            tool_name="docs___weather",
+            user_id=2,
+        ),
+        ModelUsageMetrics(
+            model="docs",
+            call_type="mcp_tool",
+            mcp_server_id=7,
+            tool_name="docs___time",
+            user_id=2,
+        ),
+        ModelUsageMetrics(model="docs", user_id=2),
+    ]
+
+    rollups = _rollups_from_details(details)
+
+    assert len(rollups) == 3
+    assert {rollup.tool_name for rollup in rollups} == {
+        None,
+        "docs___weather",
+        "docs___time",
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_metric_is_normalized_on_ingest():
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        mcp_session_id="sess-1",
+        input_bytes=-5,
+        output_bytes=USAGE_QUANTITY_MAX + 1,
+        mcp_error=True,
+        request_id="req-1",
+    )
+
+    await accumulate_gateway_metrics([metric])
+
+    (stored,) = gateway_details_buffer
+    assert stored.operation == OperationEnum.MCP_TOOL_CALL
+    assert stored.input_bytes == 0
+    assert stored.output_bytes == USAGE_QUANTITY_MAX
+    assert stored.mcp_error is True
+
+
 def test_validate_usage_metric_lora_route_binding_accepts_mismatch():
     """LoRA metrics carry the LoRA route name (``base:adapter``) in
     ``metric.model``; validator must accept the mismatch with base
@@ -1343,3 +1556,49 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
     assert "name in" in sql
     assert "id in" in sql
     assert "1" in sql
+
+
+@pytest.mark.asyncio
+async def test_load_mcp_servers_skips_soft_deleted_rows():
+    # A soft-deleted server must not snapshot its name or owner onto a usage
+    # row: the reported slug stands alone, the way a deleted model's does.
+    from datetime import datetime, timezone
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.mcp_servers import McpServer
+    from gpustack.schemas.model_routes import AccessPolicyEnum
+    from gpustack.server.metrics_collector import _load_mcp_servers
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all, tables=[McpServer.__table__])
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        live = McpServer(
+            name="live",
+            slug="live",
+            endpoint_url="https://x/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+            owner_principal_id=1,
+        )
+        gone = McpServer(
+            name="gone",
+            slug="gone",
+            endpoint_url="https://y/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+            owner_principal_id=2,
+        )
+        s.add_all([live, gone])
+        await s.commit()
+        await s.refresh(live)
+        await s.refresh(gone)
+        gone.deleted_at = datetime.now(timezone.utc)
+        s.add(gone)
+        await s.commit()
+
+        result = await _load_mcp_servers(s, {live.id, gone.id})
+    await engine.dispose()
+
+    assert set(result) == {live.id}

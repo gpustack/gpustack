@@ -122,6 +122,14 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 
 TLS protokolü sürüm yapılandırması, `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` ile adlandırılan girişe yazılır ve GPUStack'in bir LLM rotası için oluşturduğu her giriş, sınırları buradan kopyalar. `incluster` modunda, giriş Helm chart'ına aittir, bu nedenle bunun yerine `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion`'i oraya ayarlayın — değişkenler göz ardı edilir ve bir ayarlandığında bir uyarı günlüğe kaydedilir. Bir değişiklik bu girişe hemen ve bir sonraki mutabakat sırasında mevcut LLM rotalarına uygulanır; Bir kerede yayılmak için sunucuyu yeniden başlatın.
 
+### MCP Sunucusu Yapılandırması { #mcp-server-configuration }
+
+| Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
+| --- | --- | --- | --- |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS` | Bir MCP araç keşif geçişinin (`initialize` + `tools/list`) zaman aşımı, saniye cinsinden. | `15` | Sunucu |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES` | Bir keşif geçişinin reddetmeden önce okuyacağı yanıt boyutu. | `1048576` | Sunucu |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS` | Bir keşif geçişinden saklanan araç sayısı. | `500` | Sunucu |
+
 Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar, burası yerine `gateway_plugin` altındaki yapılandırma dosyasında ayarlanır, böylece her mekanizmanın bir etkili zaman hikayesi vardır - buradaki bir değer bir sonraki mutabakatta etkili olur, yeniden başlatma sırasında buradaki bir değişken. Aşağıdaki ikisi oraya taşındı ve kullanımdan kaldırıldı. Yapılandırma dosyası varsayılan olarak geçersiz kılabileceğinden, bunlar hâlâ dikkate alınmaktadır; bu nedenle yükseltme, onları ayarlayan dağıtımı sessizce geri döndürmez; her iki ayar da bir uyarı günlüğe kaydeder.
 
 | Kullanımdan kaldırılan değişken | Açıklama | Tarafından değiştirildi | Varsayılan | Şunlar için geçerlidir: |

@@ -11,6 +11,7 @@ from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.gateway.utils import MCP_TOOL_NAMESPACE_SEP, mcp_hub_tool_namespace
 from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
@@ -26,6 +27,7 @@ from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_OK,
     ModelUsageDetails,
 )
+from gpustack.schemas.mcp_servers import McpServer
 from gpustack.schemas.models import Model, is_embedding_model, is_reranker_model
 from gpustack.schemas.principals import (
     Principal,
@@ -39,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 FLUSH_INTERVAL_SECONDS = 10
 _DETAIL_INSERT_BATCH_SIZE = 500
+# The only non-model call type the gateway reports today.
+_MCP_TOOL_CALL_TYPE = "mcp_tool"
 # Seed nullable, default-less columns with None so every row in a Core
 # multi-row INSERT carries the same key set without overriding column
 # defaults or server defaults on non-nullable columns.
@@ -193,6 +197,23 @@ class ModelUsageMetrics(BaseModel):
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
+    # ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call.
+    # An absent value on the wire is a model report; the plugin sends
+    # ``call_type=mcp_tool`` only for a metered tool call.
+    call_type: str = "model"
+    mcp_server_id: Optional[int] = None
+    # The tool as the provider knows it, namespaced ``provider___tool`` when
+    # the call came through the hub.
+    tool_name: Optional[str] = None
+    mcp_session_id: Optional[str] = None
+    # Request and response body sizes for an MCP call. ``None`` on a model
+    # report, where the token columns already carry what was consumed.
+    input_bytes: Optional[int] = None
+    output_bytes: Optional[int] = None
+    # True when the MCP response carried a JSON-RPC error object. The plugin
+    # also folds that into ``status_code``; this says where the failure came
+    # from.
+    mcp_error: Optional[bool] = None
 
     @field_validator("started_at", "completed_at")
     @classmethod
@@ -444,6 +465,13 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
     return ".".join(
         str(part or "")
         for part in [
+            # The MCP dimensions lead the key so two calls to the same model
+            # name but different servers or tools roll up separately. A model
+            # report carries ``model`` and empty values, so its bucket is
+            # unchanged.
+            metric.call_type,
+            metric.mcp_server_id,
+            metric.tool_name,
             metric.model_id,
             metric.provider_id,
             metric.model,
@@ -518,6 +546,102 @@ def _sanitize_image_units(metric: ModelUsageMetrics) -> None:
     """
     metric.image_count = min(max(metric.image_count, 0), USAGE_QUANTITY_MAX)
     metric.image_pixel_count = min(max(metric.image_pixel_count, 0), USAGE_QUANTITY_MAX)
+
+
+def _sanitize_mcp_fields(metric: ModelUsageMetrics) -> None:
+    """Bound the MCP fields before they reach the buffer or a row.
+
+    The tool and session names are reporter-controlled text and the columns
+    are 255 characters, so an over-long value is dropped rather than
+    truncating a name a filter would then match wrongly. Byte counts are
+    clamped to the BIGINT range like the image units, so one report cannot
+    fail the whole flush batch.
+    """
+    metric.tool_name = _bounded_reported_id(metric.tool_name, "tool_name")
+    metric.mcp_session_id = _bounded_reported_id(
+        metric.mcp_session_id, "mcp_session_id"
+    )
+    if metric.input_bytes is not None:
+        metric.input_bytes = min(max(metric.input_bytes, 0), USAGE_QUANTITY_MAX)
+    if metric.output_bytes is not None:
+        metric.output_bytes = min(max(metric.output_bytes, 0), USAGE_QUANTITY_MAX)
+
+
+def _namespace_mcp_tool_names(
+    metrics: List["ModelUsageMetrics"],
+    mcp_server_by_id: Optional[Dict[int, Any]],
+    owner_names_by_id: Optional[Dict[int, str]] = None,
+) -> None:
+    """Spell every MCP tool name in a flush in the hub's canonical namespace.
+
+    The gateway namespaces a direct call with the slug it reads from the
+    path -- ``{slug}___tool`` -- and reports a hub tools/call bare, because
+    the router leaves its ``:path`` on ``/mcp-hub``. Outside the default Org
+    the canonical spelling is ``{owner}_{slug}``, so neither reported shape
+    is canonical there. The control plane owns the spelling
+    (``mcp_hub_tool_namespace``) and has the server row and its owner here,
+    so it strips the server's own slug or namespace prefix -- only that; a
+    tool name may itself contain the separator -- and writes the canonical
+    one. The rollup keys on ``tool_name``, so without this a tool called both
+    ways would land on two rows. A deleted server leaves the reported name
+    untouched.
+    """
+    if not mcp_server_by_id:
+        return
+    for metric in metrics:
+        if metric.call_type != _MCP_TOOL_CALL_TYPE or not metric.tool_name:
+            continue
+        if metric.mcp_server_id is None:
+            continue
+        server = mcp_server_by_id.get(metric.mcp_server_id)
+        slug = getattr(server, "slug", None)
+        if not slug:
+            continue
+        namespace = mcp_hub_tool_namespace(
+            (owner_names_by_id or {}).get(server.owner_principal_id), slug
+        )
+        bare = metric.tool_name
+        # The gateway namespaces a direct call with the slug it reads from
+        # the path, which outside the default Org is not the canonical
+        # spelling; strip either prefix so every entry path lands on one.
+        for prefix in (
+            f"{namespace}{MCP_TOOL_NAMESPACE_SEP}",
+            f"{slug}{MCP_TOOL_NAMESPACE_SEP}",
+        ):
+            if bare.startswith(prefix):
+                bare = bare[len(prefix) :]
+                break
+        # The ingest bound covered the reported name alone; the namespace is
+        # prepended here, so the result is bounded again on the way to the
+        # column -- dropped rather than truncated, like every reported id,
+        # so the rollup never keys on a name no tool bears.
+        metric.tool_name = _bounded_reported_id(
+            f"{namespace}{MCP_TOOL_NAMESPACE_SEP}{bare}", "tool_name"
+        )
+
+
+async def _mcp_owner_names(
+    session: Any, mcp_server_by_id: Dict[int, Any]
+) -> Dict[int, str]:
+    """The owning Orgs' names for the MCP servers in a flush.
+
+    Read once per flush, and only for the owners that appear in it, so
+    spelling a hub namespace costs one indexed query however many rows the
+    batch carries.
+    """
+    owner_ids = {
+        server.owner_principal_id
+        for server in mcp_server_by_id.values()
+        if getattr(server, "owner_principal_id", None) is not None
+    }
+    if not owner_ids:
+        return {}
+    rows = await Principal.all_by_fields(
+        session=session,
+        fields={},
+        extra_conditions=[Principal.id.in_(owner_ids)],
+    )
+    return {row.id: row.name for row in rows}
 
 
 # Endpoint path suffix -> operation, longest first so ``/chat/completions``
@@ -672,13 +796,18 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         # and the caller's instance must remain untouched.
         detail = incoming.model_copy()
         _sanitize_image_units(detail)
+        _sanitize_mcp_fields(detail)
         # Tags are caller-controlled text, so they are bounded here, before
         # the buffer holds the row: the details buffer's cap counts
         # rows, not what one row carries, and a failed flush re-queues
         # exactly what is in it — an oversized value would otherwise sit
         # in memory for as long as the database is unreachable.
         detail.attributes = _bounded_tags(detail.attributes)
-        if detail.operation is None:
+        if detail.call_type == _MCP_TOOL_CALL_TYPE:
+            # The plugin reports no operation; the call type is the
+            # classification, and the rollup groups by it.
+            detail.operation = OperationEnum.MCP_TOOL_CALL
+        elif detail.operation is None:
             detail.operation = operation_from_path(
                 detail.request_path, detail.request_method
             )
@@ -1172,6 +1301,9 @@ async def create_or_update_model_usage(
             "model_route_id": metric.model_route_id,
             "access_key": metric.access_key,
             "operation": metric.operation,
+            "call_type": metric.call_type,
+            "mcp_server_id": metric.mcp_server_id,
+            "tool_name": metric.tool_name,
             "consumer_principal_id": metric.consumer_principal_id,
             "cluster_id": metric.cluster_id,
             "date": metric.date,
@@ -1208,6 +1340,14 @@ def _validate_usage_metric(
     route_name_by_id: Dict[int, str],
     route_base_model_id_by_id: Dict[int, int],
 ) -> bool:
+    if metric.call_type == _MCP_TOOL_CALL_TYPE:
+        # An MCP report has no model or provider to bind to; its server and
+        # tool are audit dimensions, not entities the row has to resolve. The
+        # user still does: the row attributes the call to them.
+        if metric.user_id is not None and metric.user_id not in user_ids:
+            logger.debug(f"User ID {metric.user_id} not found in database.")
+            return False
+        return True
     if metric.model_id is None and metric.provider_id is None:
         logger.debug(
             f"Both model_id and provider_id are None for metric: {metric}, skipping."
@@ -1263,6 +1403,7 @@ def _build_metric_snapshot(
     cluster_names_by_id: Dict[int, str],
     route_name_by_id: Dict[int, str],
     route_owner_by_id: Dict[int, int],
+    mcp_server_by_id: Optional[Dict[int, McpServer]] = None,
 ) -> dict:
     user = user_by_id.get(metric.user_id)
     api_key = api_key_by_access_key.get(metric.access_key)
@@ -1276,11 +1417,24 @@ def _build_metric_snapshot(
         route_name_by_id.get(model_route_id) if model_route_id is not None else None
     )
     if model is None:
+        # An MCP report names a server and a tool, not a model. The server
+        # row is resolved when it still exists so the row carries its display
+        # name and owning Org; a deleted server leaves the reported slug and
+        # no owner, the same way a deleted model leaves its name and id.
+        mcp_server = (
+            mcp_server_by_id.get(metric.mcp_server_id)
+            if mcp_server_by_id is not None and metric.mcp_server_id is not None
+            else None
+        )
         snapshot = {
             "model_id": metric.model_id,
-            "model_name": metric.model,
+            "model_name": getattr(mcp_server, "name", None) or metric.model,
             "cluster_name": None,
         }
+        if mcp_server is not None:
+            snapshot["owner_principal_id"] = getattr(
+                mcp_server, "owner_principal_id", None
+            )
         if provider is not None:
             provider_type = getattr(getattr(provider, "config", None), "type", None)
             if provider_type is not None and hasattr(provider_type, "value"):
@@ -1441,6 +1595,23 @@ async def _resolve_consumer_info_by_id(
     }
 
 
+async def _load_mcp_servers(
+    session: AsyncSession, server_ids: Set[int]
+) -> Dict[int, McpServer]:
+    """The MCP server rows a batch names, for the name and owner snapshots."""
+    if not server_ids:
+        return {}
+    servers = await McpServer.all_by_fields(
+        session=session,
+        fields={},
+        extra_conditions=[
+            McpServer.id.in_(server_ids),
+            McpServer.deleted_at.is_(None),
+        ],
+    )
+    return {server.id: server for server in servers}
+
+
 async def store_usage_metrics(
     metrics: List[ModelUsageMetrics],
     detail_metrics: Optional[List[ModelUsageMetrics]] = None,
@@ -1459,6 +1630,9 @@ async def store_usage_metrics(
     }
     dedup_route_ids = {
         m.model_route_id for m in all_metrics if m.model_route_id is not None
+    }
+    dedup_mcp_server_ids = {
+        m.mcp_server_id for m in all_metrics if m.mcp_server_id is not None
     }
     # MySQL's named lock lives on the connection the session is bound to, so
     # it is taken before the session exists. A contended lock raises here,
@@ -1531,6 +1705,13 @@ async def store_usage_metrics(
                         for r in routes
                         if r.owner_principal_id is not None
                     }
+                mcp_server_by_id = await _load_mcp_servers(
+                    session, dedup_mcp_server_ids
+                )
+                mcp_owner_names = await _mcp_owner_names(session, mcp_server_by_id)
+                _namespace_mcp_tool_names(
+                    all_metrics, mcp_server_by_id, mcp_owner_names
+                )
                 validated_user_ids = {u.id for u in users}
                 user_by_id = {u.id: u for u in users}
                 api_key_by_access_key = {k.access_key: k for k in api_keys}
@@ -1583,6 +1764,7 @@ async def store_usage_metrics(
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,
+                        mcp_server_by_id,
                     )
                     prompt_tokens, completion_tokens = _resolve_usage_tokens(
                         metric, model_by_id.get(metric.model_id)
@@ -1612,6 +1794,9 @@ async def store_usage_metrics(
                         image_count=metric.image_count,
                         image_pixel_count=metric.image_pixel_count,
                         operation=metric.operation,
+                        call_type=metric.call_type,
+                        mcp_server_id=metric.mcp_server_id,
+                        tool_name=metric.tool_name,
                         consumer_name=consumer_info[0] if consumer_info else None,
                         consumer_principal_kind=(
                             consumer_info[1] if consumer_info else None
@@ -1656,6 +1841,7 @@ async def store_usage_metrics(
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,
+                        mcp_server_by_id,
                     )
                     prompt_tokens, completion_tokens = _resolve_usage_tokens(
                         metric, model_by_id.get(metric.model_id)
@@ -1695,6 +1881,19 @@ async def store_usage_metrics(
                             "completed": metric.completed,
                             "status_code": _resolve_status_code(metric),
                             "operation": metric.operation,
+                            # The MCP dimensions; every one stays at its
+                            # model-row value when the report was a model call.
+                            "call_type": metric.call_type,
+                            "mcp_server_id": metric.mcp_server_id,
+                            "tool_name": _bounded_reported_id(
+                                metric.tool_name, "tool_name", warn=False
+                            ),
+                            "mcp_session_id": _bounded_reported_id(
+                                metric.mcp_session_id, "mcp_session_id", warn=False
+                            ),
+                            "input_bytes": metric.input_bytes,
+                            "output_bytes": metric.output_bytes,
+                            "mcp_error": metric.mcp_error,
                             # Proxy-reported wall-clock — preserved as NULL when
                             # the report didn't carry it, so reconciliation jobs
                             # can tell estimated rows apart from authoritative

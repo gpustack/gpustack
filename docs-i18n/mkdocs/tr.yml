@@ -32,6 +32,7 @@ nav_translations:
   Model Deployment Management: Model Dağıtım Yönetimi
   PD Disaggregation: Prefill/Decode Ayrımı
   Model Route Management: Model Rota Yönetimi
+  MCP Server Management: MCP Sunucusu Yönetimi
   Model Provider Management: Model Sağlayıcı Yönetimi
   Inference Backend Management: Çıkarım Arka Uç Yönetimi
   Built-in Inference Backends: Yerleşik Çıkarım Arka Uçları

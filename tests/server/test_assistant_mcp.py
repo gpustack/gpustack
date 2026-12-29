@@ -32,6 +32,8 @@ from gpustack.server.deps import TenantContextDep
 from gpustack.server.model_revisions import build_rollback_preview
 
 _BASE_URL = "http://testserver"
+# The assistant keeps its public path; the aggregate hub lives at /mcp-hub.
+_MCP_PATH = "/mcp"
 _SECRET = "a" * 32
 _ACCEPT = {"accept": "application/json, text/event-stream"}
 _MODEL = {
@@ -213,7 +215,9 @@ async def _sdk(app, headers):
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), headers=headers
     ) as client:
-        async with streamable_http_client(f"{_BASE_URL}/mcp", http_client=client) as (
+        async with streamable_http_client(
+            f"{_BASE_URL}{_MCP_PATH}", http_client=client
+        ) as (
             read,
             write,
         ):
@@ -224,7 +228,7 @@ async def _sdk(app, headers):
 
 async def _rpc(client, method, params=None, headers=None):
     return await client.post(
-        "/mcp",
+        _MCP_PATH,
         headers={**_ACCEPT, **(headers or {})},
         json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
     )
@@ -279,7 +283,7 @@ async def test_authentication_matrix(app_factory, method, headers, status):
     app = create()
     async with app.router.lifespan_context(app), _http(app) as client:
         response = await client.request(
-            method, "/mcp", headers={**_ACCEPT, **headers}, json={}
+            method, _MCP_PATH, headers={**_ACCEPT, **headers}, json={}
         )
     assert response.status_code == status, response.text
 

@@ -13,6 +13,8 @@ GPUStack 在 `/mcp` 路径上通过 Streamable HTTP 内置了一个无状态、*
 - **安全保证**：每个 MCP 工具均标注了 `readOnlyHint: true`、`destructiveHint: false` 和 `openWorldHint: false`。MCP 工具绝不会创建、修改、重启、扩缩容或删除任何资源。如需通过外部 Agent 执行经批准的写操作，请将 `/mcp` 与 GPUStack REST API 及内置的 [Agent Skills](agent-skills.md) 配合使用。
 - **动态权限过滤**：`tools/list` 仅返回调用者角色与当前组织有权使用的工具。
 
+GPUStack 为已注册 MCP 服务器提供的聚合 MCP Hub 是位于 `/mcp-hub` 的独立端点；本页面介绍的是位于 `/mcp` 的内置只读服务器。
+
 ## 认证与租户范围 { #authentication-and-tenant-scope }
 
 所有发往 `/mcp` 的请求在进入 MCP 传输层前都会先经过身份认证：

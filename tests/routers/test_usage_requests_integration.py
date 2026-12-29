@@ -66,6 +66,10 @@ ITEM_KEYS = {
     "image_count",
     "image_pixels",
     "ttft_ms",
+    "call_type",
+    "tool_name",
+    "input_bytes",
+    "output_bytes",
 }
 
 WITHHELD_HEADERS = {

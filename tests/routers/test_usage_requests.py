@@ -311,6 +311,10 @@ def _row(**overrides):
         "image_count": 0,
         "image_pixel_count": 0,
         "archived": False,
+        "call_type": "model",
+        "tool_name": None,
+        "input_bytes": None,
+        "output_bytes": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -325,6 +329,32 @@ def test_an_item_shows_what_the_caller_sent_and_was_handed_back():
     assert item.api_key.deleted is False
     assert not WITHHELD_PROPERTIES & set(item.model_dump())
     assert "access_key" not in item.api_key.model_dump()
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_in,expected_out",
+    [
+        (
+            {
+                "call_type": "mcp_tool",
+                "operation": "mcp_tool_call",
+                "tool_name": "context7___resolve-library-id",
+                "input_bytes": 2048,
+                "output_bytes": 4096,
+            },
+            2048,
+            4096,
+        ),
+        ({"call_type": "model"}, None, None),
+    ],
+)
+def test_an_mcp_request_exposes_body_sizes_and_a_model_one_does_not(
+    overrides, expected_in, expected_out
+):
+    item = _build_request_item(_row(**overrides))
+
+    assert item.input_bytes == expected_in
+    assert item.output_bytes == expected_out
 
 
 def test_a_direct_call_is_shown_by_its_deployment_and_a_keyless_one_by_nothing():

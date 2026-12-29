@@ -4,7 +4,7 @@ import logging
 import copy
 import math
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
 from functools import partial
@@ -65,6 +65,7 @@ from gpustack.schemas.models import (
     is_omni_model,
     role_effective_model,
 )
+from gpustack.schemas.mcp_servers import McpServerAuthzEnum, McpServerStateEnum
 from gpustack.utils.command import (
     flatten_to_argv,
     safe_split,
@@ -122,6 +123,10 @@ gpustack_generic_proxy_router_name = "gpustack-model-router"
 # different locks and the object is read-modify-written concurrently again.
 MCP_BRIDGE_KIND = "McpBridge"
 WASM_PLUGIN_KIND = "WasmPlugin"
+# The port Higress listens on for a ``static`` registry. The cluster's port is
+# 80 and the real address travels in the registry's domain as ``host:port``,
+# the same rule the usage-ingest and gpustack registries follow.
+mcp_registry_port = 80
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
 # Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
@@ -147,6 +152,12 @@ _collectable_provider_prefixes = (
 router_header_key = "X-GPUStack-Model-Instance"
 gpustack_original_path_header = "x-gpustack-original-path"
 gpustack_fallback_path_header = "x-gpustack-fallback-path"
+# The MCP server routing header. The generic-proxy-router asserts it from the
+# request (a direct call's public path, or a hub tools/call's tool namespace)
+# after dropping any client copy, the provider Ingress matches on it, and
+# /token-auth reads it for a hub call, whose path names no server. It is the
+# MCP counterpart of the x-higress-llm-model a model route is matched on.
+GATEWAY_MCP_SERVER_HEADER = "x-gpustack-mcp-server"
 
 # Type alias for destination tuples
 # Each tuple contains (weight: int, model_name: str, registry: McpBridgeRegistry)
@@ -1220,6 +1231,425 @@ def route_rule_ingress_names(
 
 def model_ingress_name(model_id: int) -> str:
     return f"{model_ingress_prefix}{model_id}"
+
+
+mcp_server_ingress_prefix = "mcp-server-"
+
+
+def mcp_server_ingress_name(server_id: int) -> str:
+    return f"{mcp_server_ingress_prefix}{server_id}"
+
+
+# The path the aggregate MCP hub is served at. One definition for the server
+# route, its exact path on the control-plane mirror Ingress, /token-auth's hub
+# branch and the generic proxy router CR; every one of them has to agree on
+# where the hub lives.
+MCP_HUB_PATH = "/mcp-hub"
+
+# Where MCP public paths live: every server is reached at
+# ``{MCP_PUBLIC_PATH_PREFIX}{owner_name}/{slug}`` (see mcp_server_public_path).
+# The generic-proxy-router derives its server routing header from that shape,
+# so the prefix is rendered into its CR rather than guessed there.
+MCP_PUBLIC_PATH_PREFIX = "/mcp/"
+
+# The Org whose servers are named by the bare slug in a hub tool name; every
+# other Org's are prefixed with its name (see mcp_hub_tool_namespace). The
+# router CR carries the same value as its defaultOwner.
+DEFAULT_ORG_NAME = "default"
+
+# How a hub tool name spells its provider and the tool: the namespace, the
+# separator, the tool. Three underscores are vanishingly unlikely inside a
+# real tool name, so the split on the first occurrence is unambiguous.
+MCP_TOOL_NAMESPACE_SEP = "___"
+
+# Joins the owner name to the slug in a hub namespace outside the default
+# Org. The public slug grammar has no underscore, which is what lets the
+# namespace be split back on the last one (see mcp_hub_owner_and_slug).
+MCP_OWNER_SEPARATOR = "_"
+
+
+def mcp_server_ingress_names_for_plugins(
+    server_id: int, resource_namespace: str, gateway_namespace: str
+) -> str:
+    """The MCP ingress name as a WasmPlugin match rule stores it.
+
+    One name, not two: an MCP ingress has no ``.fallback`` sibling, so there
+    is no second route name for the rule to cover.
+    """
+    prefix = "" if resource_namespace == gateway_namespace else f"{resource_namespace}/"
+    return f"{prefix}{mcp_server_ingress_name(server_id)}"
+
+
+def mcp_server_registry_name(server_id: int) -> str:
+    return f"mcp-server-{server_id}"
+
+
+def mcp_server_public_path(owner_name: Optional[str], slug: str) -> str:
+    """The path a client connects to: ``/mcp/{owner_name}/{slug}``.
+
+    Always two segments, default Org included (``/mcp/default/{slug}``): the
+    path is the routing key and the readable identity, so it never collapses
+    the default Org away.
+    """
+    return f"{MCP_PUBLIC_PATH_PREFIX}{owner_name or DEFAULT_ORG_NAME}/{slug}"
+
+
+def mcp_hub_tool_namespace(owner_name: Optional[str], slug: str) -> str:
+    """The provider segment the hub advertises in a tool name.
+
+    The bare slug inside the default Org, the owner name and the slug joined
+    by ``MCP_OWNER_SEPARATOR`` everywhere else. It is the one spelling three
+    parties share: the hub writes it into ``tools/list``, the gateway's
+    generic-proxy-router asserts it as the server routing header (from a hub
+    call's ``params.name``, or derived from a direct request's public path the
+    same way), and the provider Ingress exact-matches it. The default Org is
+    the one whose servers keep the unprefixed name; everything else needs the
+    owner because ``(owner, slug)`` is the unique key, not the slug alone.
+    """
+    if not owner_name or owner_name == DEFAULT_ORG_NAME:
+        return slug
+    return f"{owner_name}{MCP_OWNER_SEPARATOR}{slug}"
+
+
+def mcp_hub_owner_and_slug(namespace: str) -> Tuple[str, str]:
+    """Split a hub namespace back into ``(owner_name, slug)``.
+
+    The inverse of :func:`mcp_hub_tool_namespace`, for the gateway's asserted
+    routing header. A slug may not contain ``_`` (the public slug grammar has
+    no underscore), so a split on the *last* separator is unambiguous even
+    when the owner name itself contains one; no separator at all is the
+    default Org's bare-slug spelling.
+    """
+    owner_name, sep, slug = namespace.rpartition(MCP_OWNER_SEPARATOR)
+    if not sep:
+        return DEFAULT_ORG_NAME, namespace
+    return owner_name, slug
+
+
+def _is_higress_annotation(key: str) -> bool:
+    """Whether an annotation key belongs to Higress' own namespace.
+
+    Compared by the exact domain before the first ``/`` rather than with a
+    string prefix: ``higress.io`` is a domain, and a prefix test would also
+    accept an unrelated key such as ``higress.io.evil.example/...``.
+    """
+    return key.partition("/")[0] == "higress.io"
+
+
+def mcp_server_registry(server: Any) -> McpBridgeRegistry:
+    """The McpBridge registry entry for one external MCP server.
+
+    Same address-shape rule as providers and the usage ingest: an IP host is
+    ``static`` (Higress connects without DNS, and the cluster listens on 80
+    while the real address is the domain's ``host:port``), a hostname is
+    ``dns`` with the real port. A hostname in a static registry is rejected,
+    so the mode is derived from the address, never assumed.
+    """
+    parsed = urlparse(server.endpoint_url)
+    protocol = parsed.scheme
+    port = parsed.port or (443 if protocol == "https" else 80)
+    registry_type = (
+        "static" if parsed.hostname and is_ipaddress(parsed.hostname) else "dns"
+    )
+    if registry_type == "static":
+        domain = parsed.netloc
+        if parsed.port is None:
+            domain = f"{domain}:{port}"
+        registry_port = mcp_registry_port
+    else:
+        domain = parsed.hostname
+        registry_port = port
+    return McpBridgeRegistry(
+        domain=domain,
+        port=registry_port,
+        name=mcp_server_registry_name(server.id),
+        protocol=protocol,
+        type=registry_type,
+    )
+
+
+def mcp_server_upstream_path(endpoint_url: str) -> Optional[str]:
+    """The path an MCP server's endpoint names, for the gateway to forward to.
+
+    The endpoint URL is the one place an operator states where a server
+    lives, so every gateway consumer that needs the upstream path derives it
+    from there rather than from a separately stored field. A query string or
+    fragment is not part of the path, and a root endpoint needs no rewrite.
+    The mcp-provider plugin's rule carries it as ``upstream_path``; the
+    Ingress itself never rewrites the path.
+    """
+    path = urlsplit(endpoint_url).path
+    if not path or path == "/":
+        return None
+    return path
+
+
+def generate_mcp_server_ingress(
+    ingress_name: str,
+    namespace: str,
+    server: Any,
+    public_path: str,
+    hub_namespace: str,
+    registry: McpBridgeRegistry,
+    hostname: Optional[str] = None,
+    tls: Optional[List[V1IngressTLS]] = None,
+    ingress_class_name: str = "higress",
+    tls_protocol_annotations: Optional[Dict[str, str]] = None,
+    preserve_downstream_host: bool = False,
+) -> k8s_client.V1Ingress:
+    """One Ingress per MCP server, selected by the asserted server header.
+
+    v1 speaks Streamable HTTP only, so the Ingress carries none of Higress'
+    MCP server annotations: nothing asks the gateway to run its own MCP
+    session handling, and the route is an ordinary route to the upstream
+    registry. The route is matched on ``x-gpustack-mcp-server`` holding
+    ``hub_namespace`` -- the hub's spelling of this server, the bare slug in
+    the default Org and ``{owner}_{slug}`` elsewhere -- which the
+    generic-proxy-router asserts after dropping any client copy: from a hub
+    tools/call's tool namespace, or derived from a direct request's public
+    path the same way. The request must also be for one of the paths that
+    name this server: its public path (both slash spellings, the second for
+    clients that add one) or the hub path, for a call the router dispatched
+    here. A request below the public path derives no namespace, so no header
+    is asserted and it falls through to the mirror route instead of reaching
+    the upstream.
+
+    The server's own endpoint path is not written here: the mcp-provider
+    plugin applies it from its rule (``upstream_path``) once the route is
+    matched, so every filter before it -- ext-auth, the usage meter -- sees
+    the path the client sent. The path is also what ``/token-auth`` authorizes
+    for a direct call: the gateway plugin derives it from the request before
+    ext-auth runs, and for a hub call it splits the same asserted header the
+    route matched on.
+
+    ``preserve_downstream_host`` leaves the Host header as the client sent
+    it, the way the control-plane mirror route does. It is for a server that
+    is the control plane itself (a delegated one, reached on its internal
+    address): the control plane checks Host against its trusted hosts, and a
+    registry name rewritten in would fail that check.
+    """
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **higress_http_header_matcher(
+            "exact", GATEWAY_MCP_SERVER_HEADER, hub_namespace
+        ),
+        **(tls_protocol_annotations or {}),
+    }
+    if not preserve_downstream_host and registry.type == "dns" and registry.domain:
+        # Envoy forwards the downstream Host (the gateway's address) unless
+        # told otherwise, which a name-virtualized upstream rejects with 404.
+        annotations["higress.io/upstream-vhost"] = registry.domain
+    metadata = k8s_client.V1ObjectMeta(
+        name=ingress_name,
+        namespace=namespace,
+        annotations=annotations,
+        labels=managed_labels,
+    )
+    expected_rule = k8s_client.V1IngressRule(
+        http=k8s_client.V1HTTPIngressRuleValue(
+            paths=[
+                wrap_route(path=public_path, path_type="Exact"),
+                wrap_route(path=f"{public_path}/", path_type="Exact"),
+                wrap_route(path=MCP_HUB_PATH, path_type="Exact"),
+                wrap_route(path=f"{MCP_HUB_PATH}/", path_type="Exact"),
+            ]
+        )
+    )
+    spec = k8s_client.V1IngressSpec(
+        ingress_class_name=ingress_class_name, rules=[expected_rule]
+    )
+    if hostname is not None:
+        hostname_rule = copy.deepcopy(expected_rule)
+        hostname_rule.host = hostname
+        spec.rules.append(hostname_rule)
+    spec.tls = tls
+    return k8s_client.V1Ingress(
+        api_version="networking.k8s.io/v1",
+        kind="Ingress",
+        metadata=metadata,
+        spec=spec,
+    )
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+async def ensure_mcp_server_ingress(
+    ingress_name: str,
+    ingress_class_name: str,
+    namespace: str,
+    server: Any,
+    public_path: str,
+    hub_namespace: str,
+    registry: McpBridgeRegistry,
+    event_type: EventType,
+    networking_api: k8s_client.NetworkingV1Api,
+    preserve_downstream_host: bool = False,
+):
+    """Create, replace or delete one MCP server's Ingress, write-on-diff."""
+    if event_type == EventType.DELETED:
+        try:
+            await networking_api.delete_namespaced_ingress(
+                name=ingress_name, namespace=namespace
+            )
+            logger.info(f"Deleted MCP server ingress {ingress_name}")
+        except ApiException as e:
+            if e.status != 404:
+                logger.error(f"Failed to delete ingress {ingress_name}: {e}")
+        return
+
+    try:
+        existing_ingress: Optional[k8s_client.V1Ingress] = (
+            await networking_api.read_namespaced_ingress(
+                name=ingress_name, namespace=namespace
+            )
+        )
+    except ApiException as e:
+        if e.status != 404:
+            # Anything but "not there yet" (RBAC, an unavailable API server)
+            # leaves the route's real state unknown. Re-raise so the reconcile
+            # reports the failure and retries instead of marking the server
+            # Ready over an Ingress that was never read or written.
+            logger.error(f"Failed to get ingress {ingress_name}: {e}")
+            raise
+        existing_ingress = None
+    anchor = await mirror_from_anchor_ingress(
+        network_v1_client=networking_api,
+        gateway_namespace=namespace,
+        target_ingress_name=GATEWAY_MIRROR_INGRESS_NAME,
+    )
+    expected_ingress = generate_mcp_server_ingress(
+        ingress_name=ingress_name,
+        namespace=namespace,
+        server=server,
+        public_path=public_path,
+        hub_namespace=hub_namespace,
+        registry=registry,
+        hostname=anchor.hostname,
+        tls=anchor.tls,
+        ingress_class_name=ingress_class_name,
+        tls_protocol_annotations=anchor.tls_protocol_annotations,
+        preserve_downstream_host=preserve_downstream_host,
+    )
+
+    if existing_ingress is None:
+        await networking_api.create_namespaced_ingress(
+            namespace=namespace, body=expected_ingress
+        )
+        logger.info(f"Created MCP server ingress {ingress_name}")
+        return
+
+    if mcp_ingress_equal(existing=existing_ingress, expected=expected_ingress):
+        return
+    existing_ingress.spec = expected_ingress.spec
+    metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
+    metadata.annotations = metadata.annotations or {}
+    expected_higress_keys = set()
+    for key, value in (expected_ingress.metadata.annotations or {}).items():
+        if _is_higress_annotation(key):
+            metadata.annotations[key] = value
+            expected_higress_keys.add(key)
+    for key in list(metadata.annotations.keys()):
+        if _is_higress_annotation(key) and key not in expected_higress_keys:
+            del metadata.annotations[key]
+    await networking_api.replace_namespaced_ingress(
+        name=ingress_name, namespace=namespace, body=existing_ingress
+    )
+    logger.info(f"Updated MCP server ingress {ingress_name}")
+
+
+async def list_mcp_server_ingresses(
+    namespace: str,
+    networking_api: k8s_client.NetworkingV1Api,
+) -> List[str]:
+    """The managed ``mcp-server-*`` Ingress names in ``namespace``, sorted.
+
+    The MCP controller's read of its actual Ingress state: a listed name
+    with no live server row behind it is an orphan to retire.
+    """
+    label_selector = ",".join([f"{k}={v}" for k, v in managed_labels.items()])
+    ingresses = await networking_api.list_namespaced_ingress(
+        namespace=namespace,
+        label_selector=label_selector,
+    )
+    return sorted(
+        name
+        for name in (ingress.metadata.name for ingress in ingresses.items)
+        if name and name.startswith(mcp_server_ingress_prefix)
+    )
+
+
+async def cleanup_mcp_server_ingresses(
+    namespace: str,
+    expected_names: List[str],
+    networking_api: k8s_client.NetworkingV1Api,
+):
+    """Delete managed MCP ingresses not in ``expected_names``; return their names.
+
+    A listed Ingress with no live server row behind it is an orphan. The
+    caller writes the orphan's strip-and-deny placeholder rule before this
+    runs, so the route is guarded for as long as it is still landing.
+    """
+    return await _cleanup_managed_ingresses(
+        networking_api,
+        namespace=namespace,
+        expected_names=expected_names,
+        cleanup_prefix=mcp_server_ingress_prefix,
+        reason="orphaned",
+    )
+
+
+async def ensure_mcp_server_registries(
+    servers: List[Any],
+    namespace: str,
+    higress_api: NetworkingHigressIoV1Api,
+):
+    """Make the bridge's ``mcp-server-*`` entries match ``servers`` exactly.
+
+    Every MCP registry is recomputed from the rows and the prefix is the
+    delete key, so a server that was deleted -- or whose spec state is
+    ``disabled``, since it has no ingress to send traffic to its registry --
+    drops out on the same pass. Unrelated registries are kept: the prefix
+    scopes the deletion.
+    """
+    desired = [
+        mcp_server_registry(server)
+        for server in servers
+        if getattr(server, "state", None) != McpServerStateEnum.DISABLED
+        and not getattr(server, "builtin", False)
+        and getattr(server, "authz", None) != McpServerAuthzEnum.DELEGATED
+    ]
+    await ensure_mcp_bridge(
+        client=higress_api,
+        namespace=namespace,
+        mcp_bridge_name=default_mcp_bridge_name,
+        desired_registries=desired,
+        to_delete_prefix=mcp_server_ingress_prefix,
+    )
+
+
+async def cleanup_mcp_server_gateway_artifacts(
+    servers: List[Any],
+    namespace: str,
+    gateway_namespace: str,
+    config: k8s_client.Configuration,
+    networking_api: Optional[k8s_client.NetworkingV1Api] = None,
+):
+    """Startup prune of MCP ingresses and registries whose row is gone."""
+    expected_names = [mcp_server_ingress_name(server.id) for server in servers]
+    await cleanup_ingresses(
+        namespace=namespace,
+        expected_names=expected_names,
+        config=config,
+        cleanup_prefix=mcp_server_ingress_prefix,
+        reason="orphaned",
+        networking_api=networking_api,
+    )
+    async with k8s_client.ApiClient(config) as client:
+        await ensure_mcp_server_registries(
+            servers=servers,
+            namespace=gateway_namespace,
+            higress_api=NetworkingHigressIoV1Api(client),
+        )
 
 
 def cluster_worker_prefix(cluster_id: int) -> str:
@@ -2532,15 +2962,15 @@ async def cleanup_ingresses(
 
     Pass ``networking_api`` from a periodic caller to reuse its client;
     the ad-hoc one built from ``config`` is scoped to the call so a
-    one-shot caller does not leak an unclosed session.
+    one-shot caller does not leak an unclosed session. Returns the names
+    deleted.
     """
     if networking_api is not None:
-        await _cleanup_managed_ingresses(
+        return await _cleanup_managed_ingresses(
             networking_api, namespace, expected_names, cleanup_prefix, reason
         )
-        return
     async with k8s_client.ApiClient(config) as client:
-        await _cleanup_managed_ingresses(
+        return await _cleanup_managed_ingresses(
             k8s_client.NetworkingV1Api(client),
             namespace,
             expected_names,
@@ -2556,6 +2986,13 @@ async def _cleanup_managed_ingresses(
     cleanup_prefix: str,
     reason: str,
 ):
+    """Delete the managed ingresses under ``cleanup_prefix`` not expected.
+
+    Returns the names deleted, so a level-based caller knows what it changed
+    without listing again. A failure is logged and the names deleted so far
+    returned: the next pass lists again and retires the rest.
+    """
+    deleted: List[str] = []
     try:
         # Use label selector to filter only managed ingresses
         label_selector = ','.join([f"{k}={v}" for k, v in managed_labels.items()])
@@ -2571,11 +3008,13 @@ async def _cleanup_managed_ingresses(
             await networking_api.delete_namespaced_ingress(
                 name=name, namespace=namespace
             )
+            deleted.append(name)
             logger.info(
                 f"Deleted {reason} model ingress {name} in namespace {namespace}."
             )
     except Exception as e:
         logger.error(f"Error cleaning up {reason} model ingresses: {e}")
+    return deleted
 
 
 async def ensure_model_mcp_bridge(

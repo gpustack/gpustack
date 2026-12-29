@@ -32,6 +32,7 @@ nav_translations:
   Model Deployment Management: Управление развертыванием модели
   PD Disaggregation: Разделение prefill и decode
   Model Route Management: Управление маршрутами моделей
+  MCP Server Management: Управление MCP-серверами
   Model Provider Management: Управление провайдерами моделей
   Inference Backend Management: Управление движками инференса
   Built-in Inference Backends: Встроенные движки инференса
