@@ -1378,6 +1378,21 @@ class ScheduleCandidatesSelector(ABC):
             len(worker.status.gpu_devices),
         )
 
+    def _rank_manual_workers(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        gpu_type: Optional[str],
+    ) -> List[Worker]:
+        """Order the pinned Workers with the primary first."""
+        return sorted(
+            workers,
+            key=lambda worker: self._manual_multi_worker_sort_key(
+                worker, gpu_memory_utilization, gpu_type
+            ),
+            reverse=True,
+        )
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -1389,13 +1404,7 @@ class ScheduleCandidatesSelector(ABC):
         if len(workers) < 2:
             return []
 
-        workers = sorted(
-            workers,
-            key=lambda worker: self._manual_multi_worker_sort_key(
-                worker, gpu_memory_utilization, gpu_type
-            ),
-            reverse=True,
-        )
+        workers = self._rank_manual_workers(workers, gpu_memory_utilization, gpu_type)
         main_worker = workers[0]
         main_worker_name = main_worker.name
         main_gpu_indexes = self._selected_gpu_indexes_by_gpu_type_and_worker.get(

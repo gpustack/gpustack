@@ -72,6 +72,7 @@ def _selector(
     fraction,
     backend=BackendEnum.SGLANG,
     parameters=(),
+    managed_sglang=False,
     **kwargs,
 ):
     """Size a model for GPUs of which ``used[worker name][index]`` is taken."""
@@ -108,7 +109,11 @@ def _selector(
         **kwargs,
     )
     return selector_type(
-        config, model, instances, resource_view=ResourceView(instances)
+        config,
+        model,
+        instances,
+        resource_view=ResourceView(instances),
+        **({"managed_sglang": True} if managed_sglang else {}),
     )
 
 
@@ -535,19 +540,29 @@ async def test_manual_pipeline_prefers_balanced_free_vram(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pinned", [2, 3], ids=["whole-workers", "split-stages"])
 @pytest.mark.parametrize(
-    "sizes,low_ram,expected",
+    "sizes,low_ram,managed,env,expected",
     [
-        ([52, 52], "a", "ba"),
-        ([80, 52, 51], "b", "cb"),
-        ([80, 52, 51], None, "bc"),
+        ([52, 52], "a", True, {}, "ba"),
+        ([52, 52], "a", True, CHECK_OFF, "ba"),
+        ([80, 52, 51], "a", True, CHECK_OFF, "ba"),
+        ([52, 52], "a", True, {"GPUSTACK_MAIN_WORKER": "other"}, "ba"),
+        ([52, 51], "a", True, {"GPUSTACK_MAIN_WORKER": " a "}, None),
+        ([80, 52, 51], "b", True, {"GPUSTACK_MAIN_WORKER": "b"}, None),
+        ([80, 52, 51], "b", True, {"GPUSTACK_MAIN_WORKER": "a"}, "ab"),
+        ([52, 51, 50], "ab", True, {"GPUSTACK_MAIN_WORKER": "b"}, None),
+        ([80, 52, 51], "b", True, {}, "cb"),
+        ([52, 51, 50], "ab", True, {}, "ca"),
+        ([80, 52, 51], "", True, {}, "bc"),
+        ([80, 52, 51], "b", False, {}, "bc"),
+        ([80, 79, 52, 51], "a", True, {}, "cd"),
     ],
 )
 async def test_manual_router_keeps_engine_only_workers_as_followers(
-    config, pinned, sizes, low_ram, expected
+    config, pinned, sizes, low_ram, managed, env, expected, caplog
 ):
-    workers = _workers_of({name: (pinned, size) for name, size in zip("abc", sizes)})
+    workers = _workers_of({name: (pinned, size) for name, size in zip("abcd", sizes)})
     for worker in workers:
-        if worker.name == low_ram:
+        if worker.name in low_ram:
             worker.system_reserved.ram = worker.status.memory.total - GIB
     selector = _selector(
         config,
@@ -555,22 +570,91 @@ async def test_manual_router_keeps_engine_only_workers_as_followers(
         {},
         2 * GIB,
         0.5,
+        parameters=["--attn-dp-size=2"],
+        managed_sglang=managed,
         run_command="--tp={{gpu_count}} --pp-size=2",
         distributed_inference_across_workers=True,
         gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
     )
-    selector._managed_sglang = True
-    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    selector._model.env.update(env, GPUSTACK_MODEL_RAM_CLAIM=str(GIB))
 
-    [candidate] = await selector.select_candidates(workers)
+    candidates = await selector.select_candidates(workers)
+    if expected is None:
+        assert not candidates
+        messages = " ".join(selector.get_messages())
+        assert "GPUSTACK_MAIN_WORKER" in messages + caplog.text
+        assert "RAM for SMG" in messages
+        return
+    if expected == "ab":
+        assert "GPUSTACK_MAIN_WORKER" in caplog.text
 
+    [candidate] = candidates
     [follower] = candidate.subordinate_workers
     assert candidate.worker.name == expected[0]
     assert follower.worker_name == expected[1]
     assert len(candidate.gpu_indexes) == len(follower.gpu_indexes) == 2
-    assert candidate.computed_resource_claim.ram == 3 * GIB
+    router_ram = ROUTER_DEFAULT_MEMORY if managed else 0
+    assert candidate.computed_resource_claim.ram == GIB + router_ram
     assert follower.computed_resource_claim.ram == GIB
+    assert candidate.computed_resource_claim.vram_utilization is None
+    assert follower.computed_resource_claim.vram_utilization == 0.5
     assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_manual_router_promotion_preserves_worker_resources(
+    config, busy, monkeypatch
+):
+    a, b = workers = _workers_of({"a": (4, 52), "b": (4, 51)})
+    a.system_reserved.ram = a.status.memory.total - GIB
+    a.ip, a.ifname = "192.0.2.1", "eth1"
+    b.ip, b.ifname = "192.0.2.2", "eth2"
+    pins = _gpu_ids(workers)
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=[pins[i] for i in (0, 2, 5, 7)]),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    if busy:
+        instance = ModelInstance(
+            id=20,
+            worker_id=a.id,
+            distributed_servers=DistributedServers(
+                subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=99)]
+            ),
+        )
+        instance.model = new_model(
+            2, "other", huggingface_repo_id="org/other", backend=BackendEnum.SGLANG
+        )
+        selector._model_instances.append(instance)
+        assert not await selector.select_candidates(workers)
+        return
+
+    def addresses(worker, indexes):
+        return [f"10.0.{worker.id}.{i + 1}" for i in indexes]
+
+    monkeypatch.setattr(selector, "_get_worker_gpu_addresses", addresses)
+    [candidate] = await selector.select_candidates(workers)
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.id == b.id
+    assert candidate.gpu_indexes == [1, 3]
+    assert candidate.gpu_addresses == addresses(b, [1, 3])
+    assert follower.worker_id == a.id
+    assert (follower.worker_ip, follower.worker_ifname) == (a.ip, a.ifname)
+    assert follower.gpu_indexes == [0, 2]
+    assert follower.gpu_addresses == addresses(a, [0, 2])
+    assert _placement(candidate) == {
+        "b": _reserved(b, 0.5, [1, 3]),
+        "a": _reserved(a, 0.5, [0, 2]),
+    }
 
 
 @pytest.mark.asyncio
@@ -634,10 +718,12 @@ async def test_manual_balance_does_not_promote_a_partial_primary(config, cause):
 @pytest.mark.parametrize(
     "params,claim,low_router_ram,expected",
     [
-        (["--dp-size=2"], 56, False, "ab"),
-        (["--dp-size=2"], 40, False, "cd"),
-        (["--pp-size=2", "--attn-dp-size=2"], 2, True, "ab"),
-        (["--pp-size=2", "--dp-size=2", "--enable-dp-attention"], 2, True, "ab"),
+        (["--dp-size=2"], 56, "", "ab"),
+        (["--dp-size=2"], 40, "", "cd"),
+        (["--pp-size=2", "--attn-dp-size=2"], 2, "c", "dc"),
+        (["--pp-size=2", "--attn-dp-size=2"], 2, "cd", "ab"),
+        (["--pp-size=2", "--dp-size=2", "--enable-dp-attention"], 2, "c", "dc"),
+        (["--pp-size=2", "--dp-size=2", "--enable-dp-attention"], 2, "cd", "ab"),
     ],
 )
 async def test_manual_balance_respects_copy_and_router_budgets(
@@ -651,13 +737,14 @@ async def test_manual_balance_respects_copy_and_router_budgets(
         claim * GIB,
         0.5,
         parameters=["--tp=2", *params],
+        managed_sglang=True,
         scheduler_validation=mode,
         distributed_inference_across_workers=True,
         gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
     )
-    selector._managed_sglang = True
-    if low_router_ram:
-        workers[2].system_reserved.ram = workers[2].status.memory.total - GIB
+    for worker in workers:
+        if worker.name in low_router_ram:
+            worker.system_reserved.ram = worker.status.memory.total - GIB
     candidates = await selector.select_candidates(workers)
     # Warn mode still exercises per-copy capacity on multi-worker independent DP.
     independent = "--dp-size=2" in params and "--enable-dp-attention" not in params
@@ -667,6 +754,7 @@ async def test_manual_balance_respects_copy_and_router_budgets(
         return
     [candidate] = candidates
     assert (SGLANG_MULTI_NODE_DP_ERROR in candidate.validation_warnings) == independent
+    assert candidate.worker.name == expected[0]
     assert set(_placement(candidate)) == set(expected)
     assert not candidate.overcommit
 
