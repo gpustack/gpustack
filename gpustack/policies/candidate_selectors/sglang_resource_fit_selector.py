@@ -2,7 +2,7 @@ import logging
 import shlex
 from collections import defaultdict
 from dataclasses import replace
-from typing import Dict, List, Literal, Optional, Tuple, Union
+from typing import AbstractSet, Dict, List, Literal, Optional, Tuple, Union
 
 from gpustack.utils import command
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -59,18 +59,20 @@ from gpustack.schemas.workers import Worker
 from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
-    find_parameter,
-    find_int_parameter,
     find_last_int_parameter,
     find_last_parameter,
     sglang_diffusion_width,
 )
 from gpustack.utils.context_length import placement_parallelism
+from gpustack.utils.gpu import copy_worker_with_gpu_devices
+from gpustack.utils.sglang_cuda_graph import resolve_cuda_graphs
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
+from gpustack.utils.version import version_in_range
 from gpustack.utils.model_instance_workers import (
     SGLANG_MULTI_NODE_DP_ERROR,
     sglang_attention_tp_error,
     sglang_parallelism,
+    sglang_runner_version,
     sglang_speculative_algorithm,
     validate_sglang_dpa_version,
     validate_sglang_diffusion_version,
@@ -101,6 +103,7 @@ def reserve_sglang_smg_ram(
 
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
+_EVENT_ACTION_VRAM_EXHAUSTED = "vram_exhausted"
 _VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
 _TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
 _PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
@@ -389,7 +392,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 message + " Consider adjusting your tp-size value."
             )
 
-        mem_fraction_static = find_parameter(
+        mem_fraction_static = find_last_parameter(
             self._model.backend_parameters, ["mem-fraction-static"]
         )
         if mem_fraction_static:
@@ -556,16 +559,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             EVENT_ACTION_AUTO_SINGLE_GPU: "",
         }
 
-        ram_messages = []
+        memory_messages = []
         for event in self._event_collector.events:
-            if event.action == _EVENT_ACTION_RAM_NOT_ENOUGH:
-                ram_messages.append(event.message)
+            if event.action in (
+                _EVENT_ACTION_RAM_NOT_ENOUGH,
+                _EVENT_ACTION_VRAM_EXHAUSTED,
+            ):
+                memory_messages.append(event.message)
             else:
                 event_messages[event.action] = event.message
 
         messages = event_messages[EVENT_ACTION_DEFAULT] + "\n"
-        if ram_messages:
-            messages += str(ListMessageBuilder(ram_messages)) + "\n"
+        if memory_messages:
+            messages += str(ListMessageBuilder(memory_messages)) + "\n"
         for action in [
             EVENT_ACTION_MANUAL_MULTI,
             EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
@@ -598,8 +604,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         Get schedule candidates that fit the GPU resources requirement for SGLang.
         """
 
-        self._evaluated_workers = workers
-
         # Initialize model parameters.
         await self._init_model_parameters(workers)
 
@@ -609,7 +613,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._model, self._config.huggingface_token, workers
             )
         else:
-            self.cal_mem_fraction_static(workers)
+            workers = self.cal_mem_fraction_static(workers)
+            if not workers:
+                self._set_messages()
+                return []
             lookup_estimate = await estimate_offloaded_lookup_tables(
                 self._model,
                 self._pretrained_config,
@@ -626,6 +633,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._vram_claim = await estimate_model_vram(
                 self._model, self._config.huggingface_token, workers, **estimate_kwargs
             )
+        self._evaluated_workers = workers
         # Reserve one full table set per worker, assuming local DP sharing.
         # Pinned and file-backed storage use the same budget. File-backed tables
         # may use less resident RAM; dynamic residency and reclaimable page cache
@@ -697,6 +705,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
             if candidates:
                 for candidate in candidates:
+                    # Workers read the primary claim when building the shared argv.
+                    if candidate.subordinate_workers:
+                        fractions = self._mem_fraction_static_by_gpu_type
+                        candidate.computed_resource_claim.vram_utilization = (
+                            fractions.get(candidate.gpu_type)
+                        )
                     self._attach_validation(candidate)
                     candidate.estimated_vram_claim = self._vram_claim
                     if not candidate.overcommit:
@@ -737,31 +751,60 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
         return not message
 
-    def cal_mem_fraction_static(self, workers: List[Worker]):
-        """Calculate mem_fraction_static for SGLang for all type gpus."""
-        workers_by_gpu_type = group_workers_by_gpu_type(workers)
-        valid_gpu_types = (
-            set(self._selected_gpu_indexes_by_gpu_type_and_worker.keys())
-            if self._selected_gpu_indexes_by_gpu_type_and_worker
-            else set(workers_by_gpu_type.keys())
-        )
-        self._mem_fraction_static_by_gpu_type.update(
-            {
-                gpu_type: (
+    def cal_mem_fraction_static(self, workers: List[Worker]) -> List[Worker]:
+        """Size each GPU type and keep only devices with room for weights and KV."""
+        selected = self._selected_gpu_indexes_by_gpu_type_and_worker
+        exhausted = set()
+        for gpu_type, group in group_workers_by_gpu_type(workers).items():
+            if selected and gpu_type not in selected:
+                continue
+            if self._param_mem_fraction_static > 0:
+                self._mem_fraction_static_by_gpu_type[gpu_type] = (
                     self._param_mem_fraction_static
-                    if self._param_mem_fraction_static > 0
-                    else MemFractionStaticCalculator(
-                        self._model,
-                        self._resource_view,
-                        self._model_params,
-                        gpu_type,
-                        self._selected_gpu_indexes_by_gpu_type_and_worker,
-                    )._cal_mem_fraction_static(workers_of_type)
                 )
-                for gpu_type, workers_of_type in workers_by_gpu_type.items()
-                if gpu_type in valid_gpu_types
-            }
-        )
+                continue
+
+            calculator = MemFractionStaticCalculator(
+                self._model, self._resource_view, self._model_params, gpu_type, selected
+            )
+            fraction = calculator._cal_mem_fraction_static(group)
+            if fraction is not None:
+                self._mem_fraction_static_by_gpu_type[gpu_type] = fraction
+            for total in sorted(calculator.exhausted_sizes):
+                exhausted.add((gpu_type, total))
+                self._event_collector.add(
+                    EventLevelEnum.INFO,
+                    _EVENT_ACTION_VRAM_EXHAUSTED,
+                    "SGLang runtime buffers and CUDA Graphs leave no VRAM for "
+                    f"weights and KV cache on {byte_to_gib(total):g} GiB {gpu_type} devices.",
+                )
+
+        if not exhausted:
+            return workers
+        return self._exclude_exhausted_gpus(workers, exhausted)
+
+    def _exclude_exhausted_gpus(
+        self, workers: List[Worker], exhausted: set[tuple[str, int]]
+    ) -> List[Worker]:
+        eligible = []
+        for worker in workers:
+            devices = []
+            for gpu in (worker.status and worker.status.gpu_devices) or []:
+                if not gpu.memory or (gpu.type, gpu.memory.total) not in exhausted:
+                    devices.append(gpu)
+                    continue
+                # Manual multi-worker placement also reads the pinned indexes.
+                # Keep its view in sync without changing the requested width.
+                pinned = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
+                    gpu.type, {}
+                ).get(worker.name, [])
+                if gpu.index in pinned:
+                    pinned.remove(gpu.index)
+            if devices:
+                if len(devices) != len(worker.status.gpu_devices):
+                    worker = copy_worker_with_gpu_devices(worker, devices)
+                eligible.append(worker)
+        return eligible
 
     def should_skip_candidate_func(self, candidate_func) -> bool:
         # Skip conditions for manual GPU selection.
@@ -1869,8 +1912,6 @@ def _create_candidate(
 class MemFractionStaticCalculator:
     _model: Model
     _gpu_type: Optional[str]
-    _chunked_prefill_size: Optional[int]
-    _cuda_graph_max_bs: Optional[int]
     _enable_dp_attention: Optional[bool]
     _speculative_algorithm: Optional[str]
     _tp_size: int
@@ -1899,27 +1940,21 @@ class MemFractionStaticCalculator:
             selected_gpu_indexes_by_gpu_type_and_worker
         )
 
-        self._chunked_prefill_size = find_int_parameter(
-            self._model.backend_parameters, ["chunked-prefill-size"]
-        )
-        self._cuda_graph_max_bs = find_int_parameter(
-            self._model.backend_parameters, ["cuda-graph-max-bs"]
+        self.exhausted_sizes: set[int] = set()
+        self._argv = command.flatten_to_argv(model.backend_parameters)
+        self._version = sglang_runner_version(model)
+        self._role = find_last_parameter(
+            self._argv, ["disaggregation-mode"], tokenized=True
         )
         self._dp_size, _, self._enable_dp_attention = sglang_parallelism(
             model.backend_parameters
         )
         self._speculative_algorithm = sglang_speculative_algorithm(model)
         self._tp_size = (
-            find_int_parameter(
-                model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
-            )
-            or 1
+            find_last_int_parameter(self._argv, _TP_OPTIONS, tokenized=True) or 1
         )
         self._pp_size = (
-            find_int_parameter(
-                model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
-            )
-            or 1
+            find_last_int_parameter(self._argv, _PP_OPTIONS, tokenized=True) or 1
         )
         self._max_pp_size = max(
             self._pp_size,
@@ -1940,29 +1975,110 @@ class MemFractionStaticCalculator:
             ]
         )
 
-    def _cal_mem_fraction_static(self, workers: List[Worker]) -> float:  # noqa: C901
-        """
-        Adapted from sglang's server_args memory fraction logic.
-        Logic of SGLang set default mem_fraction_static:
-        https://github.com/sgl-project/sglang/blob/037c3982af4a996f41b38cacf59f0be24b8699f8/python/sglang/srt/server_args.py#L751-L919
-        note: we largely maintained the same code structure and logic, except we removed some assignments unrelated to the calculation of mem_fraction_static.
-        Args:
-            workers: List of workers used to determine GPU memory characteristics, the input workers should only contain same type GPUs.
-        """
-        # The same-type precondition above, enforced rather than trusted.
-        # Every branch below reads the fleet as one kind of machine: `_is_npu`
-        # answers `any(...)`, so a single Ascend worker in the list sends
-        # NVIDIA cards down the NPU thresholds, and `_get_min_gpu_sum` takes a
-        # minimum across the whole list, so the smallest card sizes the
-        # largest. Neither fails — together they return a plausible wrong
-        # fraction, and a wrong `mem_fraction_static` is an OOM at startup or
-        # VRAM left unused, discovered nowhere near here.
-        #
-        # Today's only caller groups by GPU type first. This is what keeps that
-        # true for the next one, and it degrades rather than raises: 0 is the
-        # value this field is initialised with and the one `_cal_effective_vram`
-        # reads as «no adjustment», so a violated precondition costs SGLang's
-        # own default instead of a scheduling pass.
+    def _memory_defaults(self, gpu_mem: float, is_npu: bool) -> Tuple[int, int]:
+        """Return prefill chunk tokens and decode batch size for one GPU type."""
+        small_tp = self._get_max_tp_size() < 4
+        if not gpu_mem:
+            return 4096, 160
+        if gpu_mem < 20 * 1024:
+            return 2048, 8
+        if is_npu and gpu_mem < 32 * 1024:
+            return 32768, 16 if small_tp else 64
+        # Ascend keeps its own capacity defaults even with phase-aware options.
+        version = None if is_npu else self._version
+        if gpu_mem < 35 * 1024 and not version_in_range(version, ">=1.0.1"):
+            if version_in_range(version, ">=0.5.20"):
+                return 4096, 48 if small_tp else 160
+            return 2048, 24 if small_tp else 80
+        if gpu_mem < 60 * 1024:
+            if version_in_range(version, ">=1.0.0"):
+                return 4096, 128 if small_tp else 160
+            return 4096, 32 if small_tp else 160
+        if is_npu and gpu_mem < 64 * 1024:
+            return 32768, 64 if small_tp else 128
+        if gpu_mem < 160 * 1024:
+            return 8192, 256 if small_tp else 512
+        return 16384, 512
+
+    def _activation_tokens(
+        self, chunk: int, decode_bs: int, running: Optional[int]
+    ) -> int:
+        if self._role == "decode":
+            # Decode-only Workers never run a full prefill chunk.
+            spec = self._model.speculative_config
+            draft = find_last_int_parameter(
+                self._argv, ["speculative-num-draft-tokens"], tokenized=True
+            )
+            if draft is None and spec and spec.enabled:
+                draft = spec.num_draft_tokens
+            return max((running or decode_bs) * (draft or 1), 2048)
+        if chunk <= 0:
+            chunk = (
+                find_last_int_parameter(
+                    self._argv, ["max-prefill-tokens"], tokenized=True
+                )
+                or 16384
+            )
+        return max(chunk, 2048)
+
+    def _runtime_reserve_mib(self, gpu_mem: float, is_npu: bool) -> float:
+        """Estimate activations and graph buffers using SGLang's memory_hook."""
+        argv = self._argv
+        default_chunk, default_bs = self._memory_defaults(gpu_mem, is_npu)
+        chunk = find_last_int_parameter(argv, ["chunked-prefill-size"], tokenized=True)
+        if chunk is None:
+            chunk = default_chunk
+        decode, prefill = resolve_cuda_graphs(
+            argv,
+            self._version,
+            prefill_by_default=(
+                self._gpu_type == "cuda" and not is_npu and self._pp_size == 1
+            ),
+        )
+        running = find_last_int_parameter(
+            argv, ["max-running-requests"], tokenized=True
+        )
+        # Some runners size default captures per attention rank. Explicit
+        # lists and maxima remain independent of the running-request limit.
+        per_rank = version_in_range(self._version, ">=1.0.1")
+        attention_dp = self._dp_size if self._enable_dp_attention else 1
+        if running and per_rank:
+            default_bs = max(1, running // attention_dp)
+        elif running and version_in_range(self._version, ">=0.5.22"):
+            default_bs = min(default_bs, running)
+        bs = max(decode.bs) if decode.bs else decode.max_bs or default_bs
+
+        reserved = 512 + self._activation_tokens(chunk, bs, running) * 1.5
+        reserved += self._get_max_tp_size() * self._max_pp_size * 128
+        deepep = (
+            find_last_parameter(argv, ["moe-a2a-backend"], tokenized=True) == "deepep"
+        )
+        capture_decode = self._role != "prefill" and decode.backend != "disabled"
+        if capture_decode:
+            reserved += bs * 2
+        if self._role != "prefill" and attention_dp > 1:
+            # DPA needs padding even with decode capture disabled.
+            reserved += bs * attention_dp * (4.5 if bs > 300 else 3)
+
+        if self._role != "decode":
+            prefill_tokens = chunk // attention_dp if per_rank else chunk
+            limit = find_last_int_parameter(argv, ["max-total-tokens"], tokenized=True)
+            reserved += prefill.prefill_reserve(
+                min(prefill_tokens, limit) if limit else prefill_tokens,
+                getattr(self._model_params, "kv_lora_rank", None) is not None,
+            )
+            if deepep and prefill.backend == "breakable":
+                reserved += 1024
+
+        if gpu_mem > 60 * 1024:
+            reserved = max(reserved, 10 * 1024)
+        if deepep and capture_decode:
+            reserved += 2 * 1024
+        return reserved
+
+    def _cal_mem_fraction_static(self, workers: List[Worker]) -> Optional[float]:
+        """Estimate the share available to weights and KV cache on one GPU type."""
+        # Never apply one platform's defaults to another platform's capacity.
         gpu_types = {
             gpu.type
             for worker in workers
@@ -1977,126 +2093,39 @@ class MemFractionStaticCalculator:
             )
             return 0
 
-        # Not dead despite the caller consulting `_param_mem_fraction_static`
-        # first: that gate is `> 0`, so an explicit `--mem-fraction-static=0`
-        # arrives here. Returning None then divided by None in
-        # `_cal_effective_vram`.
-        if find_parameter(self._model.backend_parameters, ["mem-fraction-static"]):
+        # Positive user fractions bypass the calculator in cal_mem_fraction_static.
+        if find_last_parameter(self._argv, ["mem-fraction-static"], tokenized=True):
             return 0
 
+        # Graph defaults can change at capacity boundaries. Check each size once
+        # before the smallest eligible device sets the shared fraction.
         is_npu = self._is_npu(workers)
-        gpu_mem_bytes = self._get_min_gpu_sum(workers)
-        gpu_mem = byte_to_mib(gpu_mem_bytes)
-        # Step 1: Use the minimum GPU memory of all workers to calculate _chunked_prefill_size and _cuda_graph_max_bs.
-        if gpu_mem:
-            if gpu_mem < 20 * 1024:
-                # T4, 4080
-                # (_chunked_prefill_size 2k, _cuda_graph_max_bs 8)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 2048
-                if self._cuda_graph_max_bs is None:
-                    self._cuda_graph_max_bs = 8
-            elif is_npu and gpu_mem < 32 * 1024:
-                # Atlas A2B4
-                # (_chunked_prefill_size 32k, _cuda_graph_max_bs 16 if tp < 4 else 64)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 32768
-                if self._cuda_graph_max_bs is None:
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 16
-                    else:
-                        self._cuda_graph_max_bs = 64
-            elif gpu_mem < 35 * 1024:
-                # A10, 4090, 5090
-                # (_chunked_prefill_size 2k, _cuda_graph_max_bs 24 if tp < 4 else 80)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 2048
-                if self._cuda_graph_max_bs is None:
-                    # Based on detailed statistics, when serving TP1/TP2 models on lower-end GPUs with HBM < 35GB, you can either disable cuda graph or set `_cuda_graph_max_bs` to a very small value to reduce the memory overhead of creating cuda graphs, with almost no impact on performance.
-                    # However, when serving models with TP4 or TP8, we need to enable cuda graph to maintain high performance. In this case, we can set `_cuda_graph_max_bs` to 80 (half of the default value 160) to reduce the memory overhead of creating cuda graphs. Looking at the logs
-                    # from TP4 serving of qwen2-72b, a value of 80 is sufficient and can reduce the memory overhead of creating cuda graphs on lower-end GPUs compared to the original 160, avoiding OOM issues.
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 24
-                    else:
-                        self._cuda_graph_max_bs = 80
-            elif gpu_mem < 60 * 1024:
-                # A100 (40GB), L40,
-                # (_chunked_prefill_size 4k, _cuda_graph_max_bs 32 if tp < 4 else 160)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 4096
-                if self._cuda_graph_max_bs is None:
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 32
-                    else:
-                        self._cuda_graph_max_bs = 160
-            elif is_npu and gpu_mem < 64 * 1024:
-                # Atlas A2 and Atlas A3
-                # (_chunked_prefill_size 32k, _cuda_graph_max_bs 64 if tp < 4 else 128)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 32768
-                if self._cuda_graph_max_bs is None:
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 64
-                    else:
-                        self._cuda_graph_max_bs = 128
-            elif gpu_mem < 90 * 1024:
-                # H100, A100
-                # (_chunked_prefill_size 8k, _cuda_graph_max_bs 256 if tp < 4 else 512)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 8192
-                if self._cuda_graph_max_bs is None:
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 256
-                    else:
-                        self._cuda_graph_max_bs = 512
-            elif gpu_mem < 160 * 1024:
-                # H20, H200
-                # (_chunked_prefill_size 8k, _cuda_graph_max_bs 256 if tp < 4 else 512)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 8192
-                if self._cuda_graph_max_bs is None:
-                    if self._get_max_tp_size() < 4:
-                        self._cuda_graph_max_bs = 256
-                    else:
-                        self._cuda_graph_max_bs = 512
-            else:
-                # B200, MI300
-                # (_chunked_prefill_size 16k, _cuda_graph_max_bs 512)
-                if self._chunked_prefill_size is None:
-                    self._chunked_prefill_size = 16384
-                if self._cuda_graph_max_bs is None:
-                    self._cuda_graph_max_bs = 512
-        else:
-            # Fallback defaults when gpu_mem is None
-            if self._chunked_prefill_size is None:
-                self._chunked_prefill_size = 4096
-            if self._cuda_graph_max_bs is None:
-                self._cuda_graph_max_bs = 160
+        selected = self._selected_gpu_indexes_by_gpu_type_and_worker.get(self._gpu_type)
+        totals = {
+            gpu.memory.total
+            for worker in workers
+            for gpu in (worker.status and worker.status.gpu_devices) or []
+            if gpu.memory
+            and gpu.memory.total
+            and (not selected or gpu.index in selected.get(worker.name, []))
+        }
+        fractions = {
+            total: self._fraction_for_capacity(byte_to_mib(total), is_npu)
+            for total in totals
+        }
+        # A rounded zero is exhaustion, not the selector's unset fraction.
+        self.exhausted_sizes = {
+            total for total, fraction in fractions.items() if fraction <= 0
+        }
+        total = self._get_min_gpu_sum(workers, self.exhausted_sizes)
+        if not total and self.exhausted_sizes:
+            return None
+        return fractions.get(total, 0.88)
 
-        # Step 2: Calculate reserved memory by other configs
-        # Constant meta data (e.g., from attention backend)
-        reserved_mem = 512
-        # For activation during large prefill
-        if self._chunked_prefill_size > 0:
-            reserved_mem += max(self._chunked_prefill_size, 2048) * 1.5
-
-        # For cuda graphs
-        reserved_mem += self._cuda_graph_max_bs * 2
-        # Some adjustments for large parallel size
-        reserved_mem += self._get_max_tp_size() * self._max_pp_size / 8 * 1024
-
-        if self._enable_dp_attention:
-            # DP attention needs more padding for some operations
-            reserved_mem += self._cuda_graph_max_bs * self._dp_size * 3
-
-            # DP attention uses much more memory for large cuda graph max bs,
-            # likely due to some inefficiencies in torch allocator or our implementation.
-            # So we need to reserve more memory.
-            if self._cuda_graph_max_bs > 300:
-                reserved_mem += self._cuda_graph_max_bs * self._dp_size * 1.5
-
-        if gpu_mem is not None and gpu_mem > 60 * 1024:
-            reserved_mem = max(reserved_mem, 10 * 1024)
+    def _fraction_for_capacity(self, gpu_mem: float, is_npu: bool) -> float:
+        if not gpu_mem:
+            return 0.88
+        reserved_mem = self._runtime_reserve_mib(gpu_mem, is_npu)
 
         if self._speculative_algorithm is not None:
             if self._speculative_algorithm == "STANDALONE":
@@ -2106,26 +2135,20 @@ class MemFractionStaticCalculator:
                 # eagle draft models and cuda graphs
                 reserved_mem += 2 * 1024
 
-        # For piecewise cuda graphs
-        enable_piecewise_cuda_graph = find_parameter(
-            self._model.backend_parameters, ["enable-piecewise-cuda-graph"]
-        )
-        if enable_piecewise_cuda_graph:
-            piecewise_cuda_graph_max_tokens = (
-                find_int_parameter(
-                    self._model.backend_parameters, ["piecewise-cuda-graph-max-tokens"]
-                )
-                or 0
+        if (
+            self._role != "decode"
+            and find_bool_parameter(
+                self._argv, ["enable-piecewise-cuda-graph"], tokenized=True
             )
-            reserved_mem += piecewise_cuda_graph_max_tokens // 4
+            and not version_in_range(self._version, ">=0.5.14")
+        ):
+            piecewise_tokens = find_last_int_parameter(
+                self._argv, ["piecewise-cuda-graph-max-tokens"], tokenized=True
+            )
+            reserved_mem += (piecewise_tokens or 0) // 4
 
-        _mem_fraction_static = (
-            round((gpu_mem - reserved_mem) / gpu_mem, 3)
-            if gpu_mem is not None and gpu_mem > 0
-            else 0.88
-        )
+        _mem_fraction_static = round((gpu_mem - reserved_mem) / gpu_mem, 3)
 
-        # Step 3: adjust mem_fraction_static for VL models
         # Multimodal models need more memory for the image processing,
         # so we adjust the mem_fraction_static accordingly.
         model_config = self._model_params
@@ -2188,47 +2211,40 @@ class MemFractionStaticCalculator:
         )
         return is_npu
 
-    def _get_min_gpu_sum(self, workers: List[Worker]) -> int:
-        """
-        Get the min GPU memory of input workers
-        """
-        use_manual = bool(self._selected_gpu_indexes_by_gpu_type_and_worker)
-        totals: List[int] = []
+    def _get_min_gpu_sum(
+        self, workers: List[Worker], excluded_sizes: AbstractSet[int] = frozenset()
+    ) -> int:
+        """Get the smallest eligible capacity, honoring a manual pool's replica width."""
+        selected_by_worker = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
+            self._gpu_type, {}
+        )
+        totals = []
         for worker in workers:
-            if not worker.status or not worker.status.gpu_devices:
+            capacities = {
+                gpu.index: gpu.memory.total
+                for gpu in (worker.status and worker.status.gpu_devices) or []
+                if gpu.memory
+                and gpu.memory.total
+                and gpu.memory.total not in excluded_sizes
+            }
+            if not selected_by_worker:
+                totals.extend(capacities.values())
                 continue
 
-            # If gpus_per_replica is set, choose top-N GPUs by allocatable VRAM
-            selected = None
-            if use_manual:
-                # Pre-selected GPU indexes for this worker when manual selection is used
-                selected = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
-                    self._gpu_type, {}
-                ).get(worker.name, [])
-
-                if selected and self._model.gpu_selector.gpus_per_replica:
-                    allocatable = self._resource_view.allocatable(
-                        worker, self._gpu_type
+            selected = selected_by_worker.get(worker.name, [])
+            width = self._model.gpu_selector.gpus_per_replica
+            if selected and width:
+                # Filter before taking the top N so a rejected card cannot occupy a slot.
+                allocatable = self._resource_view.allocatable(worker, self._gpu_type)
+                selected = [
+                    idx
+                    for idx in sort_gpu_indexes_by_allocatable_rate(
+                        worker, allocatable.vram, gpu_type=self._gpu_type
                     )
-                    sorted_gpu_indexes = [
-                        idx
-                        for idx in sort_gpu_indexes_by_allocatable_rate(
-                            worker, allocatable.vram, gpu_type=self._gpu_type
-                        )
-                        if idx in selected
-                    ]
-
-                    selected = sorted_gpu_indexes[
-                        : self._model.gpu_selector.gpus_per_replica
-                    ]
-
-            # Traverse GPUs for this worker and respect manual selection if present
-            for gpu in worker.status.gpu_devices:
-                if selected is not None and gpu.index not in selected:
-                    continue
-                total = gpu.memory.total if (gpu.memory and gpu.memory.total) else 0
-                totals.append(total)
-        return min(totals) if totals else 0
+                    if idx in selected and idx in capacities
+                ][:width]
+            totals.extend(capacities[idx] for idx in selected if idx in capacities)
+        return min(totals, default=0)
 
     def _get_max_tp_size(self) -> int:
         cmp_list = [self._tp_size, self._select_tp_size]

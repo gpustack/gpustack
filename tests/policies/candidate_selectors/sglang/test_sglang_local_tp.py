@@ -50,7 +50,15 @@ def catalog(monkeypatch):
 
 
 async def _select(
-    config, monkeypatch, widths, *, manual=False, gib=2, distributed=True, **options
+    config,
+    monkeypatch,
+    widths,
+    *,
+    manual=False,
+    gib=2,
+    distributed=True,
+    gpu_gib=None,
+    **options,
 ):
     workers = [
         linux_nvidia_5_a100_80gx2(),
@@ -61,6 +69,9 @@ async def _select(
         workers = [linux_nvidia_4_4080_16gx4()]
     for worker, width in zip(workers, widths):
         worker.status.gpu_devices = worker.status.gpu_devices[:width]
+        if gpu_gib:
+            for gpu in worker.status.gpu_devices:
+                gpu.memory.total = gpu_gib << 30
     monkeypatch.setattr(
         scheduler.BackendFrameworkFilter,
         "filter",
@@ -119,6 +130,230 @@ async def _select(
     assert model.run_command == options.get("run_command")
     assert (model.backend_parameters or []) == options.get("backend_parameters", [])
     return candidate, messages, model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters,expected",
+    [
+        ("--tp=4", [], 0.638),
+        ("--tp=4 --cuda-graph-bs-decode 1 8 4", [], 0.844),
+        ('--tp=4 --cuda-graph-config={"decode": {"max_bs": 8}}', [], 0.844),
+        ("--tp=4 --mem-fraction-static 0.75", [], 0.75),
+        ("--tp=4 --mem-fraction-static 0.75", ["--mem-fraction-static=0.7"], 0.7),
+        (
+            "--tp=4 --chat-template='text --mem-fraction-static=0.75'",
+            ["--cuda-graph-max-bs-decode=8"],
+            0.844,
+        ),
+    ],
+)
+async def test_sglang_memory_budget_uses_launch_order(
+    config, monkeypatch, catalog, command, parameters, expected
+):
+    version = catalog.return_value[0].version_configs.root[VERSION]
+    version.entrypoint = "sglang serve --cuda-graph-max-bs-decode=512"
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        gpu_gib=48,
+        backend_version=VERSION,
+        run_command=command,
+        backend_parameters=["--attn-dp-size=4", *parameters],
+    )
+    assert candidate, messages
+    claim = candidate.computed_resource_claim
+    assert claim.vram_utilization == expected
+    assert claim.vram == {index: int((48 << 30) * expected) for index in range(4)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("bs", [598, 1024])
+async def test_sglang_memory_budget_exhausted_by_graphs(
+    config, monkeypatch, catalog, manual, bs
+):
+    # At BS 598 the fraction rounds to -0.0, which must not waive the VRAM check.
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        manual=manual,
+        gpu_gib=16,
+        backend_version="1.0.0",
+        run_command=f"--tp=4 --attn-dp-size=4 --cuda-graph-max-bs-decode={bs}",
+    )
+    assert candidate is None, messages
+    message = " ".join(messages)
+    assert "no VRAM" in message and "CUDA Graph" in message
+    assert "providing -" not in message
+
+
+@pytest.mark.asyncio
+async def test_sglang_graph_budget_respects_explicit_fraction(
+    config, monkeypatch, catalog
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        gpu_gib=16,
+        backend_version="1.0.0",
+        run_command="--tp=4 --attn-dp-size=4 --cuda-graph-max-bs-decode=1024",
+        backend_parameters=["--mem-fraction-static=0.5"],
+    )
+    assert candidate, messages
+    assert candidate.computed_resource_claim.vram_utilization == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sizes,small_index,selection,expected",
+    [
+        ({"a": (4, 16), "b": (4, 48)}, None, "auto", {"b": {0, 1, 2, 3}}),
+        ({"a": (4, 16), "b": (4, 48)}, None, "pool", {"b": {0, 1, 2, 3}}),
+        ({"a": (3, 48), "b": (2, 48)}, 0, "auto", {"a": {1, 2}, "b": {0, 1}}),
+        ({"a": (3, 48), "b": (2, 48)}, 0, "pool", {"a": {1, 2}, "b": {0, 1}}),
+        ({"a": (4, 48), "b": (4, 48)}, 0, "pinned", None),
+    ],
+)
+async def test_sglang_graph_budget_keeps_larger_gpus(
+    config, catalog, sizes, small_index, selection, expected
+):
+    from gpustack.policies.candidate_selectors import SGLangResourceFitSelector
+    from tests.policies.candidate_selectors.sglang.test_sglang_free_vram_budget import (
+        _gpu_ids,
+        _placement,
+        _workers_of,
+    )
+
+    workers = _workers_of(sizes)
+    if small_index is not None:
+        workers[0].status.gpu_devices[small_index].memory.total = 16 << 30
+    inventory = _gpu_ids(workers)
+    # A fixed selection cannot borrow cards from an unselected Worker.
+    ids = _gpu_ids(workers[:1]) if selection == "pinned" else inventory
+    model = Model(
+        name="mixed",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        backend=BackendEnum.SGLANG,
+        backend_version="1.0.0",
+        backend_parameters=[
+            "--tp=4",
+            "--attn-dp-size=4",
+            "--cuda-graph-max-bs-decode=1024",
+        ],
+        distributed_inference_across_workers=True,
+        gpu_selector=(
+            GPUSelector(gpu_ids=ids, gpus_per_replica=4)
+            if selection != "auto"
+            else None
+        ),
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    assert sorted(_gpu_ids(workers)) == sorted(inventory)
+    if model.gpu_selector:
+        assert model.gpu_selector.gpu_ids == ids
+    if expected is None:
+        assert not candidates
+        assert "no VRAM" in " ".join(selector.get_messages())
+        return
+
+    assert len(candidates) == 1, selector.get_messages()
+    candidate = candidates[0]
+    assert {
+        name: set(claim) for name, claim in _placement(candidate).items()
+    } == expected
+    for member in [candidate, *(candidate.subordinate_workers or [])]:
+        claim = member.computed_resource_claim
+        assert 0 < claim.vram_utilization < 1
+        assert set(claim.vram) == set(member.gpu_indexes)
+        assert set(claim.vram.values()) == {int((48 << 30) * claim.vram_utilization)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.13", VERSION])
+async def test_sglang_memory_budget_for_legacy_command(
+    config, monkeypatch, catalog, version
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        gpu_gib=48,
+        backend_version=version,
+        run_command="--tp=4 --dp=4 --enable-dp-attention --cuda-graph-max-bs=512",
+    )
+    assert candidate, messages
+    assert candidate.parallelism == {"tp": 4, "pp": 1, "dp": 1, "attention_dp": 4}
+    assert candidate.computed_resource_claim.vram_utilization == 0.646
+
+
+@pytest.mark.asyncio
+async def test_sglang_pd_role_budget(config, monkeypatch, catalog):
+    from gpustack.scheduler.group_capacity import GroupCapacity
+    from gpustack.schemas.models import RoleSpec
+
+    worker = linux_nvidia_4_4080_16gx4()
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 48 << 30
+    monkeypatch.setattr(
+        scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=([worker], []))
+    )
+    model = Model(
+        id=1,
+        name="pd",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        backend=BackendEnum.SGLANG,
+        backend_version="1.0.0",
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+        backend_parameters=["--tp=4", "--attn-dp-size=4"],
+        roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
+    )
+    model._frozen_pd_entrypoints = {
+        role.name: ["sglang", "serve", "--cuda-graph-max-bs-decode=512"]
+        for role in model.roles
+    }
+    capacity = GroupCapacity(
+        config, model, [worker], [], resource_view=ResourceView([])
+    )
+    for role, expected in [("prefill", 0.846), ("decode", 0.708)]:
+        assert await capacity(role, [worker.id], []) == {worker.id: 1}
+        (candidate,) = await capacity.commit(role, [worker.id], [])
+        assert candidate.computed_resource_claim.vram_utilization == expected
+    assert model.backend_parameters == ["--tp=4", "--attn-dp-size=4"]
+    catalog.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_sglang_distributed_fraction_reaches_all_workers(
+    config, monkeypatch, catalog, manual
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        manual=manual,
+        gpu_gib=48,
+        run_command="--tp=2 --pp-size=2 --cuda-graph-max-bs-decode=512",
+        backend_version="1.0.0",
+    )
+    assert candidate, messages
+    assert len(candidate.subordinate_workers) == 1
+    for member in [candidate, *candidate.subordinate_workers]:
+        claim = member.computed_resource_claim
+        assert claim.vram_utilization
+        assert set(claim.vram.values()) == {int((48 << 30) * claim.vram_utilization)}
 
 
 @pytest.mark.asyncio

@@ -596,7 +596,7 @@ async def test_manual_router_keeps_engine_only_workers_as_followers(
     router_ram = ROUTER_DEFAULT_MEMORY if managed else 0
     assert candidate.computed_resource_claim.ram == GIB + router_ram
     assert follower.computed_resource_claim.ram == GIB
-    assert candidate.computed_resource_claim.vram_utilization is None
+    assert candidate.computed_resource_claim.vram_utilization == 0.5
     assert follower.computed_resource_claim.vram_utilization == 0.5
     assert not candidate.overcommit
 
