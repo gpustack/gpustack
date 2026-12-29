@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union, Set
 from cachetools import LRUCache
 from sqlalchemy import delete, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
@@ -137,6 +137,38 @@ class RouteTargetResolution(NamedTuple):
     weight: int
 
 
+class _AccessibleModelScopes(NamedTuple):
+    """Cached per-user accessible route names partitioned by tenant context."""
+
+    is_admin: bool
+    all_names: FrozenSet[str]
+    unscoped: FrozenSet[str]
+    personal: FrozenSet[str]
+    by_principal: Dict[int, FrozenSet[str]]
+
+
+_EMPTY_ACCESSIBLE_MODEL_SCOPES = _AccessibleModelScopes(
+    is_admin=False,
+    all_names=frozenset(),
+    unscoped=frozenset(),
+    personal=frozenset(),
+    by_principal={},
+)
+
+
+def _route_effective_name(route, principal_by_id: Dict[int, Principal]) -> str:
+    owner = (
+        principal_by_id.get(route.owner_principal_id)
+        if route.owner_principal_id
+        else None
+    )
+    return effective_route_name(
+        route.name,
+        getattr(owner, "name", None),
+        getattr(owner, "id", None) == platform_principal_id(),
+    )
+
+
 def _auth_cache_ttl() -> int:
     """Use a longer TTL for post-commit-invalidated auth caches on single-node
     servers so thousands of worker credentials do not churn the DB every 10m."""
@@ -249,7 +281,7 @@ class UserService:
         by the previous username too.
         """
         await delete_cache_by_key(self.get_by_id, user.id)
-        await delete_cache_by_key(self.get_user_accessible_model_names, user.id)
+        await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
         await delete_cache_by_key(self.get_by_username, user.name)
         if old_name and old_name != user.name:
             await delete_cache_by_key(self.get_by_username, old_name)
@@ -268,7 +300,7 @@ class UserService:
         apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
-        await delete_cache_by_key(self.get_user_accessible_model_names, user.id)
+        await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
         await delete_cache_by_key(self.get_by_username, user.name)
         for apikey in apikeys:
             await delete_cache_by_key(
@@ -286,9 +318,16 @@ class UserService:
             and len(api_key.allowed_model_names) > 0
             else None
         )
+        principal_id: Optional[int] = (
+            getattr(api_key, "owner_principal_id", None)
+            if api_key is not None
+            else None
+        )
         # The in-memory server-token principal has no id, and no model grants.
         accessible_model_names: Set[str] = (
-            await self.get_user_accessible_model_names(user_id)
+            await self.get_user_accessible_model_names(
+                user_id, principal_id=principal_id
+            )
             if user_id is not None
             else set()
         )
@@ -305,9 +344,11 @@ class UserService:
         )
         if not allowed:
             logger.info(
-                "Access denied: model_name=%r user_id=%s " "accessible=%s limited=%s",
+                "Access denied: model_name=%r user_id=%s principal_id=%s "
+                "accessible=%s limited=%s",
                 model_name,
                 user_id,
+                principal_id,
                 sorted(accessible_model_names),
                 sorted(limited_model_names) if limited_model_names else None,
             )
@@ -362,8 +403,88 @@ class UserService:
             names.add(route_name)
         return names
 
+    async def _resolve_route_owner_principals(self, routes) -> Dict[int, Principal]:
+        principal_ids = {
+            r.owner_principal_id for r in routes if r.owner_principal_id is not None
+        }
+        if not principal_ids:
+            return {}
+        rows = (
+            await self.session.exec(
+                select(Principal).where(Principal.id.in_(principal_ids))
+            )
+        ).all()
+        return {p.id: p for p in rows}
+
+    async def _build_admin_accessible_model_scopes(self) -> _AccessibleModelScopes:
+        routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
+        principal_by_id = await self._resolve_route_owner_principals(routes)
+        all_names: Set[str] = set()
+        unscoped: Set[str] = set()
+        by_principal: Dict[int, Set[str]] = {}
+        route_name_by_id: Dict[int, str] = {}
+        for r in routes:
+            name = _route_effective_name(r, principal_by_id)
+            all_names.add(name)
+            if r.id is not None:
+                route_name_by_id[r.id] = name
+            if r.access_policy in (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.AUTHED):
+                unscoped.add(name)
+            if r.owner_principal_id is not None:
+                by_principal.setdefault(r.owner_principal_id, set()).add(name)
+        if route_name_by_id:
+            grant_rows = (
+                await self.session.exec(
+                    select(
+                        ModelRoutePrincipalLink.route_id,
+                        ModelRoutePrincipalLink.principal_id,
+                    ).where(ModelRoutePrincipalLink.deleted_at.is_(None))
+                )
+            ).all()
+            for route_id, granted_principal_id in grant_rows:
+                name = route_name_by_id.get(route_id)
+                if name is not None:
+                    by_principal.setdefault(granted_principal_id, set()).add(name)
+        return _AccessibleModelScopes(
+            is_admin=True,
+            all_names=frozenset(all_names),
+            unscoped=frozenset(unscoped),
+            personal=frozenset(),
+            by_principal={k: frozenset(v) for k, v in by_principal.items()},
+        )
+
+    async def _build_non_admin_accessible_model_scopes(
+        self, user_id: int
+    ) -> _AccessibleModelScopes:
+        routes = await MyModel.all_by_fields(
+            self.session, {"user_id": user_id, "deleted_at": None}
+        )
+        principal_by_id = await self._resolve_route_owner_principals(routes)
+        all_names: Set[str] = set()
+        unscoped: Set[str] = set()
+        personal: Set[str] = set()
+        by_principal: Dict[int, Set[str]] = {}
+        for r in routes:
+            name = _route_effective_name(r, principal_by_id)
+            all_names.add(name)
+            if r.via_principal_id is None:
+                unscoped.add(name)
+            elif r.via_principal_kind in ("USER", "GROUP"):
+                personal.add(name)
+            else:
+                by_principal.setdefault(r.via_principal_id, set()).add(name)
+        return _AccessibleModelScopes(
+            is_admin=False,
+            all_names=frozenset(all_names),
+            unscoped=frozenset(unscoped),
+            personal=frozenset(personal),
+            by_principal={k: frozenset(v) for k, v in by_principal.items()},
+        )
+
     @locked_cached()
-    async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
+    async def _get_user_accessible_model_scopes(
+        self, user_id: int
+    ) -> _AccessibleModelScopes:
         # Each accessible route contributes only its Org-effective name
         # (`<owner-name>/<route>` for non-platform Orgs, the raw name for
         # the platform Org). That is the name `/v1/models` publishes and the
@@ -371,45 +492,40 @@ class UserService:
         # addresses the platform Org's route of that name, so granting it
         # for another Org's route would authorize a different route.
         user: User = await self.get_by_id(user_id)
-        if user is None:
-            return set()
-        if user.kind == PrincipalType.SYSTEM:
+        if user is None or user.kind == PrincipalType.SYSTEM:
             # SYSTEM principals hold no standing model grants. Their benchmark
             # access is resolved per request by
             # `get_system_principal_model_names`.
-            return set()
+            return _EMPTY_ACCESSIBLE_MODEL_SCOPES
         if user.is_admin:
-            routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
-        else:
-            routes = await MyModel.all_by_fields(
-                self.session, {"user_id": user.id, "deleted_at": None}
+            return await self._build_admin_accessible_model_scopes()
+        return await self._build_non_admin_accessible_model_scopes(user.id)
+
+    async def get_user_accessible_model_names(
+        self, user_id: int, principal_id: Optional[int] = None
+    ) -> Set[str]:
+        """Return Org-effective model route names accessible to ``user_id``.
+
+        Args:
+            user_id: The caller's principal id.
+            principal_id: Optional acting principal id (for example, an API
+                key's ``owner_principal_id``). When set, results are restricted
+                to routes visible in that principal's context, matching
+                ``/v1/models`` and ``/v2/my-models``.
+
+        Returns:
+            The set of Org-effective route names the caller may access.
+        """
+        scopes = await self._get_user_accessible_model_scopes(user_id)
+        if principal_id is None:
+            return set(scopes.all_names)
+        if scopes.is_admin:
+            return set(
+                scopes.unscoped | scopes.by_principal.get(principal_id, frozenset())
             )
-        principal_ids = {
-            r.owner_principal_id for r in routes if r.owner_principal_id is not None
-        }
-        principal_by_id = {}
-        if principal_ids:
-            rows = (
-                await self.session.exec(
-                    select(Principal).where(Principal.id.in_(principal_ids))
-                )
-            ).all()
-            principal_by_id = {p.id: p for p in rows}
-        names: Set[str] = set()
-        for r in routes:
-            owner = (
-                principal_by_id.get(r.owner_principal_id)
-                if r.owner_principal_id
-                else None
-            )
-            names.add(
-                effective_route_name(
-                    r.name,
-                    getattr(owner, "name", None),
-                    getattr(owner, "id", None) == platform_principal_id(),
-                )
-            )
-        return names
+        if principal_id == user_id:
+            return set(scopes.unscoped | scopes.personal)
+        return set(scopes.unscoped | scopes.by_principal.get(principal_id, frozenset()))
 
 
 async def provision_bootstrap_admin_orgs(session: AsyncSession, user: User) -> None:
@@ -2926,7 +3042,9 @@ async def delete_accessible_model_cache(
     *user_ids: int,
 ):
     for user_id in user_ids:
-        await delete_cache_by_key(UserService.get_user_accessible_model_names, user_id)
+        await delete_cache_by_key(
+            UserService._get_user_accessible_model_scopes, user_id
+        )
 
 
 async def revoke_model_access_cache(
