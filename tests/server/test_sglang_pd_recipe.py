@@ -154,6 +154,57 @@ def test_bound_sglang_checks_only_runner_images(
             assert not selector._validation.warnings
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ['--chat-template="it\'s"'],
+        ['--chat-template="some --dp=2 --attn-dp-size=2"'],
+        ["--chat-template", "it's"],
+    ],
+)
+def test_sglang_admission_preserves_bound_role_values(role, parameters):
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    engine = next(r for r in model.roles if r.name == role)
+    engine.backend_parameters = parameters
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert resolution_can_commit(result), result.reasons
+    warnings = []
+    _validate_sglang_smg_policy(
+        model, pd_plan=result.plan, validation_warnings=warnings
+    )
+    assert not warnings
+
+
+@pytest.mark.parametrize(
+    "override,diagnostic",
+    [("--tp=2", "must be divisible"), ("--dp=2", "cannot combine")],
+)
+def test_sglang_admission_preserves_real_parallelism_overrides(override, diagnostic):
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    model.roles[0].backend_parameters = [f'--chat-template="it\'s" {override}']
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert resolution_can_commit(result), result.reasons
+    prefill = result.plan.roles['prefill']
+    prefill.entrypoint = ['sglang', 'serve', '--attn-dp-size=4']
+    prefill.run_command = '--tp=4'
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=result.plan)
+    assert diagnostic in error.value.message
+
+    model.roles[0].scheduler_validation = 'warn'
+    warnings = []
+    _validate_sglang_smg_policy(
+        model, pd_plan=result.plan, validation_warnings=warnings
+    )
+    assert len(warnings) == 1
+    assert warnings[0].startswith('prefill: ') and diagnostic in warnings[0]
+
+
 def test_sglang_admission_uses_bound_role_command_and_entrypoint():
     from gpustack.api.exceptions import BadRequestException
     from gpustack.routes.models import _validate_sglang_smg_policy
