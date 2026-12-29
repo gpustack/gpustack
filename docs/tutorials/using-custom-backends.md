@@ -120,10 +120,12 @@ In this example:
 - Version `v1` overrides `LOG_LEVEL` to `debug`
 - Both variables are referenced in the command using `{{VAR_NAME}}` syntax
 
-Environment values can also contain deployment placeholders. For example, set
-`TP_SIZE` to `{{gpu_count}}` in the deployment environment and use
-`--tp-size {{TP_SIZE}}` in `run_command`. On a worker assigned two GPUs, the
-command receives `--tp-size 2`. Environment values cannot reference each other.
+In GPUStack v2.4.0 and later, environment values can also contain deployment
+placeholders. For example, set `TP_SIZE` to `{{gpu_count}}` in the deployment
+environment and use `--tp-size {{TP_SIZE}}` in `run_command`. On a worker assigned
+two GPUs, the command receives `--tp-size 2`. Environment values cannot reference
+each other. If a deployment variable and an environment variable share a name,
+the deployment variable takes precedence.
 
 ### Custom Entrypoint
 
