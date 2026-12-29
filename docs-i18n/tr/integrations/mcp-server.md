@@ -13,6 +13,8 @@ GPUStack, Streamable HTTP üzerinden `/mcp` adresinde yerleşik, durumsuz ve **s
 - **Güvenlik garantisi**: Her MCP aracı `readOnlyHint: true`, `destructiveHint: false` ve `openWorldHint: false` ek açıklamalarına sahiptir. MCP araçları hiçbir zaman kaynak oluşturmaz, değiştirmez, yeniden başlatmaz, ölçeklemez veya silmez. Harici bir ajandan onaylı yazma işlemleri gerçekleştirmek için `/mcp` uç noktasını GPUStack'in REST API'si ve dahili [Ajan Becerileri](agent-skills.md) ile birlikte kullanın.
 - **Dinamik izin filtrelemesi**: `tools/list`, yalnızca çağıranın rolü ve etkin kuruluşu için yetkilendirilmiş araçları gösterir.
 
+Kayıtlı MCP sunucuları için GPUStack'ın toplu MCP hub'ı `/mcp-hub` adresinde ayrı bir uç noktadır; bu sayfa `/mcp` adresindeki yerleşik salt okunur sunucuyu belgelemektedir.
+
 ## Kimlik Doğrulama ve Kiracı Kapsamı { #authentication-and-tenant-scope }
 
 `/mcp` adresine yapılan her istek, MCP aktarım katmanına girmeden önce kimlik doğrulamadan geçirilir:

@@ -13,6 +13,8 @@ GPUStack は、Streamable HTTP 上の `/mcp` で、組み込みのステート�
 - **安全性の保証**：すべての MCP ツールには `readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false` が付与されています。MCP ツールがリソースを作成、変更、再起動、スケーリング、削除することはありません。外部エージェントから承認済みの書き込み操作を実行するには、`/mcp` を GPUStack の REST API および同梱の[エージェントスキル](agent-skills.md)と組み合わせて使用してください。
 - **動的な権限フィルタリング**：`tools/list` は、呼び出し元のロールとアクティブな組織に対して認可されたツールのみを公開します。
 
+登録した MCP サーバー向けの GPUStack の集約 MCP ハブは、`/mcp-hub` にある別のエンドポイントです。このページでは、`/mcp` で提供される組み込みの読み取り専用サーバーについて説明します。
+
 ## 認証とテナントスコープ { #authentication-and-tenant-scope }
 
 `/mcp` へのすべてのリクエストは、MCP トランスポートに入る前に認証されます。

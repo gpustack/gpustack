@@ -129,6 +129,14 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 既存の LLM ルートには次回の調整時に反映されます。
 即時反映するにはサーバーを再起動します。
 
+### MCP サーバー設定 { #mcp-server-configuration }
+
+| 変数 | 説明 | デフォルト | 適用対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS` | 1 回の MCP ツール検出（`initialize` + `tools/list`）のタイムアウト（秒）。 | `15` | サーバー |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES` | 1 回の検出で読み込む応答サイズの上限。 | `1048576` | サーバー |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS` | 1 回の検出で保持するツール数。 | `500` | サーバー |
+
 ゲートウェイプラグインの設定**内部**に反映する項目は、
 ここではなく設定ファイルの `gateway_plugin` に指定します。
 これにより、設定ファイルの値は次回の調整時、

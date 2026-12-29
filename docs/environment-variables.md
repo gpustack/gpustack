@@ -119,6 +119,14 @@ Set these on the server container and restart it. Empty values leave the corresp
 The TLS protocol version configuration is written onto the ingress named by
 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME`, and every ingress GPUStack generates for
 an LLM route copies the bounds from it.
+
+### MCP Server Configuration { #mcp-server-configuration }
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS` | Timeout for one MCP tool-discovery pass (`initialize` + `tools/list`), in seconds. | `15` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES` | Response size a discovery pass will read before refusing. | `1048576` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS` | Tools kept from one discovery pass. | `500` | Server |
 In `incluster` mode that ingress belongs to the helm chart, so set
 `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion` there instead —
 the variables are ignored, and setting one logs a warning. A change applies to

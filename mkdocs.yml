@@ -195,6 +195,7 @@ nav:
           - Model Deployment Management: user-guide/model-deployment-management.md
           - PD Disaggregation: user-guide/pd-disaggregation.md
           - Model Route Management: user-guide/model-route-management.md
+          - MCP Server Management: user-guide/mcp-server-management.md
           - Model Provider Management: user-guide/model-provider-management.md
           - Inference Backend Management: user-guide/inference-backend-management.md
           - Built-in Inference Backends: user-guide/built-in-inference-backends.md
