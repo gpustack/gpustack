@@ -358,10 +358,10 @@ class Config(WorkerConfig, BaseSettings):
     # with or without the ``cas:`` namespace prefix, so most CAS
     # servers in the wild work without extra tuning.
     cas_server_url: Optional[str] = None  # e.g. https://cas.example.com/cas
-    # Defaults to ``{server_external_url}/auth/cas/callback`` at request
-    # time when unset, but the ``service`` parameter sent to CAS must
-    # match what's registered on the CAS server, so allow an override
-    # for deployments fronted by a proxy that rewrites paths.
+    # Required unless ``server_external_url`` is set; when unset, the CAS
+    # ``service`` URL is built as ``{server_external_url}/auth/cas/callback``.
+    # The value must match what is registered on the CAS server and is never
+    # derived from request headers.
     cas_callback_url: Optional[str] = None
     # CAS 3.0 ``/p3/serviceValidate`` returns ``<cas:attributes>``;
     # CAS 2.0 ``/serviceValidate`` returns only ``<cas:user>``. We
@@ -675,6 +675,25 @@ class Config(WorkerConfig, BaseSettings):
         ):
             raise ValueError("Log query authentication and custom CAs require HTTPS")
         return self
+
+    @field_validator("cas_callback_url")
+    @classmethod
+    def _validate_cas_callback_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip()
+        if not value:
+            return None
+        try:
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("cas_callback_url must be a valid HTTP(S) URL") from None
+        return value
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1102,6 +1121,36 @@ class Config(WorkerConfig, BaseSettings):
             self.external_auth_type = AuthProviderEnum.SAML
         elif self.cas_server_url:
             self.external_auth_type = AuthProviderEnum.CAS
+            self._validate_cas_callback_config()
+
+    def _validate_cas_callback_config(self) -> None:
+        """Require an operator-configured CAS callback or external URL.
+
+        The CAS ``service`` parameter binds a service ticket to this server
+        and must come from static configuration rather than request headers.
+        """
+        external_url = (self.server_external_url or "").strip()
+        if not self.cas_callback_url and not external_url:
+            raise ValueError(
+                "CAS authentication requires either 'cas_callback_url' or "
+                "'server_external_url' to be configured."
+            )
+        if external_url:
+            try:
+                validate_http_url(
+                    external_url,
+                    allowed_schemes=("http", "https"),
+                    allow_credentials=False,
+                    allow_query=False,
+                    allow_fragment=False,
+                    allow_port_zero=False,
+                    max_length=None,
+                )
+            except URLSecurityError:
+                raise ValueError(
+                    "server_external_url must be a valid HTTP(S) URL when used "
+                    "with CAS authentication."
+                ) from None
 
     @staticmethod
     def get_data_dir():

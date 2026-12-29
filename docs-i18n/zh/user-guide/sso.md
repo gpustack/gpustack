@@ -211,8 +211,8 @@ GPUStack 支持 CAS（Central Authentication Service）协议 2.0 和 3.0。登�
 
 | <div style="width:200px">参数</div> | 描述 |
 | --- | --- |
-| `--cas-server-url` | CAS 服务器基础 URL，例如 `https://cas.example.com/cas`。设置后启用 CAS 登录。 |
-| `--cas-callback-url`（可选） | 向 CAS 服务器注册的回调 URL。未设置时，在请求时默认为 `<server-url>/auth/cas/callback`。 |
+| `--cas-server-url` | CAS 服务器基础 URL，例如 `https://cas.example.com/cas`。设置后启用 CAS 登录，并要求配置 `--cas-callback-url` 或 `--server-external-url`。 |
+| `--cas-callback-url`（条件必填） | 向 CAS 服务器注册的回调 URL。启用 CAS 时必须配置，除非已设置 `--server-external-url`（此时默认为 `<server-external-url>/auth/cas/callback`）。 |
 | `--cas-validate-endpoint`（可选） | CAS 票据验证端点，相对于 `--cas-server-url`。默认值：`/p3/serviceValidate`（CAS 3.0，返回用户属性）。仅连接 CAS 3.0 之前的服务器时使用 `/serviceValidate`。 |
 | `--cas-username-attribute`（可选） | 用作 GPUStack 用户名的 CAS XML 属性名。未设置时默认使用 CAS 的 `cas:user` 元素。 |
 | `--cas-full-name-attribute`（可选） | 用作用户全名的 CAS XML 属性名，例如 `displayName`。回退时，如果存在 `displayName` 属性则使用它，否则使用用户名。 |
@@ -224,6 +224,8 @@ GPUStack 支持 CAS（Central Authentication Service）协议 2.0 和 3.0。登�
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# 必填：必须设置 GPUSTACK_SERVER_EXTERNAL_URL 或 GPUSTACK_CAS_CALLBACK_URL 之一
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

@@ -207,8 +207,8 @@ CAS の構成には、次の CLI フラグを使用できます。
 
 | <div style="width:200px">フラグ</div> | 説明 |
 | --- | --- |
-| `--cas-server-url` | CAS Server のベース URL（`https://cas.example.com/cas` など）。設定すると CAS ログインが有効になります。 |
-| `--cas-callback-url`（任意） | CAS Server に登録する CAS コールバック URL。未設定時は、リクエスト時に `<server-url>/auth/cas/callback` を使用します。 |
+| `--cas-server-url` | CAS Server のベース URL（`https://cas.example.com/cas` など）。設定すると CAS ログインが有効になり、`--cas-callback-url` または `--server-external-url` の設定が必要です。 |
+| `--cas-callback-url`（条件付き必須） | CAS Server に登録する CAS コールバック URL。CAS を有効にする場合、`--server-external-url` を設定していない限り必須です（`--server-external-url` を設定している場合は `<server-external-url>/auth/cas/callback` を使用します）。 |
 | `--cas-validate-endpoint`（任意） | `--cas-server-url` を基準とする、CAS チケット検証エンドポイント。既定は `/p3/serviceValidate`（CAS 3.0、ユーザー属性を返す）です。CAS 3.0 より前の Server を対象とする場合だけ、`/serviceValidate` を使用してください。 |
 | `--cas-username-attribute`（任意） | GPUStack のユーザー名に使用する CAS XML 属性名。未設定時は CAS の `cas:user` 要素を使用します。 |
 | `--cas-full-name-attribute`（任意） | ユーザーの氏名に使用する CAS XML 属性名（`displayName` など）。その属性がない場合は、`displayName` 属性があれば使用し、なければユーザー名を使用します。 |
@@ -220,6 +220,8 @@ CLI フラグの代わりに、環境変数でこれらのオプションを設�
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# 必須：GPUSTACK_SERVER_EXTERNAL_URL または GPUSTACK_CAS_CALLBACK_URL のいずれかを設定してください
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

@@ -211,8 +211,8 @@ GPUStack поддерживает протокол CAS (центральная �
 
 | <div style="width:200px">Флаг</div> | Описание |
 |-----------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--cas-server-url` | Базовый URL-адрес CAS-сервера, например, `https://cas.example.com/cas`. Установка этого параметра позволяет войти в CAS.                                                                                                  |
-| `--cas-callback-url` (Необязательно) | URL-адрес обратного вызова CAS, зарегистрированный на сервере CAS. По умолчанию `<server-url>/auth/cas/callback` во время запроса, если не установлено.                                                                  |
+| `--cas-server-url` | Базовый URL-адрес CAS-сервера, например, `https://cas.example.com/cas`. Установка этого параметра включает вход через CAS и требует указания `--cas-callback-url` или `--server-external-url`. |
+| `--cas-callback-url` (Условно обязательно) | URL-адрес обратного вызова CAS, зарегистрированный на сервере CAS. Обязателен при включённом CAS, если не задан `--server-external-url` (в этом случае по умолчанию используется `<server-external-url>/auth/cas/callback`). |
 | `--cas-validate-endpoint` (Необязательно) | Конечная точка проверки билета CAS относительно `--cas-server-url`. По умолчанию: `/p3/serviceValidate` (CAS 3.0, возвращает атрибуты пользователя). Используйте `/serviceValidate` только при настройке сервера до версии CAS-3.0. |
 | `--cas-username-attribute` (Необязательно) | Имя атрибута CAS XML, которое будет использоваться в качестве имени пользователя GPUStack. По умолчанию используется элемент CAS `cas:user`, если он не установлен.                                                                                 |
 | `--cas-full-name-attribute` (Необязательно) | Имя атрибута CAS XML, которое будет использоваться в качестве полного имени пользователя, например, `displayName`. Возвращается к атрибуту `displayName`, если он присутствует, в противном случае — к имени пользователя.                                    |
@@ -224,6 +224,8 @@ GPUStack поддерживает протокол CAS (центральная �
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# Обязательно: задайте GPUSTACK_SERVER_EXTERNAL_URL или GPUSTACK_CAS_CALLBACK_URL
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

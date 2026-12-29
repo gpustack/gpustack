@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Form, Request, Response
 from gpustack.api.exceptions import (
     ConflictException,
     ErrorResponse,
+    InternalServerErrorException,
     InvalidException,
     UnauthorizedException,
     BadRequestException,
@@ -1347,18 +1348,43 @@ def _cas_service_url(request: Request, config: Config) -> str:
     value must match between ``/login`` and ``serviceValidate``, so
     derive it from one source.
 
-    Preference order: explicit ``cas_callback_url`` override →
-    ``{server_external_url}/<callback path>`` (robust behind a reverse
-    proxy that rewrites Host or terminates TLS) → ``request.url_for``
-    (last-resort derivation from the incoming request, fine for
-    direct-access dev / single-host setups).
+    The value comes strictly from operator configuration: explicit
+    ``cas_callback_url`` override first, otherwise
+    ``{server_external_url}/<callback path>``. Request headers such as
+    ``Host`` or ``X-Forwarded-Host`` are never consulted, so a caller
+    cannot validate a CAS ticket bound to another host against this
+    server.
     """
-    if config.cas_callback_url:
-        return config.cas_callback_url
-    callback_path = request.app.url_path_for("cas_callback")
-    if config.server_external_url:
-        return f"{config.server_external_url.rstrip('/')}{callback_path}"
-    return str(request.url_for("cas_callback"))
+    cas_callback_url = (config.cas_callback_url or "").strip()
+    if cas_callback_url:
+        return cas_callback_url
+    server_external_url = (config.server_external_url or "").strip()
+    if server_external_url:
+        callback_path = request.app.url_path_for("cas_callback")
+        return f"{server_external_url.rstrip('/')}{callback_path}"
+    raise InternalServerErrorException(
+        message=(
+            "CAS authentication requires either 'cas_callback_url' or "
+            "'server_external_url' to be configured."
+        )
+    )
+
+
+def _cas_logout_url(config: Config) -> str:
+    """Build the CAS Single Sign-Out URL using only operator-configured
+    URLs so request headers cannot redirect logout to an untrusted host.
+    """
+    base = config.cas_server_url.rstrip("/")
+    redirect_uri = (config.server_external_url or "").strip()
+    if not redirect_uri:
+        cas_callback_url = (config.cas_callback_url or "").strip()
+        if cas_callback_url:
+            parsed = urlparse(cas_callback_url)
+            if parsed.scheme and parsed.netloc:
+                redirect_uri = f"{parsed.scheme}://{parsed.netloc}/"
+    if redirect_uri:
+        return f"{base}/logout?service={quote(redirect_uri, safe='')}"
+    return f"{base}/logout"
 
 
 async def validate_cas_ticket(
@@ -1697,9 +1723,7 @@ async def logout(request: Request):
     elif config.external_auth_type == AuthProviderEnum.CAS and config.cas_server_url:
         # CAS Single Sign-Out: the browser hits ``{cas}/logout?service=…``
         # which terminates the CAS session and bounces back to ``service``.
-        base = config.cas_server_url.rstrip("/")
-        redirect_uri = str(config.server_external_url or request.base_url)
-        external_logout_url = f"{base}/logout?service={quote(redirect_uri, safe='')}"
+        external_logout_url = _cas_logout_url(config)
     sso_login = request.cookies.get(SSO_LOGIN_COOKIE_NAME)
     content = json.dumps({"logout_url": external_logout_url}) if sso_login else ""
     resp = Response(content=content, media_type="application/json")

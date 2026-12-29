@@ -211,8 +211,8 @@ CAS yapılandırması için aşağıdaki CLI bayrakları mevcuttur:
 
 | <div style="width:200px">Bayrak</div> | Açıklama |
 |-----------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--cas-server-url` | CAS sunucusu temel URL'si, örneğin, `https://cas.example.com/cas`. Bunun ayarlanması CAS oturum açmayı etkinleştirir.                                                                                                  |
-| `--cas-callback-url` (İsteğe bağlı) | CAS sunucusuna kayıtlı CAS geri arama URL'si. Ayarlanmadığında istek zamanında varsayılan olarak `<server-url>/auth/cas/callback` olur.                                                                  |
+| `--cas-server-url` | CAS sunucusu temel URL'si, örneğin, `https://cas.example.com/cas`. Bunun ayarlanması CAS oturum açmayı etkinleştirir ve `--cas-callback-url` veya `--server-external-url` ayarlanmasını gerektirir. |
+| `--cas-callback-url` (Koşullu) | CAS sunucusuna kayıtlı CAS geri arama URL'si. CAS etkinleştirildiğinde `--server-external-url` ayarlanmadığı sürece gereklidir (ayarlandığında varsayılan olarak `<server-external-url>/auth/cas/callback` olur). |
 | `--cas-validate-endpoint` (İsteğe bağlı) | CAS bilet doğrulama uç noktası, `--cas-server-url`'e göre. Varsayılan: `/p3/serviceValidate` (CAS 3.0, kullanıcı özelliklerini döndürür). `/serviceValidate`'i yalnızca CAS-3.0 öncesi bir sunucuyu hedeflerken kullanın. |
 | `--cas-username-attribute` (İsteğe bağlı) | GPUStack kullanıcı adı olarak kullanılacak CAS XML öznitelik adı. Ayarlanmadığında varsayılan olarak CAS `cas:user` öğesine döner.                                                                                 |
 | `--cas-full-name-attribute` (İsteğe bağlı) | Kullanıcının tam adı olarak kullanılacak CAS XML öznitelik adı, örneğin, `displayName`. Varsa `displayName` özelliğine, aksi takdirde kullanıcı adına geri döner.                                    |
@@ -224,6 +224,8 @@ Bu seçenekleri CLI bayrakları yerine ortam değişkenleri aracılığıyla da 
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# Gerekli: GPUSTACK_SERVER_EXTERNAL_URL veya GPUSTACK_CAS_CALLBACK_URL değerlerinden birini ayarlayın
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

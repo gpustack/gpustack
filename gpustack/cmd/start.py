@@ -646,13 +646,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--cas-server-url",
         type=str,
-        help="CAS (Central Authentication Service) server base URL, e.g., 'https://cas.example.com/cas'. Setting this enables CAS login.",
+        help="CAS (Central Authentication Service) server base URL, e.g., 'https://cas.example.com/cas'. Setting this enables CAS login and requires --cas-callback-url or --server-external-url.",
         default=get_gpustack_env("CAS_SERVER_URL"),
     )
     server_group.add_argument(
         "--cas-callback-url",
         type=str,
-        help="CAS callback URL registered with the CAS server. Defaults to `<server-url>/auth/cas/callback` when unset.",
+        help="CAS callback URL registered with the CAS server. Required when CAS is enabled unless --server-external-url is set (in which case it defaults to `<server-external-url>/auth/cas/callback`).",
         default=get_gpustack_env("CAS_CALLBACK_URL"),
     )
     server_group.add_argument(

@@ -111,8 +111,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` 値                    | （空）                                          | SAML Identity ProviderのSingle LogoutエンドポイントURL。 |
 | `--saml-sp-slo-url` 値                        | （空）                                          | SAML Service ProviderのSingle Logout ServiceコールバックURL（例：`<server-url>/auth/saml/logout/callback`）。 |
 | `--saml-security` 値                          | （空）                                          | JSON形式のSAMLセキュリティー設定。 |
-| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になります。 |
-| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。未設定の場合は`<server-url>/auth/cas/callback`を使用します。 |
+| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になり、`--cas-callback-url`または`--server-external-url`の設定が必要です。 |
+| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。CASを有効にする場合、`--server-external-url`を設定していない限り必須です（`--server-external-url`を設定している場合は`<server-external-url>/auth/cas/callback`を使用します）。 |
 | `--cas-validate-endpoint` 値                  | `/p3/serviceValidate`                            | `--cas-server-url`を基準とするCASチケット検証エンドポイント。CAS 3.0より前のサーバーでは`/serviceValidate`を使用してください（属性はサポートされません）。 |
 | `--cas-username-attribute` 値                 | （空）                                          | GPUStackのユーザー名に使用するCAS XML属性名。未設定の場合はCASの`cas:user`要素を使用します。 |
 | `--cas-full-name-attribute` 値                | （空）                                          | ユーザーの氏名に使用するCAS XML属性名。 |
