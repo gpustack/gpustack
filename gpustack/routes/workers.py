@@ -1097,10 +1097,21 @@ def _validate_worker_network_fields(
         raise InvalidException(message=str(e)) from None
 
 
+def _validate_worker_status(worker_in: WorkerStatusStored) -> None:
+    """Reject a null status at API ingress.
+
+    The scheduler reads the status of every candidate worker. The schema has to
+    keep allowing null, because it is also used to read stored workers.
+    """
+    if worker_in.status is None:
+        raise InvalidException(message="status must not be null")
+
+
 @router.post("", response_model=WorkerRegistrationPublic)
 async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
     _validate_worker_network_fields(worker_in)
+    _validate_worker_status(worker_in)
     async with create_worker_semaphore:
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
@@ -1312,6 +1323,7 @@ async def create_worker_status(
     if user.worker is None:
         raise ForbiddenException(message="Failed to find related worker")
     _validate_worker_network_fields(input, partial=True)
+    _validate_worker_status(input)
 
     heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     # Buffer the typed attribute values for the set fields (mirroring
