@@ -141,6 +141,22 @@ def test_registration_rejects_disallowed_network_fields(registration, overrides)
     registration.persist.assert_not_awaited()
 
 
+@pytest.mark.parametrize("kind,existing", [("cluster", False), ("worker", True)])
+def test_registration_rejects_null_status_before_database_access(
+    registration, kind, existing
+):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(kind)
+    payload = _payload(100, existing)
+    payload["status"] = None
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 422
+    assert "status" in response.json()["message"]
+    registration.open_session.assert_not_called()
+    registration.persist.assert_not_awaited()
+
+
 def test_registration_accepts_disabled_metrics_port_and_empty_advertise_address(
     registration,
 ):
@@ -618,6 +634,7 @@ async def test_version_mismatch_reregistration_preserves_identity_and_assignment
             admitted = await Worker.one_by_id(session, 20, refresh=True)
             assert admitted.worker_version == '2.3.1'
             assert admitted.state == WorkerStateEnum.READY
+            assert workers.to_worker_public(admitted, me=False).status is None
         response = await workers.create_worker(_principal('worker'), old_payload)
         assert response.worker_version == version
         assert response.state == WorkerStateEnum.READY

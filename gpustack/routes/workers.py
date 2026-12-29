@@ -1052,12 +1052,16 @@ async def _load_registration_candidate_workers(
     )
 
 
-def _validate_worker_network_fields(
+def _validate_worker_report(
     worker_in: WorkerStatusStored,
     *,
     partial: bool = False,
 ) -> None:
-    """Validate worker-reported network addresses and ports at API ingress."""
+    """Validate worker registration and status reports at API ingress."""
+    # The shared schema must still allow reading stored workers with a null status.
+    if worker_in.status is None:
+        raise InvalidException(message="status must not be null.")
+
     fields_set = worker_in.model_fields_set
     try:
         if not partial or "ip" in fields_set:
@@ -1100,7 +1104,7 @@ def _validate_worker_network_fields(
 @router.post("", response_model=WorkerRegistrationPublic)
 async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
-    _validate_worker_network_fields(worker_in)
+    _validate_worker_report(worker_in)
     async with create_worker_semaphore:
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
@@ -1311,7 +1315,7 @@ async def create_worker_status(
 ):
     if user.worker is None:
         raise ForbiddenException(message="Failed to find related worker")
-    _validate_worker_network_fields(input, partial=True)
+    _validate_worker_report(input, partial=True)
 
     heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     # Buffer the typed attribute values for the set fields (mirroring

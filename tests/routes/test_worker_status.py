@@ -104,6 +104,24 @@ async def test_status_report_rejects_disallowed_network_fields(overrides):
 
 
 @pytest.mark.asyncio
+async def test_null_status_does_not_replace_a_buffered_report():
+    from gpustack.api.exceptions import InvalidException
+
+    user = _user(worker_id=79)
+    report = _status(status={})
+    await workers_route.create_worker_status(user, report)
+    try:
+        with pytest.raises(InvalidException) as exc:
+            await workers_route.create_worker_status(user, _status(status=None))
+        assert exc.value.status_code == 422
+        assert "status" in exc.value.message
+    finally:
+        async with worker_status_flush_buffer_lock:
+            buffered = worker_status_flush_buffer.pop(user.worker.id)
+    assert buffered["status"] == report.status
+
+
+@pytest.mark.asyncio
 async def test_status_report_accepts_disabled_metrics_port_sentinel():
     status = _status(metrics_port=-1, advertise_address="")
 
