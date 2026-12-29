@@ -2858,6 +2858,44 @@ def _apply_replica_override(model_in: ModelCreate, replicas: int) -> None:
         model_in.scaling_schedule.baseline_replicas = replicas
 
 
+def _resolve_scheduled_replicas(model_in: ModelCreate) -> Optional[str]:
+    """Settle the count of an entry whose scaling schedule is enabled.
+
+    Validation replaces ``replicas`` with the count the schedule computes from
+    ``baseline_replicas``, so a count that reached only ``replicas`` was
+    previewed as applied and then dropped (#7806). The count is settled here,
+    before the snapshot, from whichever field the document set:
+
+    - only ``replicas``: it becomes the baseline.
+    - only ``baseline_replicas``: it becomes the count, which is what the
+      schedule would compute anyway.
+    - both, equal: accepted.
+    - both, different: reported, because either edit would silently revert the
+      other.
+
+    Returns the message for a document that names two counts, else None.
+    """
+    schedule = model_in.scaling_schedule
+    if schedule is None or not schedule.enabled:
+        return None
+    baseline = schedule.baseline_replicas
+    # ``replicas`` carries a default, so only the fields the document actually
+    # set tell a count apart from an omitted one.
+    if "replicas" not in model_in.model_fields_set:
+        if baseline is not None:
+            model_in.replicas = baseline
+        return None
+    if baseline is None:
+        schedule.baseline_replicas = model_in.replicas
+        return None
+    if baseline != model_in.replicas:
+        return (
+            f"replicas {model_in.replicas} and scaling_schedule.baseline_replicas "
+            f"{baseline} disagree; set the same count in both or in only one"
+        )
+    return None
+
+
 async def _own_model_routes(session: AsyncSession, model: Model) -> List[ModelRoute]:
     """The live routes this deployment created -- its primary route and its
     LoRA children. The same test the export reads ``enable_model_route`` off,
@@ -3271,6 +3309,11 @@ async def _plan_import(
             _apply_replica_override(
                 model_in, import_in.replica_overrides[model_in.name]
             )
+        # The document's own count is settled for the same reason as an
+        # override: after the snapshot, validation would replace it.
+        schedule_error = _resolve_scheduled_replicas(model_in)
+        if schedule_error is not None:
+            plan.errors.append(schedule_error)
         backend_families = await load_model_backend_families(
             session, model_in, target_org_id, cached=False
         )

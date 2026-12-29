@@ -2335,6 +2335,93 @@ async def test_two_clusters_of_one_name_are_never_guessed_between(
         assert (await Model.one_by_field(session, "name", "bge-m3")).cluster_id == 2
 
 
+SCHEDULED_IMPORT_ENTRY = """- name: sched-import
+  source: huggingface
+  huggingface_repo_id: org/sched-import
+{replicas}  scaling_schedule:
+    enabled: {enabled}
+    baseline_replicas: {baseline}
+    rules:
+    - start_cron: 0 3 * * *
+      duration_seconds: 3600
+      replicas: 2
+"""
+
+
+async def _scheduled_row(engine) -> Model:
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        return await Model.one_by_field(session, "name", "sched-import")
+
+
+async def _import_scheduled(
+    engine, ctx, replicas, enabled="true", baseline=0, dry_run=False
+):
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID)
+        )
+        document = SCHEDULED_IMPORT_ENTRY.format(
+            replicas=f"  replicas: {replicas}\n" if replicas is not None else "",
+            enabled=enabled,
+            baseline=baseline,
+        )
+        return await _import(session, ctx, document, dry_run=dry_run)
+
+
+@pytest.mark.asyncio
+async def test_import_accepts_the_same_count_in_both_fields(engine, no_gpu_lookup):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    result = await _import_scheduled(engine, ctx, replicas=3, baseline=3)
+    assert result.valid
+
+    row = await _scheduled_row(engine)
+    assert row.scaling_schedule.baseline_replicas == 3
+
+
+@pytest.mark.asyncio
+async def test_import_uses_the_baseline_when_the_count_is_omitted(
+    engine, no_gpu_lookup
+):
+    # An omitted count used to be compared as its default, so an unchanged
+    # export showed a change on every import.
+    ctx = _ctx(DEFAULT_ORG_ID)
+    result = await _import_scheduled(engine, ctx, replicas=None, baseline=4)
+    assert result.valid
+
+    row = await _scheduled_row(engine)
+    assert row.scaling_schedule.baseline_replicas == 4
+
+
+@pytest.mark.asyncio
+async def test_import_reports_a_document_that_names_two_counts(
+    engine, no_gpu_lookup
+):
+    # The document's count reached only `replicas`, which validation replaces
+    # with the count the schedule computes, so it was dropped while the
+    # preview showed it applied (#7806).
+    ctx = _ctx(DEFAULT_ORG_ID)
+    result = await _import_scheduled(engine, ctx, replicas=3, baseline=0, dry_run=True)
+
+    assert result.valid is False
+    errors = [error for entry in result.entries for error in entry.errors]
+    assert len(errors) == 1
+    assert "replicas 3" in errors[0]
+    assert "baseline_replicas 0" in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_import_leaves_a_paused_schedule_count_alone(engine, no_gpu_lookup):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    result = await _import_scheduled(
+        engine, ctx, replicas=3, enabled="false", baseline=1
+    )
+    assert result.valid
+
+    row = await _scheduled_row(engine)
+    assert row.replicas == 3
+    assert row.scaling_schedule.baseline_replicas == 1
+
+
 @pytest.mark.asyncio
 async def test_import_reports_every_problem_on_its_own_entry(engine, no_gpu_lookup):
     ctx = _ctx(DEFAULT_ORG_ID)
