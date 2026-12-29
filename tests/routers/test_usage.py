@@ -151,6 +151,7 @@ async def test_get_usage_meta_returns_identity_filters_for_admin():
         "user",
         "api_key",
         "route",
+        "operation",
         "organization",
     ]
     # Reserved groups are hidden; the org filter drops the NULL-consumer row.
@@ -166,8 +167,13 @@ async def test_get_usage_meta_returns_identity_filters_for_admin():
         "api_requests",
         "image_count",
         "image_pixels",
+        "video_count",
+        "video_seconds",
+        "audio_characters",
+        "audio_seconds",
     ]
     assert "image_generation" in [item.key for item in response.operations]
+    assert "video_generation" in [item.key for item in response.operations]
     # user 12 still exists → not deleted; the NULL-id legacy row is deleted.
     assert response.filters.users[0].label == "alice"
     assert response.filters.users[0].deleted is False
@@ -230,6 +236,7 @@ async def test_get_usage_meta_hides_admin_only_options_for_regular_user():
         "date",
         "api_key",
         "route",
+        "operation",
     ]
     assert response.filters.users == []
     assert response.filters.routes == []

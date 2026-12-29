@@ -31,6 +31,7 @@ from gpustack.schemas.usage import (
     USAGE_GRANULARITY_HOUR,
     USAGE_GROUP_BY_API_KEY,
     USAGE_GROUP_BY_DATE,
+    USAGE_GROUP_BY_OPERATION,
     USAGE_GROUP_BY_ORGANIZATION,
     USAGE_GROUP_BY_ROUTE,
     USAGE_GROUP_BY_USER,
@@ -39,6 +40,10 @@ from gpustack.schemas.usage import (
     USAGE_METRIC_AVG_TOKENS_PER_REQUEST,
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
+    USAGE_METRIC_VIDEO_COUNT,
+    USAGE_METRIC_VIDEO_SECONDS,
+    USAGE_METRIC_AUDIO_CHARACTERS,
+    USAGE_METRIC_AUDIO_SECONDS,
     USAGE_METRIC_INPUT_CACHED_TOKENS,
     USAGE_METRIC_INPUT_TOKENS,
     USAGE_METRIC_LAST_ACTIVE,
@@ -76,6 +81,7 @@ EXPORT_COLUMN_TITLES: Dict[str, str] = {
     "organization_name": "Organization",
     "organization_kind": "Organization Type",
     "organization_deleted": "Organization Deleted",
+    "operation": "Operation",
     USAGE_METRIC_INPUT_TOKENS: "Input Tokens",
     USAGE_METRIC_INPUT_CACHED_TOKENS: "Input Tokens Cached",
     USAGE_METRIC_OUTPUT_TOKENS: "Output Tokens",
@@ -84,6 +90,10 @@ EXPORT_COLUMN_TITLES: Dict[str, str] = {
     USAGE_METRIC_AVG_TOKENS_PER_REQUEST: "Avg Tokens / Request",
     USAGE_METRIC_IMAGE_COUNT: "Images Generated",
     USAGE_METRIC_IMAGE_PIXELS: "Image Pixels",
+    USAGE_METRIC_VIDEO_COUNT: "Videos Generated",
+    USAGE_METRIC_VIDEO_SECONDS: "Video Seconds",
+    USAGE_METRIC_AUDIO_CHARACTERS: "Audio Characters",
+    USAGE_METRIC_AUDIO_SECONDS: "Audio Seconds",
     USAGE_METRIC_MODELS_CALLED: "Models Called",
     USAGE_METRIC_API_KEYS_USED: "API Keys Used",
     USAGE_METRIC_LAST_ACTIVE: "Last Active",
@@ -142,6 +152,10 @@ _METRIC_KEYS = [
     USAGE_METRIC_AVG_TOKENS_PER_REQUEST,
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
+    USAGE_METRIC_VIDEO_COUNT,
+    USAGE_METRIC_VIDEO_SECONDS,
+    USAGE_METRIC_AUDIO_CHARACTERS,
+    USAGE_METRIC_AUDIO_SECONDS,
     USAGE_METRIC_LAST_ACTIVE,
 ]
 
@@ -164,6 +178,8 @@ def _column_keys(
     keys: List[str] = []
     if USAGE_GROUP_BY_DATE in group_by:
         keys.append("date")
+    if USAGE_GROUP_BY_OPERATION in group_by:
+        keys.append("operation")
     # Dimension order follows the Usage page: Organization (broadest) first,
     # then Model, User, API Key. It is fixed here rather than taken from the
     # request's ``group_by`` so that two exports of the same dimensions always
@@ -264,6 +280,8 @@ def export_row(
     values: Dict[str, Any] = {}
     if USAGE_GROUP_BY_DATE in group_by:
         values["date"] = item.date.value if item.date else None
+    if USAGE_GROUP_BY_OPERATION in group_by:
+        values["operation"] = item.operation.value if item.operation else None
 
     dimension_by_key = {
         USAGE_GROUP_BY_ORGANIZATION: item.organization,

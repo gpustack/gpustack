@@ -121,6 +121,7 @@ from gpustack.server.metrics_collector import (
     flush_gateway_metrics_to_db,
 )
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
+from gpustack.server.video_usage_reconciler import VideoUsageReconciler
 from gpustack.server.resource_event_logger import ResourceEventLogger
 from gpustack.server.resource_usage_collector import ResourceUsageCollector
 from gpustack.server.storage_usage_collector import StorageUsageCollector
@@ -792,6 +793,19 @@ class Server:
         self._create_supervised_task("UsageDetailsArchiver", archiver.start)
 
         logger.debug("Usage details archiver started.")
+
+    def _start_video_usage_reconciler(self, app: FastAPI):
+        reconciler = VideoUsageReconciler(
+            get_proxy_client=lambda: getattr(app.state, "worker_http_client", None)
+            or getattr(app.state, "http_client", None),
+            get_no_proxy_client=lambda: getattr(
+                app.state, "worker_http_client_no_proxy", None
+            )
+            or getattr(app.state, "http_client_no_proxy", None),
+        )
+        self._create_supervised_task("VideoUsageReconciler", reconciler.start)
+
+        logger.debug("Video usage reconciler started.")
 
     def _start_resource_usage(self):
         """Start the resource-metering pipeline: event logger → collectors →
@@ -1952,6 +1966,9 @@ class Server:
 
         # Usage Details Archiver (move aged rows to archive table)
         self._start_usage_details_archiver()
+
+        # Video Usage Reconciler (reconcile pending async video generation jobs)
+        self._start_video_usage_reconciler(self._app)
 
         # Resource usage metering (event logger → collectors → archiver)
         self._start_resource_usage()
