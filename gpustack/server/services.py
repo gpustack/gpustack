@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
-from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.attributes import get_history, set_committed_value
 
 from gpustack.api.exceptions import (
     ConflictException,
@@ -83,7 +83,7 @@ from gpustack.server.cache import (
     locked_cached,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, event_bus
 from gpustack.server.db import async_session
 from gpustack.server.cache_services import (
     report_cache_warnings,
@@ -720,11 +720,29 @@ class PrincipalService:
         return result
 
 
-def _gpu_configs_history_changed(history) -> bool:
-    attr_history = history.gpu_device_configs.history
+def _gpu_configs_history_changed(worker: Worker, state_dict: dict) -> bool:
+    if "gpu_device_configs" not in state_dict:
+        return False
+    attr_history = get_history(worker, "gpu_device_configs")
     return bool(attr_history.deleted) or any(
         val is not None for val in attr_history.added
     )
+
+
+def _worker_old_cluster_name_key(
+    worker: Worker, committed: dict
+) -> Tuple[Optional[int], str]:
+    old_cluster_id = worker.cluster_id
+    if "cluster_id" in committed:
+        hist = get_history(worker, "cluster_id")
+        if hist.deleted:
+            old_cluster_id = hist.deleted[0]
+    old_name = worker.name
+    if "name" in committed:
+        hist = get_history(worker, "name")
+        if hist.deleted:
+            old_name = hist.deleted[0]
+    return (old_cluster_id, old_name)
 
 
 class WorkerService:
@@ -801,7 +819,7 @@ class WorkerService:
     async def update(
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
-        history = inspect(worker).attrs
+        state = inspect(worker)
         gpu_configs_changed = (
             (isinstance(source, dict) and "gpu_device_configs" in source)
             or (
@@ -809,20 +827,9 @@ class WorkerService:
                 and not isinstance(source, dict)
                 and hasattr(source, "gpu_device_configs")
             )
-            or _gpu_configs_history_changed(history)
+            or _gpu_configs_history_changed(worker, state.dict)
         )
-        old_key = (
-            (
-                history.cluster_id.history.deleted[0]
-                if history.cluster_id.history.deleted
-                else worker.cluster_id
-            ),
-            (
-                history.name.history.deleted[0]
-                if history.name.history.deleted
-                else worker.name
-            ),
-        )
+        old_key = _worker_old_cluster_name_key(worker, state.committed_state)
         result = await worker.update(self.session, source, **kwargs)
         await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker.name, sync_coordinator=False)
@@ -841,6 +848,7 @@ class WorkerService:
         *,
         sync_coordinator: bool = True,
         publish_event_ids: Optional[Set[int]] = None,
+        evict_by_id_cache: bool = True,
         **kwargs,
     ) -> int:
         if not workers:
@@ -849,23 +857,10 @@ class WorkerService:
         old_keys = []
         gpu_configs_changed_ids = []
         for worker in workers:
-            history = inspect(worker).attrs
-            if _gpu_configs_history_changed(history):
+            state = inspect(worker)
+            if _gpu_configs_history_changed(worker, state.dict):
                 gpu_configs_changed_ids.append(worker.id)
-            old_keys.append(
-                (
-                    (
-                        history.cluster_id.history.deleted[0]
-                        if history.cluster_id.history.deleted
-                        else worker.cluster_id
-                    ),
-                    (
-                        history.name.history.deleted[0]
-                        if history.name.history.deleted
-                        else worker.name
-                    ),
-                )
-            )
+            old_keys.append(_worker_old_cluster_name_key(worker, state.committed_state))
         if publish_event_ids is None:
             updated = await Worker.batch_update(self.session, workers)
         else:
@@ -874,9 +869,10 @@ class WorkerService:
             )
 
         for w, old_key in zip(workers, old_keys):
-            await delete_cache_by_key(
-                self.get_by_id, w.id, sync_coordinator=sync_coordinator
-            )
+            if evict_by_id_cache:
+                await delete_cache_by_key(
+                    self.get_by_id, w.id, sync_coordinator=sync_coordinator
+                )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -962,13 +958,17 @@ def get_worker_commit_gen(worker_id: int) -> int:
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
     if event.id is None:
         return
+    from gpustack.server.cluster_load import invalidate_worker_status_snapshot
+
     _worker_commit_gen[event.id] = _worker_commit_gen.get(event.id, 0) + 1
     invalidate_cache_by_key_sync(
         WorkerService.get_by_id, event.id, sync_coordinator=False
     )
+    invalidate_worker_status_snapshot(event.id)
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
+event_bus.add_remote_event_listener("worker", _invalidate_worker_cache_on_commit)
 
 
 async def collect_route_cache_names(

@@ -41,15 +41,19 @@ T1 = T0 + datetime.timedelta(seconds=5)
 T2 = T1 + datetime.timedelta(seconds=5)
 
 
-@pytest.fixture(autouse=True)
-def _empty_buffers():
+@pytest_asyncio.fixture(autouse=True)
+async def _empty_buffers():
+    from gpustack.server.cache import cache
+
     buffer.heartbeat_flush_buffer.clear()
     buffer.heartbeat_retry_buffer.clear()
     buffer.worker_status_flush_buffer.clear()
+    await cache.clear()
     yield
     buffer.heartbeat_flush_buffer.clear()
     buffer.heartbeat_retry_buffer.clear()
     buffer.worker_status_flush_buffer.clear()
+    await cache.clear()
 
 
 def _session_factory(**methods):
@@ -460,7 +464,7 @@ async def test_status_flush_keeps_status_column_when_batch_lacks_status(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "distributed,expected_ttl",
-    [(False, 35), (True, 15)],
+    [(False, 65), (True, 15)],
 )
 async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
     monkeypatch, engine, distributed, expected_ttl
@@ -498,6 +502,7 @@ async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
         from sqlalchemy import inspect as sa_inspect
 
         assert sa_inspect(cached).detached is True
+        assert "attrs" not in sa_inspect(cached).__dict__
         assert cached.created_at.tzinfo == datetime.timezone.utc
         assert cached.updated_at.tzinfo == datetime.timezone.utc
         assert cached.heartbeat_time.tzinfo == datetime.timezone.utc
@@ -510,6 +515,30 @@ async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
         assert wire["updated_at"].endswith("Z")
         assert wire["created_at"].endswith("Z")
         assert wire["heartbeat_time"].endswith("Z")
+
+        # Multi-worker batch flushes must write identical updated_at to DB and
+        # in-memory cache so warm-cache comparisons hit 100%.
+        await _add_workers(engine, 3)
+        for wid in (1, 2, 3):
+            buffer.worker_status_flush_buffer[wid] = {
+                "status": WorkerStatus(),
+                "heartbeat_time": received,
+            }
+        await buffer.flush_worker_status()
+        from sqlalchemy.orm import defer
+
+        from gpustack.server.cluster_load import _cached_ts_not_older
+
+        async with AsyncSession(engine, expire_on_commit=False) as verify_session:
+            lights = await Worker.all_by_fields(
+                verify_session, fields={}, options=[defer(Worker.status)]
+            )
+        for light in lights:
+            cached_row = cache_module.get_cache_by_key_sync(
+                WorkerService.get_by_id, light.id
+            )
+            assert cached_row is not None
+            assert _cached_ts_not_older(cached_row.updated_at, light.updated_at) is True
     finally:
         await cache_module.cache.clear()
 

@@ -4,20 +4,334 @@ import asyncio
 import json
 import logging
 import math
+from datetime import datetime, timezone
+from time import monotonic
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import func, literal_column
+from cachetools import LRUCache
+from sqlalchemy import Text, cast, func, literal_column
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.policies.resource_view import compute_workers_allocated
 from gpustack.schemas.clusters import Cluster, ClusterLoadSummary, WorkerPool
 from gpustack.schemas.models import Model, ModelInstance
-from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.workers import (
+    Maintenance,
+    SystemReserved,
+    Worker,
+    WorkerStateEnum,
+    WorkerStatus,
+)
+from gpustack.server.cache import (
+    get_cache_by_key_sync,
+    has_cached_instance_of,
+    is_distributed_cache_enabled,
+    register_cache_clear_hook,
+)
 from gpustack.utils.hardware_metrics import is_gpu_partition
 
 logger = logging.getLogger(__name__)
+
+
+def raw_worker_status_text_column():
+    """Select ``workers.status`` as plain text so PostgreSQL/asyncpg skips
+    decoding large JSON payloads synchronously on the main event loop."""
+    return cast(Worker.status, Text)
+
+
+def raw_worker_labels_text_column():
+    """Select ``workers.labels`` as plain text for off-loop or fast-path parsing."""
+    return cast(Worker.labels, Text)
+
+
+def raw_worker_maintenance_text_column():
+    """Select ``workers.maintenance`` as plain text to skip Pydantic validation
+    for default inactive rows during large-fleet scans."""
+    return cast(Worker.maintenance, Text)
+
+
+def raw_worker_system_reserved_text_column():
+    """Select ``workers.system_reserved`` as plain text to skip Pydantic
+    validation when unchanged or null during status flushes."""
+    return cast(Worker.system_reserved, Text)
+
+
+_INACTIVE_MAINTENANCE_JSON = frozenset(
+    {
+        '{"enabled": false, "message": null, "worker_proxy_heartbeat_lost": null}',
+        '{"enabled":false,"message":null,"worker_proxy_heartbeat_lost":null}',
+        '{"enabled": false, "message": null}',
+        '{"enabled":false,"message":null}',
+        '{"enabled": false}',
+        '{"enabled":false}',
+    }
+)
+_EMPTY_SYSTEM_RESERVED_JSON = frozenset(
+    {
+        '{"ram": null, "vram": null}',
+        '{"ram":null,"vram":null}',
+        "{}",
+    }
+)
+
+
+def parse_raw_maintenance(raw: Any) -> Optional[Maintenance]:
+    """Parse ``workers.maintenance`` from raw JSON text or dict with a fast path
+    for the common inactive default."""
+    if raw is None:
+        return None
+    if isinstance(raw, Maintenance):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        if not raw or raw == "null":
+            return None
+        if raw in _INACTIVE_MAINTENANCE_JSON:
+            return Maintenance.model_construct(
+                enabled=False, message=None, worker_proxy_heartbeat_lost=None
+            )
+        return Maintenance.model_validate_json(raw)
+    if isinstance(raw, dict):
+        if (
+            not raw.get("enabled")
+            and raw.get("message") is None
+            and raw.get("worker_proxy_heartbeat_lost") is None
+        ):
+            return Maintenance.model_construct(
+                enabled=False, message=None, worker_proxy_heartbeat_lost=None
+            )
+        return Maintenance.model_validate(raw)
+    return None
+
+
+def parse_raw_labels(raw: Any) -> Dict[str, str]:
+    """Parse ``workers.labels`` from raw JSON text or dict."""
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        if not raw or raw == "{}" or raw == "null":
+            return {}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def parse_raw_system_reserved(raw: Any) -> Optional[SystemReserved]:
+    """Parse ``workers.system_reserved`` from raw JSON text or dict."""
+    if raw is None:
+        return None
+    if isinstance(raw, SystemReserved):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str):
+        if not raw or raw == "null":
+            return None
+        if raw in _EMPTY_SYSTEM_RESERVED_JSON:
+            return SystemReserved.model_construct(ram=None, vram=None)
+        return SystemReserved.model_validate_json(raw)
+    if isinstance(raw, dict):
+        return SystemReserved.model_validate(raw)
+    return None
+
+
+_WORKER_STATUS_FETCH_CHUNK_SIZE = 1000
+# Bounded process-local cache of immutable WorkerStatus payloads validated
+# against authoritative DB ``updated_at`` timestamps. Keeping this separate
+# from ``WorkerService.get_by_id`` lets HA replicas retain a short 15s TTL for
+# mutable worker metadata while still avoiding repeated full-fleet status JSON
+# reads across 30s status report intervals.
+_WORKER_STATUS_SNAPSHOT_TTL_SECONDS = 90.0
+_WORKER_STATUS_SNAPSHOT_CACHE: LRUCache[int, Tuple[float, datetime, Any]] = LRUCache(
+    maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE
+)
+
+
+def _normalize_utc(ts: Optional[datetime]) -> Optional[datetime]:
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def _cached_ts_not_older(
+    cached_ts: Optional[datetime], db_ts: Optional[datetime]
+) -> bool:
+    cached_utc = _normalize_utc(cached_ts)
+    db_utc = _normalize_utc(db_ts)
+    if cached_utc is None or db_utc is None:
+        return False
+    return cached_utc >= db_utc
+
+
+def record_worker_status_snapshot(
+    worker_id: Optional[int],
+    updated_at: Optional[datetime],
+    status: Any,
+) -> None:
+    """Record an immutable status payload for ``(worker_id, updated_at)``."""
+    if worker_id is None or status is None:
+        return
+    utc_ts = _normalize_utc(updated_at)
+    if utc_ts is None:
+        return
+    now = monotonic()
+    existing = _WORKER_STATUS_SNAPSHOT_CACHE.get(worker_id)
+    if existing is not None:
+        existing_stored_at, existing_ts, existing_status = existing
+        if (now - existing_stored_at) < _WORKER_STATUS_SNAPSHOT_TTL_SECONDS:
+            if existing_ts > utc_ts:
+                return
+            # Prefer a parsed WorkerStatus model over raw JSON text for the same timestamp.
+            if (
+                existing_ts == utc_ts
+                and isinstance(existing_status, WorkerStatus)
+                and not isinstance(status, WorkerStatus)
+            ):
+                return
+    _WORKER_STATUS_SNAPSHOT_CACHE[worker_id] = (now, utc_ts, status)
+
+
+def get_worker_status_snapshot(
+    worker_id: int,
+    db_updated_at: Optional[datetime],
+    *,
+    require_model: bool = False,
+) -> Optional[Tuple[datetime, Any]]:
+    """Return ``(cached_utc_ts, status)`` when fresh and at least ``db_updated_at``."""
+    entry = _WORKER_STATUS_SNAPSHOT_CACHE.get(worker_id)
+    if entry is None:
+        return None
+    stored_at, cached_ts, status = entry
+    if (monotonic() - stored_at) >= _WORKER_STATUS_SNAPSHOT_TTL_SECONDS:
+        _WORKER_STATUS_SNAPSHOT_CACHE.pop(worker_id, None)
+        return None
+    if require_model and not isinstance(status, WorkerStatus):
+        return None
+    if not _cached_ts_not_older(cached_ts, db_updated_at):
+        return None
+    return cached_ts, status
+
+
+def invalidate_worker_status_snapshot(worker_id: Optional[int] = None) -> None:
+    """Evict one or all entries from the immutable worker status snapshot cache."""
+    if worker_id is None:
+        _WORKER_STATUS_SNAPSHOT_CACHE.clear()
+    else:
+        _WORKER_STATUS_SNAPSHOT_CACHE.pop(worker_id, None)
+
+
+register_cache_clear_hook(invalidate_worker_status_snapshot)
+
+
+def worker_status_snapshot_cache_size() -> int:
+    """Return the current number of cached worker status snapshots."""
+    return len(_WORKER_STATUS_SNAPSHOT_CACHE)
+
+
+def has_warm_worker_cache() -> bool:
+    """Return True when in-memory worker or HA status-snapshot caches are warm."""
+    return has_cached_instance_of(Worker) or (
+        is_distributed_cache_enabled() and bool(_WORKER_STATUS_SNAPSHOT_CACHE)
+    )
+
+
+async def resolve_worker_statuses(
+    session: AsyncSession,
+    id_and_updated_at: Sequence[Tuple[Optional[int], Optional[datetime]]],
+) -> Dict[int, Any]:
+    """Resolve worker statuses from warm ``WorkerService.get_by_id`` or
+    immutable status-snapshot cache entries whose ``updated_at`` matches the
+    authoritative DB row, falling back to a raw text status projection only for
+    cache misses or stale entries.
+
+    Callers supply IDs already filtered by their own SQL tenant/cluster/state
+    predicates, so visibility and freshness remain authoritative against the DB.
+    """
+    from gpustack.server.cache import fast_memory_cache_dict_and_affixes
+    from gpustack.server.services import WorkerService
+
+    statuses: Dict[int, Any] = {}
+    miss_ids: List[int] = []
+    miss_db_ts: Dict[int, Optional[datetime]] = {}
+    seen_misses: set[int] = set()
+    get_by_id = WorkerService.get_by_id
+    fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(get_by_id)
+
+    for worker_id, db_updated_at in id_and_updated_at:
+        if worker_id is None:
+            continue
+        if worker_id in statuses or worker_id in seen_misses:
+            continue
+        if db_updated_at is None:
+            cached = None
+        elif fast_dict is not None:
+            cached = fast_dict.get(f"{key_prefix}{worker_id}{key_suffix}")
+        else:
+            cached = get_cache_by_key_sync(get_by_id, worker_id)
+        if (
+            cached is not None
+            and isinstance(cached, Worker)
+            and "status" in cached.__dict__
+            and _cached_ts_not_older(cached.__dict__.get("updated_at"), db_updated_at)
+        ):
+            statuses[worker_id] = cached.__dict__["status"]
+            continue
+
+        snap = (
+            get_worker_status_snapshot(worker_id, db_updated_at)
+            if db_updated_at is not None
+            else None
+        )
+        if snap is not None:
+            statuses[worker_id] = snap[1]
+        else:
+            seen_misses.add(worker_id)
+            miss_ids.append(worker_id)
+            miss_db_ts[worker_id] = db_updated_at
+
+    if miss_ids:
+        for start in range(0, len(miss_ids), _WORKER_STATUS_FETCH_CHUNK_SIZE):
+            chunk = miss_ids[start : start + _WORKER_STATUS_FETCH_CHUNK_SIZE]
+            res = await session.exec(
+                select(Worker.id, raw_worker_status_text_column())
+                .where(col(Worker.id).in_(chunk))
+                .execution_options(autoflush=False)
+            )
+            rows = res.all() if res is not None else []
+            for wid, raw_status in rows:
+                if wid is not None:
+                    statuses[wid] = raw_status
+                    record_worker_status_snapshot(wid, miss_db_ts.get(wid), raw_status)
+
+    return statuses
+
+
+def session_dialect_name(session: Any) -> Optional[str]:
+    """Return the SQLAlchemy dialect name for a real DB session, or None for mocks."""
+    if session is None or not isinstance(session, AsyncSession):
+        return None
+    bind = getattr(session, "bind", None)
+    if bind is None:
+        get_bind = getattr(session, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+    name = getattr(getattr(bind, "dialect", None), "name", None)
+    if isinstance(name, str) and name in ("postgresql", "mysql", "sqlite"):
+        return name
+    return None
 
 
 def raw_gpu_device_count(raw_status: Any) -> int:

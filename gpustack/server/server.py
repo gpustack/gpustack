@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+import gc
 from multiprocessing import Process
 import os
 from pathlib import Path
@@ -353,6 +354,8 @@ class Server:
             gather_timeout=_SERVER_TASK_CANCEL_TIMEOUT_SECONDS,
         )
         self._write_server_pid_file()
+        prev_gc_threshold = gc.get_threshold()
+        gc_tuned = False
         try:
             self._run_migrations()
             await self._prepare_data()
@@ -444,6 +447,17 @@ class Server:
             else:
                 logger.info(serving_api_message)
 
+            # Freeze permanent startup objects (modules, schemas, SQLAlchemy
+            # mappers, Pydantic adapters) out of cyclic Gen-2 GC traversal and
+            # widen GC thresholds so large-fleet servers avoid multi-second
+            # stop-the-world Gen-2 pauses while refcounting and Gen-0/Gen-1
+            # continue reclaiming short-lived objects immediately.
+            if prev_gc_threshold == (700, 10, 10):
+                gc.collect()
+                gc.freeze()
+                gc.set_threshold(50000, 25, 150)
+                gc_tuned = True
+
             server = create_managed_uvicorn_server(config)
             self._uvicorn_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
@@ -451,6 +465,9 @@ class Server:
 
             await asyncio.gather(*self._async_tasks)
         finally:
+            if gc_tuned:
+                gc.unfreeze()
+                gc.set_threshold(*prev_gc_threshold)
             self._remove_server_pid_file()
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
@@ -1336,9 +1353,12 @@ class Server:
             session=session,
             fields={"deleted_at": None},
         )
+        from sqlalchemy.orm import defer
+
         workers = await Worker.all_by_fields(
             session=session,
             fields={"deleted_at": None},
+            options=[defer(Worker.status)],
         )
         fallback_route_ids = [
             ep.route_id
