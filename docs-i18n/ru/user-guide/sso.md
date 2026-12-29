@@ -224,7 +224,7 @@ GPUStack поддерживает протокол CAS (центральная �
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
-# Обязательно: задайте GPUSTACK_SERVER_EXTERNAL_URL или GPUSTACK_CAS_CALLBACK_URL
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
 GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"

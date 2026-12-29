@@ -220,7 +220,7 @@ CLI フラグの代わりに、環境変数でこれらのオプションを設�
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
-# 必須：GPUSTACK_SERVER_EXTERNAL_URL または GPUSTACK_CAS_CALLBACK_URL のいずれかを設定してください
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
 GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"

@@ -224,7 +224,7 @@ GPUStack 支持 CAS（Central Authentication Service）协议 2.0 和 3.0。登�
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
-# 必填：必须设置 GPUSTACK_SERVER_EXTERNAL_URL 或 GPUSTACK_CAS_CALLBACK_URL 之一
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
 GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
