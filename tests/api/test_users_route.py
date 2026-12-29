@@ -6,6 +6,7 @@ paths. Mock-based per :mod:`tests.api.test_p2_routes`.
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 from gpustack.api.exceptions import InternalServerErrorException, InvalidException
 from gpustack.routes import users as users_route
 from gpustack.schemas.users import AuthProviderEnum, UserCreate
@@ -105,7 +106,7 @@ def test_create_user_accepts_arbitrary_source_string():
     assert body.source == "Google"
 
 
-# ---- update_user / update_user_me password-bypass guards -------------------
+# ---- update_user password-bypass guards & update_user_me profile scope -----
 
 
 def _existing_user(source: AuthProviderEnum, *, user_id: int = 42):
@@ -280,7 +281,7 @@ def test_update_user_rejects_unknown_source_string():
     ``_resolve_external_user`` needs an exact enum match on the next
     login. Pydantic rejects at the schema layer, so a garbage value
     never reaches the DB write."""
-    with pytest.raises(Exception):  # pydantic ValidationError
+    with pytest.raises(ValidationError):
         users_route.UserUpdate(username="alice", source="banana")
 
 
@@ -289,7 +290,7 @@ def test_update_user_rejects_empty_source_string():
     it as "not switching", but the raw wire value would still land
     in the DB as ``""`` if it weren't rejected up front. Enum
     validation refuses it at the schema layer."""
-    with pytest.raises(Exception):  # pydantic ValidationError
+    with pytest.raises(ValidationError):
         users_route.UserUpdate(username="alice", source="")
 
 
@@ -441,17 +442,38 @@ async def test_update_user_source_switch_commits_once_at_end(monkeypatch):
     assert clear_kwargs.get("auto_commit") is False
 
 
-@pytest.mark.asyncio
-async def test_update_user_me_rejects_password_for_oidc_user():
-    session = MagicMock()
-    user = _existing_user(AuthProviderEnum.OIDC)
-    body = users_route.UserSelfUpdate(password="StrongPassw0rd!")
-    with pytest.raises(InvalidException):
-        await users_route.update_user_me(session=session, user=user, user_in=body)
+def test_user_self_update_rejects_password_field():
+    """Self-profile updates must not expose ``password`` and must reject any
+    non-empty ``password`` value so callers are directed to
+    ``POST /auth/update-password`` instead of receiving a silent 200 OK."""
+    assert "password" not in users_route.UserSelfUpdate.model_fields
+    with pytest.raises(ValidationError, match="POST /auth/update-password"):
+        users_route.UserSelfUpdate.model_validate(
+            {
+                "full_name": "Alice",
+                "avatar_url": "https://example.com/a.png",
+                "password": "StrongPassw0rd!",
+            }
+        )
+
+    for empty_value in (None, ""):
+        body = users_route.UserSelfUpdate.model_validate(
+            {
+                "full_name": "Alice",
+                "avatar_url": "https://example.com/a.png",
+                "password": empty_value,
+            }
+        )
+        assert body.model_dump() == {
+            "full_name": "Alice",
+            "avatar_url": "https://example.com/a.png",
+        }
 
 
 @pytest.mark.asyncio
-async def test_update_user_me_allows_password_for_local_user(monkeypatch):
+async def test_update_user_me_updates_profile_without_setting_password(monkeypatch):
+    """PUT /v2/users/me updates only profile fields and never invokes
+    ``set_password``."""
     session = MagicMock()
     user = _existing_user(AuthProviderEnum.Local)
 
@@ -466,9 +488,13 @@ async def test_update_user_me_allows_password_for_local_user(monkeypatch):
         users_route, "_to_user_public", AsyncMock(return_value=MagicMock())
     )
 
-    body = users_route.UserSelfUpdate(password="StrongPassw0rd!")
+    body = users_route.UserSelfUpdate.model_validate(
+        {"full_name": "Alice", "password": None}
+    )
     await users_route.update_user_me(session=session, user=user, user_in=body)
-    set_password_mock.assert_awaited_once()
+
+    service_instance.update.assert_awaited_once_with(user, {"display_name": "Alice"})
+    set_password_mock.assert_not_awaited()
 
 
 # ── UserListParams sort field mapping ──────────────────────────────

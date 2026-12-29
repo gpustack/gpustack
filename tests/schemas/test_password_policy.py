@@ -14,7 +14,6 @@ import gpustack.schemas.users as users_schemas
 from gpustack.schemas.users import (
     UpdatePassword,
     UserCreate,
-    UserSelfUpdate,
     UserUpdate,
 )
 from gpustack.security import (
@@ -37,13 +36,12 @@ MINIMUM_LENGTH_PASSWORD = ("Aa1!" + "x" * PASSWORD_MIN_LENGTH)[:PASSWORD_MIN_LEN
 NO_UPPERCASE_PASSWORD = "passw0rd!"
 
 # DTOs whose password field doubles as "leave the password alone".
-OPTIONAL_PASSWORD_DTOS = [UserCreate, UserUpdate, UserSelfUpdate]
+OPTIONAL_PASSWORD_DTOS = [UserCreate, UserUpdate]
 
 # Every DTO that sets a password, with the field that carries it.
 PASSWORD_SETTING_DTOS = [
     (UserCreate, "password"),
     (UserUpdate, "password"),
-    (UserSelfUpdate, "password"),
     (UpdatePassword, "new_password"),
 ]
 
@@ -55,7 +53,7 @@ def create_with(password):
 def build(dto, **kwargs):
     """Construct ``dto`` with only the fields it actually declares.
 
-    ``UserSelfUpdate`` has no ``username``, and pydantic drops unknown keys
+    ``UpdatePassword`` has no ``username``, and pydantic drops unknown keys
     silently, so passing one everywhere would quietly test something else.
     """
     accepted = {key: value for key, value in kwargs.items() if key in dto.model_fields}
@@ -127,7 +125,7 @@ def test_error_message_names_the_accepted_characters():
 
 @pytest.mark.parametrize("dto", OPTIONAL_PASSWORD_DTOS)
 def test_optional_password_dtos_enforce_the_policy(dto):
-    # All three reach `set_password`, so the policy has to hold on every one:
+    # Both reach `set_password`, so the policy has to hold on each one:
     # a route that skips it becomes a way to set a password the create route
     # would refuse.
     with pytest.raises(ValidationError, match="uppercase"):
@@ -201,7 +199,6 @@ def test_the_guard_above_covers_the_known_dtos():
     assert {name for name, _, _ in _password_dtos()} == {
         "UserCreate",
         "UserUpdate",
-        "UserSelfUpdate",
         "UpdatePassword",
     }
 

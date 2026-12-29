@@ -452,20 +452,11 @@ async def get_user_me(session: SessionDep, user: CurrentUserDep):
 async def update_user_me(
     session: SessionDep, user: CurrentUserDep, user_in: UserSelfUpdate
 ):
-    # See the guard in :func:`create_user` — same /login bypass.
-    if user.source != AuthProviderEnum.Local and user_in.password:
-        raise InvalidException(
-            message=f"Password must not be set for {user.source} users."
-        )
-
     try:
         update_data = user_in.model_dump(exclude_none=True)
         if "full_name" in update_data:
             update_data["display_name"] = update_data.pop("full_name")
-        plain = update_data.pop("password", None)
         await UserService(session).update(user, update_data)
-        if plain:
-            await set_password(session, user.id, plain)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update user: {e}")
 
