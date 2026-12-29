@@ -523,10 +523,23 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             f"{stages} workers with equal GPU counts."
         )
         if self._selected_gpu_workers:
-            message += (
-                " Set gpus_per_replica to PP times the number of GPUs per worker."
-            )
+            message += " " + self._manual_stage_hint(stages)
         self._add_message(message)
+
+    def _manual_stage_hint(self, stages: int) -> str:
+        width, remainder = divmod(self._gpu_count, stages)
+        if not remainder:
+            if len(self._selected_gpu_workers) < stages:
+                return f"Pin GPUs on {stages} different workers."
+            if self._model.distributed_inference_across_workers is False and any(
+                sum(len(indexes) >= width for indexes in workers.values()) >= stages
+                for workers in self._selected_gpu_indexes_by_gpu_type_and_worker.values()
+            ):
+                return (
+                    "Set distributed_inference_across_workers=true to split "
+                    "the replica across workers."
+                )
+        return "Set gpus_per_replica to PP times the number of GPUs per worker."
 
     def _manual_multi_worker_sort_key(
         self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
