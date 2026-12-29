@@ -1,0 +1,569 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack.api.tenant import TenantContext
+from gpustack.routes import clusters as clusters_route
+from gpustack.routes import dashboard as dashboard_route
+from gpustack.schemas.clusters import (
+    Cluster,
+    ClusterProvider,
+    ClusterPublic,
+    ClusterStateEnum,
+    WorkerPool,
+)
+from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DistributedServerCoordinateModeEnum,
+    DistributedServers,
+    Model,
+    ModelInstance,
+    ModelInstanceStateEnum,
+    ModelInstanceSubordinateWorker,
+    ModelStateEnum,
+)
+from gpustack.schemas.workers import (
+    CPUInfo,
+    GPUCoreInfo,
+    GPUDeviceConfig,
+    GPUDeviceStatus,
+    GPUMaintenance,
+    MemoryInfo,
+    Worker,
+    WorkerStateEnum,
+    WorkerStatus,
+)
+from gpustack.server import cluster_accelerators
+from gpustack.server import cluster_load
+from gpustack.server import dashboard_overview
+from gpustack.server.bus import Event, EventType
+from gpustack.server.cache import cache
+
+
+def _make_worker(
+    wid: int,
+    cluster_id: int = 1,
+    state: WorkerStateEnum = WorkerStateEnum.READY,
+    owner_principal_id: int = 1,
+    vendor: str = "nvidia",
+    vram_total: int = 80 * 1024**3,
+    gpu_util: float = 50.0,
+    vram_util: float = 25.0,
+    gpu_device_configs=None,
+    worker_pool_id=None,
+) -> Worker:
+    return Worker(
+        id=wid,
+        name=f"worker-{wid}",
+        hostname=f"worker-{wid}",
+        ip=f"10.0.{wid // 250}.{wid % 250 + 1}",
+        advertise_address=f"10.0.{wid // 250}.{wid % 250 + 1}",
+        ifname="eth0",
+        port=10150,
+        metrics_port=10151,
+        worker_uuid=f"uuid-{wid}",
+        cluster_id=cluster_id,
+        worker_pool_id=worker_pool_id,
+        owner_principal_id=owner_principal_id,
+        state=state,
+        gpu_device_configs=gpu_device_configs or {},
+        status=WorkerStatus(
+            cpu=CPUInfo(total=8, utilization_rate=20.0),
+            memory=MemoryInfo(total=64 * 1024**3, used=16 * 1024**3),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=0,
+                    name="H100",
+                    vendor=vendor,
+                    type="cuda",
+                    uuid=f"GPU-{wid}-0",
+                    core=GPUCoreInfo(total=100, utilization_rate=gpu_util),
+                    memory=MemoryInfo(
+                        total=vram_total,
+                        used=vram_total // 4,
+                        utilization_rate=vram_util,
+                    ),
+                )
+            ],
+        ),
+    )
+
+
+def test_compute_allocated_vram_restricts_to_referenced_ready_workers(monkeypatch):
+    seen_worker_ids = []
+    orig = cluster_load.compute_workers_allocated
+
+    def _recording(instances, worker_ids):
+        seen_worker_ids.append(set(worker_ids))
+        return orig(instances, worker_ids)
+
+    monkeypatch.setattr(cluster_load, "compute_workers_allocated", _recording)
+
+    mi_primary = ModelInstance(
+        id=1,
+        name="mi-1",
+        model_id=1,
+        model_name="m1",
+        cluster_id=1,
+        worker_id=2,
+        gpu_indexes=[0],
+        state=ModelInstanceStateEnum.RUNNING,
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10 * 1024**3}),
+        distributed_servers=DistributedServers(
+            mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+            subordinate_workers=[
+                ModelInstanceSubordinateWorker(
+                    worker_id=5,
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 6 * 1024**3}
+                    ),
+                )
+            ],
+        ),
+    )
+    ready_ids = set(range(1, 501))
+
+    # Empty instances short-circuit without calling compute_workers_allocated.
+    assert cluster_load._compute_allocated_vram([], ready_ids, 100 * 1024**3) == (
+        0,
+        0.0,
+    )
+    assert seen_worker_ids == []
+
+    # Active instances only pass the intersection of referenced and ready worker IDs.
+    allocated, rate = cluster_load._compute_allocated_vram(
+        [mi_primary], ready_ids, 100 * 1024**3
+    )
+    assert seen_worker_ids == [{2, 5}]
+    assert allocated == 16 * 1024**3
+    assert rate == 16.0
+
+
+@pytest.mark.asyncio
+async def test_cluster_load_cache_invalidation_and_mid_query_version_guard(monkeypatch):
+    await cache.clear()
+    monkeypatch.setattr(cluster_load, "_CLUSTER_LOAD_CACHE_MIN_WORKERS", 0)
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(WorkerPool.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+            await conn.run_sync(ModelInstance.__table__.create)
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(
+                WorkerPool(
+                    id=10,
+                    name="pool-10",
+                    cluster_id=1,
+                    owner_principal_id=1,
+                    instance_type="g1",
+                    os_image="ubuntu",
+                    image_name="img",
+                    replicas=2,
+                )
+            )
+            session.add(_make_worker(1, cluster_id=1, worker_pool_id=10))
+            session.add(
+                _make_worker(
+                    2,
+                    cluster_id=1,
+                    state=WorkerStateEnum.NOT_READY,
+                    worker_pool_id=10,
+                )
+            )
+            await session.commit()
+
+        # Verify SQL aggregate for worker pool counts.
+        async with AsyncSession(engine) as session:
+            assert await cluster_load.load_worker_pool_counts(session, 10) == (2, 1)
+
+        # Populate cluster bucket cache and verify summary counts reuse it.
+        async with AsyncSession(engine) as session:
+            c1 = Cluster(
+                id=1,
+                name="c1",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                owner_principal_id=1,
+            )
+            await cluster_load.populate_clusters_summary_and_load(session, [c1])
+            assert c1._workers == 2
+            assert c1._ready_workers == 1
+            assert c1._gpus == 2
+            assert 1 in cluster_load._CLUSTER_WORKER_BUCKET_CACHE
+
+            # load_cluster_summary_counts should hit the cached worker bucket.
+            counts = await cluster_load.load_cluster_summary_counts(session, 1)
+            assert counts == (2, 1, 2, 0)
+
+        # Moving a worker across clusters invalidates all cluster buckets.
+        cluster_load._invalidate_cluster_load_on_worker_event(
+            Event(
+                type=EventType.UPDATED,
+                id=1,
+                data=SimpleNamespace(cluster_id=2),
+                changed_fields={"cluster_id": ([1], [2])},
+            )
+        )
+        assert cluster_load._CLUSTER_WORKER_BUCKET_CACHE == {}
+
+        # A worker commit mid-fetch must prevent writing the in-flight result to cache.
+        orig_fetch = cluster_load._fetch_uncached_cluster_buckets
+
+        async def _fetch_with_concurrent_commit(session, uncached_ids):
+            result = await orig_fetch(session, uncached_ids)
+            cluster_load._invalidate_cluster_load_on_worker_event(
+                Event(
+                    type=EventType.UPDATED,
+                    id=1,
+                    data=SimpleNamespace(cluster_id=1),
+                    changed_fields={"state": (["ready"], ["not_ready"])},
+                )
+            )
+            return result
+
+        monkeypatch.setattr(
+            cluster_load,
+            "_fetch_uncached_cluster_buckets",
+            _fetch_with_concurrent_commit,
+        )
+        async with AsyncSession(engine) as session:
+            buckets = await cluster_load._load_cluster_worker_buckets(session, [1])
+            assert buckets[1]["workers"] == 2
+            assert 1 not in cluster_load._CLUSTER_WORKER_BUCKET_CACHE
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_overview_raw_projection_tenant_isolation_and_version_guard(
+    monkeypatch,
+):
+    await cache.clear()
+    monkeypatch.setattr(dashboard_overview, "_OVERVIEW_WORKER_STATS_CACHE_THRESHOLD", 0)
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+            await conn.run_sync(ModelInstance.__table__.create)
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c-org1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=10,
+                )
+            )
+            session.add(
+                Cluster(
+                    id=2,
+                    name="c-org2",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=20,
+                )
+            )
+            session.add(
+                _make_worker(1, cluster_id=1, owner_principal_id=10, gpu_util=60.0)
+            )
+            session.add(
+                _make_worker(
+                    2,
+                    cluster_id=2,
+                    owner_principal_id=20,
+                    state=WorkerStateEnum.NOT_READY,
+                )
+            )
+            session.add(
+                Model(
+                    id=1,
+                    name="m1",
+                    cluster_id=1,
+                    owner_principal_id=10,
+                    source="huggingface",
+                    huggingface_repo_id="org/m1",
+                    replicas=1,
+                    ready_replicas=1,
+                    state=ModelStateEnum.RUNNING,
+                )
+            )
+            session.add(
+                ModelInstance(
+                    id=1,
+                    name="mi-1",
+                    source="huggingface",
+                    huggingface_repo_id="org/m1",
+                    model_id=1,
+                    model_name="m1",
+                    cluster_id=1,
+                    worker_id=1,
+                    gpu_indexes=[0],
+                    owner_principal_id=10,
+                    state=ModelInstanceStateEnum.RUNNING,
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 20 * 1024**3}
+                    ),
+                )
+            )
+            await session.commit()
+
+        from gpustack.schemas.principals import PrincipalType
+
+        admin_ctx = TenantContext(
+            user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+            is_platform_admin=True,
+            current_principal_id=None,
+            org_role=None,
+        )
+        org1_ctx = TenantContext(
+            user=SimpleNamespace(id=10, kind=PrincipalType.USER),
+            is_platform_admin=False,
+            current_principal_id=10,
+            org_role=None,
+        )
+
+        async with AsyncSession(engine) as session:
+            summary_all = await dashboard_overview.get_resource_summary(
+                session, admin_ctx, owner_id=None
+            )
+            assert summary_all.workers.total == 2
+            assert summary_all.workers.unhealthy == 1
+            assert summary_all.gpus.total == 2
+            assert summary_all.gpu_utilization == 60.0
+            assert summary_all.vram_allocated == 20 * 1024**3
+            assert summary_all.vram_total == 80 * 1024**3
+
+            # Scoped org summary must only see org 10's worker.
+            summary_org1 = await dashboard_overview.get_resource_summary(
+                session, org1_ctx, owner_id=10
+            )
+            assert summary_org1.workers.total == 1
+            assert summary_org1.workers.unhealthy == 0
+            assert summary_org1.vram_allocated == 20 * 1024**3
+            assert 10 in dashboard_overview._OVERVIEW_WORKER_STATS_TTL_CACHE
+
+        # Commit landing between Cluster query and Worker query must skip caching.
+        dashboard_overview.invalidate_overview_worker_stats_cache()
+        orig_resolve = dashboard_overview.resolve_worker_statuses
+
+        async def _resolve_with_commit(session, pairs):
+            res = await orig_resolve(session, pairs)
+            cluster_load._invalidate_cluster_load_on_worker_event(
+                Event(
+                    type=EventType.UPDATED,
+                    id=1,
+                    data=SimpleNamespace(cluster_id=1),
+                    changed_fields={"state": (["ready"], ["not_ready"])},
+                )
+            )
+            return res
+
+        monkeypatch.setattr(
+            dashboard_overview, "resolve_worker_statuses", _resolve_with_commit
+        )
+        async with AsyncSession(engine) as session:
+            await dashboard_overview.get_resource_summary(
+                session, org1_ctx, owner_id=10
+            )
+            assert 10 not in dashboard_overview._OVERVIEW_WORKER_STATS_TTL_CACHE
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cluster_vendors_raw_projection_respects_maintenance_and_cache(
+    monkeypatch,
+):
+    await cache.clear()
+    monkeypatch.setattr(cluster_accelerators, "_CLUSTER_VENDORS_CACHE_THRESHOLD", 0)
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=1,
+                )
+            )
+            session.add(_make_worker(1, cluster_id=1, vendor="NVIDIA"))
+            session.add(
+                _make_worker(
+                    2,
+                    cluster_id=1,
+                    vendor="AMD",
+                    gpu_device_configs={
+                        "uuid:GPU-2-0": GPUDeviceConfig(
+                            uuid="GPU-2-0",
+                            maintenance=GPUMaintenance(enabled=True),
+                        ).model_dump()
+                    },
+                )
+            )
+            await session.commit()
+
+        async with AsyncSession(engine) as session:
+            vendors = await cluster_accelerators.cluster_vendors(session, 1)
+            assert vendors == {"nvidia"}
+            assert 1 in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
+
+        cluster_accelerators._invalidate_cluster_vendors_on_worker_event(
+            Event(
+                type=EventType.UPDATED,
+                id=1,
+                data=SimpleNamespace(cluster_id=1),
+                changed_fields={"state": (["ready"], ["not_ready"])},
+            )
+        )
+        assert 1 not in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_worker_summary_cache_isolated_by_tenant_and_version_guard(
+    monkeypatch,
+):
+    await cache.clear()
+    monkeypatch.setattr(
+        dashboard_route, "_DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS", 0
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    state=ClusterStateEnum.READY,
+                    owner_principal_id=10,
+                )
+            )
+            session.add(_make_worker(1, cluster_id=1, owner_principal_id=10))
+            session.add(_make_worker(2, cluster_id=1, owner_principal_id=20))
+            await session.commit()
+
+        async with AsyncSession(engine) as session:
+            with dashboard_route._dashboard_worker_summary_scope():
+                w10, g10, _ = await dashboard_route._load_dashboard_worker_summary(
+                    session, cluster_id=1, owner_principal_id=10
+                )
+                w20, g20, _ = await dashboard_route._load_dashboard_worker_summary(
+                    session, cluster_id=1, owner_principal_id=20
+                )
+                assert (w10, g10) == (1, 1)
+                assert (w20, g20) == (1, 1)
+                assert (1, 10) in dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE
+                assert (1, 20) in dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE
+
+        # Commit landing during scope must prevent caching the stale snapshot.
+        dashboard_route.invalidate_dashboard_worker_summary_cache()
+        async with AsyncSession(engine) as session:
+            with dashboard_route._dashboard_worker_summary_scope():
+                cluster_load._invalidate_cluster_load_on_worker_event(
+                    Event(
+                        type=EventType.UPDATED,
+                        id=1,
+                        data=SimpleNamespace(cluster_id=1),
+                        changed_fields={"state": (["ready"], ["not_ready"])},
+                    )
+                )
+                await dashboard_route._load_dashboard_worker_summary(
+                    session, cluster_id=1, owner_principal_id=10
+                )
+                assert (
+                    1,
+                    10,
+                ) not in dashboard_route._DASHBOARD_WORKER_SUMMARY_TTL_CACHE
+    finally:
+        await cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_redact_cluster_event_populates_summary_counts_and_is_cacheable(
+    monkeypatch,
+):
+    from gpustack.server import db as server_db
+
+    monkeypatch.setattr(server_db, "engine", object())
+
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(clusters_route, "async_session", lambda: _DummySessionCtx())
+    monkeypatch.setattr(
+        clusters_route,
+        "load_cluster_summary_counts",
+        AsyncMock(return_value=(12, 10, 96, 3)),
+    )
+
+    now = datetime.now(timezone.utc)
+    cluster_pub = ClusterPublic(
+        id=7,
+        name="c7",
+        provider=ClusterProvider.Docker,
+        state=ClusterStateEnum.READY,
+        created_at=now,
+        updated_at=now,
+        workers=0,
+        ready_workers=0,
+        gpus=0,
+        models=0,
+    )
+    event = Event(
+        type=EventType.UPDATED,
+        id=7,
+        data=cluster_pub,
+        changed_fields={"name": (["old"], ["c7"]), "k8s_options": (None, {})},
+    )
+    await clusters_route._redact_cluster_event(event)
+    assert getattr(clusters_route._redact_cluster_event, "_cacheable", False) is True
+    assert "k8s_options" not in event.changed_fields
+    assert cluster_pub.workers == 12
+    assert cluster_pub.ready_workers == 10
+    assert cluster_pub.gpus == 96
+    assert cluster_pub.models == 3

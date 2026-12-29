@@ -1,7 +1,11 @@
 """Build the common usage dashboard for an authorized consumption scope."""
 
+import asyncio
+import json
+import time
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from cachetools import TTLCache
 from sqlalchemy import and_, distinct, func, or_
@@ -40,7 +44,16 @@ from gpustack.schemas.models import (
     ModelStateEnum,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server import dashboard_usage as usage
+from gpustack.server.bus import event_bus
+from gpustack.server.cache import register_cache_clear_hook
+from gpustack.server.cluster_load import (
+    _instance_worker_ids,
+    resolve_worker_statuses,
+    session_dialect_name,
+    worker_cache_version,
+)
 from gpustack.utils.rollup_tz import resolve_rollup_tz
 
 _overview_cache = TTLCache(maxsize=128, ttl=15)
@@ -330,12 +343,265 @@ def _summarize_replicas(instances: List[ModelInstance]) -> DashboardResourceGrou
     )
 
 
+_OVERVIEW_WORKER_STATS_CACHE_TTL_SECONDS = 5.0
+_OVERVIEW_WORKER_STATS_LARGE_FLEET_TTL_SECONDS = 10.0
+_OVERVIEW_WORKER_STATS_LARGE_FLEET_THRESHOLD = 500
+_OVERVIEW_WORKER_STATS_CACHE_THRESHOLD = 100
+_OVERVIEW_WORKER_STATS_TTL_CACHE: Dict[
+    Optional[int], Tuple[float, "_OverviewWorkerStats"]
+] = {}
+_OVERVIEW_WORKER_STATS_LOCKS: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
+
+
+def _overview_stats_ttl(stats: "_OverviewWorkerStats") -> float:
+    if stats.worker_group.total >= _OVERVIEW_WORKER_STATS_LARGE_FLEET_THRESHOLD:
+        return _OVERVIEW_WORKER_STATS_LARGE_FLEET_TTL_SECONDS
+    return _OVERVIEW_WORKER_STATS_CACHE_TTL_SECONDS
+
+
+def _overview_stats_lock(owner_id: Optional[int]) -> asyncio.Lock:
+    loop_key = (id(asyncio.get_running_loop()), owner_id)
+    lock = _OVERVIEW_WORKER_STATS_LOCKS.get(loop_key)
+    if lock is None:
+        if len(_OVERVIEW_WORKER_STATS_LOCKS) >= 64:
+            for stale_key in [
+                k
+                for k, existing in _OVERVIEW_WORKER_STATS_LOCKS.items()
+                if not existing.locked()
+            ]:
+                _OVERVIEW_WORKER_STATS_LOCKS.pop(stale_key, None)
+        lock = asyncio.Lock()
+        _OVERVIEW_WORKER_STATS_LOCKS[loop_key] = lock
+    return lock
+
+
+@dataclass
+class _OverviewWorkerStats:
+    worker_group: DashboardResourceGroup
+    gpu_group: DashboardResourceGroup
+    gpu_utilization: Optional[float]
+    vram_utilization: Optional[float]
+    vram_total: int
+    ready_worker_ids: List[int]
+    ready_cluster_ids: Set[int]
+    ready_worker_id_set: frozenset[int] = frozenset()
+
+
+def invalidate_overview_worker_stats_cache(owner_id: Optional[int] = None) -> None:
+    if owner_id is None:
+        _OVERVIEW_WORKER_STATS_TTL_CACHE.clear()
+    else:
+        _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
+
+
+def _invalidate_overview_worker_stats_on_worker_event(_event: Any) -> None:
+    invalidate_overview_worker_stats_cache()
+
+
+register_post_commit_hook("worker", _invalidate_overview_worker_stats_on_worker_event)
+event_bus.add_remote_event_listener(
+    "worker", _invalidate_overview_worker_stats_on_worker_event
+)
+register_cache_clear_hook(invalidate_overview_worker_stats_cache)
+
+
+def _decode_overview_gpu_devices(raw_status: Any) -> List[Any]:
+    if not raw_status:
+        return []
+    if isinstance(raw_status, str):
+        try:
+            parsed = json.loads(raw_status)
+        except Exception:
+            return []
+        if not isinstance(parsed, dict):
+            return []
+        raw_devs = parsed.get('gpu_devices')
+        return raw_devs if isinstance(raw_devs, list) else []
+    if isinstance(raw_status, dict):
+        raw_devs = raw_status.get('gpu_devices')
+        return raw_devs if isinstance(raw_devs, list) else []
+    raw_devs = getattr(raw_status, 'gpu_devices', None)
+    return raw_devs if isinstance(raw_devs, list) else []
+
+
+def _gpu_state_bucket(wstate: Any, is_unhealthy: bool, is_ready: bool) -> str:
+    if is_unhealthy:
+        return 'offline'
+    if wstate == WorkerStateEnum.MAINTENANCE:
+        return 'maintenance'
+    return 'online' if is_ready else 'initializing'
+
+
+def _accumulate_ready_device_metrics(
+    devices: Sequence[Any], include_vram_total: bool
+) -> Tuple[float, int, float, int, int]:
+    gpu_sum = 0.0
+    gpu_count = 0
+    vram_sum = 0.0
+    vram_count = 0
+    vram_total = 0
+    for device in devices:
+        if device is None:
+            continue
+        is_dict = isinstance(device, dict)
+        gpu_rate = _device_utilization_rate(device, 'core')
+        if gpu_rate is not None:
+            gpu_sum += gpu_rate
+            gpu_count += 1
+        vram_rate = _device_utilization_rate(device, 'memory')
+        if vram_rate is not None:
+            vram_sum += vram_rate
+            vram_count += 1
+        if include_vram_total:
+            memory = (
+                device.get('memory') if is_dict else getattr(device, 'memory', None)
+            )
+            if memory is not None:
+                total = (
+                    memory.get('total')
+                    if isinstance(memory, dict)
+                    else getattr(memory, 'total', None)
+                )
+                if total is not None and total > 0:
+                    vram_total += int(total)
+    return gpu_sum, gpu_count, vram_sum, vram_count, vram_total
+
+
+def _aggregate_raw_overview_workers(
+    rows: Sequence[Tuple[Any, Any, Any, Any, Any]],
+) -> _OverviewWorkerStats:
+    worker_states: Dict[str, int] = {}
+    unhealthy_workers: List[Tuple[int, str, Any]] = []
+    gpu_states: Dict[str, int] = {}
+    total_gpus = 0
+    offline_gpus = 0
+    gpu_sum = 0.0
+    gpu_count = 0
+    vram_sum = 0.0
+    vram_count = 0
+    vram_total = 0
+    ready_worker_ids: List[int] = []
+    ready_cluster_ids: Set[int] = set()
+
+    for wid, wname, wcluster_id, wstate, raw_status in rows:
+        key = _state_value(wstate)
+        worker_states[key] = worker_states.get(key, 0) + 1
+        is_unhealthy = wstate in _UNHEALTHY_WORKER_STATES
+        if is_unhealthy:
+            unhealthy_workers.append((wid or 0, wname or '', wstate))
+
+        is_ready = wstate == WorkerStateEnum.READY
+        if is_ready and wid is not None:
+            ready_worker_ids.append(wid)
+            if wcluster_id is not None:
+                ready_cluster_ids.add(wcluster_id)
+
+        devices = _decode_overview_gpu_devices(raw_status)
+        device_count = len(devices)
+        if device_count > 0:
+            total_gpus += device_count
+            if is_unhealthy:
+                offline_gpus += device_count
+            gpu_key = _gpu_state_bucket(wstate, is_unhealthy, is_ready)
+            gpu_states[gpu_key] = gpu_states.get(gpu_key, 0) + device_count
+
+        if is_ready and devices:
+            gs, gc, vs, vc, vt = _accumulate_ready_device_metrics(
+                devices, wid is not None
+            )
+            gpu_sum += gs
+            gpu_count += gc
+            vram_sum += vs
+            vram_count += vc
+            vram_total += vt
+
+    unhealthy_workers.sort(
+        key=lambda item: (
+            _WORKER_SEVERITY.get(item[2], 99),
+            item[1],
+            item[0],
+        )
+    )
+    worker_group = DashboardResourceGroup(
+        total=len(rows),
+        unhealthy=len(unhealthy_workers),
+        states=worker_states,
+        unhealthy_items=[
+            DashboardResourceItem(id=item[0], name=item[1], state=_state_value(item[2]))
+            for item in unhealthy_workers[:_MAX_UNHEALTHY_ITEMS]
+        ],
+    )
+    gpu_group = DashboardResourceGroup(
+        total=total_gpus,
+        unhealthy=offline_gpus,
+        states=gpu_states,
+        unhealthy_items=[],
+    )
+    return _OverviewWorkerStats(
+        worker_group=worker_group,
+        gpu_group=gpu_group,
+        gpu_utilization=round(gpu_sum / gpu_count, 1) if gpu_count > 0 else None,
+        vram_utilization=round(vram_sum / vram_count, 1) if vram_count > 0 else None,
+        vram_total=vram_total,
+        ready_worker_ids=ready_worker_ids,
+        ready_cluster_ids=ready_cluster_ids,
+        ready_worker_id_set=frozenset(ready_worker_ids),
+    )
+
+
+async def _load_overview_worker_stats(
+    session: AsyncSession,
+    owner_id: Optional[int],
+    captured_version: int,
+) -> _OverviewWorkerStats:
+    now = time.monotonic()
+    cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
+    if cached is not None and (now - cached[0]) < _overview_stats_ttl(cached[1]):
+        return cached[1]
+
+    async with _overview_stats_lock(owner_id):
+        now = time.monotonic()
+        cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
+        if cached is not None and (now - cached[0]) < _overview_stats_ttl(cached[1]):
+            return cached[1]
+
+        stmt = select(
+            Worker.id,
+            Worker.updated_at,
+            Worker.name,
+            Worker.cluster_id,
+            Worker.state,
+        ).where(Worker.deleted_at.is_(None))
+        if owner_id is not None:
+            stmt = stmt.where(Worker.owner_principal_id == owner_id)
+        res = await session.exec(stmt.execution_options(autoflush=False))
+        light_rows = list(res.all()) if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        rows = [
+            (row[0], row[2], row[3], row[4], statuses_by_id.get(row[0]))
+            for row in light_rows
+        ]
+        if len(rows) > _OVERVIEW_WORKER_STATS_CACHE_THRESHOLD:
+            stats = await asyncio.to_thread(_aggregate_raw_overview_workers, rows)
+            if worker_cache_version() == captured_version:
+                _OVERVIEW_WORKER_STATS_TTL_CACHE[owner_id] = (time.monotonic(), stats)
+            else:
+                _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
+        else:
+            stats = _aggregate_raw_overview_workers(rows)
+            _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
+        return stats
+
+
 async def get_resource_summary(
     session: AsyncSession,
     ctx: TenantContext,
     owner_id: Optional[int] = None,
 ) -> DashboardResourceSummary:
     """Summarize live system inventory in caller scope independent of usage filters."""
+    captured_version = worker_cache_version()
     statement = select(Cluster).where(
         Cluster.deleted_at.is_(None), *cluster_visibility_conditions(ctx, Cluster)
     )
@@ -345,39 +611,91 @@ async def get_resource_summary(
     if owner_id is not None:
         fields['owner_principal_id'] = owner_id
 
-    workers = await Worker.all_by_fields(session, fields=fields)
     models = await Model.all_by_fields(session, fields=fields)
     instances = await ModelInstance.all_by_fields(session, fields=fields)
-    worker_group, gpu_group = _summarize_workers_and_gpus(workers)
-    gpu_utilization, vram_utilization = _summarize_gpu_utilization(workers)
-    vram_instances = instances
-    if owner_id is not None:
-        ready_workers = [
-            worker
-            for worker in workers
-            if worker.state == WorkerStateEnum.READY and worker.id is not None
-        ]
-        ready_worker_ids = {worker.id for worker in ready_workers}
-        ready_cluster_ids = {
-            worker.cluster_id
-            for worker in ready_workers
-            if getattr(worker, 'cluster_id', None) is not None
-        }
-        if ready_cluster_ids:
-            vram_instances = await ModelInstance.all_by_fields(
-                session,
-                fields={'deleted_at': None},
-                extra_conditions=[col(ModelInstance.cluster_id).in_(ready_cluster_ids)],
-            )
-        elif ready_worker_ids:
-            vram_instances = await ModelInstance.all_by_fields(
-                session,
-                fields={'deleted_at': None},
-                extra_conditions=[col(ModelInstance.worker_id).in_(ready_worker_ids)],
-            )
+
+    if session_dialect_name(session):
+        stats = await _load_overview_worker_stats(session, owner_id, captured_version)
+        worker_group = stats.worker_group
+        gpu_group = stats.gpu_group
+        gpu_utilization = stats.gpu_utilization
+        vram_utilization = stats.vram_utilization
+        vram_instances = instances
+        if owner_id is not None:
+            if stats.ready_cluster_ids:
+                vram_instances = await ModelInstance.all_by_fields(
+                    session,
+                    fields={'deleted_at': None},
+                    extra_conditions=[
+                        col(ModelInstance.cluster_id).in_(stats.ready_cluster_ids)
+                    ],
+                )
+            elif stats.ready_worker_ids:
+                vram_instances = await ModelInstance.all_by_fields(
+                    session,
+                    fields={'deleted_at': None},
+                    extra_conditions=[
+                        col(ModelInstance.worker_id).in_(stats.ready_worker_ids)
+                    ],
+                )
+            else:
+                vram_instances = []
+        if stats.vram_total <= 0:
+            vram_allocated, vram_total = None, None
+        elif not vram_instances:
+            vram_allocated, vram_total = 0, stats.vram_total
         else:
-            vram_instances = []
-    vram_allocated, vram_total = _summarize_vram_allocation(workers, vram_instances)
+            ready_set = stats.ready_worker_id_set or frozenset(stats.ready_worker_ids)
+            relevant_worker_ids = _instance_worker_ids(vram_instances) & ready_set
+            if not relevant_worker_ids:
+                vram_allocated = 0
+            else:
+                allocated_by_worker = compute_workers_allocated(
+                    vram_instances, relevant_worker_ids
+                )
+                vram_allocated = sum(
+                    int(vram)
+                    for allocated in allocated_by_worker.values()
+                    for vram in allocated.vram.values()
+                    if vram
+                )
+            vram_total = stats.vram_total
+    else:
+        workers = await Worker.all_by_fields(session, fields=fields)
+        worker_group, gpu_group = _summarize_workers_and_gpus(workers)
+        gpu_utilization, vram_utilization = _summarize_gpu_utilization(workers)
+        vram_instances = instances
+        if owner_id is not None:
+            ready_workers = [
+                worker
+                for worker in workers
+                if worker.state == WorkerStateEnum.READY and worker.id is not None
+            ]
+            ready_worker_ids = {worker.id for worker in ready_workers}
+            ready_cluster_ids = {
+                worker.cluster_id
+                for worker in ready_workers
+                if getattr(worker, 'cluster_id', None) is not None
+            }
+            if ready_cluster_ids:
+                vram_instances = await ModelInstance.all_by_fields(
+                    session,
+                    fields={'deleted_at': None},
+                    extra_conditions=[
+                        col(ModelInstance.cluster_id).in_(ready_cluster_ids)
+                    ],
+                )
+            elif ready_worker_ids:
+                vram_instances = await ModelInstance.all_by_fields(
+                    session,
+                    fields={'deleted_at': None},
+                    extra_conditions=[
+                        col(ModelInstance.worker_id).in_(ready_worker_ids)
+                    ],
+                )
+            else:
+                vram_instances = []
+        vram_allocated, vram_total = _summarize_vram_allocation(workers, vram_instances)
 
     return DashboardResourceSummary(
         clusters=_summarize_clusters(clusters),

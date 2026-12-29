@@ -1,10 +1,10 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, Iterator, List, Optional, Tuple
+from time import monotonic
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import asyncio
 from fastapi import APIRouter, Query
-from sqlalchemy import literal_column
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -32,6 +32,16 @@ from gpustack.schemas.users import User
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas import Worker, Cluster
 from gpustack.schemas.model_provider import ModelProvider
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import event_bus
+from gpustack.server.cache import register_cache_clear_hook
+from gpustack.server.cluster_load import (
+    has_warm_worker_cache,
+    raw_worker_status_text_column,
+    resolve_worker_statuses,
+    session_dialect_name,
+    worker_cache_version,
+)
 from gpustack.server.system_load import summarize_worker_rows
 
 router = APIRouter()
@@ -41,15 +51,71 @@ _DASHBOARD_WORKER_SUMMARY: ContextVar[
         Dict[Tuple[Optional[int], Optional[int]], Tuple[int, int, List[SystemLoad]]]
     ]
 ] = ContextVar("_DASHBOARD_WORKER_SUMMARY", default=None)
+_DASHBOARD_WORKER_SUMMARY_VERSION: ContextVar[Optional[int]] = ContextVar(
+    "_DASHBOARD_WORKER_SUMMARY_VERSION", default=None
+)
+
+_DASHBOARD_WORKER_SUMMARY_TTL_SECONDS = 5.0
+_DASHBOARD_WORKER_SUMMARY_LARGE_TTL_SECONDS = 10.0
+_DASHBOARD_WORKER_SUMMARY_LARGE_MIN_WORKERS = 500
+_DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS = 100
+_DASHBOARD_WORKER_SUMMARY_TTL_CACHE: Dict[
+    Tuple[Optional[int], Optional[int]], Tuple[float, Tuple[int, int, List[SystemLoad]]]
+] = {}
+_DASHBOARD_WORKER_SUMMARY_LOCKS: Dict[
+    Tuple[int, Tuple[Optional[int], Optional[int]]], asyncio.Lock
+] = {}
+
+
+def _dashboard_summary_lock(
+    cache_key: Tuple[Optional[int], Optional[int]],
+) -> asyncio.Lock:
+    loop_key = (id(asyncio.get_running_loop()), cache_key)
+    lock = _DASHBOARD_WORKER_SUMMARY_LOCKS.get(loop_key)
+    if lock is None:
+        if len(_DASHBOARD_WORKER_SUMMARY_LOCKS) >= 64:
+            for stale_key in [
+                k
+                for k, existing in _DASHBOARD_WORKER_SUMMARY_LOCKS.items()
+                if not existing.locked()
+            ]:
+                _DASHBOARD_WORKER_SUMMARY_LOCKS.pop(stale_key, None)
+        lock = asyncio.Lock()
+        _DASHBOARD_WORKER_SUMMARY_LOCKS[loop_key] = lock
+    return lock
+
+
+def _dashboard_summary_ttl(summary: Tuple[int, int, List[SystemLoad]]) -> float:
+    if summary[0] >= _DASHBOARD_WORKER_SUMMARY_LARGE_MIN_WORKERS:
+        return _DASHBOARD_WORKER_SUMMARY_LARGE_TTL_SECONDS
+    return _DASHBOARD_WORKER_SUMMARY_TTL_SECONDS
+
+
+def invalidate_dashboard_worker_summary_cache() -> None:
+    """Clear the short-TTL dashboard worker summary cache."""
+    _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.clear()
+
+
+def _invalidate_dashboard_summary_on_worker_event(_event: Any) -> None:
+    invalidate_dashboard_worker_summary_cache()
+
+
+register_post_commit_hook("worker", _invalidate_dashboard_summary_on_worker_event)
+event_bus.add_remote_event_listener(
+    "worker", _invalidate_dashboard_summary_on_worker_event
+)
+register_cache_clear_hook(invalidate_dashboard_worker_summary_cache)
 
 
 @contextmanager
 def _dashboard_worker_summary_scope() -> Iterator[None]:
     """Share one raw Worker projection between get_resource_counts and get_system_load."""
     token = _DASHBOARD_WORKER_SUMMARY.set({})
+    version_token = _DASHBOARD_WORKER_SUMMARY_VERSION.set(worker_cache_version())
     try:
         yield
     finally:
+        _DASHBOARD_WORKER_SUMMARY_VERSION.reset(version_token)
         _DASHBOARD_WORKER_SUMMARY.reset(token)
 
 
@@ -63,16 +129,62 @@ async def _load_dashboard_worker_summary(
     if cache is not None and cache_key in cache:
         return cache[cache_key]
 
-    stmt = select(Worker.cluster_id, Worker.state, literal_column("workers.status"))
-    if cluster_id is not None:
-        stmt = stmt.where(Worker.cluster_id == cluster_id)
-    if owner_principal_id is not None:
-        stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
-    rows = (await session.exec(stmt)).all()
-    if len(rows) > 100:
-        summary = await asyncio.to_thread(summarize_worker_rows, rows)
-    else:
-        summary = summarize_worker_rows(rows)
+    ttl_entry = _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.get(cache_key)
+    if ttl_entry is not None and (monotonic() - ttl_entry[0]) < _dashboard_summary_ttl(
+        ttl_entry[1]
+    ):
+        summary = ttl_entry[1]
+        if cache is not None:
+            cache[cache_key] = summary
+        return summary
+
+    async with _dashboard_summary_lock(cache_key):
+        ttl_entry = _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.get(cache_key)
+        if ttl_entry is not None and (
+            monotonic() - ttl_entry[0]
+        ) < _dashboard_summary_ttl(ttl_entry[1]):
+            summary = ttl_entry[1]
+            if cache is not None:
+                cache[cache_key] = summary
+            return summary
+
+        captured_version = _DASHBOARD_WORKER_SUMMARY_VERSION.get()
+        if captured_version is None:
+            captured_version = worker_cache_version()
+
+        if session_dialect_name(session) is not None and has_warm_worker_cache():
+            stmt = select(Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state)
+            if cluster_id is not None:
+                stmt = stmt.where(Worker.cluster_id == cluster_id)
+            if owner_principal_id is not None:
+                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+            light_rows = (
+                await session.exec(stmt.execution_options(autoflush=False))
+            ).all()
+            statuses_by_id = await resolve_worker_statuses(
+                session, [(row[0], row[1]) for row in light_rows]
+            )
+            rows = [(row[2], row[3], statuses_by_id.get(row[0])) for row in light_rows]
+        else:
+            stmt = select(
+                Worker.cluster_id, Worker.state, raw_worker_status_text_column()
+            )
+            if cluster_id is not None:
+                stmt = stmt.where(Worker.cluster_id == cluster_id)
+            if owner_principal_id is not None:
+                stmt = stmt.where(Worker.owner_principal_id == owner_principal_id)
+            rows = (await session.exec(stmt.execution_options(autoflush=False))).all()
+        if len(rows) > 100:
+            summary = await asyncio.to_thread(summarize_worker_rows, rows)
+        else:
+            summary = summarize_worker_rows(rows)
+        if (
+            worker_cache_version() == captured_version
+            and summary[0] > _DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS
+        ):
+            _DASHBOARD_WORKER_SUMMARY_TTL_CACHE[cache_key] = (monotonic(), summary)
+        else:
+            _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.pop(cache_key, None)
     if cache is not None:
         cache[cache_key] = summary
     return summary
