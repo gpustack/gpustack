@@ -13,6 +13,7 @@ from gpustack.schemas.clusters import (
     Cluster,
     ClusterCreate,
     ClusterProvider,
+    ClusterPublic,
     ClusterUpdate,
 )
 from gpustack.schemas.principals import OrgRole, PrincipalType
@@ -29,9 +30,12 @@ def context(admin=False, principal_id=101):
 
 @pytest.fixture
 def binding(monkeypatch):
+    now = datetime.now(timezone.utc)
     cluster = Cluster(
         id=10,
         name="cloud",
+        created_at=now,
+        updated_at=now,
         owner_principal_id=101,
         provider=ClusterProvider.DigitalOcean,
         credential_id=20,
@@ -142,7 +146,8 @@ async def test_cluster_accepts_credential_of_its_owner(
 ):
     result = await call_cluster_route(binding, operation, context(admin, principal_id))
 
-    assert result is binding.cluster
+    assert isinstance(result, ClusterPublic)
+    assert result.id == binding.cluster.id
     binding.lookup.assert_awaited_once_with(binding.session, 20)
     if operation == "create":
         binding.create.assert_awaited_once()
