@@ -193,6 +193,7 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
     from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.model_routes import ModelRoute
     from gpustack.schemas.models import Model, ModelInstance
+    from gpustack.schemas.mcp_servers import McpServer
 
     blockers: list[str] = []
     for resource_cls, label in (
@@ -205,6 +206,7 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
         (CloudCredential, "cloud_credentials"),
         (Benchmark, "benchmarks"),
         (InferenceBackend, "inference_backends"),
+        (McpServer, "mcp_servers"),
     ):
         stmt = (
             select(resource_cls.id)

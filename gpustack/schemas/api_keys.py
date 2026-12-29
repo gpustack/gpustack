@@ -16,17 +16,17 @@ class PermissionScope(str, Enum):
     """
     Permission scope for API key access control.
 
-    Currently supports coarse-grained scopes. Future extensions may include:
-    - management.readonly: Read-only API access (GET requests only)
-    - management.write: Full API write access
-    - inference.chat: Chat completion endpoints only
-    - inference.embeddings: Embeddings endpoints only
-    - inference.completions: Completions endpoints only
+    Coarse-grained scopes. ``ALL`` admits everything; ``MANAGEMENT`` and
+    ``INFERENCE`` are disjoint, and ``MCP`` is a third peer: an inference-only
+    key does not reach the MCP hub or a non-public MCP server (a ``PUBLIC``
+    server is anonymous-callable, as a public model route is), and an
+    MCP-only key does not reach model routes.
     """
 
     ALL = "*"
     MANAGEMENT = "management"
     INFERENCE = "inference"
+    MCP = "mcp"
 
 
 class ApiKeyUpdate(SQLModel):

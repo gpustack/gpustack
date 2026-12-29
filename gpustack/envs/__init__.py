@@ -252,6 +252,19 @@ GATEWAY_AUTH_MAX_CR_BYTES = int(
     os.getenv("GPUSTACK_GATEWAY_AUTH_MAX_CR_BYTES", 1_100_000)
 )
 
+# MCP server tool discovery: the connection probe and the catalog sync. The
+# control plane speaks to the upstream MCP server directly, so every one of
+# these bounds a request this server makes to an address an operator supplied.
+MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS = int(
+    os.getenv("GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS", 15)
+)
+MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES = int(
+    os.getenv("GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES", 1_048_576)
+)
+MCP_TOOLS_DISCOVER_MAX_TOOLS = int(
+    os.getenv("GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS", 500)
+)
+
 # Server Cache
 SERVER_CACHE_TTL_SECONDS = int(os.getenv("GPUSTACK_SERVER_CACHE_TTL_SECONDS", 600))
 AUTH_CACHE_TTL_SECONDS = int(os.getenv("GPUSTACK_AUTH_CACHE_TTL_SECONDS", 3600))

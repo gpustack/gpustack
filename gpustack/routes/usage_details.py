@@ -191,6 +191,13 @@ _ROW_COLUMNS = (
     # Image generation is metered in images and pixels rather than tokens.
     "image_count",
     "image_pixel_count",
+    # MCP tool-call dimensions: ``call_type`` tells an MCP row from a model
+    # row, ``tool_name`` names the function the call invoked.
+    "call_type",
+    "tool_name",
+    # MCP call body sizes, shown in place of tokens on an MCP row.
+    "input_bytes",
+    "output_bytes",
 )
 
 
@@ -636,6 +643,10 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
         image_pixels=image_pixels,
         ttft_ms=row.ttft_ms,
         archived=bool(row.archived),
+        call_type=row.call_type,
+        tool_name=row.tool_name,
+        input_bytes=row.input_bytes,
+        output_bytes=row.output_bytes,
     )
 
 

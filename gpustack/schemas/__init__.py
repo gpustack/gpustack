@@ -180,6 +180,17 @@ from gpustack.schemas.model_routes import (
     ModelRouteTargetPublic,
     ModelRouteTargetsPublic,
 )
+from gpustack.schemas.mcp_servers import (  # noqa: F401  table registration
+    McpServer,
+    McpServerCreate,
+    McpServerUpdate,
+    McpServerPublic,
+    McpServersPublic,
+    McpServerListParams,
+    McpServerPrincipalLink,
+    McpTool,
+    McpToolPrincipalLink,
+)
 from gpustack.schemas.principals import (
     Principal,
     PrincipalMembership,
@@ -404,6 +415,15 @@ __all__ = [
     "ModelRouteTargetUpdate",
     "ModelRouteTargetPublic",
     "ModelRouteTargetsPublic",
+    "McpServer",
+    "McpServerCreate",
+    "McpServerUpdate",
+    "McpServerPublic",
+    "McpServersPublic",
+    "McpServerListParams",
+    "McpServerPrincipalLink",
+    "McpTool",
+    "McpToolPrincipalLink",
     "ModelUsageDetails",
     "ModelUsageDetailsArchive",
     "Principal",

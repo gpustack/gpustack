@@ -297,6 +297,15 @@ class UsageDetailsItem(BaseModel):
     # Whether the row was read from the archive table — i.e. it is past the
     # hot-table retention window.
     archived: bool = False
+    # ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call.
+    call_type: Optional[str] = None
+    # The MCP function the call invoked, namespaced ``provider___tool``; null
+    # on a model row.
+    tool_name: Optional[str] = None
+    # Request / response body sizes for an MCP call; null on a model row,
+    # whose consumption the token columns already carry.
+    input_bytes: Optional[int] = None
+    output_bytes: Optional[int] = None
 
 
 class UsageDetailsSummary(BaseModel):

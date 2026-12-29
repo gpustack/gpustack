@@ -268,7 +268,7 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_uses_one_revision_after_monitoring():
+def test_the_revision_graph_has_a_single_head():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
@@ -357,9 +357,36 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     # table: NOT NULL with a default, like the policy. Covered on its own in
     # test_request_priority_migration.
     default_column = ("request_priority_classes", "is_default")
-    assert columns == existing_columns | set(expected) | usage_columns | {
+    # The MCP servers' authorization mode: NOT NULL with a default, so every
+    # existing server reads as governed. Covered on its own in
+    # test_mcp_server_tables.
+    authz_column = ("mcp_servers", "authz")
+    # MCP tool-call usage shares the usage tables: a NOT NULL ``call_type``
+    # defaulting to ``model`` plus nullable MCP dimensions, on the rollup and
+    # both per-request tables. Covered on their own in
+    # test_mcp_usage_columns_migration.
+    mcp_usage_columns = {
+        ("model_usages", column)
+        for column in ("call_type", "mcp_server_id", "tool_name")
+    } | {
+        (table, column)
+        for table in ("model_usage_details", "model_usage_details_archive")
+        for column in (
+            "call_type",
+            "mcp_server_id",
+            "tool_name",
+            "mcp_session_id",
+            "input_bytes",
+            "output_bytes",
+            "mcp_error",
+        )
+    }
+    assert columns == existing_columns | set(
+        expected
+    ) | usage_columns | mcp_usage_columns | {
         policy_column,
         default_column,
+        authz_column,
     }
     (policy_call,) = [
         call
@@ -368,6 +395,13 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     ]
     assert policy_call.args[1].nullable is False
     assert str(policy_call.args[1].server_default.arg) == "DECREASE_ONLY"
+    (authz_call,) = [
+        call
+        for call in op.add_column.call_args_list
+        if (call.args[0], call.args[1].name) == authz_column
+    ]
+    assert authz_call.args[1].nullable is False
+    assert str(authz_call.args[1].server_default.arg) == "governed"
 
     nullable = [
         call
@@ -387,11 +421,13 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     migration.downgrade()
     migration.downgrade()
     # The default mark goes with the classes table, which the downgrade drops
-    # whole rather than column by column; its pair stays in this bookkeeping.
+    # whole rather than column by column, and so does the MCP authorization
+    # mode with its table; both pairs stay in this bookkeeping.
     # The plain number columns stay or are added back: each grant is written
     # onto one as its value before the column naming its class is dropped.
     assert columns == existing_columns | {
         default_column,
+        authz_column,
         ("principals", "request_priority"),
         ("api_keys", "request_priority"),
     }
@@ -399,7 +435,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     assert dropped == (
         {(table, column) for (table, column) in expected}
         - {("api_keys", "request_priority")}
-    ) | set(usage_columns) | {policy_column}
+    ) | set(usage_columns) | mcp_usage_columns | {policy_column}
 
 
 def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path):

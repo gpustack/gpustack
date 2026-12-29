@@ -499,6 +499,10 @@ def _row(**overrides):
         "image_count": 0,
         "image_pixel_count": 0,
         "archived": True,
+        "call_type": "model",
+        "tool_name": None,
+        "input_bytes": None,
+        "output_bytes": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -542,6 +546,36 @@ def test_keyless_direct_traffic_has_no_consumer():
 
     assert item.organization is None
     assert item.api_key is None
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_in,expected_out",
+    [
+        # An MCP call is metered in the body sizes it moved, not in tokens.
+        (
+            {
+                "call_type": "mcp_tool",
+                "operation": "mcp_tool_call",
+                "tool_name": "context7___resolve-library-id",
+                "input_bytes": 1234,
+                "output_bytes": 5678,
+                "prompt_token_count": 0,
+                "completion_token_count": 0,
+            },
+            1234,
+            5678,
+        ),
+        # A model row carries no body sizes: the token columns hold its usage.
+        ({"call_type": "model"}, None, None),
+    ],
+)
+def test_mcp_call_exposes_body_sizes_and_a_model_row_does_not(
+    overrides, expected_in, expected_out
+):
+    item = _build_item(_row(**overrides), {10: ("acme", "org")})
+
+    assert item.input_bytes == expected_in
+    assert item.output_bytes == expected_out
 
 
 def test_export_row_follows_the_declared_column_order():
