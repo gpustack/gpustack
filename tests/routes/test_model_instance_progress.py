@@ -547,6 +547,7 @@ def test_headless_report_can_arrive_before_main():
         {'observations': []},
         {'preparation': {'pid': 123}},
         {'backend_version': '0.32.0'},
+        {'smg_create_attempt': 0},
     ],
 )
 def test_flat_workload_report_accepts_each_reporting_phase(fields):
@@ -561,6 +562,10 @@ def test_flat_workload_report_accepts_each_reporting_phase(fields):
         {'workloads': [], 'observations': []},
         {'preparation': {'pid': 123}, 'workloads': []},
         {'preparation': {'pid': 123}, 'observations': []},
+        {'smg_create_attempt': 0, 'observations': []},
+        {'smg_create_attempt': 1, 'workloads': []},
+        {'smg_create_attempt': 0, 'state_message': 'starting'},
+        {'smg_create_attempt': 0, 'preparation': {'pid': 123}},
     ],
 )
 def test_flat_workload_report_rejects_mixed_phases(fields):
@@ -1244,10 +1249,12 @@ async def test_member_report_uses_shared_preparation_for_each_legacy_member(
             json={
                 'restart_count': 0,
                 'state': 'starting',
+                'smg_create_attempt': None,
                 'preparation': preparation,
             },
         )
     assert response.status_code == 200, response.text
+    assert 'smg_create_attempt' not in api.service.update.await_args.args[1]
     member = (
         api.instance
         if worker_id == 1
@@ -1292,7 +1299,7 @@ async def test_member_report_keeps_managed_instance_authority(report_api, fields
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('field', ['workloads', 'observations'])
+@pytest.mark.parametrize('field', ['workloads', 'observations', 'smg_create_attempt'])
 async def test_member_report_cannot_register_managed_tasks_for_legacy(
     report_api, field
 ):
@@ -1303,7 +1310,10 @@ async def test_member_report_cannot_register_managed_tasks_for_legacy(
     ) as client:
         response = await client.put(
             '/model-instances/7/workload-report',
-            json={'restart_count': 0, field: []},
+            json={
+                'restart_count': 0,
+                field: 0 if field == 'smg_create_attempt' else [],
+            },
         )
     assert response.status_code == 400, response.text
     api.service.update.assert_not_awaited()
@@ -2700,6 +2710,115 @@ def test_component_report_preserves_server_recovery_state(report_api):
         )
 
 
+@pytest.mark.asyncio
+async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
+    ]
+    payload = api.instance.model_dump(mode='json')
+    payload['distributed_servers'].pop('smg_create_attempt', None)
+    claim = {'restart_count': 0, 'smg_create_attempt': 0}
+    path = '/model-instances/7/workload-report'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        first = await client.put(path, json=claim)
+        assert first.status_code == 200, first.text
+        assert first.json()['distributed_servers']['smg_create_attempt'] == 0
+        assert (await client.put(path, json=claim)).status_code == 409
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 200
+        payload['distributed_servers']['smg_create_attempt'] = 1
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 409
+    tasks = api.instance.distributed_servers.workloads
+    assert (await put(api, tasks)).status_code == 200
+    assert api.instance.distributed_servers.smg_create_attempt == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'message,expected',
+    [
+        ('SMG creation is blocked. Upgrade the Server to support Router attempts.', ''),
+        ('Engine diagnostic', 'Engine diagnostic'),
+    ],
+)
+async def test_smg_create_claim_clears_only_upgrade_message(
+    report_api, message, expected
+):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    api.instance.state_message = message
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put(
+            '/model-instances/7/workload-report',
+            json={'restart_count': 0, 'smg_create_attempt': 0},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()['state_message'] == expected
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+
+
+@pytest.mark.parametrize(
+    'changed',
+    [
+        'generation',
+        'attempt',
+        'owner',
+        'stop',
+        'drain',
+        'running',
+        'instance_running',
+        'instance_error',
+        'instance_stop',
+        'deleted',
+    ],
+)
+def test_smg_create_claim_requires_current_pending_attempt(report_api, changed):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    smg = _sg_component('sglang_smg', api_port=40001, metrics_port=40002)
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        smg,
+    ]
+    if changed == 'generation':
+        api.instance.restart_count = 1
+    elif changed == 'attempt':
+        smg.component.attempt = 1
+    elif changed == 'owner':
+        api.ctx.user.worker.id = 2
+    elif changed == 'stop':
+        smg.component.stop_requested = True
+    elif changed == 'drain':
+        api.instance.draining_since = datetime.now(timezone.utc)
+    elif changed == 'instance_running':
+        api.instance.state = ModelInstanceStateEnum.RUNNING
+    elif changed == 'instance_error':
+        api.instance.state = ModelInstanceStateEnum.ERROR
+    elif changed == 'instance_stop':
+        api.instance.distributed_servers.stop_requested = True
+    elif changed == 'deleted':
+        api.instance.deleted_at = datetime.now(timezone.utc)
+    else:
+        smg.state = ModelInstanceWorkloadStateEnum.RUNNING
+    with pytest.raises(ConflictException):
+        routes._merge_workload_report(
+            api.instance,
+            api.ctx,
+            ModelInstanceMemberReport(restart_count=0, smg_create_attempt=0),
+        )
+    assert api.instance.distributed_servers.smg_create_attempt is None
+
+
 @pytest.mark.parametrize(
     'change', ['attempt', 'stop', 'missing_engine', 'secondary_smg', 'primary_headless']
 )
@@ -3556,6 +3675,7 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
     'intent',
     [
         {'stop_requested': True},
+        {'smg_create_attempt': 0},
         {'group_recovery': False},
         {'group_recovery': True},
         {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},

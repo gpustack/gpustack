@@ -54,6 +54,9 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 WORKLOAD_RESTART_COUNT_LABEL = "gpustack.ai/restart-count"
 INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
+SMG_SERVER_UPGRADE_MESSAGE = (
+    "SMG creation is blocked. Upgrade the Server to support Router attempts."
+)
 
 
 def maintenance_inference_path_unavailable(

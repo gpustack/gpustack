@@ -118,6 +118,7 @@ from gpustack.schemas.models import (
     ModelPublic,
     ModelUpdate,
     ModelInstance,
+    ModelInstanceMemberReport,
     ModelInstanceUpdate,
     ModelInstanceStopReport,
     ModelInstanceWorkload,
@@ -138,6 +139,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
+    SMG_SERVER_UPGRADE_MESSAGE,
     WORKLOAD_RESTART_COUNT_LABEL,
     get_model_instance_workloads,
     model_instance_legacy_stop,
@@ -1014,7 +1016,7 @@ class ServeManager(ContainerLogPersister):
             item = by_name[plan.name]
             # Native discovery reads DP topology on registration. Defer creation
             # to the same Engine-ready fence used for a replacement Router.
-            if self._pending_native_smg_start(item, local):
+            if self._deferred_smg_start(item, local):
                 continue
             latest = mi
             try:
@@ -1129,19 +1131,12 @@ class ServeManager(ContainerLogPersister):
             ):
                 continue
             matches = observed.get(item.name) if observed is not None else None
-            if not matches and self._pending_native_smg_start(item, report):
+            if not matches and self._smg_awaits_create(mi, item, report):
                 continue
             if matches is None or len(matches) > 1:
                 item.state = ModelInstanceWorkloadStateEnum.UNKNOWN
             elif not matches:
-                item.state = (
-                    ModelInstanceWorkloadStateEnum.PENDING
-                    if item.component is not None
-                    and item.component.kind == 'sglang_smg'
-                    and item.state == ModelInstanceWorkloadStateEnum.PENDING
-                    and item.component.attempt > 0
-                    else ModelInstanceWorkloadStateEnum.FAILED
-                )
+                item.state = ModelInstanceWorkloadStateEnum.FAILED
             else:
                 item.state = states.get(
                     matches[0].state, ModelInstanceWorkloadStateEnum.UNKNOWN
@@ -1178,18 +1173,27 @@ class ServeManager(ContainerLogPersister):
         return (mi.id, mi.restart_count or 0, item.name, item.component.attempt)
 
     @staticmethod
-    def _pending_native_smg_start(item, local) -> bool:
-        """A registered native Router can await Engine readiness on first launch."""
+    def _deferred_smg_start(item, local) -> bool:
+        """Native discovery and all replacement attempts wait for ready Engines."""
         return (
             item.component is not None
             and item.component.kind == 'sglang_smg'
             and item.state == ModelInstanceWorkloadStateEnum.PENDING
-            and item.component.attempt == 0
-            and any(
-                w.component.kind == 'sglang_engine'
-                and w.component.router_version == SGLANG_NATIVE_ROUTER_VERSION
-                for w in local
+            and (
+                item.component.attempt > 0
+                or any(
+                    w.component.kind == 'sglang_engine'
+                    and w.component.router_version == SGLANG_NATIVE_ROUTER_VERSION
+                    for w in local
+                )
             )
+        )
+
+    def _smg_awaits_create(self, mi, item, local) -> bool:
+        """Only an unclaimed deferred launch may wait without a runtime object."""
+        return (
+            self._deferred_smg_start(item, local)
+            and item.component.attempt != mi.distributed_servers.smg_create_attempt
         )
 
     def _stop_smg(self, mi, item) -> bool:
@@ -1344,15 +1348,51 @@ class ServeManager(ContainerLogPersister):
         authority = self._smg_create_current(mi, item)
         return (
             authority is not None
+            and authority[0].distributed_servers.smg_create_attempt
+            == item.component.attempt
             and self._smg_preparation_identity(authority) == identity
         )
 
-    def _create_pending_smg(self, mi, item) -> None:
-        """Create only a Server-registered CPU attempt using its Engine image."""
+    def _report_smg_blocked(self, current, message: str) -> None:
+        if current.state_message != message:
+            current = self._report_managed_workloads(
+                current,
+                get_model_instance_workloads(current, self._worker_id),
+                state_message=message,
+            )
+            self._hold_managed_instance(current)
+
+    def _claim_smg_create(self, mi, item, *, existing=False) -> bool:
+        # Record the attempt before calling the runtime. If the Worker exits
+        # between these steps, confirmed absence consumes this attempt and
+        # only the Server may authorize another one.
+        try:
+            claimed = self._clientset.model_instances.report_workloads(
+                id=mi.id,
+                report=ModelInstanceMemberReport(
+                    restart_count=mi.restart_count or 0,
+                    smg_create_attempt=item.component.attempt,
+                ),
+            )
+        except HTTPException as exc:
+            if exc.status_code != 422 or 'smg_create_attempt' not in exc.message:
+                raise
+            if not existing:
+                self._report_smg_blocked(mi, SMG_SERVER_UPGRADE_MESSAGE)
+            return False
+        return (
+            not self._component_create_invalid(mi, item, claimed)
+            and claimed.distributed_servers.smg_create_attempt == item.component.attempt
+        )
+
+    def _create_pending_smg(self, mi, item) -> Optional[str]:
+        """Launch a registered attempt or return the name checked for adoption."""
         authority = self._smg_create_current(mi, item)
         if authority is None:
             return
         current, model, worker = authority
+        if current.distributed_servers.smg_create_attempt == item.component.attempt:
+            return
         identity = self._smg_preparation_identity(authority)
         engines = ready_sglang_engine_workloads(current)
         if not engines:
@@ -1364,25 +1404,21 @@ class ServeManager(ContainerLogPersister):
             '0.3.2',
             SGLANG_NATIVE_ROUTER_VERSION,
         ):
-            message = (
+            self._report_smg_blocked(
+                current,
                 'SMG recovery is blocked: Engine image is missing or its declared '
-                'SMG version is unsupported.'
+                'SMG version is unsupported.',
             )
-            if current.state_message != message:
-                current = self._report_managed_workloads(
-                    current,
-                    get_model_instance_workloads(current, self._worker_id),
-                    state_message=message,
-                )
-                self._hold_managed_instance(current)
             return
         observed = self._managed_runtime_workloads(current)
+        if observed.get(item.name):
+            # Record the existing Router even if it disappears before the next lookup.
+            self._claim_smg_create(current, item, existing=True)
+            return item.name
         if (
             len(observed.get(main.name, [])) != 1
             or observed[main.name][0].state != WorkloadStatusStateEnum.RUNNING
         ):
-            return
-        if observed.get(item.name):
             return
         _, policy = split_sglang_smg_parameters(
             model.backend_parameters, router_version
@@ -1407,6 +1443,8 @@ class ServeManager(ContainerLogPersister):
         }
         # CPU preparation is pure and synchronous under the instance lifecycle
         # lock; a stop cannot acknowledge absence while this create is in flight.
+        if not self._claim_smg_create(current, item):
+            return
         if not self._smg_authority_matches(current, item, identity):
             return
         try:
@@ -1486,10 +1524,7 @@ class ServeManager(ContainerLogPersister):
             return
         if (
             smg
-            and smg.state == ModelInstanceWorkloadStateEnum.PENDING
-            and (
-                smg.component.attempt > 0 or self._pending_native_smg_start(smg, local)
-            )
+            and self._smg_awaits_create(current, smg, local)
             and ready_sglang_engine_workloads(current)
         ):
             if self._schedule_managed_task(
@@ -1500,16 +1535,21 @@ class ServeManager(ContainerLogPersister):
 
     @_model_lifecycle
     def _prepare_pending_smg(self, mi, item):
+        checked_smg = None
         try:
-            self._create_pending_smg(mi, item)
+            checked_smg = self._create_pending_smg(mi, item)
         except Exception as exc:
             logger.warning('Cannot prepare SMG %s: %s', item.name, exc)
         try:
-            self._observe_sglang_components(mi, background=True)
+            self._observe_sglang_components(
+                mi, background=True, checked_smg=checked_smg
+            )
         except Exception as exc:
             logger.warning('Cannot observe SGLang components %s: %s', mi.id, exc)
 
-    def _observe_sglang_components(self, current, *, background=False):
+    def _observe_sglang_components(
+        self, current, *, background=False, checked_smg=None
+    ):
         fresh = ModelInstance.model_validate(
             self._clientset.model_instances.get(id=current.id, use_cache=False)
         )
@@ -1557,6 +1597,25 @@ class ServeManager(ContainerLogPersister):
                     teardown=True,
                 )
         self._sync_managed_rank_health(current)
+
+        # Observation can be the only lookup when preparation cannot run.
+        # PENDING alone also describes a Router that has never been launched.
+        if (
+            failed
+            or not runtime_workloads
+            or current.state != ModelInstanceStateEnum.STARTING
+            or current.draining_since is not None
+            or current.distributed_servers.stop_requested
+        ):
+            return
+        for item in report:
+            if (
+                item.name != checked_smg
+                and self._smg_awaits_create(current, item, report)
+                and runtime_workloads.get(item.name)
+                and not item.component.stop_requested
+            ):
+                self._claim_smg_create(current, item, existing=True)
 
     def _resume_managed_stop(self, mi):
         key = (mi.id, mi.restart_count or 0)
