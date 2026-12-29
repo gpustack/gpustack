@@ -922,13 +922,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             eligible = self._available_manual_workers(eligible)
         eligible.sort(key=lambda w: self._worker_gpu_budget(w, gpu_type), reverse=True)
         for pool in reversed(self._similar_worker_sets(eligible, gpu_type)):
-            if len(pool) < count:
-                continue
-            if self._managed_sglang and not self._manual_worker_ram_fits(
-                pool[0], fraction, gpu_type, reserve_router=True
-            ):
-                continue
-            return pool
+            # Both manual paths rank the primary by GPU budget. Skip only the
+            # leading Workers that cannot host the router while a full group fits.
+            for start in range(len(pool) - count + 1):
+                if not self._managed_sglang or self._manual_worker_ram_fits(
+                    pool[start], fraction, gpu_type, reserve_router=True
+                ):
+                    return pool[start:]
         return workers
 
     def _manual_worker_ram_fits(

@@ -26,6 +26,7 @@ from gpustack.schemas.models import (
     ModelInstance,
     ModelInstanceSubordinateWorker,
     PlacementStrategyEnum,
+    ROUTER_DEFAULT_MEMORY,
 )
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
@@ -626,6 +627,39 @@ async def test_manual_balance_respects_copy_and_router_budgets(
     [candidate] = candidates
     assert (SGLANG_MULTI_NODE_DP_ERROR in candidate.validation_warnings) == independent
     assert set(_placement(candidate)) == set(expected)
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [2, 3], ids=["whole-workers", "split-stages"])
+@pytest.mark.parametrize("low_ram,expected", [("b", "cd"), ("bc", "de")])
+async def test_manual_balance_retries_primaries_with_router_ram(
+    config, pinned, low_ram, expected
+):
+    workers = _workers_of(
+        {name: (pinned, size) for name, size in zip("abcde", [80, 52, 51, 50, 48])}
+    )
+    for worker in workers:
+        if worker.name in low_ram:
+            worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        run_command="--tp={{gpu_count}} --pp-size=2",
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._managed_sglang = True
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    [candidate] = await selector.select_candidates(workers)
+
+    assert candidate.worker.name == expected[0]
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+    assert candidate.subordinate_workers[0].computed_resource_claim.ram == GIB
     assert not candidate.overcommit
 
 
