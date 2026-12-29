@@ -97,6 +97,79 @@ async def test_version_command_constrains_candidates(
     assert model.model_dump() == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,source,option,flag",
+    [
+        (
+            "external",
+            "version",
+            "--tensor-parallel-size={{TP}}",
+            "tensor-parallel-size",
+        ),
+        ("hybrid", "model", "-pp 2", "pipeline-parallel-size"),
+        (
+            "multi-port-external",
+            "entrypoint",
+            "--pcp=2",
+            "prefill-context-parallel-size",
+        ),
+        (
+            "external",
+            "version",
+            "--prefill_context_parallel_size=2",
+            "prefill-context-parallel-size",
+        ),
+        ("hybrid", "version", "--dp=2", "data-parallel-size"),
+        ("external", "entrypoint", "--dpl=2", "data-parallel-size-local"),
+    ],
+)
+async def test_managed_lb_rejects_command_only_parallelism(
+    config, monkeypatch, deployment, mode, source, option, flag
+):
+    model, backend = deployment
+    version = backend.version_configs.root[model.backend_version]
+    version.entrypoint = "vllm serve"
+    version.run_command = "{{model_path}}"
+    if source == "entrypoint":
+        version.entrypoint += " " + option
+    elif source == "model":
+        model.run_command = "{{model_path}} " + option
+    else:
+        version.run_command += " " + option
+    model.backend_parameters = [f"--data-parallel-{mode}-lb"]
+    if flag != "data-parallel-size":
+        model.backend_parameters.append("--dp=2")
+    before = model.model_dump()
+    candidate, messages = await _find_candidate(
+        config, monkeypatch, model, linux_nvidia_19_4090_24gx2()
+    )
+    assert candidate is None
+    assert any(
+        f"--{flag}" in message and "backend_parameters" in message
+        for message in messages
+    ), messages
+    assert model.model_dump() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_managed_lb_checks_only_effective_command(
+    config, monkeypatch, deployment, manual
+):
+    model, _ = deployment
+    model.backend_parameters = ["--data-parallel-external-lb", "--dp=1"]
+    if manual:
+        model.env["GPUSTACK_MANUAL_DP"] = "1"
+    else:
+        model.run_command = 'serve {{model_path}} --served-model-name "foo --tp=2"'
+    candidate, messages = await _find_candidate(
+        config, monkeypatch, model, linux_nvidia_19_4090_24gx2()
+    )
+    assert candidate is not None, messages
+    assert len(candidate.gpu_indexes) == (2 if manual else 1)
+
+
 @pytest.fixture
 def omni_pool(deployment, monkeypatch):
     model, backend = deployment
@@ -198,6 +271,20 @@ async def test_omni_pool_capacity_uses_the_same_version_width(
 
 async def _find_candidate(config, monkeypatch, model, worker, backend_families=None):
     workers = worker if isinstance(worker, list) else [worker]
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.worker_port_snapshots",
+        AsyncMock(return_value=snapshots),
+    )
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.CacheServiceInstance.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
     monkeypatch.setattr(
         scheduler.WorkerFilterChain, "filter", AsyncMock(return_value=(workers, []))
     )
@@ -281,20 +368,6 @@ async def test_default_entrypoint_requires_both_cards(
     workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
     for worker in workers:
         worker.status.gpu_devices = worker.status.gpu_devices[:1]
-    snapshots = {
-        worker.id: WorkerPortAvailability(
-            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
-        )
-        for worker in workers
-    }
-    monkeypatch.setattr(
-        "gpustack.scheduler.port_budget.worker_port_snapshots",
-        AsyncMock(return_value=snapshots),
-    )
-    monkeypatch.setattr(
-        "gpustack.scheduler.port_budget.CacheServiceInstance.all_by_fields",
-        AsyncMock(return_value=[]),
-    )
     candidate, _ = await _find_candidate(config, monkeypatch, model, workers[:1])
     assert candidate is None
     candidate, messages = await _find_candidate(config, monkeypatch, model, workers)
@@ -540,10 +613,13 @@ async def test_version_width_waits_for_metadata_before_omni_selection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
 async def test_unavailable_version_catalog_blocks_placement(
-    config, deployment, monkeypatch
+    config, deployment, monkeypatch, managed
 ):
     model, backend = deployment
+    if managed:
+        model.backend_parameters = ["--data-parallel-external-lb", "--dp=2", "--tp=1"]
     worker = linux_nvidia_19_4090_24gx2()
     InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
     with pytest.raises(scheduler.VLLMBackendUnavailable, match="vLLM backend version"):
