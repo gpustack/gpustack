@@ -2141,8 +2141,9 @@ async def test_create_requires_an_existing_owner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('from_yaml', [False, True])
 @pytest.mark.parametrize('from_put', [False, True])
-async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put):
+async def test_database_error_is_not_returned(monkeypatch, caplog, from_put, from_yaml):
     failure = AsyncMock(
         side_effect=DBAPIError(
             'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
@@ -2155,15 +2156,21 @@ async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put
     monkeypatch.setattr(InferenceBackend, 'update', failure)
     ctx = _all_mode_admin_ctx()
     payload = {'content': 'backend_name: my-custom'}
+    backend_in = InferenceBackendUpdate(backend_name='my-custom')
 
     with pytest.raises(InternalServerErrorException) as error:
-        if from_put:
+        if from_yaml and from_put:
             await ib_route.update_inference_backend_from_yaml(None, ctx, 1, payload)
-        else:
+        elif from_yaml:
             await ib_route.create_inference_backend_from_yaml(None, ctx, payload)
+        elif from_put:
+            await ib_route.update_inference_backend(None, ctx, 1, backend_in)
+        else:
+            await ib_route.create_inference_backend(None, ctx, backend_in)
 
     action = 'update' if from_put else 'create'
-    assert error.value.message == f'Failed to {action} inference backend from YAML'
+    suffix = ' from YAML' if from_yaml else ''
+    assert error.value.message == f'Failed to {action} inference backend{suffix}'
     assert 'driver' in caplog.text
     assert 'QAMARKER' not in caplog.text
 
