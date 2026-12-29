@@ -17,6 +17,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstanceSubordinateWorker,
     RoleEffectiveModel,
+    SourceEnum,
     find_role,
     get_backend_family,
     is_embedding_model,
@@ -499,6 +500,14 @@ class ScheduleCandidatesSelector(ABC):
         except (EngineCompatibilityError, PDPairingError):
             raise
         except Exception as e:
+            if (
+                self._model.source == SourceEnum.HUGGING_FACE
+                and transient_metadata_error(e) is not None
+            ):
+                raise ValueError(
+                    "Unable to fetch config.json from Hugging Face for model "
+                    f"{self._model.name}. Please retry."
+                ) from e
             raise ValueError(
                 f"Failed to parse model {self._model.name} hyperparameters: {e}"
             ) from e

@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import requests
 
@@ -310,6 +311,37 @@ async def test_legacy_vllm_propagates_transient_metadata_errors(
     with pytest.raises(ValueError, match="Please retry") as exc:
         await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
     assert transient_metadata_error(exc.value) is not None
+    assert "hub.example" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "error,retryable",
+    [
+        (TimeoutError(), True),
+        (httpx.ReadTimeout("https://hub.example/model/config.json"), True),
+        (ValueError("Unknown architecture"), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_hugging_face_config_errors(config, monkeypatch, error, retryable):
+    model = Model(
+        name="test-model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        backend=BackendEnum.VLLM,
+    )
+
+    def read_config(model):
+        raise error
+
+    monkeypatch.setattr(calculator, "get_pretrained_config", read_config)
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    message = r"config\.json from Hugging Face" if retryable else "Unknown architecture"
+    with pytest.raises(ValueError, match=message) as exc:
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+    assert (transient_metadata_error(exc.value) is not None) == retryable
     assert "hub.example" not in str(exc.value)
 
 
