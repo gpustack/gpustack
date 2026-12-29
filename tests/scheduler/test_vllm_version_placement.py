@@ -13,9 +13,11 @@ from gpustack.policies.candidate_selectors import vgpu_resource_fit_selector as 
 from gpustack.policies.candidate_selectors import vllm_resource_fit_selector as vllm
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import evaluator, scheduler
+from gpustack.scheduler.calculator import Estimate, ModelResourceClaim
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
+    CategoryEnum,
     GPUSelector,
     GPUTypeSelector,
     Model,
@@ -546,10 +548,23 @@ async def test_unavailable_version_catalog_blocks_placement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("own_command", [False, True])
+@pytest.mark.parametrize("gguf", [False, True])
 async def test_enqueue_retries_catalog_without_pinning_pool(
-    monkeypatch, deployment, own_command
+    monkeypatch, deployment, own_command, gguf
 ):
     model, backend = deployment
+    if gguf:
+        model.huggingface_filename = "model.gguf"
+        model.categories = []
+        model.distributable = False
+        estimate = Estimate(
+            items=[], architecture="bert", embeddingOnly=True, distributable=True
+        )
+        monkeypatch.setattr(
+            scheduler,
+            "calculate_gguf_model_resource_claim",
+            AsyncMock(return_value=ModelResourceClaim(model, estimate)),
+        )
     if own_command:
         model.run_command = "{{model_path}}"
         backend.default_entrypoint = "vllm serve -tp=2"
@@ -561,7 +576,9 @@ async def test_enqueue_retries_catalog_without_pinning_pool(
     session.__aenter__.return_value = session
     monkeypatch.setattr(scheduler, "async_session", lambda: session)
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
-    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    # A retry reloads the row without any uncommitted GGUF classification.
+    retry = model.model_copy(deep=True)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(side_effect=[model, retry]))
     monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         scheduler, "load_model_backend_families", AsyncMock(return_value={})
@@ -584,6 +601,9 @@ async def test_enqueue_retries_catalog_without_pinning_pool(
 
     instance.updated_at -= timedelta(minutes=4)
     await engine._evaluate_instance(instance)
-    assert model.gpu_selector.gpus_per_replica == 2
-    update.assert_awaited_once_with(model)
+    assert retry.gpu_selector.gpus_per_replica == 2
+    if gguf:
+        assert retry.categories == [CategoryEnum.EMBEDDING]
+        assert retry.distributable
+    update.assert_awaited_once_with(retry)
     engine._queue.put.assert_awaited_once_with(instance)

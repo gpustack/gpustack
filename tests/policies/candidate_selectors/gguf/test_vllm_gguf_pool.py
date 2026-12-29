@@ -135,12 +135,32 @@ async def test_saved_width_cannot_underallocate_after_tp_edit(deployment, config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["parameters", "command", "version", "pp", "dp"])
+@pytest.mark.parametrize("pool_size,replicas", [(4, 1), (2, 2)])
+async def test_gguf_pool_uses_entrypoint_width(deployment, pool_size, replicas):
+    model, worker, backend = deployment
+    backend.default_entrypoint = "vllm serve -tp=2"
+    backend.version_configs.root["custom"].run_command = None
+    model.gpu_selector.gpu_ids = model.gpu_selector.gpu_ids[:pool_size]
+    model.replicas = replicas
+
+    await scheduler.evaluate_gguf_model(model, [worker])
+    assert model.gpu_selector.gpus_per_replica == 2
+    assert model.run_command is None
+    assert len((await _select(model, worker))[0].gpu_indexes) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source", ["parameters", "command", "version", "entrypoint", "pp", "dp"]
+)
 async def test_explicit_width_must_cover_the_effective_world_size(deployment, source):
     model, worker, backend = deployment
     model.gpu_selector.gpus_per_replica = 2
     if source == "version":
         backend.version_configs.root["custom"].run_command = "--tp=4"
+    elif source == "entrypoint":
+        backend.version_configs.root["custom"].entrypoint = "vllm serve -tp=4"
+        backend.version_configs.root["custom"].run_command = None
     elif source == "command":
         model.run_command = "--tp=4"
     else:
@@ -167,7 +187,7 @@ async def test_gguf_pinned_width_survives_catalog_retry(deployment):
     model, worker, backend = deployment
     model.gpu_selector.gpus_per_replica = 4
     InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
-    with pytest.raises(TimeoutError):
+    with pytest.raises(scheduler.VLLMBackendUnavailable):
         await _select(model, worker)
     assert model.gpu_selector.gpus_per_replica == 4
     assert len((await _select(model, worker))[0].gpu_indexes) == 4
@@ -339,7 +359,7 @@ async def test_operator_managed_pool_retains_all_devices(deployment, key):
 async def test_gguf_catalog_failure_does_not_pin_a_guessed_width(deployment):
     model, worker, backend = deployment
     InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
-    with pytest.raises(TimeoutError):
+    with pytest.raises(scheduler.VLLMBackendUnavailable):
         await scheduler.evaluate_gguf_model(model, [worker])
     assert model.gpu_selector.gpus_per_replica is None
     await scheduler.evaluate_gguf_model(model, [worker])
