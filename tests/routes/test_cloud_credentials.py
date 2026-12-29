@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import cloud_credentials
+from gpustack.routes.proxy import process_headers
 from gpustack.schemas.clusters import (
     CloudCredential,
     CloudCredentialUpdate,
@@ -30,6 +32,7 @@ def _context(
     principal_id: int | None = 101,
     org_role: OrgRole | None = OrgRole.OWNER,
     accessible_cluster_ids: set[int] | None = None,
+    current_is_personal_scope: bool = False,
 ) -> TenantContext:
     return TenantContext(
         user=SimpleNamespace(id=11, kind=PrincipalType.USER),
@@ -37,6 +40,7 @@ def _context(
         current_principal_id=principal_id,
         org_role=org_role,
         accessible_cluster_ids=accessible_cluster_ids or set(),
+        current_is_personal_scope=current_is_personal_scope,
     )
 
 
@@ -309,3 +313,119 @@ def test_delete_rejects_unauthorized_caller_before_checking_clusters(monkeypatch
     assert response.status_code == 403
     env.session.exec.assert_not_awaited()
     delete_spy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "ctx_kwargs,cred_owner,expected_status",
+    [
+        ({"principal_id": 101, "org_role": OrgRole.MEMBER}, 101, 403),
+        (
+            {
+                "principal_id": 11,
+                "org_role": None,
+                "current_is_personal_scope": True,
+            },
+            11,
+            403,
+        ),
+        (
+            {
+                "principal_id": 11,
+                "org_role": None,
+                "current_is_personal_scope": True,
+            },
+            101,
+            404,
+        ),
+        ({"principal_id": 202, "org_role": OrgRole.OWNER}, 101, 404),
+    ],
+    ids=[
+        "same_org_member",
+        "personal_scope_self_owned",
+        "personal_scope_org_owned",
+        "foreign_org_owner",
+    ],
+)
+def test_provider_proxy_denies_unauthorized_callers(
+    monkeypatch, env, ctx_kwargs, cred_owner, expected_status
+):
+    cred = _credential(cred_id=20, name="do-prod", owner_principal_id=cred_owner)
+    proxy_spy = AsyncMock()
+    monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
+    monkeypatch.setattr(cloud_credentials, "proxy_to", proxy_spy)
+    env.app.dependency_overrides[get_tenant_context] = lambda: _context(**ctx_kwargs)
+
+    response = env.client.get("/v2/cloud-credentials/20/provider-proxy/v2/account")
+
+    assert response.status_code == expected_status
+    proxy_spy.assert_not_awaited()
+
+
+def test_provider_proxy_rejects_soft_deleted_credential(monkeypatch, env):
+    cred = _credential(cred_id=20, name="do-prod", owner_principal_id=101)
+    cred.deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    proxy_spy = AsyncMock()
+    monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
+    monkeypatch.setattr(cloud_credentials, "proxy_to", proxy_spy)
+
+    response = env.client.get("/v2/cloud-credentials/20/provider-proxy/v2/account")
+
+    assert response.status_code == 404
+    proxy_spy.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "ctx_kwargs",
+    [
+        {"principal_id": 101, "org_role": OrgRole.OWNER},
+        {"admin": True, "principal_id": None, "org_role": None},
+        {"admin": True, "principal_id": 101, "org_role": None},
+    ],
+    ids=["org_owner", "platform_admin_all", "platform_admin_act_as"],
+)
+def test_provider_proxy_allows_owner_and_admin_and_strips_caller_credentials(
+    monkeypatch, env, ctx_kwargs
+):
+    cred = _credential(
+        cred_id=20,
+        name="do-prod",
+        owner_principal_id=101,
+        secret="provider-bearer-secret",
+    )
+    captured = {}
+
+    async def fake_proxy_to(request, url, header_func=None):
+        headers = process_headers(request.headers)
+        if header_func is not None:
+            headers = header_func(headers)
+        captured["url"] = url
+        captured["headers"] = headers
+        return JSONResponse(status_code=200, content={"ok": True})
+
+    monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
+    monkeypatch.setattr(cloud_credentials, "proxy_to", fake_proxy_to)
+    env.app.dependency_overrides[get_tenant_context] = lambda: _context(**ctx_kwargs)
+
+    response = env.client.get(
+        "/v2/cloud-credentials/20/provider-proxy/v2/account?page=1",
+        headers={
+            "Authorization": "Bearer caller-gpustack-token",
+            "X-API-Key": "caller-api-key",
+            "Proxy-Authorization": "Basic caller-proxy-auth",
+            "X-Forwarded-Authorization": "Bearer forwarded-token",
+            "X-Forwarded-Cookie": "session=caller-cookie",
+            "Accept": "application/json",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert captured["url"] == "https://api.digitalocean.com/v2/account?page=1"
+    auth_headers = [
+        (k, v) for k, v in captured["headers"].items() if k.lower() == "authorization"
+    ]
+    assert auth_headers == [("Authorization", "Bearer provider-bearer-secret")]
+    lower_keys = {k.lower() for k in captured["headers"]}
+    assert "x-api-key" not in lower_keys
+    assert "proxy-authorization" not in lower_keys
+    assert "cookie" not in lower_keys
+    assert captured["headers"].get("accept") == "application/json"

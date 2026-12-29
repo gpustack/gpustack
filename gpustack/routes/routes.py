@@ -246,11 +246,13 @@ v1_base_router.include_router(
     prefix="/my-models",
     tags=["My Models"],
 )
-# BYO cluster: clusters / cloud-credentials / worker-pools live on the
-# user-level router so Org owner / admin can CRUD their own infra. The
-# routes themselves enforce per-row ownership via assert_cluster_writable
-# and friends, so platform-only operations (e.g. set-default) still
-# require is_admin inside the handler.
+# BYO cluster: clusters / worker-pools live on the user-level router so
+# Org members can view visible cluster infrastructure, while mutations
+# enforce per-row ownership via assert_cluster_writable and friends
+# (platform-only operations like set-default still require is_admin).
+# Cloud credentials store provider secrets and bridge directly into cloud
+# APIs, so the entire router is restricted to Org owners and platform
+# admins via _org_management_only.
 v1_base_router.include_router(clusters.router, prefix="/clusters", tags=["Clusters"])
 # Same prefix, separate module: the topology preview is read-only and answers a
 # question about a declaration that has not been saved, which shares nothing
@@ -262,6 +264,7 @@ v1_base_router.include_router(
     cloud_credentials.router,
     prefix="/cloud-credentials",
     tags=["Cloud Credentials"],
+    dependencies=_org_management_only,
 )
 v1_base_router.include_router(
     worker_pools.router, prefix="/worker-pools", tags=["Worker Pools"]

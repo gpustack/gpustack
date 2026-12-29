@@ -206,7 +206,7 @@ def test_registration_token_requires_a_management_identity(infrastructure, kind)
         infrastructure.render_token.assert_not_called()
 
 
-@pytest.mark.parametrize("kind", ["admin", "owner", "member", "server"])
+@pytest.mark.parametrize("kind", ["admin", "owner", "server"])
 def test_management_identities_can_read_cloud_credentials(infrastructure, kind):
     ctx = TenantContext(
         user=(
@@ -215,12 +215,8 @@ def test_management_identities_can_read_cloud_credentials(infrastructure, kind):
             else SimpleNamespace(kind=PrincipalType.USER)
         ),
         is_platform_admin=kind == "admin",
-        current_principal_id=20 if kind in ("owner", "member") else None,
-        org_role=(
-            OrgRole.OWNER
-            if kind == "owner"
-            else OrgRole.MEMBER if kind == "member" else None
-        ),
+        current_principal_id=20 if kind == "owner" else None,
+        org_role=OrgRole.OWNER if kind == "owner" else None,
     )
     infrastructure.app.dependency_overrides[get_tenant_context] = lambda: ctx
     infrastructure.app.dependency_overrides[get_current_user] = lambda: ctx.user
@@ -238,6 +234,42 @@ def test_management_identities_can_read_cloud_credentials(infrastructure, kind):
     assert response.status_code == 200
     assert response.json()["name"] == "target"
     assert "test-cloud-secret" not in response.text
+
+
+@pytest.mark.parametrize("caller", ["member", "personal"])
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", ""),
+        ("GET", "?watch=true"),
+        ("GET", "/2"),
+        ("GET", "/2/provider-proxy/v2/account"),
+        ("POST", ""),
+        ("PUT", "/2"),
+        ("DELETE", "/2"),
+    ],
+)
+def test_non_owner_users_cannot_access_cloud_credentials(
+    infrastructure, caller, method, path
+):
+    ctx = TenantContext(
+        user=SimpleNamespace(id=11, kind=PrincipalType.USER, is_admin=False),
+        is_platform_admin=False,
+        current_principal_id=20 if caller == "member" else 11,
+        org_role=OrgRole.MEMBER if caller == "member" else None,
+        current_is_personal_scope=caller == "personal",
+    )
+    infrastructure.app.dependency_overrides[get_tenant_context] = lambda: ctx
+    infrastructure.app.dependency_overrides[get_current_user] = lambda: ctx.user
+    with TestClient(infrastructure.app) as client:
+        response = client.request(
+            method,
+            f"/v2/cloud-credentials{path}",
+            json={"name": "target"},
+        )
+    assert response.status_code == 403
+    infrastructure.lookup.assert_not_awaited()
+    infrastructure.session.exec.assert_not_awaited()
 
 
 @pytest.mark.asyncio
