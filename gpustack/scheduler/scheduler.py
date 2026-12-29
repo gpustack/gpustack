@@ -2725,15 +2725,21 @@ async def _sglang_placement_command(
 
 
 def _sglang_command_constraints(model, argv, inherited) -> List[str]:
-    """Keep command attention widths alongside inherited weight dimensions."""
+    """Read node and attention constraints without changing the deployment."""
     overrides = model.backend_parameters or []
     parameters = []
     if any(arg.partition("=")[0] == "--enable-dp-attention" for arg in argv):
         parameters.append("--enable-dp-attention")
-    aliases = ("attn-dp-size", "attention-data-parallel-size")
-    size = find_last_int_parameter(argv, aliases, tokenized=True)
-    if size is not None and find_last_parameter(overrides, aliases) is None:
-        parameters.append(f"--{aliases[0]}={size}")
+    if "--enable-prefill-cp" in argv:
+        parameters.append("--enable-prefill-cp")
+    for aliases in (
+        ("nnodes",),
+        ("attn-dp-size", "attention-data-parallel-size"),
+        ("attn-cp-size", "attention-context-parallel-size"),
+    ):
+        size = find_last_int_parameter(argv, aliases, tokenized=True)
+        if size is not None and find_last_parameter(overrides, aliases) is None:
+            parameters.append(f"--{aliases[0]}={size}")
     # A symbolic TP can hide the outer DP count from the static weight layout.
     # A legacy command can instead use that count for attention inside TP.
     aliases = ("dp-size", "data-parallel-size", "dp")

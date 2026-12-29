@@ -40,7 +40,9 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.command import (
     find_bool_parameter,
+    find_last_int_parameter,
     find_parameter,
+    flatten_to_argv,
 )
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 
@@ -1072,15 +1074,13 @@ SGLANG_SMG_POLICIES = frozenset(
 )
 SGLANG_NATIVE_RANK_POLICIES = frozenset(('least_in_flight', 'round_robin'))
 SGLANG_MULTI_NODE_DP_ERROR = (
-    'SGLang 1.0 requires a single worker for --dp-size > 1. '
-    'Use --attn-dp-size with tensor parallelism across workers.'
+    'SGLang does not support multi-node data parallelism with independent DP ranks. '
+    'Use one worker per instance or set --dp-size=1 and increase the replica count.'
 )
 
 
 def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]:
     """Read routing-rank count, EP size and DPA intent from native options."""
-    from gpustack.utils.command import flatten_to_argv
-
     aliases = {
         '--data-parallel-size': 'dp',
         '--dp-size': 'dp',
@@ -1227,57 +1227,142 @@ def validate_sglang_diffusion_version(
         )
 
 
+def _sglang_attention_sizes(
+    argv: List[str], *, native: bool, validation: EngineValidation
+) -> tuple[int, int, int]:
+    """Read independent replicas and the attention DP and CP widths within TP."""
+    dp = (
+        find_last_int_parameter(
+            argv, ['dp', 'dp-size', 'data-parallel-size'], tokenized=True
+        )
+        or 1
+    )
+    attn_dp = find_last_int_parameter(
+        argv, ['attn-dp-size', 'attention-data-parallel-size'], tokenized=True
+    )
+    if attn_dp is None:
+        attn_dp = 1
+    if any(arg.partition('=')[0] == '--enable-dp-attention' for arg in argv):
+        if native:
+            hint = (
+                f'Replace --dp-size {dp} --enable-dp-attention with --attn-dp-size {dp}.'
+                if dp > 1 and attn_dp == 1
+                else 'Remove --enable-dp-attention.'
+            )
+            validation.check(f'SGLang 1.0 no longer accepts this flag. {hint}')
+        elif attn_dp == 1:
+            # Before 1.0 the legacy flag moves replicas into the TP group.
+            dp, attn_dp = 1, dp
+
+    # With prefill CP, model-specific Engine hooks may replace the supplied
+    # CP width. Only attention DP is then known to constrain TP.
+    if find_bool_parameter(argv, ['enable-prefill-cp'], tokenized=True):
+        return dp, attn_dp, 1
+    attn_cp = find_last_int_parameter(
+        argv, ['attn-cp-size', 'attention-context-parallel-size'], tokenized=True
+    )
+    return dp, attn_dp, attn_cp if attn_cp is not None else 1
+
+
+def sglang_attention_tp_error(
+    tp: Optional[int], attention_dp: int, attention_cp: int
+) -> Optional[str]:
+    """Check a declared or allocated TP against the Engine's attention groups."""
+    if attention_dp < 1 or attention_cp < 1:
+        return 'SGLang --attn-dp-size and --attn-cp-size must be positive.'
+    if tp and tp % (attention_dp * attention_cp):
+        divisor = f'--attn-dp-size ({attention_dp})'
+        if attention_cp > 1:
+            divisor += f' × --attn-cp-size ({attention_cp})'
+        return f'SGLang --tp-size ({tp}) must be divisible by {divisor}.'
+    return None
+
+
 def validate_sglang_dpa_version(
     model: Model,
     *,
     backend_family: Optional[str] = None,
     validation: Optional[EngineValidation] = None,
     distributed: bool = False,
-) -> None:
-    """Check DP and attention DP against a known Engine version."""
-    from gpustack.utils.command import find_last_int_parameter, find_last_parameter
+    launch_args: Optional[List[str]] = None,
+    command_prefix: Optional[List[str]] = None,
+) -> tuple[int, int]:
+    """Validate the Engine arguments and return attention divisors for TP search.
+
+    Admission supplies the entrypoint and command before user parameters.
+    The Worker supplies the full launch argv including its inferred widths.
+    """
+    from gpustack.utils.command import find_last_parameter, sglang_command_parallelism
+    from gpustack.utils.template import deployment_variables, placeholders
     from gpustack.utils.version import version_in_range
 
     family = require_backend_family(get_backend(model), backend_family)
-    if family != BackendEnum.SGLANG:
-        return
-    engine_version = sglang_runner_version(model)
-    if not engine_version:
-        return
-    if uses_native_sglang_router(model):
-        parameters = model.backend_parameters or []
-        validation = validation or EngineValidation.for_model(model)
-        if find_bool_parameter(parameters, ['enable-dp-attention']):
-            validation.check(
-                'SGLang 1.0 removed --enable-dp-attention. Replace --dp-size N '
-                '--enable-dp-attention with --attn-dp-size N.'
-            )
-        dp = find_last_int_parameter(
-            parameters, ['dp', 'dp-size', 'data-parallel-size']
-        )
-        attn_dp = find_last_int_parameter(
-            parameters, ['attn-dp-size', 'attention-data-parallel-size']
-        )
-        if (dp or 1) > 1 and (attn_dp or 1) > 1:
-            validation.check(
-                'SGLang 1.0 cannot combine --dp-size > 1 with --attn-dp-size > 1.'
-            )
-        if (dp or 1) > 1 and (
-            distributed or (find_last_int_parameter(parameters, ['nnodes']) or 1) > 1
-        ):
-            validation.check(SGLANG_MULTI_NODE_DP_ERROR)
-        return
-    if (
-        version_in_range(engine_version, '<0.5.22') is True
-        and find_last_parameter(
-            model.backend_parameters, ['attn-dp-size', 'attention-data-parallel-size']
-        )
-        is not None
+    if family != BackendEnum.SGLANG or is_image_or_video_model(model):
+        return 1, 1
+    version = sglang_runner_version(model)
+    validation = validation or EngineValidation.for_model(model)
+    argv = (
+        launch_args
+        if launch_args is not None
+        else [*(command_prefix or []), *flatten_to_argv(model.backend_parameters)]
+    )
+    dp, attn_dp, attn_cp = _sglang_attention_sizes(
+        argv, native=is_native_sglang_version(version), validation=validation
+    )
+    # The independent replica count constrains placement even before Auto
+    # resolves an image. Legacy attention DP has already moved inside TP.
+    if dp > 1 and (
+        distributed
+        or (find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1) > 1
     ):
-        (validation or EngineValidation.for_model(model)).check(
-            '--attn-dp-size and --attention-data-parallel-size require SGLang '
-            '0.5.22 or later; use --dp-size N --enable-dp-attention on older Runners.'
+        validation.check(SGLANG_MULTI_NODE_DP_ERROR)
+    if not version:
+        return 1, 1
+    supports_attention_dp = version_in_range(version, '>=0.5.22')
+    if not supports_attention_dp:
+        value = find_last_parameter(
+            argv, ['attn-dp-size', 'attention-data-parallel-size'], tokenized=True
         )
+        if (
+            supports_attention_dp is False
+            and value is not None
+            and (launch_args is not None or not placeholders(value))
+        ):
+            validation.check(
+                '--attn-dp-size and --attention-data-parallel-size require SGLang '
+                '0.5.22 or later; use --dp-size N --enable-dp-attention on older Runners.'
+            )
+        return 1, 1
+    if dp > 1 and attn_dp > 1:
+        validation.check('SGLang cannot combine --dp-size > 1 with --attn-dp-size > 1.')
+    tp_aliases = ['tp', 'tp-size', 'tensor-parallel-size']
+    if command_prefix and model.disaggregation:
+        # PD can inject TP after the role command. Only a preserved command
+        # width or an explicit user override is known before placement.
+        inherited = sglang_command_parallelism(
+            command_prefix, model.backend_parameters, pd_role=True
+        )
+        tp = find_last_int_parameter(
+            model.backend_parameters, tp_aliases
+        ) or inherited.get('tp-size')
+    else:
+        tp = find_last_int_parameter(argv, tp_aliases, tokenized=True)
+    # TP is still undecided before placement. Once the Worker has rendered
+    # its command, omission means the Engine default of one.
+    if launch_args is not None and tp is None:
+        tp = 1
+    # A not-yet-expanded option may enable prefill CP. Ordinary deployment
+    # variables such as model_path cannot change the CP strategy.
+    if command_prefix and any(
+        name not in deployment_variables()
+        for arg in command_prefix
+        if arg.startswith('{{')
+        for name in placeholders(arg)
+    ):
+        attn_cp = 1
+    if message := sglang_attention_tp_error(tp, attn_dp, attn_cp):
+        validation.check(message)
+    return attn_dp, attn_cp
 
 
 def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
@@ -1306,8 +1391,6 @@ def sglang_policy_parameters(
     Use native=None to check an Auto deployment before image selection.
     Set tokenized for launch argv; saved parameters still need shell parsing.
     """
-    from gpustack.utils.command import flatten_to_argv
-
     tokens = list(parameters or []) if tokenized else flatten_to_argv(parameters)
     engine, options = [], []
     index = 0

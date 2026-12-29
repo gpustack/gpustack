@@ -784,9 +784,17 @@ def test_sglang_native_rank_policy(parallelism, options, expected, version, imag
         (["--dp=2", "--policy=power_of_two"], "power_of_two"),
         (["--dp=2", "--dp-rank-policy=least_tokens"], "least_tokens"),
         (["--dp-rank-policy=round_robin"], "multi-rank"),
-        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size"),
+        (["--enable-dp-attention"], "Remove --enable-dp-attention"),
+        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size 2"),
         (["--dp=2", "--attn-dp-size=2"], "--attn-dp-size"),
-        (["--dp=2", "--nnodes=2"], "--attn-dp-size"),
+        (["--dp=2", "--nnodes=2"], "multi-node data parallel"),
+        (["--tp=2", "--attn-dp-size=4"], "must be divisible"),
+        (["--tp-size=2 --attn-dp-size=2 --attn-cp-size=2"], "must be divisible"),
+        (["--tp=2", "--attn-cp-size=0"], "must be positive"),
+        (
+            ["--tensor-parallel-size=2", "--attention-context-parallel-size=4"],
+            "must be divisible",
+        ),
     ],
 )
 def test_sglang_native_rejects_incompatible_configuration(parameters, message):
@@ -804,6 +812,236 @@ def test_sglang_native_rejects_incompatible_configuration(parameters, message):
     if message == 'multi-rank':
         assert '--dp-rank-policy' in exc.value.message
     models._validate_sglang_smg_policy(model, stopping_only=True)
+
+
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.23", "1.0.0-custom", None])
+def test_sglang_independent_dp_explicit_nodes(version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--dp=2", "--nnodes=2"],
+    )
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "multi-node data parallel" in error.value.message
+    assert "--attn-dp-size" not in error.value.message
+    model.backend_parameters.append("--enable-dp-attention")
+    models._validate_sglang_smg_policy(model)
+    model.backend_parameters.pop()
+    model.run_command = "--model-path {{model_path}} --enable-dp-attention"
+    models._validate_sglang_smg_policy(model)
+    assert "--enable-dp-attention" not in model.backend_parameters
+
+
+@pytest.mark.parametrize(
+    "version,image",
+    [
+        (None, None),
+        ("0.5.21", None),
+        ("1.0.0-custom", None),
+        ("1.0.0", "vendor/custom"),
+    ],
+)
+def test_sglang_defers_attention_layout_for_legacy_or_unknown_engine(version, image):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        image_name=image,
+        backend_parameters=["--tp=2", "--attn-cp-size=4"],
+    )
+    models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_sglang_pd_checks_effective_engine_parameters(role, version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--attn-dp-size=2"],
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[{"name": name} for name in ("prefill", "decode", "router")],
+    )
+    member = next(r for r in model.roles if r.name == role)
+    member.backend_parameters = ["--tp=2", "--dp=2", "--attn-dp-size=2"]
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "cannot combine" in error.value.message
+
+    member.scheduler_validation = "warn"
+    warnings = []
+    models._validate_sglang_smg_policy(model, validation_warnings=warnings)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f"{role}: ") and "cannot combine" in warnings[0]
+    member.scheduler_validation = "strict"
+    member.backend_parameters.append("--data-parallel-size=1")
+    models._validate_sglang_smg_policy(model)
+    member.backend_parameters = ["--tp=2", "--dp=2", "--enable-dp-attention"]
+    if version == "1.0.0":
+        with pytest.raises(BadRequestException) as error:
+            models._validate_sglang_smg_policy(model)
+        assert "--attn-dp-size 2" in error.value.message
+    else:
+        models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+def test_sglang_prefill_cp_defers_only_the_engine_derived_width(version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--attn-dp-size=2", "--attn-cp-size=4"],
+    )
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "must be divisible" in error.value.message
+    model.backend_parameters.extend(["--enable-prefill-cp", "--cp-strategy=interleave"])
+    models._validate_sglang_smg_policy(model)
+    model.backend_parameters.append("--attn-dp-size=4")
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "must be divisible" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,accepted",
+    [
+        ("--enable-prefill-cp --cp-strategy=interleave", True),
+        ("{{PREFILL_OPTIONS}}", True),
+        ("{{RUN_OPTIONS}}", False),
+        ("--model-path {{model_path}}", False),
+        ("--chat-template='quoted --enable-prefill-cp'", False),
+    ],
+)
+async def test_sglang_preview_defers_cp_only_for_possible_prefill_cp(command, accepted):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        run_command=command,
+        env={"RUN_OPTIONS": "--disable-overlap-schedule"},
+        backend_parameters=["--tp=2", "--attn-cp-size=4"],
+    )
+    if accepted:
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
+        model.backend_parameters.append("--attn-dp-size=4")
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
+    assert "must be divisible" in error.value.message
+
+
+_LEGACY_DPA = "--enable-dp-attention"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,entry,seed,command,parameters,reason",
+    [
+        (
+            "1.0.0",
+            "",
+            None,
+            "--model-path {{model_path}} " + _LEGACY_DPA,
+            [],
+            _LEGACY_DPA,
+        ),
+        ("1.0.0", "", None, None, [_LEGACY_DPA], _LEGACY_DPA),
+        ("1.0.0", "", _LEGACY_DPA, None, [], _LEGACY_DPA),
+        ("1.0.0", _LEGACY_DPA, None, "--dp=1", [], _LEGACY_DPA),
+        ("1.0.0", None, None, None, [], _LEGACY_DPA),
+        ("1.0.0", "--dp=2", None, "--attn-dp-size=2", [], "cannot combine"),
+        ("0.5.15", "", "--nnodes=2", None, ["--dp=2"], "multi-node"),
+        ("0.5.21", "", None, "--attention-data-parallel-size 2", [], "0.5.22"),
+        ("1.0.0", "--tp=2", "--attn-dp-size={{DPA}}", None, [], "must be divisible"),
+        (
+            "1.0.0",
+            "--dp=2",
+            _LEGACY_DPA,
+            "--dp-size=1 --attn-dp-size=4",
+            ["--attention-data-parallel-size 2 --tp=2"],
+            None,
+        ),
+        ("1.0.0", "--tp=1", None, "--tp={{gpu_count}} --attn-dp-size=2", [], None),
+        ("0.5.21", "", None, "--attn-dp-size={{gpu_count}}", [], None),
+        ("1.0.0", "", None, "--chat-template 'text --enable-dp-attention'", [], None),
+        ("1.0.0-custom", None, None, _LEGACY_DPA, [], None),
+        (None, None, None, _LEGACY_DPA, [], None),
+    ],
+)
+async def test_sglang_create_and_preview_check_launch_order(
+    monkeypatch, version, entry, seed, command, parameters, reason
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    # Only a missing version entrypoint inherits the incompatible default.
+    entrypoint = f"sglang serve {entry}" if entry is not None else None
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version or "1.0.0",
+        default_entrypoint=f"sglang serve {_LEGACY_DPA}",
+        version_configs=VersionConfigDict(
+            root={version or "1.0.0": {"entrypoint": entrypoint, "run_command": seed}}
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        run_command=command,
+        backend_parameters=parameters,
+        env={"DPA": "4", "gpu_count": "1"},
+    )
+    session = MagicMock()
+    if reason:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(
+                session, model, owner_principal_id=17, backend_families={}
+            )
+        assert error.value.status_code == 400 and reason in error.value.message
+        lookup.assert_awaited_once_with(session, "SGLang", 17, cached=True)
+    else:
+        await models.validate_model_in(session, model, backend_families={})
+    accepted, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    assert accepted == (reason is None), messages
+    if reason:
+        assert messages == [error.value.message]
+        model.scheduler_validation = "warn"
+        assert await evaluator.evaluate_model_input(
+            session, model, backend_families={}
+        ) == (True, messages)
+    assert model.run_command == command and model.backend_parameters == parameters
+
+
+@pytest.mark.asyncio
+async def test_sglang_create_defers_unavailable_catalog(monkeypatch):
+    from gpustack.scheduler import evaluator
+
+    lookup = AsyncMock(side_effect=RuntimeError("catalog unavailable"))
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    model = ModelCreate(**_payload(["llm"]), backend="SGLang", backend_version="1.0.0")
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    lookup.assert_awaited_once()
 
 
 def test_sglang_pd_policy_is_outside_ordinary_component_validation():

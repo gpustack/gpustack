@@ -6592,20 +6592,124 @@ def test_managed_sglang_auto_rechecks_selected_router_policy(
     backend._workload_plan_callback.assert_not_called()
 
 
-def test_managed_sglang_rechecks_auto_dp_after_resolving_runner(config, monkeypatch):
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+@pytest.mark.parametrize(
+    "gpus,entrypoint,extra,invalid",
+    [
+        ([0], [], [], True),
+        ([0, 1], ["--attn-cp-size=2"], [], True),
+        (
+            [0, 1],
+            ["--enable-prefill-cp", "--cp-strategy=interleave"],
+            ["--tp=2", "--attn-cp-size=4"],
+            False,
+        ),
+    ],
+)
+def test_sglang_auto_checks_attention_after_tp_injection(
+    config, monkeypatch, mode, caplog, gpus, entrypoint, extra, invalid
+):
+    from gpustack.validation.scheduler import EngineValidation
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    backend._model.backend_version = None
+    backend._model.backend_parameters = ["--attn-dp-size=2", *extra]
+    backend._get_configured_entrypoint = lambda args: [*args, *entrypoint]
+    mi = backend._model_instance
+    mi.gpu_indexes = gpus
+    mi.scheduler_validation_result = EngineValidation(mode=mode)
+    mi.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
+    mi.ports = [40000, 40001, 40015, 40016]
+
+    def resolve_image():
+        backend._model.backend_version = "1.0.0"
+        backend._resolved_image_dependencies = {"sglang": "1.0.0"}
+        return "runner:sglang"
+
+    backend._get_configured_image = resolve_image
+    if invalid and mode == "strict":
+        with pytest.raises(ValueError, match="must be divisible"):
+            backend._start()
+        backend._workload_plan_callback.assert_not_called()
+    else:
+        backend._start()
+        assert ("must be divisible" in caplog.text) == invalid
+        backend._workload_plan_callback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["parameters", "command", "version_command", "version_entry", "default_entry"],
+)
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+def test_sglang_auto_checks_removed_flag_before_launch(
+    config, monkeypatch, caplog, source, mode
+):
+    from unittest.mock import MagicMock
+    from gpustack.validation.scheduler import EngineValidation
+
+    flag = "--enable-dp-attention"
+    backend = _sglang_launch_backend(config, monkeypatch)
+    model = backend._model
+    model.backend_version = None
+    model.backend_parameters = [flag] if source == "parameters" else []
+    model.run_command = flag if source == "command" else None
+    entrypoint = f"sglang serve {flag}"
+    version = VersionConfig(
+        run_command=flag if source == "version_command" else None,
+        entrypoint=entrypoint if source == "version_entry" else None,
+    )
+    backend.inference_backend = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        is_built_in=True,
+        default_entrypoint=entrypoint if source == "default_entry" else None,
+        version_configs=VersionConfigDict(root={"1.0.0": version}),
+    )
+    mi = backend._model_instance
+    mi.distributed_servers = None
+    mi.gpu_indexes = [0]
+    mi.named_ports = None
+    mi.ports = [mi.port]
+    mi.scheduler_validation_result = EngineValidation(mode=mode)
+    backend._resolve_image = lambda *args: ("runner:sglang", "1.0.0")
+    backend._clientset = MagicMock()
+    backend._create_workload = MagicMock()
+    if mode == "strict":
+        with pytest.raises(ValueError, match=flag):
+            backend._start()
+        backend._create_workload.assert_not_called()
+    else:
+        backend._start()
+        assert flag in caplog.text
+        launch = backend._create_workload.call_args.kwargs
+        assert flag in [*launch["command"], *launch["command_args"]]
+    assert model.backend_version == "1.0.0"
+
+
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.23", "1.0.0"])
+def test_managed_sglang_rechecks_auto_dp_after_resolving_runner(
+    config, monkeypatch, version
+):
     from unittest.mock import MagicMock
 
-    image = 'gpustack/runner:cuda13.0-sglang1.0.0'
-    backend = _probed_sglang_backend(config, monkeypatch, image, {'sglang': '1.0.0'})
+    image = f'gpustack/runner:cuda13.0-sglang{version}'
+    backend = _sglang_launch_backend(config, monkeypatch)
     backend._model.backend_parameters = ['--tp-size=2', '--dp-size=2']
     backend._model_instance.distributed_servers.subordinate_workers = [
         ModelInstanceSubordinateWorker(
             worker_id=2, worker_ip='10.0.0.2', gpu_indexes=[0, 1]
         )
     ]
-    backend._resolve_image = lambda *args, **kwargs: (image, '1.0.0')
+    backend._resolve_image = lambda *args, **kwargs: (image, version)
+    backend._resolved_image_dependencies = {'sglang': version}
+    if version.startswith('0.5.'):
+        backend._resolved_image_dependencies['sglang-router'] = '0.3.2'
     backend._clientset = MagicMock()
-    with pytest.raises(ValueError, match='--attn-dp-size'):
+    with pytest.raises(ValueError, match='multi-node data parallel'):
         backend._start()
     backend._workload_plan_callback.assert_not_called()
 
@@ -8028,24 +8132,25 @@ def test_external_mooncake_launch_keeps_managed_router_bootstrap_in_sync(
 
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])
 def test_sglang_resolved_old_runner_refuses_new_dpa_before_container_creation(
-    monkeypatch, alias
+    config, monkeypatch, alias
 ):
-    backend = _managed_sglang_backend()
+    backend = _sglang_launch_backend(config, monkeypatch)
     backend._model.backend_parameters = ['--tp=8', f'{alias}=8']
-    backend._get_deployment_metadata = lambda: types.SimpleNamespace(distributed=False)
-    backend._get_configured_env = lambda **kwargs: {}
+    backend._model_instance.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
 
     def resolve_image():
         backend._model.backend_version = '0.5.21'
+        backend._resolved_image_dependencies = {'sglang-router': '0.3.2'}
         return 'gpustack/runner:sglang0.5.21'
 
     backend._get_configured_image = resolve_image
-    monkeypatch.setattr(
-        'gpustack.worker.backends.sglang.create_workload',
-        lambda *args: pytest.fail('unsupported Runner created a container'),
-    )
     with pytest.raises(ValueError, match='0.5.22'):
         backend._start()
+    backend._workload_plan_callback.assert_not_called()
 
 
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])
