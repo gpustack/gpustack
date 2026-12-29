@@ -23,8 +23,9 @@ from gpustack.api.exceptions import (
     InvalidException,
     NotFoundException,
 )
-from gpustack.api.tenant import require_platform_admin
+from gpustack.api.tenant import require_org_role, require_platform_admin
 from gpustack.schemas.principals import (
+    OrgRole,
     Principal,
     PrincipalMembership,
     PrincipalType,
@@ -40,10 +41,12 @@ from gpustack.schemas.user_groups import (
     UserGroupsPublic,
 )
 from gpustack.schemas.users import User
-from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.deps import SessionDep
 from gpustack.server.services import delete_accessible_model_cache
 
 router = APIRouter()
+
+_require_group_reader = [Depends(require_org_role(OrgRole.OWNER))]
 
 
 class GroupMembershipCreate(BaseModel):
@@ -137,17 +140,21 @@ def _index_group_memberships(
 # ---- groups (platform-admin CRUD) ------------------------------------------
 
 
-@router.get("/groups", response_model=UserGroupsPublic)
+@router.get(
+    "/groups",
+    response_model=UserGroupsPublic,
+    dependencies=_require_group_reader,
+)
 async def list_groups(
     session: SessionDep,
-    ctx: TenantContextDep,
     params: UserGroupListParams = Depends(),
     search: Optional[str] = None,
     include_reserved: bool = False,
 ):
-    """List all groups. Visible to any authenticated user — Group names
-    are global identifiers in the system; rendering an Org's
-    group-memberships needs to be able to enumerate candidate groups.
+    """List all groups.
+
+    Accessible to platform admins and Org owners (for member and ACL
+    pickers). Group names are global identifiers in the system.
 
     By default reserved built-in groups (``system/…``) are excluded:
     the Groups CRUD page would render them as 0-member editable rows
@@ -181,8 +188,12 @@ async def list_groups(
     return page
 
 
-@router.get("/groups/{group_id}", response_model=UserGroupPublic)
-async def get_group(session: SessionDep, ctx: TenantContextDep, group_id: int):
+@router.get(
+    "/groups/{group_id}",
+    response_model=UserGroupPublic,
+    dependencies=_require_group_reader,
+)
+async def get_group(session: SessionDep, group_id: int):
     group = await _load_group(session, group_id)
     counts = await _bulk_member_counts(session, [group.id])
     return UserGroupPublic.from_principal(group, member_count=counts.get(group.id, 0))
@@ -301,8 +312,9 @@ async def _resolve_user(session, user_id: int) -> Optional[User]:
 @router.get(
     "/groups/{group_id}/members",
     response_model=List[UserGroupMembershipPublic],
+    dependencies=[Depends(require_platform_admin)],
 )
-async def list_group_members(session: SessionDep, ctx: TenantContextDep, group_id: int):
+async def list_group_members(session: SessionDep, group_id: int):
     await _load_group(session, group_id)
 
     stmt = select(PrincipalMembership).where(

@@ -64,6 +64,10 @@ AUDITED_NON_TENANT_BASE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/model-providers/get-models"),
         ("POST", "/model-providers/test-decision-model"),
         ("POST", "/model-providers/test-model"),
+        # Global group directory pickers (no tenant ownership; gated by
+        # require_org_role(OrgRole.OWNER)).
+        ("GET", "/groups"),
+        ("GET", "/groups/{group_id}"),
         # Worker bootstrap registration authorized via cluster/worker principal.
         ("POST", "/workers"),
     }
