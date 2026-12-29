@@ -7022,7 +7022,7 @@ def _set_sglang_pipeline_workers(backend, local_width, nodes):
     ]
 
 
-@pytest.mark.parametrize("version_template", [False, True])
+@pytest.mark.parametrize("command_source", ["model", "version", "family-default"])
 @pytest.mark.parametrize(
     "command,parameters,local_width,nodes,expected_tp,expected_pp",
     [
@@ -7046,13 +7046,20 @@ def _set_sglang_pipeline_workers(backend, local_width, nodes):
     ],
 )
 def test_sglang_multinode_pipeline_default(
-    version_template, command, parameters, local_width, nodes, expected_tp, expected_pp
+    command_source, command, parameters, local_width, nodes, expected_tp, expected_pp
 ):
     from gpustack.utils.command import find_last_int_parameter
 
     backend = _sglang_command_contract_backend(
-        command, version_template=version_template
+        command, version_template=command_source != "model"
     )
+    if command_source == "family-default":
+        definition = backend.inference_backend
+        definition.backend_name = backend._model.backend = "vendor-sglang"
+        definition.backend_family = BackendEnum.SGLANG
+        definition.default_run_command = command
+        version = definition.version_configs.root[backend._model.backend_version]
+        version.run_command = None
     backend._model.backend_parameters = parameters
     backend._model.env = {"EXTRA": "--tp=2", "TP_ARG": "tp", "gpu_count": "9"}
     _set_sglang_pipeline_workers(backend, local_width, nodes)
