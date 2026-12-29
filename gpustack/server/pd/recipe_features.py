@@ -432,7 +432,9 @@ def resolve_motor_conductor(
                     reason.setting,
                     params=reason.params,
                 )
-        flags = {flag for flag, _ in argument_groups(role.backend_parameters)}
+        flags = {
+            flag for flag, _ in argument_groups(role.backend_parameters, tokenized=True)
+        }
         if flags & {
             '--tokenizer',
             '--tokenizer-mode',

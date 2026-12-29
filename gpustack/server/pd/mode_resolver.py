@@ -125,7 +125,11 @@ from gpustack.utils.version import (
     pick_runtime_version,
     version_range_relation,
 )
-from gpustack.validation.pd.effective import PDRoleConflict, argument_groups
+from gpustack.validation.pd.effective import (
+    PDRoleConflict,
+    argument_groups,
+    role_parameter_rows,
+)
 from gpustack.validation.pd.pairing import (
     epd_image_input_supported,
     validate_role_pairing,
@@ -369,7 +373,7 @@ def _default_encoder_parallelism(
     flags = {
         flag.lstrip("-")
         for flag, _ in argument_groups(
-            [*(role.entrypoint or []), *role.backend_parameters]
+            [*(role.entrypoint or []), *role.backend_parameters], tokenized=True
         )
     }
     if spec.default_suppressions:
@@ -386,7 +390,7 @@ def _check_engine_requirements(recipe: PDRecipe, name, role, issues) -> None:
     if recipe.router == "MindIE-Motor":
         from gpustack.utils.motor_parameters import validate_motor_engine_parameters
 
-        validate_motor_engine_parameters(role.backend_parameters)
+        validate_motor_engine_parameters(role.backend_parameters, tokenized=True)
     transport = recipe.mode_spec.transport
     ec_transport = "Mooncake"
     if recipe.mode_spec.name == "vllm-ascend-mooncake":
@@ -942,7 +946,9 @@ def _validate_resolved_pairing(deployment, roles, backend_families) -> List[str]
     projected = [
         role.model_copy(
             update={
-                'backend_parameters': roles[role.name].backend_parameters,
+                'backend_parameters': role_parameter_rows(
+                    roles[role.name].backend_parameters
+                ),
                 'backend_version': roles[role.name].backend_version,
                 'env': {
                     **{

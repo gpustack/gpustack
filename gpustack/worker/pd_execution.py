@@ -12,7 +12,11 @@ from gpustack.utils.motor_kv_conductor import (
     KV_CONDUCTOR_MEMORY,
     KV_CONDUCTOR_ROLE,
 )
-from gpustack.validation.pd.effective import argument_groups, suppressed_environment
+from gpustack.validation.pd.effective import (
+    argument_groups,
+    role_parameter_rows,
+    suppressed_environment,
+)
 
 
 def _freeze_managed_router(router: PDRouter, role: PDResolvedRole) -> None:
@@ -156,7 +160,7 @@ def project_pd_execution_model(
         role.backend_version = executable.backend_version
         role.image_name = executable.pull_reference
         role.run_command = executable.run_command
-        role.backend_parameters = executable.backend_parameters
+        role.backend_parameters = role_parameter_rows(executable.backend_parameters)
         role.env = executable.env
         role.env_mode = "replace"
 
