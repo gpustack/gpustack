@@ -948,6 +948,56 @@ def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
                 )
 
 
+async def _sglang_validation_template(session, model, family, owner, stopping_only):
+    """Use the same owner-scoped catalog as ordinary SGLang placement."""
+    if (
+        stopping_only
+        or family != BackendEnum.SGLANG
+        or model.roles
+        or is_image_or_video_model(model)
+    ):
+        return None
+
+    from gpustack.scheduler.evaluator import _load_launch_template
+
+    # A catalog read failure leaves the deployment's own command available.
+    # Scheduling retries the lookup before choosing a placement.
+    try:
+        return await _load_launch_template(session, model, owner_principal_id=owner)
+    except ValueError:
+        # The selected catalog entrypoint may not be tokenizable.
+        return None
+
+
+def _sglang_validation_view(
+    model: ModelSpecBase, role, template, pd_plan: Optional[PDDeploymentPlan]
+) -> Tuple[ModelSpecBase, List[str]]:
+    """Read the launch prefix without substituting an assumed allocation."""
+    from gpustack.utils.command import sglang_run_command_args
+
+    entrypoint = []
+    command, env = model.run_command, model.env
+    if role and pd_plan and (resolved := pd_plan.roles.get(role.name)):
+        # A bound role owns its command and must not inherit a newer catalog.
+        entrypoint = resolved.entrypoint
+        command, env = resolved.run_command, resolved.env
+        model = model.model_copy(
+            update={
+                "backend_version": resolved.backend_version,
+                "image_name": resolved.pull_reference,
+                "backend_parameters": resolved.backend_parameters,
+            }
+        )
+        if resolved.image_source == "runner":
+            model._frozen_pd_runner_image = resolved.pull_reference
+    elif role:
+        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role.name)
+    elif template is not None:
+        entrypoint = template.entrypoint_args
+        command, env = template.run_command, template.render_env
+    return model, [*(entrypoint or []), *sglang_run_command_args(command, env)]
+
+
 def _validate_sglang_smg_policy(
     model: ModelSpecBase,
     *,
@@ -955,6 +1005,8 @@ def _validate_sglang_smg_policy(
     backend_families=None,
     validation_warnings=None,
     stopping_only: bool = False,
+    launch_template=None,
+    pd_plan: Optional[PDDeploymentPlan] = None,
 ) -> None:
     from gpustack.utils.model_instance_workers import (
         validate_sglang_smg_policy,
@@ -982,9 +1034,16 @@ def _validate_sglang_smg_policy(
             validation = EngineValidation.for_model(effective)
             if is_image_or_video_model(effective):
                 validate_sglang_diffusion_version(effective, validation)
-            validate_sglang_dpa_version(
-                effective, backend_family=family, validation=validation
-            )
+            else:
+                view, command_prefix = _sglang_validation_view(
+                    effective, role, launch_template, pd_plan
+                )
+                validate_sglang_dpa_version(
+                    view,
+                    backend_family=family,
+                    validation=validation,
+                    command_prefix=command_prefix,
+                )
             if validation_warnings is not None:
                 validation_warnings.extend(
                     f"{role.name}: {msg}" if role else msg
@@ -1179,6 +1238,10 @@ async def validate_model_in(
 
     _validate_sglang_smg_policy(
         effective,
+        launch_template=await _sglang_validation_template(
+            session, effective, family, owner, stopping_only
+        ),
+        pd_plan=pd_plan,
         backend_family=family,
         backend_families=backend_families,
         validation_warnings=validation_warnings,

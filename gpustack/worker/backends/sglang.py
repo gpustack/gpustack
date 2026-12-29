@@ -50,8 +50,8 @@ from gpustack.utils.command import (
     has_sglang_diffusion_parallelism,
     request_priority_injection_enabled,
     sglang_command_parallelism,
+    sglang_run_command_args,
 )
-from gpustack.utils.context_length import split_command_arguments
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.inference_backend import versioned_run_command
 from gpustack.utils.runtime import set_container_rdma
@@ -62,7 +62,6 @@ from gpustack.utils.sglang_port_layout import (
     cp_uses_attention_tcp,
     sglang_port_layout_for_instance,
 )
-from gpustack.utils.template import deployment_variables, render
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.backends.base import (
@@ -354,16 +353,6 @@ class SGLangServer(InferenceServer):
         if not image:
             raise ValueError("Can't find compatible SGLang image")
 
-        validation = EngineValidation.for_launch(self._model_instance)
-        validate_sglang_dpa_version(
-            self._model,
-            backend_family=self._backend_family,
-            validation=validation,
-            distributed=deployment_metadata.distributed,
-        )
-        for message in validation.warnings:
-            logger.warning("Instance %s: %s", self._model_instance.name, message)
-
         if managed:
             dependencies = self._resolved_image_dependencies
             if dependencies is None and (runner := explicit_sglang_runner(self._model)):
@@ -405,6 +394,19 @@ class SGLangServer(InferenceServer):
                 entrypoint=command,
                 env=env,
             )
+
+            # Check inferred TP and any launch template arguments in their
+            # final override order without splitting argv again.
+            validation = EngineValidation.for_launch(self._model_instance)
+            validate_sglang_dpa_version(
+                self._model,
+                backend_family=self._backend_family,
+                validation=validation,
+                distributed=deployment_metadata.distributed,
+                launch_args=[*(command or []), *command_args],
+            )
+            for message in validation.warnings:
+                logger.warning("Instance %s: %s", self._model_instance.name, message)
 
         self._record_injected_parameters(injected, env)
 
@@ -651,17 +653,10 @@ class SGLangServer(InferenceServer):
             )
         if not command or "{{" not in command:
             return False
-        # An environment expansion may supply a later TP override. Keep
-        # allocation variables symbolic until the effective TP is known.
         variables = {**self._family_backend_env(), **(self._model.env or {})}
-        for name in deployment_variables():
-            variables[name] = "{{" + name + "}}"
-        command = render(command, variables, context="run command")
         # An env placeholder can supply the local TP value or the whole flag.
-        if "{{gpu_count}}" not in command:
-            return False
         tp = find_last_parameter(
-            split_command_arguments(command),
+            sglang_run_command_args(command, variables),
             ["tp", "tp-size", "tensor-parallel-size"],
             tokenized=True,
         )

@@ -90,15 +90,23 @@ def _engine(**changes):
     [("runner", "strict"), ("runner", "warn"), ("role", "strict")],
 )
 @pytest.mark.parametrize(
-    "version,categories,parameters,required_version",
+    "version,categories,parameters,diagnostic",
     [
         ("0.5.21", ["llm"], ["--attn-dp-size=2", "--tp=2"], "0.5.22"),
         ("0.5.4", ["image"], [], "0.5.5"),
+        (
+            "0.5.23",
+            ["llm"],
+            ["--tp=2", "--dp=4", "--enable-dp-attention"],
+            "must be divisible",
+        ),
+        ("1.0.0", ["llm"], ["--tp=2", "--dp=2", "--attn-dp-size=2"], "cannot combine"),
+        ("1.0.0", ["llm"], ["--tp=2", "--attn-dp-size=4"], "must be divisible"),
     ],
-    ids=["dpa", "diffusion"],
+    ids=["dpa", "diffusion", "legacy-attention", "dp-with-dpa", "attention-width"],
 )
 def test_bound_sglang_checks_only_runner_images(
-    config, image_source, policy, version, categories, parameters, required_version
+    config, image_source, policy, version, categories, parameters, diagnostic
 ):
     from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
         SGLangResourceFitSelector,
@@ -135,15 +143,50 @@ def test_bound_sglang_checks_only_runner_images(
         config, prefill, [], resource_view=ResourceView([])
     )
     if image_source == 'runner' and policy == 'strict':
-        with pytest.raises(EngineCompatibilityError, match=required_version):
+        with pytest.raises(EngineCompatibilityError, match=diagnostic):
             selector._validate_and_set_arguments()
     else:
         selector._validate_and_set_arguments()
         if image_source == 'runner':
             assert len(selector._validation.warnings) == 1
-            assert required_version in selector._validation.warnings[0]
+            assert diagnostic in selector._validation.warnings[0]
         else:
             assert not selector._validation.warnings
+
+
+def test_sglang_admission_uses_bound_role_command_and_entrypoint():
+    from gpustack.api.exceptions import BadRequestException
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    model.backend_version = '1.0.0'
+    result = resolve_pd_deployment(
+        model, {'nvidia'}, {}, {'SGLang': [_engine(service_version='1.0.0')]}
+    )
+    assert resolution_can_commit(result), result.reasons
+    plan = result.plan
+    prefill = plan.roles['prefill']
+    prefill.entrypoint = ['sglang', 'serve', '--attn-dp-size=2']
+    prefill.run_command = '--tp=1'
+    prefill.backend_parameters = []
+    # A PD Worker can inject its assigned TP after this command.
+    _validate_sglang_smg_policy(model, pd_plan=plan)
+    prefill.backend_parameters = ['--dp=2']
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=plan)
+    assert 'cannot combine' in error.value.message
+    prefill.run_command = '--enable-dp-attention'
+    prefill.backend_parameters = []
+    model.roles[0].scheduler_validation = 'warn'
+    warnings = []
+    _validate_sglang_smg_policy(model, pd_plan=plan, validation_warnings=warnings)
+    assert len(warnings) == 1
+    assert (
+        warnings[0].startswith('prefill: ') and '--enable-dp-attention' in warnings[0]
+    )
+    prefill.image_source = 'role'
+    model.roles[0].scheduler_validation = 'strict'
+    _validate_sglang_smg_policy(model, pd_plan=plan)
 
 
 def test_sglang_native_only_runner_uses_the_packaged_router_version():

@@ -12,6 +12,7 @@ from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDi
 from gpustack.schemas.models import BackendEnum, GPUSelector, Model
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.utils.command import find_last_int_parameter
+from gpustack.utils.model_instance_workers import SGLANG_MULTI_NODE_DP_ERROR
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_4_4080_16gx4,
     linux_nvidia_5_a100_80gx2,
@@ -145,6 +146,260 @@ async def test_local_tp_requires_one_worker_per_stage(
     assert [
         len(w.gpu_indexes) for w in [candidate, *candidate.subordinate_workers]
     ] == widths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version", ["0.5.15", "0.5.22", "0.5.23", VERSION, "1.0.0-custom", None, "1.0.0"]
+)
+async def test_fixed_tp_independent_dp_requires_one_worker(
+    config, monkeypatch, catalog, version
+):
+    catalog.return_value[0].version_configs.root[VERSION].run_command = None
+    options = dict(
+        backend_version=version,
+        backend_parameters=["--tp=1", "--pp-size=2", "--dp-size=2"],
+    )
+    candidate, messages, _ = await _select(config, monkeypatch, [2, 2], **options)
+    assert candidate is None
+    assert SGLANG_MULTI_NODE_DP_ERROR in " ".join(messages)
+
+    candidate, messages, _ = await _select(config, monkeypatch, [4], **options)
+    assert candidate, messages
+    assert candidate.parallelism == {"tp": 1, "pp": 2, "dp": 2}
+    assert not candidate.validation_warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters",
+    [
+        ("--tp=2 --dp-size=2", []),
+        ("--tp=2 --data-parallel-size 2 --nnodes=2", []),
+        ("--nnodes=2", ["--tp=2", "--dp=2"]),
+    ],
+)
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+async def test_independent_dp_in_command_checks_worker_count(
+    config, monkeypatch, catalog, command, parameters, mode
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        run_command=command,
+        backend_version=VERSION,
+        backend_parameters=parameters,
+        scheduler_validation=mode,
+    )
+    if mode == "strict":
+        assert candidate is None
+        assert SGLANG_MULTI_NODE_DP_ERROR in " ".join(messages)
+    else:
+        assert candidate, messages
+        assert candidate.validation_warnings == [SGLANG_MULTI_NODE_DP_ERROR]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides,accepted",
+    [([], False), (["--nnodes=1"], True)],
+)
+async def test_sglang_command_nodes_respect_explicit_overrides(
+    config, monkeypatch, catalog, overrides, accepted
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        run_command="--nnodes 2",
+        backend_version="0.5.15",
+        backend_parameters=["--tp=2", "--dp=2", *overrides],
+    )
+    assert bool(candidate) == accepted, messages
+    if not accepted:
+        assert SGLANG_MULTI_NODE_DP_ERROR in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters,expected",
+    [
+        ("--tp=2 --pp-size=2 --dp=2", ["--dp-size=1"], {"tp": 2, "pp": 2, "dp": 1}),
+        (
+            "--enable-dp-attention",
+            ["--tp=2", "--pp-size=2", "--dp-size=2"],
+            {"tp": 2, "pp": 2, "dp": 1, "attention_dp": 2},
+        ),
+    ],
+)
+async def test_cross_worker_dp_uses_effective_weight_copies(
+    config, monkeypatch, catalog, command, parameters, expected
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        run_command=command,
+        backend_version="0.5.15",
+        backend_parameters=parameters,
+    )
+    assert candidate, messages
+    assert candidate.parallelism == expected
+    assert not candidate.validation_warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    ["parameters", "command", "version_command", "version_entry", "default_entry"],
+)
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+async def test_scheduler_checks_removed_flag_in_each_launch_source(
+    config, monkeypatch, catalog, source, mode
+):
+    flag = "--enable-dp-attention"
+    definition = catalog.return_value[0]
+    version = definition.version_configs.root.pop(VERSION)
+    definition.version_configs.root["1.0.0"] = version
+    version.run_command = flag if source == "version_command" else None
+    if source == "version_entry":
+        version.entrypoint = f"sglang serve {flag}"
+    if source == "default_entry":
+        definition.default_entrypoint = f"sglang serve {flag}"
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2],
+        backend_version="1.0.0",
+        run_command=flag if source == "command" else None,
+        backend_parameters=[flag] if source == "parameters" else [],
+        scheduler_validation=mode,
+    )
+    if mode == "strict":
+        assert candidate is None
+        assert flag in " ".join(messages)
+    else:
+        assert candidate, messages
+        assert len(candidate.validation_warnings) == 1
+        assert flag in candidate.validation_warnings[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.22", "1.0.0"])
+@pytest.mark.parametrize(
+    "command,parameters,accepted",
+    [
+        ("--attn-dp-size=4", ["--tp=2"], False),
+        ("--tp={{gpu_count}} --dp=2 --attn-dp-size=2", [], False),
+        ("--tp=2 --attn-cp-size=2", ["--attn-dp-size=2"], False),
+        ("--tp=2 --attn-cp-size=4", ["--attention-context-parallel-size=2"], True),
+        ("--tp=2 --enable-prefill-cp --cp-strategy=zigzag --attn-cp-size=4", [], True),
+        (COMMAND + " --attention-context-parallel-size=4", [], False),
+        (COMMAND + " --attn-cp-size=2", [], True),
+    ],
+)
+async def test_attention_command_uses_effective_tp(
+    config, monkeypatch, catalog, command, parameters, accepted, version
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2, 2],
+        run_command=command,
+        backend_version=version,
+        backend_parameters=parameters,
+    )
+    assert bool(candidate) == accepted, messages
+    if accepted:
+        assert candidate.parallelism["tp"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.23", VERSION])
+async def test_legacy_dp_command_keeps_automatic_tp(
+    config, monkeypatch, catalog, version
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [4],
+        manual=True,
+        backend_version=version,
+        run_command="--dp=2 --enable-dp-attention",
+    )
+    assert candidate, messages
+    assert candidate.parallelism["tp"] == 4
+    assert candidate.parallelism["dp"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.23", "1.0.0"])
+async def test_legacy_command_dp_is_the_attention_width(
+    config, monkeypatch, catalog, version
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2],
+        run_command="--tp=2 --dp=4 --enable-dp-attention",
+        backend_version=version,
+    )
+    assert candidate is None
+    expected = "--attn-dp-size 4" if version == "1.0.0" else "must be divisible"
+    assert expected in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,parameters,reason",
+    [
+        ("--attn-cp-size={{CP}}", ["--tp=2"], "must be divisible"),
+        ("--data-parallel-size 2", ["--tp=2"], "cannot combine"),
+        ("--tp=4 --attn-cp-size=4", ["--dp=1"], "must be divisible"),
+        ("--tp=8 --pp-size=2", [], None),
+    ],
+)
+async def test_bound_attention_uses_role_command_and_entrypoint(
+    config, catalog, command, parameters, reason
+):
+    from gpustack.schemas.models import RoleEffectiveModel
+    from gpustack.validation.scheduler import EngineCompatibilityError
+
+    prefill = RoleEffectiveModel(
+        name="bound",
+        source="local_path",
+        local_path="/model",
+        owner_principal_id=1,
+        backend=BackendEnum.SGLANG,
+        backend_version="1.0.0",
+        disaggregation={"mode": "sglang-mooncake"},
+        run_command=command,
+        env={"CP": "2"},
+        backend_parameters=parameters,
+    )
+    prefill._frozen_pd_entrypoints = {
+        "prefill": ["sglang", "serve", "--attn-dp-size=2"]
+    }
+    view, stages, errors = await scheduler._sglang_selector_model(
+        AsyncMock(), prefill, BackendEnum.SGLANG, "prefill"
+    )
+    assert view and not errors
+    catalog.assert_not_awaited()
+    assert prefill.backend_parameters == parameters
+    if not reason:
+        # A PD Worker with automatic TP/PP can replace the command's widths.
+        assert find_last_int_parameter(view.backend_parameters, ["attn-dp-size"]) == 2
+        assert (
+            find_last_int_parameter(view.backend_parameters, ["tp-size", "pp-size"])
+            is None
+        )
+        return
+    selector = scheduler.build_candidate_selector(
+        config, view, [], resource_view=ResourceView([]), sglang_local_tp_stages=stages
+    )
+    with pytest.raises(EngineCompatibilityError, match=reason):
+        selector._validate_and_set_arguments()
 
 
 @pytest.mark.asyncio

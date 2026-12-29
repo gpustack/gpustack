@@ -33,6 +33,7 @@ from tests.fixtures.workers.fixtures import (
 )
 from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance, SystemReserved
 from gpustack.utils.context_length import estimate_available_kv_bytes_per_gpu
+from gpustack.utils.model_instance_workers import SGLANG_MULTI_NODE_DP_ERROR
 from tests.utils.model import new_model
 
 GIB = 1024**3
@@ -242,10 +243,9 @@ async def test_data_parallel_skips_gpus_too_small_for_one_copy(config, dense_mod
 
 @pytest.mark.asyncio
 async def test_data_parallel_skips_workers_too_small_for_one_copy(config, dense_model):
-    workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate("abcd", 1)]
-    for worker in workers:
-        worker.status.gpu_devices = worker.status.gpu_devices[:2]
-    used = {"a": [0.4] * 2, "b": [0.4] * 2, "c": [], "d": []}
+    # Each worker has room for four ranks, but only b can fit 60 GiB per TP pair.
+    workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate("ab", 1)]
+    used = {"a": [0.4] * 4, "b": []}
 
     candidates = await _select(
         config,
@@ -256,8 +256,7 @@ async def test_data_parallel_skips_workers_too_small_for_one_copy(config, dense_
         parameters=["--tp-size=2", "--dp-size=2"],
     )
 
-    assert len(candidates) == 1
-    assert set(_placement(candidates[0])) == {"c", "d"}
+    assert [_placement(c) for c in candidates] == [{"b": _reserved(workers[1], 0.5)}]
 
 
 @pytest.mark.parametrize("claim_gib, placed", [(80, True), (90, False)])
@@ -589,6 +588,7 @@ async def test_manual_balance_does_not_promote_a_partial_primary(config, cause):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["strict", "warn"])
 @pytest.mark.parametrize(
     "params,claim,low_router_ram,expected",
     [
@@ -599,7 +599,7 @@ async def test_manual_balance_does_not_promote_a_partial_primary(config, cause):
     ],
 )
 async def test_manual_balance_respects_copy_and_router_budgets(
-    config, dense_model, params, claim, low_router_ram, expected
+    config, dense_model, params, claim, low_router_ram, expected, mode
 ):
     workers = _workers_of({"a": (2, 80), "b": (2, 64), "c": (2, 48), "d": (2, 48)})
     selector = _selector(
@@ -609,13 +609,22 @@ async def test_manual_balance_respects_copy_and_router_budgets(
         claim * GIB,
         0.5,
         parameters=["--tp=2", *params],
+        scheduler_validation=mode,
         distributed_inference_across_workers=True,
         gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
     )
     selector._managed_sglang = True
     if low_router_ram:
         workers[2].system_reserved.ram = workers[2].status.memory.total - GIB
-    [candidate] = await selector.select_candidates(workers)
+    candidates = await selector.select_candidates(workers)
+    # Warn mode still exercises per-copy capacity on multi-worker independent DP.
+    independent = "--dp-size=2" in params and "--enable-dp-attention" not in params
+    if independent and mode == "strict":
+        assert not candidates
+        assert SGLANG_MULTI_NODE_DP_ERROR in selector.get_messages()
+        return
+    [candidate] = candidates
+    assert (SGLANG_MULTI_NODE_DP_ERROR in candidate.validation_warnings) == independent
     assert set(_placement(candidate)) == set(expected)
     assert not candidate.overcommit
 

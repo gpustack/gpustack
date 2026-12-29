@@ -18,6 +18,7 @@ from gpustack.scheduler import scheduler
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
+    DisaggregationSpec,
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ExtendedKVCacheConfig,
@@ -50,6 +51,7 @@ from tests.fixtures.workers.fixtures import (
 )
 from tests.utils.scheduler import compare_candidates
 from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.model_instance_workers import SGLANG_MULTI_NODE_DP_ERROR
 
 
 @pytest.fixture(autouse=True)
@@ -657,6 +659,16 @@ def manual_sglang_metadata(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "version,pd",
+    [
+        ("1.0.0", False),
+        ("0.5.22", False),
+        (None, False),
+        ("0.5.23", True),
+        ("1.0.0-custom", True),
+    ],
+)
+@pytest.mark.parametrize(
     "options,mode,accepted",
     [
         (["--dp-size=2"], "strict", False),
@@ -666,8 +678,8 @@ def manual_sglang_metadata(monkeypatch):
         (["--tp-size=2", "--attn-dp-size=2"], "strict", True),
     ],
 )
-async def test_sglang_native_dp_checks_allocated_workers(
-    config, manual_sglang_metadata, options, mode, accepted
+async def test_sglang_dp_checks_allocated_workers(
+    config, manual_sglang_metadata, options, mode, accepted, version, pd
 ):
     workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
     width = 2 if "--tp-size=2" in options and "--dp-size=2" in options else 1
@@ -676,7 +688,8 @@ async def test_sglang_native_dp_checks_allocated_workers(
         "sg",
         huggingface_repo_id="org/sg",
         backend=BackendEnum.SGLANG,
-        backend_version="1.0.0",
+        backend_version=version,
+        disaggregation=DisaggregationSpec(mode="sglang-mooncake") if pd else None,
         scheduler_validation=mode,
         backend_parameters=options,
         gpu_selector=GPUSelector(
@@ -684,16 +697,63 @@ async def test_sglang_native_dp_checks_allocated_workers(
         ),
     )
     selector = SGLangResourceFitSelector(
-        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+        config, model, [], resource_view=ResourceView([]), managed_sglang=not pd
     )
     candidates = await selector.select_candidates(workers)
     assert bool(candidates) == accepted
     messages = (
         candidates[0].validation_warnings if candidates else selector.get_messages()
     )
-    assert any("--attn-dp-size" in m for m in messages) == ("--dp-size=2" in options)
+    assert (SGLANG_MULTI_NODE_DP_ERROR in " ".join(messages)) == (
+        "--dp-size=2" in options
+    )
     if mode == "warn":
         assert len(messages) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("policy", ["strict", "warn"])
+@pytest.mark.parametrize("manual", [False, True])
+async def test_sglang_inferred_tp_fits_attention_groups(
+    config, manual_sglang_metadata, manual, policy, version
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    model = new_model(
+        1,
+        "sg",
+        huggingface_repo_id="org/sg",
+        backend=BackendEnum.SGLANG,
+        backend_version=version,
+        scheduler_validation=policy,
+        backend_parameters=[
+            "--attn-dp-size=4",
+            "--attention-data-parallel-size 2",
+            "--attention-context-parallel-size=2",
+        ],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(2)])
+            if manual
+            else None
+        ),
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+    )
+    candidates = await selector.select_candidates([worker])
+    if manual and policy == "strict":
+        assert not candidates
+        assert "must be divisible" in " ".join(selector.get_messages())
+        return
+    assert candidates, selector.get_messages()
+    assert candidates[0].parallelism["tp"] == (2 if manual else 4)
+    warnings = candidates[0].validation_warnings
+    if manual:
+        assert len(warnings) == 1
+        assert "must be divisible" in warnings[0]
+    else:
+        assert not warnings
 
 
 @pytest.mark.asyncio
@@ -1672,19 +1732,19 @@ def test_sglang_dp_alias_drives_world_size_and_memory_calculation():
 
 
 @pytest.mark.asyncio
-async def test_sglang_data_parallel_size(config):
+async def test_sglang_data_parallel_size(config, manual_sglang_metadata):
     """The SGLang --dp abbreviation must drive GPUStack scheduling too."""
     workers = [
         linux_nvidia_22_H100_80gx8(),
         linux_nvidia_23_H100_80gx8(),
     ]
 
-    # Test with data parallel size
     m = new_model(
         1,
         "test_name",
         1,
         huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend=BackendEnum.SGLANG,
         cpu_offloading=False,
         backend_parameters=[
             "--dp=2",
@@ -1721,7 +1781,7 @@ async def test_sglang_data_parallel_size(config):
         candidates = await resource_fit_selector.select_candidates(workers)
         candidates = await placement_scorer.score(candidates)
 
-        assert resource_fit_selector._dp_size == 2
+        assert candidates and all(c.parallelism["dp"] == 2 for c in candidates)
         assert resource_fit_selector._gpu_count == 8
 
 
