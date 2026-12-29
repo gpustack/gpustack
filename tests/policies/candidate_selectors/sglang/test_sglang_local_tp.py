@@ -48,7 +48,9 @@ def catalog(monkeypatch):
     return lookup
 
 
-async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options):
+async def _select(
+    config, monkeypatch, widths, *, manual=False, gib=2, distributed=True, **options
+):
     workers = [
         linux_nvidia_5_a100_80gx2(),
         linux_nvidia_6_a100_80gx2(),
@@ -88,7 +90,7 @@ async def _select(config, monkeypatch, widths, *, manual=False, gib=2, **options
         huggingface_repo_id="test/model",
         categories=["llm"],
         backend=BackendEnum.SGLANG,
-        distributed_inference_across_workers=True,
+        distributed_inference_across_workers=distributed,
         env={
             "GPUSTACK_MODEL_VRAM_CLAIM": str(gib << 30),
             "gpu_count": "7",
@@ -719,7 +721,6 @@ async def test_manual_stage_pool_split(
         ([1, 1, 1], None, 1),
         ([2, 2, 2], None, 2),
         ([2, 2], 3, 1),
-        ([2], 2, 1),
     ],
 )
 async def test_manual_stage_pool_width_guidance(
@@ -737,6 +738,71 @@ async def test_manual_stage_pool_width_guidance(
     assert "gpus_per_replica to PP times the number of GPUs per worker" in " ".join(
         messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize(
+    "widths,stages,per_replica,enabled,hint",
+    [
+        ([2, 2], 2, 2, False, "distributed_inference_across_workers"),
+        ([2, 2, 2], 3, 3, False, "distributed_inference_across_workers"),
+        ([2, 2], 3, 3, False, "Pin GPUs on 3 different workers"),
+        ([2, 2], 2, 3, False, "gpus_per_replica"),
+        ([2], 2, 2, False, "Pin GPUs on 2 different workers"),
+        ([2], 2, 2, True, "Pin GPUs on 2 different workers"),
+        ([2, 2], 2, 4, False, None),
+        ([2, 2], 2, 2, True, None),
+        ([2, 2], 2, 2, None, None),
+    ],
+)
+async def test_manual_stage_pool_distributed_guidance(
+    config, monkeypatch, catalog, versioned, widths, stages, per_replica, enabled, hint
+):
+    command = COMMAND.replace("size=2", f"size={stages}")
+    if versioned:
+        catalog.return_value[0].version_configs.root[VERSION].run_command = command
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        widths,
+        distributed=enabled,
+        gpu_selector=_stage_pool(widths, per_replica),
+        run_command=None if versioned else command,
+        backend_version=VERSION if versioned else None,
+    )
+    if hint is None:
+        assert candidate, messages
+        members = [candidate, *candidate.subordinate_workers]
+        assert [len(w.gpu_indexes) for w in members] == [per_replica // stages] * stages
+        return
+    assert candidate is None
+    message = " ".join(messages)
+    assert hint in message
+    if hint != "distributed_inference_across_workers":
+        assert "distributed_inference_across_workers" not in message
+    if hint != "gpus_per_replica":
+        assert "gpus_per_replica" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, None])
+async def test_manual_stage_pool_missing_worker_guidance(
+    config, monkeypatch, catalog, enabled
+):
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2],
+        distributed=enabled,
+        gpu_selector=_stage_pool([2, 2], 2),
+        run_command=COMMAND,
+    )
+    assert candidate is None
+    message = " ".join(messages)
+    assert "Check that the pinned GPUs are available" in message
+    assert "gpus_per_replica" not in message
+    assert "distributed_inference_across_workers" not in message
 
 
 @pytest.mark.asyncio
