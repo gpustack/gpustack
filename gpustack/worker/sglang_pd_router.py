@@ -84,13 +84,21 @@ def validate_sglang_peer_readiness(
 def _is_expected_publisher(info: dict, peer: "PeerAddress") -> bool:
     expected_port = peer.ports.get('kv_events')
     events = info.get('kv_events')
+    # The Router subscribes using the publisher count but dispatches using
+    # the top-level replica and attention sizes. Both must cover the same ranks.
+    dp = 1 if info.get('dp_size') is None else info['dp_size']
+    attention = 1 if info.get('attn_dp_size') is None else info['attn_dp_size']
     return (
         expected_port is not None
         and isinstance(events, dict)
         and events.get('publisher') == 'zmq'
-        and events.get('endpoint_host') in ('*', '0.0.0.0', '::', peer.ip)
+        and events.get('endpoint_host') in ('*', '0.0.0.0', '::', '[::]', peer.ip)
         and events.get('endpoint_port_base') == expected_port
-        and events.get('dp_size') == 1
+        and all(
+            type(n) is int and n > 0 for n in (dp, attention, events.get('dp_size'))
+        )
+        and events['dp_size'] == peer.kv_events_count == dp * attention
+        and 0 < expected_port <= 65536 - peer.kv_events_count
         and events.get('block_size') == 128
         and events.get('topic') == ''
     )

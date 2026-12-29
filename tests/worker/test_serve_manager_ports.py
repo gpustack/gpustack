@@ -1958,6 +1958,87 @@ def test_sglang_distributed_pd_dpa_reservations_survive_restart_on_every_worker(
         )
 
 
+def _sglang_kv_events_model(mode, parameters):
+    """A frozen two-rank Prefill plan, independent of the live recipe defaults."""
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.server.pd.recipe_features import apply_pd_recipe_features
+
+    recipe = next(
+        item
+        for item in load_pd_mode_catalog().recipes[mode.value]
+        if item.router == 'sgl-router' and item.topology == 'pd'
+    )
+    model = _pd_model(
+        mode,
+        backend='SGLang',
+        owner_principal_id=1,
+        roles=[
+            RoleSpec(name='prefill', backend_parameters=parameters),
+            RoleSpec(name='decode'),
+        ],
+    )
+    model._frozen_pd_mode = apply_pd_recipe_features(recipe, ['kv_event_routing'])
+    ports = model._frozen_pd_mode.role('prefill').ports
+    next(b for b in ports if b.name == 'kv_events').count = 2
+    return model
+
+
+@pytest.mark.parametrize('mode', [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL])
+@pytest.mark.parametrize('option', ['--dp-size=2', '--attn-dp-size=2'])
+def test_sglang_kv_events_reserves_disjoint_bands_per_prefill(mode, option):
+    from gpustack.scheduler.port_budget import member_port_demand
+    from gpustack.worker.pd_injection import render_pd_injection
+    from gpustack.worker.port_reservations import model_instance_ports
+
+    model = _sglang_kv_events_model(mode, [option])
+    role = role_effective_model(model, 'prefill')
+    manager = _manager()
+    busy = set()
+    for index in (1, 2):
+        mi = _instance(index, cards=2)
+        manager._select_ports(mi, role, BackendEnum.SGLANG, busy.copy(), PORT_RANGE)
+        band = mi.named_ports['kv_events']
+        assert band.count == 2
+        publishers = {band.base, band.base + 1}
+        assert publishers <= set(mi.ports)
+        assert publishers.isdisjoint({mi.port, mi.named_ports['bootstrap'].base})
+        allocated = model_instance_ports(mi, 1)
+        assert not busy.intersection(allocated)
+        assert len(allocated) == member_port_demand(role, 'prefill', 2)
+        busy.update(allocated)
+        injection = render_pd_injection(
+            model, mi, {'worker_ip': mi.worker_ip, 'net_device': 'eth0'}
+        )
+        assert (
+            f'tcp://*:{band.base}'
+            in injection.args[injection.args.index('--kv-events-config') + 1]
+        )
+
+    mi = _instance(3, cards=2)
+    with pytest.raises(network.PortRangeExhaustedError):
+        manager._select_ports(mi, role, BackendEnum.SGLANG, set(), '40000-40002')
+    assert mi.port is None and not mi.named_ports
+
+
+@pytest.mark.parametrize(
+    'parameters,allowed',
+    [(['--tp=4'], False), (['--tp=2', '--pp-size=2'], True), ([], True)],
+)
+def test_sglang_kv_events_checks_candidate_nodes(parameters, allowed):
+    from gpustack.scheduler.port_budget import member_port_requests
+
+    model = _sglang_kv_events_model(
+        PDModeEnum.SGLANG_MOONCAKE, [*parameters, '--attn-dp-size=2']
+    )
+    role = role_effective_model(model, 'prefill')
+    assert member_port_requests(role, 'prefill', [4])
+    if allowed:
+        assert (2, None) in member_port_requests(role, 'prefill', [2, 2])
+    else:
+        with pytest.raises(ValueError, match='KV Events.*head node'):
+            member_port_requests(role, 'prefill', [2, 2])
+
+
 def test_sglang_pd_dpa_fragmentation_does_not_publish_partial_ports():
     model = _pd_model(
         PDModeEnum.SGLANG_MOONCAKE,

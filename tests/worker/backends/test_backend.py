@@ -7323,6 +7323,27 @@ def test_sglang_rendered_dpa_accepts_sufficient_reserved_band(version_template):
     assert '--dp=2' in argv
 
 
+@pytest.mark.parametrize('count', [None, 1, 2])
+def test_sglang_kv_events_rechecks_entrypoint_against_published_ports(count):
+    backend = _sglang_command_contract_backend(None)
+    model, mi = backend._model, backend._model_instance
+    mi.distributed_servers = None
+    mi.gpu_indexes = [0, 1]
+    entrypoint = ['sglang', 'serve', '--attention-data-parallel-size=2']
+    model._frozen_pd_entrypoints = {'prefill': entrypoint}
+    model._frozen_pd_mode = types.SimpleNamespace(
+        router=types.SimpleNamespace(sglang_kv_events=True)
+    )
+    if count:
+        mi.named_ports['kv_events'] = PortBand(base=40016, count=count)
+    if count == 2:
+        argv, _ = backend._build_command_args(40000, False, True, entrypoint)
+        assert '--dist-init-addr' in argv
+    else:
+        with pytest.raises(ValueError, match='KV Events.*2 consecutive'):
+            backend._build_command_args(40000, False, True, entrypoint)
+
+
 def test_sglang_version_template_parallelism_can_be_overridden_by_explicit_parameters():
     backend = _sglang_command_contract_backend(
         '--model-path "{{model_path}}" --dp=4',

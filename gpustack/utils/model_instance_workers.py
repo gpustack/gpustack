@@ -1084,6 +1084,18 @@ SGLANG_MULTI_NODE_DP_ERROR = (
 
 def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]:
     """Read routing-rank count, EP size and DPA intent from native options."""
+    return _sglang_parallelism(flatten_to_argv(parameters), include_ep=True)
+
+
+def sglang_routing_ranks(argv: List[str]) -> tuple[int, bool]:
+    """Read only the routing dimensions of an already tokenized launch command."""
+    ranks, _, attention = _sglang_parallelism(argv, include_ep=False)
+    return ranks, attention
+
+
+def _sglang_parallelism(
+    tokens: List[str], *, include_ep: bool
+) -> tuple[int, int, bool]:
     aliases = {
         '--data-parallel-size': 'dp',
         '--dp-size': 'dp',
@@ -1094,9 +1106,8 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
         '--ep-size': 'ep',
         '--ep': 'ep',
     }
-    values = {'dp': 1, 'attention_dp': 1, 'ep': 1}
+    options = []
     attention = False
-    tokens = flatten_to_argv(parameters)
     index = 0
     while index < len(tokens):
         key, separator, value = tokens[index].partition('=')
@@ -1104,18 +1115,27 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
             if not separator:
                 index += 1
                 value = tokens[index] if index < len(tokens) else ''
-            try:
-                number = int(value)
-            except ValueError as exc:
-                raise ValueError(f'{key} requires a positive integer') from exc
-            if number < 1:
-                raise ValueError(f'{key} requires a positive integer')
-            values[aliases[key]] = number
+            options.append((aliases[key], (key, value)))
         elif key == '--enable-dp-attention':
             if separator:
                 raise ValueError('--enable-dp-attention is a flag without a value')
             attention = True
         index += 1
+    # Validate every explicit size for ordinary callers. When sizing a publisher
+    # band, only the effective DP widths must be known before placement.
+    if not include_ep:
+        effective = dict(options)
+        effective.pop('ep', None)
+        options = effective.items()
+    values = {'dp': 1, 'attention_dp': 1, 'ep': 1}
+    for name, (key, value) in options:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise ValueError(f'{key} requires a positive integer') from exc
+        if number < 1:
+            raise ValueError(f'{key} requires a positive integer')
+        values[name] = number
     return (
         values['dp'] * values['attention_dp'],
         values['ep'],
