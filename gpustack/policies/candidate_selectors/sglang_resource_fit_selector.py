@@ -49,7 +49,6 @@ from gpustack.policies.utils import (
     WorkerGPUInfo,
     estimate_model_vram,
     get_model_ram_claim,
-    get_worker_gpu_infos,
     group_workers_by_gpu_type,
     ram_not_enough,
     sort_workers_by_gpu_count,
@@ -770,7 +769,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                             self._usable_vram_per_gpu(candidate), default=None
                         )
                     candidate.pretrained_config = self._pretrained_config
-                return candidates
+                return self._prefer_manual_candidates(candidates)
 
         self._set_messages()
         return []
@@ -903,23 +902,27 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if self._is_diffusion:
             request.vram = request.vram * self._gpu_count
             multi_worker_block_reason = "SGLang Diffusion requires GPUs on one worker."
-        candidates = self._find_manual_gpu_selection_candidates(
+        return self._find_manual_gpu_selection_candidates(
             workers,
             self._mem_fraction_static_by_gpu_type,
             request,
             self._event_collector,
             multi_worker_block_reason=multi_worker_block_reason,
-            try_multi_worker_on_overcommit=(
-                bool(self._fractions_by_capacity)
-                and len(self._selected_gpu_workers or []) > 1
-                and self._model.distributed_inference_across_workers is not False
-            ),
         )
-        if self._is_diffusion or len(candidates) < 2 or self._gpu_count == 1:
+
+    def _prefer_manual_candidates(
+        self, candidates: List[ModelInstanceScheduleCandidate]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Compare only alternatives that passed layout and router checks."""
+        if (
+            not self._selected_gpu_workers
+            or self._is_diffusion
+            or len(candidates) < 2
+            or self._gpu_count == 1
+        ):
             return candidates
 
-        # Different Workers may each supply a complete replica. Prefer a balanced
-        # one before placement scores break ties, without rejecting fixed pins.
+        # Prefer balanced groups when spare pins leave a choice.
         balanced = []
         for candidate in candidates:
             if not self._requires_similar_vram(len(candidate.gpu_indexes)):
@@ -928,7 +931,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             free = self._free_vram_per_gpu(candidate)
             if min(free) >= max(free) * 0.9:
                 balanced.append(candidate)
-        return balanced or candidates
+        candidates = balanced or candidates
+        if not candidates[0].subordinate_workers:
+            return candidates
+
+        # Capacity trials can produce multiple groups of the same type. Keep
+        # the largest per-rank budget, as in _prefer_balanced_manual_pool.
+        groups = defaultdict(list)
+        for candidate in candidates:
+            groups[candidate.gpu_type].append(candidate)
+        return [
+            max(group, key=lambda c: c.usable_vram_per_gpu or 0)
+            for group in groups.values()
+        ]
 
     def _manual_stage_width(self) -> Optional[int]:
         stages = self._local_tp_stages
@@ -950,46 +965,32 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_type: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
         # A single Worker cannot host two stages when TP fills its allocation.
-        if self._manual_stage_width():
+        if self._manual_stage_width() or len(gpu_indexes) < self._gpu_count:
             return []
-        # Only a pool leaves us a choice. Keep explicit pins and the manual
-        # overcommit fallback when no balanced set fits.
-        if (
-            not self._is_diffusion
-            and 1 < self._gpu_count < len(gpu_indexes)
-            and self._requires_similar_vram(self._gpu_count)
-        ):
-            candidate = self._select_gpu_window(worker, gpu_type)
-            if candidate:
-                return [candidate]
-        if gpu_type not in self._fractions_by_capacity:
-            return super()._manual_select_single_worker_multi_gpu_candidates(
-                worker, gpu_indexes, gpu_memory_utilization, request, gpu_type
-            )
 
-        totals = self._get_worker_vram_totals(worker, gpu_type)
-        gpu_indexes = [i for i in gpu_indexes if totals.get(i)]
-        if len(gpu_indexes) < self._gpu_count:
-            return []
-        candidates = []
-        for minimum, fraction in self._capacity_options(
-            gpu_type, (totals[i] for i in gpu_indexes)
-        ):
-            indexes = [i for i in gpu_indexes if totals[i] >= minimum]
-            if len(indexes) < self._gpu_count:
-                continue
-            # Keep the best pin of this capacity in the selection. The base
-            # selector still prefers GPUs that can reserve the fraction.
-            anchor = next(i for i in indexes if totals[i] == minimum)
-            if len(indexes) > self._gpu_count:
-                indexes.remove(anchor)
-                indexes.insert(0, anchor)
-            for candidate in super()._manual_select_single_worker_multi_gpu_candidates(
-                worker, indexes, fraction, request, gpu_type
-            ):
-                if anchor in candidate.gpu_indexes:
-                    candidates.append(candidate)
-        return candidates
+        mixed = gpu_type in self._fractions_by_capacity
+        if mixed:
+            totals = self._get_worker_vram_totals(worker, gpu_type)
+            gpu_indexes = [i for i in gpu_indexes if totals.get(i)]
+            if len(gpu_indexes) < self._gpu_count:
+                return []
+            # The base selector keeps pins in descending order of free share,
+            # including when it must fill the last slots with overcommitted GPUs.
+            minimum = min(totals[i] for i in gpu_indexes[: self._gpu_count])
+            gpu_memory_utilization = self._fraction(gpu_type, minimum)
+
+        if not self._is_diffusion and 1 < self._gpu_count < len(gpu_indexes):
+            balance = self._requires_similar_vram(self._gpu_count)
+            if mixed or balance:
+                candidate = self._select_gpu_window(
+                    worker, gpu_type, gpu_indexes, balance
+                )
+                if candidate:
+                    return [candidate]
+
+        return super()._manual_select_single_worker_multi_gpu_candidates(
+            worker, gpu_indexes, gpu_memory_utilization, request, gpu_type
+        )
 
     def _select_manual_stage_gpus(
         self, worker: Worker, width: int, fraction: float, gpu_type: Optional[str]
@@ -1243,12 +1244,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_type: Optional[str],
     ) -> List[ModelInstanceScheduleCandidate]:
         width = self._manual_stage_width()
-        if not width:
-            # The primary takes all its pins. A full replica was already tried
-            # locally and would leave no ranks for a second Worker.
-            workers = [
-                w for w in workers if len(w.status.gpu_devices) < self._gpu_count
-            ]
+        # A Worker may still have devices after maintenance, but no usable pins.
+        workers = [w for w in workers if w.status and w.status.gpu_devices]
         calculator = self._layout_calculators.get(gpu_type)
         if calculator and workers:
             # The base selector fills the widest Workers first. A local TP
@@ -1485,6 +1482,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         return candidates
 
+    def _min_allocatable_ratio(self, gpu_type: Optional[str]) -> float:
+        """Only drop cards that cannot meet any capacity's reservation."""
+        fractions = self._fractions_by_capacity.get(gpu_type)
+        if fractions:
+            return min(fractions.values())
+        return self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+
     def _record_multi_gpu_capacity(
         self,
         worker: Worker,
@@ -1515,51 +1519,87 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_multi_gpu_group_vram = best_group
 
     def _gpu_windows(
-        self, infos: List[WorkerGPUInfo], gpu_type: Optional[str]
+        self, infos: List[WorkerGPUInfo], gpu_type: Optional[str], balance: bool = True
     ) -> Iterator[Tuple[List[WorkerGPUInfo], int, float]]:
-        """Scan overlapping, balanced windows, using smaller free GPUs first."""
-        infos.sort(key=lambda info: info.allocatable_vram)
+        """Try the freest GPUs first for each possible launch width."""
+        infos = sorted(infos, key=lambda info: info.allocatable_vram, reverse=True)
         widths = [self._gpu_count]
         if not self._gpu_count:
-            # Attention groups set the minimum TP. Keep smaller pools measurable
-            # so a shortage can still explain an impossible parallel layout.
             dp, cp = self._attention_sizes
             group = max(1, dp * cp)
-            widths = range(max(2, group), len(infos) + 1, group) or range(
-                2, len(infos) + 1
-            )
+            widths = range(max(2, group), len(infos) + 1, group)
+            if not widths:
+                # A small pool still needs a useful TP refusal.
+                widths = range(2, len(infos) + 1)
         totals = {info.gpu_device.memory.total for info in infos}
         for width in widths:
-            for minimum, fraction in self._capacity_options(gpu_type, totals, [width]):
-                eligible = []
-                last_minimum = -1
-                for info in infos:
-                    total = info.gpu_device.memory.total
-                    free = info.allocatable_vram
+            options = list(self._capacity_options(gpu_type, totals, [width]))
+            eligible = {minimum: [] for minimum, _ in options}
+            last_minimum = {}
+            for info in infos:
+                total = info.gpu_device.memory.total
+                free = info.allocatable_vram
+                for minimum, fraction in options:
                     if (
                         minimum is not None and total < minimum
                     ) or free / total < fraction:
                         continue
-                    eligible.append(info)
+                    cards = eligible[minimum]
+                    cards.append(info)
                     if minimum is None or total == minimum:
-                        last_minimum = len(eligible) - 1
-                    start = len(eligible) - width
-                    # The window must contain a device that sets this fraction.
-                    if start < 0 or last_minimum < start:
+                        last_minimum[minimum] = len(cards) - 1
+                    start = len(cards) - width
+                    # A window must actually use the capacity that sets its fraction.
+                    if start < 0 or last_minimum.get(minimum, -1) < start:
                         continue
-                    if eligible[start].allocatable_vram >= free * 0.9:
-                        yield eligible, start, fraction
+                    if not balance or free >= cards[start].allocatable_vram * 0.9:
+                        yield cards, start, fraction
+
+    def _gpu_groups(
+        self, worker: Worker, gpu_type: Optional[str], pins: Optional[List[int]]
+    ) -> Iterator[List[WorkerGPUInfo]]:
+        ratio = self._min_allocatable_ratio(gpu_type)
+        groups = group_worker_gpu_by_memory(
+            [worker], self._resource_view, self._ram_claim, gpu_type, ratio
+        )
+        if pins:
+            # Manual pins are already ranked by free share in the base selector.
+            preferred = set(pins[: self._gpu_count])
+            cards = [info for group in groups for info in group]
+            yield [info for info in cards if info.gpu_device.index in preferred]
+            yield cards
+            return
+
+        yield from groups
+        # An inferred TP can lower the reservation. Include rejected cards in
+        # the overlapping search, where each window checks its actual fraction.
+        if gpu_type in self._layout_calculators and sum(map(len, groups)) < len(
+            worker.status.gpu_devices
+        ):
+            groups = group_worker_gpu_by_memory(
+                [worker], self._resource_view, self._ram_claim, gpu_type
+            )
+        elif len(groups) < 2:
+            return
+        yield [info for group in groups for info in group]
 
     def _select_gpu_window(
-        self, worker: Worker, gpu_type: Optional[str]
+        self,
+        worker: Worker,
+        gpu_type: Optional[str],
+        pins: Optional[List[int]] = None,
+        balance: bool = True,
     ) -> Optional[ModelInstanceScheduleCandidate]:
-        infos = get_worker_gpu_infos(
-            [worker], self._resource_view, self._ram_claim, gpu_type
+        windows = (
+            window
+            for group in self._gpu_groups(worker, gpu_type, pins)
+            if len(group) >= max(2, self._gpu_count)
+            for window in self._gpu_windows(group, gpu_type, balance)
         )
         best_group = 0
         best_fraction = None
-        for eligible, start, fraction in self._gpu_windows(infos, gpu_type):
-            weakest = eligible[start]
+        for eligible, start, fraction in windows:
+            weakest = eligible[-1]
             width = len(eligible) - start
             budget = width * self._usable_vram(
                 weakest.gpu_device.memory.total, weakest.allocatable_vram, fraction
@@ -1575,6 +1615,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             ):
                 continue
             indexes = [item.gpu_device.index for item in eligible[start:]]
+            if pins:
+                selected = set(indexes)
+                indexes = [i for i in pins if i in selected]
             claim = self._get_worker_resource_claim(
                 worker, indexes, fraction, gpu_type=gpu_type
             )
@@ -1815,42 +1858,38 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 return [worker, *pool[:index], *pool[index + 1 :]], index
         return [], len(pool)
 
-    def _split_by_gpu_count(self, workers: List[Worker]) -> Dict[int, List[Worker]]:
-        """Group whole Workers by the number of ranks per node."""
-        # A worker joins with all of its GPUs, so only equal GPU counts combine.
-        workers_by_gpu_count = defaultdict(list)
+    @staticmethod
+    def _split_by_gpu_count(workers: List[Worker]) -> List[List[Worker]]:
+        """Split workers by their number of GPUs, the highest number first."""
+        by_count = defaultdict(list)
         for worker in workers:
-            if worker.status and worker.status.gpu_devices:
-                workers_by_gpu_count[len(worker.status.gpu_devices)].append(worker)
-        return {
-            gpu_count: group
-            for gpu_count, group in workers_by_gpu_count.items()
-            if len(group) > 1 and self._can_span_workers(gpu_count)
-        }
+            by_count[len(worker.status.gpu_devices)].append(worker)
+        return [by_count[count] for count in sorted(by_count, reverse=True)]
 
     def _worker_pools(
         self, workers: List[Worker], gpu_type: Optional[str]
     ) -> List[List[Worker]]:
-        """Try balanced subsets of an equal-width group before the full group."""
-        pools = self._similar_worker_sets(workers, gpu_type)
-        if workers and not self._requires_similar_vram(
-            len(workers[0].status.gpu_devices)
-        ):
-            pools.append(workers)
-        return pools
+        """Workers with the same number of GPUs that can run one model together.
 
-    def _router_pools(
-        self, pools: List[List[Worker]], gpu_type: Optional[str], fraction: float
-    ) -> Iterator[Tuple[List[Worker], bool]]:
-        """Router RAM depends on the candidate's reservation, even for the same pool."""
-        can_host = {}
-        for pool in pools:
-            ordered, lead = self._rank_router_pool(pool, fraction, gpu_type, can_host)
-            if ordered:
-                yield ordered, True
-            if lead > 1:
-                # Keep engine-only placements for the final SMG shortage diagnostic.
-                yield pool[:lead], False
+        Args:
+            workers: Workers that can each join a placement.
+            gpu_type: The GPU type being placed.
+
+        Returns:
+            The pools in the order to try them. Those with similar VRAM come first,
+            the smallest VRAM before the others, so that no more is taken than needed.
+        """
+        pools = [
+            pool
+            for members in self._similar_worker_sets(workers, gpu_type)
+            for pool in self._split_by_gpu_count(members)
+        ]
+        pools.extend(
+            pool
+            for pool in self._split_by_gpu_count(workers)
+            if not self._requires_similar_vram(len(pool[0].status.gpu_devices))
+        )
+        return pools
 
     def _worker_gpu_budget(
         self, worker: Worker, gpu_type: Optional[str], fraction: float
@@ -1898,97 +1937,114 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
 
     def _ranked_worker_options(
-        self, groups: Dict[int, List[Worker]], gpu_type: Optional[str]
+        self, workers: List[Worker], gpu_type: Optional[str]
     ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int]]]:
         """Recheck free VRAM for each inferred pipeline, once for a fixed layout."""
-        for width in sorted(groups, reverse=True):
-            workers = groups[width]
-            capacities = {w.id: self._worker_capacity(w) for w in workers}
-            if gpu_type not in self._layout_calculators:
-                sizes = [None]
-            elif self._gpu_count:
-                sizes = [self._gpu_count // width]
-            else:
-                sizes = range(2, len(workers) + 1)
-            for size in sizes:
-                counts = [width] * size if size else None
-                for minimum, fraction in self._capacity_options(
-                    gpu_type, capacities.values(), counts
-                ):
-                    eligible = [
-                        w
-                        for w in workers
-                        if minimum is None or capacities[w.id] >= minimum
-                    ]
-                    ranked = self._workers_by_gpu_budget(eligible, gpu_type, fraction)
-                    if ranked:
-                        yield ranked, minimum, fraction, size
+        width = len(workers[0].status.gpu_devices)
+        capacities = {w.id: self._worker_capacity(w) for w in workers}
+        if gpu_type not in self._layout_calculators:
+            sizes = [None]
+        elif self._gpu_count:
+            sizes = [self._gpu_count // width]
+        else:
+            sizes = range(2, len(workers) + 1)
+        for size in sizes:
+            counts = [width] * size if size else None
+            for minimum, fraction in self._capacity_options(
+                gpu_type, capacities.values(), counts
+            ):
+                eligible = [
+                    w for w in workers if minimum is None or capacities[w.id] >= minimum
+                ]
+                ranked = self._workers_by_gpu_budget(eligible, gpu_type, fraction)
+                if ranked:
+                    yield ranked, minimum, fraction, size
+
+    def _router_pools(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int], bool]]:
+        """Rank a router host only after pricing the group's actual layout."""
+        can_host = defaultdict(dict)
+        ratio = self._min_allocatable_ratio(gpu_type)
+        eligible = [
+            w for w in workers if self._worker_gpus_meet_ratio(w, gpu_type, ratio)
+        ]
+        pools = self._worker_pools(eligible, gpu_type)
+        if gpu_type in self._layout_calculators and len(eligible) < len(workers):
+            # Inferred pipelines may also fit Workers below the initial threshold.
+            pools.extend(self._worker_pools(workers, gpu_type))
+        for pool in pools:
+            for ranked, minimum, fraction, target in self._ranked_worker_options(
+                pool, gpu_type
+            ):
+                ordered, lead = self._rank_router_pool(
+                    ranked, fraction, gpu_type, can_host[fraction]
+                )
+                if ordered:
+                    yield ordered, minimum, fraction, target, True
+                if lead > 1:
+                    yield ranked[:lead], minimum, fraction, target, False
 
     def auto_select_multi_worker_multi_gpu_candidates(
         self, workers: List[Worker], gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
         """Auto select multi worker multi GPU candidates for SGLang."""
-        workers_by_gpu_count = self._split_by_gpu_count(workers)
-        usable = {}
-        best = None
-        largest_vram = similar_vram = any_vram = 0
-        previous = None
-        engine_only = None
-        for ranked, minimum, fraction, target in self._ranked_worker_options(
-            workers_by_gpu_count, gpu_type
+        # A worker joins with all of its GPUs, so only equal GPU counts combine.
+        workers_by_gpu_count = defaultdict(list)
+        for worker in workers:
+            if worker.status and worker.status.gpu_devices:
+                workers_by_gpu_count[len(worker.status.gpu_devices)].append(worker)
+        workers_by_gpu_count = {
+            gpu_count: group
+            for gpu_count, group in workers_by_gpu_count.items()
+            if len(group) > 1 and self._can_span_workers(gpu_count)
+        }
+        workers = [w for group in workers_by_gpu_count.values() for w in group]
+        best = engine_only = None
+        largest_vram = similar_vram = 0
+        for pool, minimum, fraction, target, has_router in self._router_pools(
+            workers, gpu_type
         ):
-            # Similarity depends on free bytes, so most layouts share the same pools.
-            ids = [w.id for w in ranked]
-            if ids != previous:
-                pools = self._worker_pools(ranked, gpu_type)
-                previous = ids
-                usable.update((w.id, w) for w in ranked)
-            for pool, has_router in self._router_pools(pools, gpu_type, fraction):
-                if not has_router and engine_only:
-                    continue
-                for size, last, vram_sum in self._combination_sizes(
-                    pool, gpu_type, minimum, fraction, target
-                ):
-                    if vram_sum > largest_vram:
-                        best = pool, size, last
-                        largest_vram = vram_sum
-                    if not self._is_full_combination(pool, size):
-                        continue
-                    similar_vram = max(similar_vram, vram_sum)
-                    if vram_sum < self._vram_claim:
-                        continue
-                    candidate = _create_candidate(
-                        self._model,
-                        [*pool[: size - 1], pool[last]],
-                        fraction,
-                        offloaded_ram=self._offloaded_ram,
-                    )
-                    if not self._fits_parallelism(candidate):
-                        continue
-                    if has_router:
-                        return [candidate]
-                    # Other capacities and layouts may still admit a router.
-                    engine_only = candidate
-                    break
-            for size, _, vram_sum in self._combination_sizes(
-                ranked, gpu_type, minimum, fraction, target
+            if not has_router and engine_only:
+                continue
+            for size, last, vram_sum in self._combination_sizes(
+                pool, gpu_type, minimum, fraction, target
             ):
-                if self._is_full_combination(ranked, size):
-                    any_vram = max(any_vram, vram_sum)
+                if vram_sum > largest_vram:
+                    best = pool, size, last
+                    largest_vram = vram_sum
+                if not self._is_full_combination(pool, size):
+                    continue
+                similar_vram = max(similar_vram, vram_sum)
+                if vram_sum < self._vram_claim:
+                    continue
+                candidate = _create_candidate(
+                    self._model,
+                    [*pool[: size - 1], pool[last]],
+                    fraction,
+                    offloaded_ram=self._offloaded_ram,
+                )
+                if not self._fits_parallelism(candidate):
+                    continue
+                if has_router:
+                    return [candidate]
+                # Other capacities and layouts may still admit a router.
+                engine_only = candidate
+                break
 
         if engine_only:
             return [engine_only]
+
         workers_combination = []
         if best:
             pool, size, last = best
             workers_combination = [*pool[: size - 1], pool[last]]
         self._report_no_worker_combination(
             workers_by_gpu_count,
-            list(usable.values()),
             workers_combination,
             largest_vram,
             similar_vram,
-            any_vram,
+            gpu_type,
         )
         return []
 
@@ -2048,14 +2104,27 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _report_no_worker_combination(
         self,
         workers_by_gpu_count: Dict[int, List[Worker]],
-        usable_workers: List[Worker],
         workers_combination: List[Worker],
         largest_vram: int,
         similar_vram: int,
-        any_vram: int,
+        gpu_type: Optional[str],
     ) -> None:
         """Explain why no workers were combined."""
-        if not usable_workers:
+        # Compare against the same layouts without the balance constraint
+        # only when no placement succeeded.
+        usable = {}
+        any_vram = 0
+        for group in workers_by_gpu_count.values():
+            for ranked, minimum, fraction, target in self._ranked_worker_options(
+                group, gpu_type
+            ):
+                usable.update((w.id, w) for w in ranked)
+                for size, _, vram_sum in self._combination_sizes(
+                    ranked, gpu_type, minimum, fraction, target
+                ):
+                    if self._is_full_combination(ranked, size):
+                        any_vram = max(any_vram, vram_sum)
+        if not usable:
             return
 
         event_message = ListMessageBuilder([])
@@ -2070,7 +2139,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             message = f"The optimal combination {worker_names_msg} provides {byte_to_gib(largest_vram)} GiB of allocatable VRAM."
             gpu_count = len(workers_combination[0].status.gpu_devices)
             unusable_count = len(workers_by_gpu_count[gpu_count]) - sum(
-                len(worker.status.gpu_devices) == gpu_count for worker in usable_workers
+                len(worker.status.gpu_devices) == gpu_count
+                for worker in usable.values()
             )
             if unusable_count > 0:
                 message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {gpu_count} {'GPUs' if gpu_count > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."

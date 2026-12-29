@@ -864,14 +864,37 @@ async def get_local_model_weight_size(
     )
 
 
-def get_worker_gpu_infos(
+def group_worker_gpu_by_memory(
     workers: List[Worker],
     resource_view: ResourceView,
     ram_claim: int = 0,
     gpu_type: Optional[str] = None,
     min_allocatable_ratio: float = 0,
-) -> List[WorkerGPUInfo]:
-    """Collect GPU budgets before applying the engine's grouping constraints."""
+) -> List[List[WorkerGPUInfo]]:
+    """
+    Group GPU devices from multiple workers by allocatable memory size with the constraint
+    that the minimum allocatable GPU memory in each group should not be less than 0.9 times
+    the allocatable memory of other GPUs in the same group.
+
+    Args:
+        resource_view: Resource view for this scheduling pass
+        workers: List of workers containing GPU devices
+        ram_claim: RAM claim in bytes to filter out workers that do not have enough RAM
+        min_allocatable_ratio: Leave out GPUs whose allocatable share of total VRAM is
+            below this. They are dropped before grouping, so an unusable GPU never
+            decides which of the others belong together.
+
+    Returns:
+        List of GPU device groups, where each group is a list of WorkerGPUInfo objects
+        containing worker information and GPU device details
+
+    Example:
+        If we have GPUs from different workers with allocatable memory [8GB, 8.5GB, 16GB, 16.5GB, 32GB],
+        they might be grouped as:
+        - Group 1: [WorkerGPUInfo(worker1, gpu1, 8GB), WorkerGPUInfo(worker2, gpu2, 8.5GB)]
+        - Group 2: [WorkerGPUInfo(worker1, gpu3, 16GB), WorkerGPUInfo(worker3, gpu1, 16.5GB)]
+        - Group 3: [WorkerGPUInfo(worker2, gpu4, 32GB)]
+    """
     if not workers:
         return []
 
@@ -911,43 +934,6 @@ def get_worker_gpu_infos(
                 )
                 worker_gpu_infos.append(worker_gpu_info)
 
-    return worker_gpu_infos
-
-
-def group_worker_gpu_by_memory(
-    workers: List[Worker],
-    resource_view: ResourceView,
-    ram_claim: int = 0,
-    gpu_type: Optional[str] = None,
-    min_allocatable_ratio: float = 0,
-) -> List[List[WorkerGPUInfo]]:
-    """
-    Group GPU devices from multiple workers by allocatable memory size with the constraint
-    that the minimum allocatable GPU memory in each group should not be less than 0.9 times
-    the allocatable memory of other GPUs in the same group.
-
-    Args:
-        resource_view: Resource view for this scheduling pass
-        workers: List of workers containing GPU devices
-        ram_claim: RAM claim in bytes to filter out workers that do not have enough RAM
-        min_allocatable_ratio: Leave out GPUs whose allocatable share of total VRAM is
-            below this. They are dropped before grouping, so an unusable GPU never
-            decides which of the others belong together.
-
-    Returns:
-        List of GPU device groups, where each group is a list of WorkerGPUInfo objects
-        containing worker information and GPU device details
-
-    Example:
-        If we have GPUs from different workers with allocatable memory [8GB, 8.5GB, 16GB, 16.5GB, 32GB],
-        they might be grouped as:
-        - Group 1: [WorkerGPUInfo(worker1, gpu1, 8GB), WorkerGPUInfo(worker2, gpu2, 8.5GB)]
-        - Group 2: [WorkerGPUInfo(worker1, gpu3, 16GB), WorkerGPUInfo(worker3, gpu1, 16.5GB)]
-        - Group 3: [WorkerGPUInfo(worker2, gpu4, 32GB)]
-    """
-    worker_gpu_infos = get_worker_gpu_infos(
-        workers, resource_view, ram_claim, gpu_type, min_allocatable_ratio
-    )
     if not worker_gpu_infos:
         return []
 

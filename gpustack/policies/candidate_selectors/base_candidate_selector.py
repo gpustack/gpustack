@@ -1141,7 +1141,6 @@ class ScheduleCandidatesSelector(ABC):
         event_collector: EventCollector,
         *,
         multi_worker_block_reason: Optional[str] = None,
-        try_multi_worker_on_overcommit: bool = False,
     ) -> List[ModelInstanceScheduleCandidate]:
         """
         Find candidates for manual GPU selection based on user-specified GPU IDs.
@@ -1154,8 +1153,6 @@ class ScheduleCandidatesSelector(ABC):
             event_collector: Event collector for logging events.
             multi_worker_block_reason: Message to report if this placement requires
                 multiple workers and the engine configuration disallows it.
-            try_multi_worker_on_overcommit: Prefer a feasible distributed placement
-                over a single-worker placement that needs overcommit.
         """
         # Skip if no manual GPU selection is specified
         if not self._selected_gpu_workers:
@@ -1239,15 +1236,8 @@ class ScheduleCandidatesSelector(ABC):
                     )
                     candidates.extend(worker_candidates)
 
-            if candidates and try_multi_worker_on_overcommit:
-                local, _, _ = self._get_non_overcommit_and_best_overcommit_candidates(
-                    candidates, workers, request, gpu_memory_utilization
-                )
-                if local:
-                    return local
-
-            # Keep local overcommits as fallbacks until all allowed pools are priced.
-            if not candidates or try_multi_worker_on_overcommit:
+            # Multi-worker multi-GPU selection
+            if not candidates:
                 for gpu_type, selected_workers in selected_workers_by_gpu_type.items():
                     if len(selected_workers) > 1 and multi_worker_block_reason:
                         event_collector.add(
