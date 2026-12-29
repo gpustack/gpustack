@@ -12,7 +12,7 @@ from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
-from gpustack.utils.template import placeholders
+from gpustack.utils.template import deployment_variables, placeholders, render
 from gpustack.utils.version import version_in_range
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
@@ -204,18 +204,36 @@ def find_last_int_parameter(
     return None
 
 
+def sglang_run_command_args(
+    command: Optional[str], env: Optional[Dict[str, Any]]
+) -> List[str]:
+    """Read the command before placement, keeping Worker variables symbolic."""
+    if not command:
+        return []
+    # An env entry named gpu_count cannot choose the size of its own allocation.
+    variables = dict(env or {})
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    return safe_split(render(command, variables, warn_unresolved=False))
+
+
 def sglang_command_parallelism(
-    argv: List[str], backend_parameters: Optional[List[str]] = None
+    argv: List[str],
+    backend_parameters: Optional[List[str]] = None,
+    *,
+    pd_role: bool = False,
 ) -> Dict[str, int]:
     """Read the command's weight layout, respecting later deployment overrides."""
     user = flatten_to_argv(backend_parameters)
     result = {}
+    automatic = True
     for aliases in (
         ("tp-size", "tensor-parallel-size", "tp"),
         ("pp-size", "pipeline-parallel-size"),
         ("dp-size", "data-parallel-size", "dp"),
     ):
         if find_last_parameter(user, aliases, tokenized=True) is not None:
+            automatic = False
             continue
         value = find_last_int_parameter(argv, aliases, tokenized=True)
         if value is not None:
@@ -225,16 +243,22 @@ def sglang_command_parallelism(
             # would force the missing dimension to one before placement.
             return {}
 
+    # PD Workers inject TP and PP after the role command unless the user
+    # specified a weight dimension in backend_parameters. DP is never injected.
+    if pd_role and automatic:
+        result.pop("tp-size", None)
+        result.pop("pp-size", None)
     if "dp-size" in result:
         effective = [*argv, *user]
         # Legacy DPA shares the TP group. With --attn-dp-size, --dp instead
         # counts independent copies. A template default of one permits auto TP.
-        legacy_dpa = find_bool_parameter(
-            effective, ["enable-dp-attention"], last_wins=True, tokenized=True
-        ) and not find_last_int_parameter(
+        attention_dp = find_last_int_parameter(
             effective,
             ["attn-dp-size", "attention-data-parallel-size"],
             tokenized=True,
+        )
+        legacy_dpa = attention_dp in (None, 1) and find_bool_parameter(
+            effective, ["enable-dp-attention"], last_wins=True, tokenized=True
         )
         if result["dp-size"] == 1 or legacy_dpa:
             del result["dp-size"]

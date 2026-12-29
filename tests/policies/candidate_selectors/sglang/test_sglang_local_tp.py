@@ -346,17 +346,18 @@ async def test_local_tp_pipeline_refuses_independent_copies(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "command,parameters",
+    "command,parameters,attention",
     [
-        (COMMAND + " --dp=2", ["--dp-size=1"]),
-        (COMMAND + " --dp-size=2 --enable-dp-attention", []),
-        (COMMAND, ["--dp-size=2", "--enable-dp-attention"]),
-        (COMMAND + " --attn-dp-size=2", []),
-        (COMMAND + " --name 'text --dp-size=2'", []),
+        (COMMAND + " --dp=2", ["--dp-size=1"], {}),
+        (COMMAND + " --dp-size=2 --enable-dp-attention", [], {}),
+        (COMMAND, ["--dp-size=2", "--enable-dp-attention"], {}),
+        (COMMAND + " --attn-dp-size=2", [], {"attention_dp": 2}),
+        (COMMAND, ["--attn-dp-size=2"], {"attention_dp": 2}),
+        (COMMAND + " --name 'text --dp-size=2'", [], {}),
     ],
 )
 async def test_local_tp_pipeline_keeps_shared_weights(
-    config, monkeypatch, catalog, command, parameters
+    config, monkeypatch, catalog, command, parameters, attention
 ):
     candidate, messages, _ = await _select(
         config,
@@ -366,7 +367,7 @@ async def test_local_tp_pipeline_keeps_shared_weights(
         backend_parameters=parameters,
     )
     assert candidate, messages
-    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1, **attention}
 
 
 @pytest.mark.asyncio

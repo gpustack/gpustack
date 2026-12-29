@@ -2519,6 +2519,7 @@ async def test_sglang_selector_adds_smg_ram_only_with_managed_context(
     'parameters',
     [
         ['--tp=8', '--dp=8', '--enable-dp-attention'],
+        ['--tp=8', '--dp=8', '--enable-dp-attention', '--attn-dp-size=1'],
         ['--tp=8', '--attn-dp-size=8'],
         ['--tp=8', '--attention-data-parallel-size=8', '--ep=8'],
     ],
@@ -2540,13 +2541,16 @@ def test_dpa_syntax_has_the_same_gpu_width_and_memory_padding(parameters):
     assert calculator._dp_size == 8
 
 
-def test_sglang_scheduler_uses_the_last_dp_alias():
+@pytest.mark.parametrize(
+    'extra', [[], ['--attn-dp-size=1', '--attention-data-parallel-size=2']]
+)
+def test_sglang_scheduler_uses_the_last_dp_alias(extra):
     model = new_model(
         1,
         'dp',
         huggingface_repo_id='org/model',
         backend='SGLang',
-        backend_parameters=['--dp=4', '--data-parallel-size=1'],
+        backend_parameters=['--dp=4', '--data-parallel-size=1', *extra],
     )
     assert SGLangResourceFitSelector.get_world_size_from_backend_parameters(model) == (
         1,

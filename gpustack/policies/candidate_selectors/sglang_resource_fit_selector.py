@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Literal, Optional, Tuple, Union
 
-from gpustack.utils import command, context_length, template
+from gpustack.utils import command
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import ModelInstanceScheduleCandidate
@@ -158,13 +158,7 @@ def get_local_tp_stages(
         # Standalone selectors have no resolved backend template.
         if not model.run_command or "{{" not in model.run_command:
             return None
-        variables = dict(model.env or {})
-        for name in template.deployment_variables():
-            variables[name] = "{{" + name + "}}"
-        rendered = template.render(model.run_command, variables, context="run command")
-        if "{{gpu_count}}" not in rendered:
-            return None
-        command_args = context_length.split_command_arguments(rendered)
+        command_args = command.sglang_run_command_args(model.run_command, model.env)
     if not any("{{gpu_count}}" in arg for arg in command_args):
         return None
     argv = [*command_args, *command.flatten_to_argv(model.backend_parameters)]
@@ -305,20 +299,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 return width, [strategy]
         tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
         pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
-        dp = find_int_parameter(model.backend_parameters, _DP_OPTIONS)
+        dp = find_last_int_parameter(model.backend_parameters, _DP_OPTIONS)
         if any(value is not None and value <= 0 for value in (tp, pp)):
             raise ValueError("SGLang tp-size and pp-size must be positive.")
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
         if dp is not None:
             # Legacy DPA reuses the TP group. With --attn-dp-size, --dp
             # still describes independent groups of model weights.
-            attention_dp = find_int_parameter(
+            attention_dp = find_last_int_parameter(
                 model.backend_parameters,
                 ["attn-dp-size", "attention-data-parallel-size"],
             )
             dp = (
                 None
-                if dp_attention and not attention_dp
+                if dp_attention and (attention_dp or 1) == 1
                 else ranks // (attention_dp or 1)
             )
 
