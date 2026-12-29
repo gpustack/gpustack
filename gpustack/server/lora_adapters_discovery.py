@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import httpx
@@ -122,6 +122,8 @@ async def list_huggingface_adapter_repos(
     """
     List adapter repos for a base model via GET /api/models (same filters as the Hub website).
     """
+    if limit <= 0:
+        return []
     base_model_id = (base_model_id or "").strip()
     if not base_model_id or not _looks_like_hf_or_ms_repo_id(base_model_id):
         return []
@@ -178,30 +180,46 @@ async def list_huggingface_adapter_repos(
     return out
 
 
-def _parse_modelscope_lineage_adapter_repo_ids(data: Any) -> List[str]:
+def _extract_modelscope_repo_id(model_info: Any) -> Optional[str]:
+    if not isinstance(model_info, dict):
+        return None
+    # ModelScope repo id is "namespace/name": Path is the namespace/owner,
+    # Name is the model name. Both are required to form a usable id.
+    namespace = model_info.get("Path")
+    name = model_info.get("Name")
+    if not isinstance(namespace, str) or not isinstance(name, str):
+        return None
+    namespace = namespace.strip()
+    name = name.strip()
+    if not namespace or not name:
+        return None
+    return f"{namespace}/{name}"
+
+
+def _parse_modelscope_lineage_adapter_page(data: Any) -> Tuple[List[str], int]:
     if not isinstance(data, dict):
-        return []
+        return [], 0
     model_lineage_list = data.get("ModelLineageList")
     if not isinstance(model_lineage_list, list):
-        return []
+        return [], 0
     repo_ids: List[str] = []
+    raw_count = 0
     for block in model_lineage_list:
-        if not isinstance(block, dict):
+        if not isinstance(block, dict) or block.get("LineAgeType") != "Adapter":
             continue
-        if block.get("LineAgeType") != "Adapter":
+        entries = block.get("ModelInfoList") or []
+        if not isinstance(entries, list):
             continue
-        for model_info in block.get("ModelInfoList") or []:
-            if not isinstance(model_info, dict):
-                continue
-            # ModelScope repo id is "namespace/name": Path is the namespace/owner,
-            # Name is the model name. Both are required to form a usable id.
-            namespace = model_info.get("Path")
-            name = model_info.get("Name")
-            if isinstance(namespace, str) and isinstance(name, str):
-                namespace = namespace.strip()
-                name = name.strip()
-                if namespace and name:
-                    repo_ids.append(f"{namespace}/{name}")
+        raw_count += len(entries)
+        for model_info in entries:
+            repo_id = _extract_modelscope_repo_id(model_info)
+            if repo_id:
+                repo_ids.append(repo_id)
+    return repo_ids, raw_count
+
+
+def _parse_modelscope_lineage_adapter_repo_ids(data: Any) -> List[str]:
+    repo_ids, _ = _parse_modelscope_lineage_adapter_page(data)
     return repo_ids
 
 
@@ -263,6 +281,8 @@ async def list_modelscope_adapter_repos(
     """
     List adapter repos under a base model via PUT .../models/lineage/list (ModelScope web parity).
     """
+    if limit <= 0:
+        return []
     base_model_id = (base_model_id or "").strip()
     if not base_model_id or not _looks_like_hf_or_ms_repo_id(base_model_id):
         return []
@@ -271,9 +291,9 @@ async def list_modelscope_adapter_repos(
     seen: set[str] = set()
     page_number = 1
     max_page_size = 100
+    page_size = min(max_page_size, limit)
 
     while len(out) < limit:
-        page_size = min(max_page_size, limit - len(out))
         body: Dict[str, Any] = {
             "BaseModel": base_model_id,
             "LineageType": "Adapters",
@@ -287,17 +307,13 @@ async def list_modelscope_adapter_repos(
         if data is None:
             return out
 
-        new_repo_ids = [
-            repo_id
-            for repo_id in _parse_modelscope_lineage_adapter_repo_ids(data)
-            if repo_id not in seen
-        ]
-        if not new_repo_ids:
-            break
-        for repo_id in new_repo_ids:
-            if len(out) >= limit:
-                break
+        page_repo_ids, raw_count = _parse_modelscope_lineage_adapter_page(data)
+        added_on_page = 0
+        for repo_id in page_repo_ids:
+            if repo_id in seen:
+                continue
             seen.add(repo_id)
+            added_on_page += 1
             out.append(
                 {
                     "lora_repo_name": repo_id,
@@ -305,7 +321,9 @@ async def list_modelscope_adapter_repos(
                     "is_local": False,
                 }
             )
-        if len(new_repo_ids) < page_size:
+            if len(out) >= limit:
+                break
+        if added_on_page == 0 or raw_count < page_size:
             break
         page_number += 1
 
