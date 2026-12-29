@@ -14,6 +14,7 @@ from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import benchmarks as route
 from gpustack.schemas.benchmark import Benchmark, BenchmarkSnapshot, BenchmarkStateEnum
+from gpustack.schemas.principals import OrgRole
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
@@ -506,3 +507,84 @@ def test_write_failure_logs_traceback_without_sql_parameters(client, caplog):
         record.exc_info and record.exc_info[1] is error for record in caplog.records
     )
     assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "driver, key, status, message",
+    [
+        (
+            "asyncpg",
+            "ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        ("asyncpg", "other_key", 500, "Failed to update benchmark"),
+        (
+            "asyncmy",
+            "ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        (
+            "asyncmy",
+            "benchmarks.ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        ("asyncmy", "other_key", 500, "Failed to update benchmark"),
+    ],
+)
+def test_update_benchmark_maps_name_conflict_to_409_and_hides_db_errors(
+    client, monkeypatch, session, caplog, driver, key, status, message
+):
+    client.app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user=None,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+    if driver == "asyncpg":
+        cause = UniqueViolationError()
+        cause.constraint_name = key
+        original = Exception()
+        original.__cause__ = cause
+    else:
+        original = Exception(1062, f"Duplicate entry 'taken' for key '{key}'")
+    error = IntegrityError("UPDATE benchmarks ...", {"env": "secret"}, original)
+    row = _source(id=1, name="original", owner_principal_id=10)
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(Benchmark, "update", AsyncMock(side_effect=error))
+
+    response = client.put("/benchmarks/1", json={"name": "taken"})
+    assert response.status_code == status
+    assert response.json()["message"] == message
+    assert "UPDATE benchmarks" not in response.text
+    assert "secret" not in response.text and "secret" not in caplog.text
+    session.rollback.assert_awaited_once()
+
+
+def test_update_benchmark_hides_generic_error_and_rolls_back(
+    client, monkeypatch, session, caplog
+):
+    client.app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user=None,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+    error = StatementError(
+        "db exploded", "UPDATE benchmarks ...", {"env": "secret"}, None
+    )
+    row = _source(id=1, name="original", owner_principal_id=10)
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(Benchmark, "update", AsyncMock(side_effect=error))
+
+    response = client.put("/benchmarks/1", json={"name": "renamed"})
+    assert response.status_code == 500
+    assert response.json()["message"] == "Failed to update benchmark"
+    assert "db exploded" not in response.text
+    assert "secret" not in caplog.text
+    assert any(
+        record.exc_info and record.exc_info[1] is error for record in caplog.records
+    )
+    session.rollback.assert_awaited_once()

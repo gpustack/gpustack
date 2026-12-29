@@ -1695,8 +1695,19 @@ async def update_benchmark(
     assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     try:
         await benchmark.update(session, benchmark_in)
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to update benchmark: {e}")
+    except Exception as exc:
+        if isinstance(exc, StatementError):
+            exc.hide_parameters = True
+        if isinstance(exc, IntegrityError) and _is_benchmark_name_conflict(exc):
+            await session.rollback()
+            raise AlreadyExistsException(
+                message=f"Benchmark with name '{benchmark_in.name}' already exists."
+            ) from None
+        logger.exception("Failed to update benchmark %s", id)
+        await session.rollback()
+        raise InternalServerErrorException(
+            message='Failed to update benchmark'
+        ) from None
 
     return benchmark
 
