@@ -131,7 +131,7 @@ def expected_candidate(
                     3,
                     "host4080",
                     [0, 1],
-                    {0: 13136182640, 1: 13136182640},
+                    {0: 13256383004, 1: 13256383004},
                 )
             ],
             0,
@@ -205,7 +205,7 @@ def expected_candidate(
                     "host26-h200",
                     [0, 1, 2, 3, 4, 5, 6, 7],
                     # MLA adds a fixed 1536 MiB for prefill capture per H200.
-                    {index: 135753965240 for index in range(8)},
+                    {index: 134390365143 for index in range(8)},
                 )
             ],
             0,
@@ -863,9 +863,9 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
             "gpu_indexes": [0, 1, 2],
             "is_unified_memory": False,
             "vram": {
-                0: 12586695262,
-                1: 12586695262,
-                2: 12586695262,
+                0: 12861438951,
+                1: 12861438951,
+                2: 12861438951,
             },
             "subordinate_workers": [
                 ModelInstanceSubordinateWorker(
@@ -874,8 +874,8 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
                     total_gpus=1,
                     gpu_indexes=[0],
                     computed_resource_claim=ComputedResourceClaim(
-                        vram={0: 19069120020},
-                        vram_utilization=0.733,
+                        vram={0: 19485362749},
+                        vram_utilization=0.749,
                     ),
                 )
             ],
@@ -929,8 +929,8 @@ async def test_manual_schedule_to_3_workers_4_gpus(
             "gpu_indexes": [0, 1],
             "is_unified_memory": False,
             "vram": {
-                0: 71124658421,
-                1: 71124658421,
+                0: 71382356459,
+                1: 71382356459,
             },
             "subordinate_workers": [
                 ModelInstanceSubordinateWorker(
@@ -939,8 +939,8 @@ async def test_manual_schedule_to_3_workers_4_gpus(
                     total_gpus=1,
                     gpu_indexes=[0],
                     computed_resource_claim=ComputedResourceClaim(
-                        vram={0: 71124658421},
-                        vram_utilization=0.828,
+                        vram={0: 71382356459},
+                        vram_utilization=0.831,
                     ),
                 ),
                 ModelInstanceSubordinateWorker(
@@ -949,8 +949,8 @@ async def test_manual_schedule_to_3_workers_4_gpus(
                     total_gpus=1,
                     gpu_indexes=[0],
                     computed_resource_claim=ComputedResourceClaim(
-                        vram={0: 71124658421},
-                        vram_utilization=0.828,
+                        vram={0: 71382356459},
+                        vram_utilization=0.831,
                     ),
                 ),
             ],
@@ -1078,7 +1078,7 @@ async def test_auto_schedule_to_2_worker_2_gpu(config):
                 "gpu_indexes": [0],
                 "is_unified_memory": False,
                 "vram": {
-                    0: 22034849464,
+                    0: 21904773611,
                 },
                 "subordinate_workers": [
                     ModelInstanceSubordinateWorker(
@@ -1087,8 +1087,8 @@ async def test_auto_schedule_to_2_worker_2_gpu(config):
                         total_gpus=1,
                         gpu_indexes=[0],
                         computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 21816366071},
-                            vram_utilization=0.847,
+                            vram={0: 21687579967},
+                            vram_utilization=0.842,
                         ),
                     )
                 ],
@@ -1150,40 +1150,25 @@ async def test_auto_schedule_to_2_worker_16_gpu_deepseek_r1(config):
             None, config, m, workers, mis, resource_view=ResourceView(mis)
         )
 
+        # Two eight-GPU Workers launch TP8 with two pipeline stages.
+        per_worker = {i: int(80 * 1024**3 * 0.806) for i in range(8)}
+        assert candidate.computed_resource_claim.vram_utilization == 0.806
         expected_candidates = [
             {
                 "worker_id": 22,
                 "worker_name": "host22-h100",
-                "gpu_indexes": [0, 1, 2, 3, 4, 5, 6, 7],
+                "gpu_indexes": list(range(8)),
                 "is_unified_memory": False,
-                "vram": {
-                    0: 72756745994,
-                    1: 72756745994,
-                    2: 72756745994,
-                    3: 72756745994,
-                    4: 72756745994,
-                    5: 72756745994,
-                    6: 72756745994,
-                    7: 72756745994,
-                },
+                "vram": per_worker,
                 "subordinate_workers": [
                     ModelInstanceSubordinateWorker(
                         worker_id=23,
                         worker_ip="192.168.50.23",
                         total_gpus=8,
-                        gpu_indexes=[0, 1, 2, 3, 4, 5, 6, 7],
+                        gpu_indexes=list(range(8)),
                         computed_resource_claim=ComputedResourceClaim(
-                            vram={
-                                0: 72756745994,
-                                1: 72756745994,
-                                2: 72756745994,
-                                3: 72756745994,
-                                4: 72756745994,
-                                5: 72756745994,
-                                6: 72756745994,
-                                7: 72756745994,
-                            },
-                            vram_utilization=0.847,
+                            vram=per_worker,
+                            vram_utilization=0.806,
                         ),
                     ),
                 ],
@@ -1340,8 +1325,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             ),
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
-                '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
+                "- SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout.\n"
                 '- Total number of attention heads (25) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1358,8 +1342,8 @@ async def test_auto_schedule_single_work_single_gpu(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
-- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
+- SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout.
+- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 47.91 GiB of allocatable VRAM."""
             ],
         ),
         (
@@ -1375,8 +1359,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             ),
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
-                '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
+                "- SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout.\n"
                 '- Vocabulary size (10001) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1558,8 +1541,8 @@ async def test_auto_schedule_multi_work_multi_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
-- The optimal combination ['host4080', 'host4080-1'] provides 49.38 GiB of allocatable VRAM.
+- SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout.
+- The optimal combination ['host4080', 'host4080-1'] provides 47.91 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and GPUs."""
         ]
 
@@ -1990,10 +1973,10 @@ async def test_auto_schedule_extended_kv_cache_ram_ratio(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.749, all GPUs combined need to provide at least 100.44 GiB of allocatable VRAM and each GPU needs at least 74.9% of its total VRAM allocatable.
+- With --mem-fraction-static=0.765, all GPUs combined need to provide at least 98.34 GiB of allocatable VRAM and each GPU needs at least 76.5% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Using worker host-4-4080 GPU indexes [0, 1] out of 4 selected devices.
-- Used GPUs provide 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 23.96 GiB of allocatable VRAM."""
+- Used GPUs provide 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 24.47 GiB of allocatable VRAM."""
             ],
         ),
     ],
@@ -2114,11 +2097,10 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
         candidates = await resource_fit_selector.select_candidates(workers)
         _ = await placement_scorer.score(candidates)
 
-    mf = max(resource_fit_selector._mem_fraction_static_by_gpu_type.values())
     expect_msg = [
         f"""- The model requires approximately {byte_to_gib(expected_vram)} GiB of VRAM.
-- With --mem-fraction-static={mf}, all GPUs combined need to provide at least {byte_to_gib(int(expected_vram / mf))} GiB of allocatable VRAM and each GPU needs at least {round(mf * 100, 1):g}% of its total VRAM allocatable.
-- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
+- SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout.
+- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 47.91 GiB of allocatable VRAM."""
     ]
     assert resource_fit_selector._messages == expect_msg
 
@@ -2235,9 +2217,9 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
                     "gpu_indexes": [0],
                     "gpu_type": "cuda",
                     "vram": {
-                        0: 12861438951,
+                        0: 13136182640,
                     },
-                    "score": 49.9333,
+                    "score": 50.9999,
                     "subordinate_workers": [
                         ModelInstanceSubordinateWorker(
                             worker_id=29,
@@ -2246,8 +2228,8 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
                             gpu_type="cuda",
                             gpu_indexes=[0],
                             computed_resource_claim=ComputedResourceClaim(
-                                vram={0: 12861438951},
-                                vram_utilization=0.749,
+                                vram={0: 13136182640},
+                                vram_utilization=0.765,
                             ),
                         )
                     ],
@@ -2306,10 +2288,10 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
                     "gpu_indexes": [0, 1],
                     "gpu_type": "cuda",
                     "vram": {
-                        0: 13256383004,
-                        1: 13256383004,
+                        0: 13136182640,
+                        1: 13136182640,
                     },
-                    "score": 51.46666666405769,
+                    "score": 50.9999,
                 },
                 {
                     "worker_id": 28,
@@ -2317,13 +2299,13 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
                     "gpu_indexes": [0, 1],
                     "gpu_type": "rocm",
                     "vram": {
-                        0: 13249906999,
-                        1: 13249906999,
+                        0: 13112602263,
+                        1: 13112602263,
                     },
-                    "score": 51.46666666551692,
+                    "score": 50.9333,
                 },
             ],
-            1,
+            0,
         ),
     ],
 )
@@ -2933,7 +2915,7 @@ def test_sglang_selector_ignores_count_only_gpu_selector_without_gpu_ids():
     )
 
     assert calculator._get_min_gpu_sum([worker]) > 0
-    assert calculator._get_max_tp_size() == 1
+    assert calculator._tp_size == 1
 
 
 @pytest.mark.parametrize(
