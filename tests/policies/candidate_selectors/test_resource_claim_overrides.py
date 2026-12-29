@@ -21,6 +21,7 @@ from gpustack.schemas.models import (
 )
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
+    linux_cpu_1,
     linux_nvidia_1_4090_24gx1,
 )
 from tests.utils.mock import mock_async_session
@@ -239,6 +240,76 @@ async def test_draft_weights_affect_single_gpu_admission(
     else:
         assert candidates[0].estimated_vram_claim == int(18.8 * GIB)
     assert catalog.await_count == int(enabled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "algorithm,base_gib,draft_gib,fraction,overlap_gib,fits",
+    [
+        ("EAGLE3", 13, 1, None, 1, True),
+        ("EAGLE3", 13, 0, None, 0, True),
+        ("EAGLE3", 12, 4, None, 2, False),
+        ("STANDALONE", 9, 3, None, 3, True),
+        ("STANDALONE", 9, 8, None, 6, False),
+        ("EAGLE3", 13, 1, 0.75, 0, False),
+        ("EAGLE3", 13, 1, 0.0, 0, False),
+        ("STANDALONE", 9, 3, 0.9, 0, True),
+    ],
+)
+@pytest.mark.parametrize("peer", [None, "cpu", "small_gpu"])
+async def test_sglang_draft_weights_share_only_the_automatic_reservation(
+    config,
+    engine_metadata,
+    algorithm,
+    base_gib,
+    draft_gib,
+    fraction,
+    overlap_gib,
+    fits,
+    peer,
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.gpu_devices[0].memory.total = 24 * GIB
+    workers = [worker]
+    if peer == "cpu":
+        workers.append(linux_cpu_1())
+    elif peer == "small_gpu":
+        # Automatic graph and draft reservations exhaust the smaller device.
+        small = linux_nvidia_1_4090_24gx1()
+        small.id = worker.id + 1
+        small.name = "small"
+        small.status.gpu_devices[0].memory.total = 4 * GIB
+        workers.append(small)
+    parameters = [
+        f"--speculative-algorithm={algorithm}",
+        "--speculative-draft-model-path=org/draft",
+    ]
+    if fraction is not None:
+        parameters.append(f"--mem-fraction-static={fraction}")
+    model = deployment("SGLang", backend_parameters=parameters)
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    sizes = {model.model_source_key: base_gib * GIB, "org/draft": draft_gib * GIB}
+    with (
+        patch(
+            "gpustack.policies.utils.async_session", return_value=mock_async_session()
+        ),
+        patch(
+            "gpustack.policies.utils.get_model_weight_size",
+            side_effect=lambda source, token: sizes[source.model_source_key],
+        ),
+    ):
+        candidates = await selector.select_candidates(workers)
+
+    # Only resident draft bytes overlap. Retain the overhead on all weights.
+    expected = int((base_gib + draft_gib) * GIB * 1.2) + (2 - overlap_gib) * GIB
+    assert selector._vram_claim == expected
+    assert bool(candidates) == fits
+    if fits:
+        assert candidates[0].worker.name == worker.name
 
 
 @pytest.mark.asyncio

@@ -580,6 +580,7 @@ async def estimate_model_vram(
     offloaded_weights: int = 0,
     *,
     backend_family: Optional[str] = None,
+    reserved_draft_bytes: int = 0,
 ) -> int:
     """
     Estimate the vram requirement in bytes heuristically.
@@ -593,6 +594,9 @@ async def estimate_model_vram(
     Formula for LLM models:
 
         VRAM = (RESIDENT_BASE_WEIGHTS + DRAFT_WEIGHTS + LORA_WEIGHTS) * 1.2 + RESERVED_FOOTPRINT
+
+    Deduct only draft weight bytes already covered by the selector's memory
+    budget. The activation and framework overhead still apply in full.
 
     Reference for the 20% overhead: https://blog.eleuther.ai/transformer-math/#total-inference-memory
 
@@ -678,7 +682,12 @@ async def estimate_model_vram(
         model, token, workers, session, backend_family
     )
     resident_weights = weight_size - offloaded_weights + lora_extra + draft_extra
-    return int(resident_weights * activation_overhead_factor) + framework_overhead
+    overlap = min(draft_extra, reserved_draft_bytes)
+    return (
+        int(resident_weights * activation_overhead_factor)
+        + framework_overhead
+        - overlap
+    )
 
 
 async def _estimate_local_diffusion_weight_size(
