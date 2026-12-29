@@ -148,6 +148,43 @@ async def test_yaml_backend_name_must_be_a_string():
 async def test_yaml_syntax_error_does_not_echo_the_submitted_content(
     monkeypatch, from_put, broken, reason, position
 ):
+    message = await _submit_broken_yaml(monkeypatch, from_put, broken)
+
+    assert 'QAMARKER' not in message
+    assert reason in message
+    assert position in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('from_put', [False, True])
+@pytest.mark.parametrize(
+    'broken, reason',
+    [
+        ('description: 2024-13-45', 'Put it in quotes'),
+        ('description: 2024-01-01 25:00:00', 'Put it in quotes'),
+        ('version_configs:\n  2024-02-30: {}', 'Put it in quotes'),
+        ('description: !!int QAMARKER', 'Put it in quotes'),
+        ('description: !!int ""', 'Put it in quotes'),
+        ('description: !!float QAMARKER', 'Put it in quotes'),
+        ('description: !!bool QAMARKER', 'Put it in quotes'),
+        ('description: !!timestamp QAMARKER', 'Put it in quotes'),
+        ('description: "\\UFFFFFFFF"', 'Put it in quotes'),
+        pytest.param(
+            'description: ' + '[' * 5000, 'nested too deeply', id='deep-nesting'
+        ),
+    ],
+)
+async def test_yaml_value_that_cannot_be_read_is_a_bad_request(
+    monkeypatch, from_put, broken, reason
+):
+    message = await _submit_broken_yaml(monkeypatch, from_put, broken)
+
+    assert 'QAMARKER' not in message
+    assert reason in message
+
+
+async def _submit_broken_yaml(monkeypatch, from_put: bool, broken: str) -> str:
+    """Send the YAML to the create or update route and return the 400 message."""
     ctx = _all_mode_admin_ctx()
     payload = {'content': f'backend_name: my-custom\n{broken}'}
     if from_put:
@@ -161,10 +198,7 @@ async def test_yaml_syntax_error_does_not_echo_the_submitted_content(
 
     with pytest.raises(BadRequestException) as error:
         await call
-
-    assert 'QAMARKER' not in error.value.message
-    assert reason in error.value.message
-    assert position in error.value.message
+    return error.value.message
 
 
 def _org_ctx(current_principal_id: int) -> TenantContext:
