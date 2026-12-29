@@ -325,6 +325,34 @@ def test_motor_recipe_resolves_the_verified_cpu_image_and_management_ports(
     assert resolution.plan.mode_spec.router.health_path == "/v1/models"
 
 
+def test_motor_tuning_distinguishes_parameter_rows_from_resolved_tokens():
+    from gpustack.utils.motor_parameters import parse_motor_parameters
+
+    row = "--log-level=debug --kv-affinity-hit-rate-threshold=0.7"
+    expected = {"log_level": "DEBUG", "kv_affinity_hit_rate_threshold": 0.7}
+    assert parse_motor_parameters([row]) == expected
+    argv = ["--log-level", "debug", "--kv-affinity-hit-rate-threshold=0.7"]
+    assert parse_motor_parameters(argv, tokenized=True) == expected
+    with pytest.raises(ValueError, match="--log-level requires"):
+        parse_motor_parameters([row], tokenized=True)
+    with pytest.raises(ValueError, match="--log-level requires"):
+        parse_motor_parameters(["--log-level", "", "debug"], tokenized=True)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--log-level=INFO ", "--kv-affinity-hit-rate-threshold=0.7 "],
+        ["--log-level", " INFO ", "--kv-affinity-hit-rate-threshold", " 0.7 "],
+    ],
+)
+def test_motor_tuning_distinguishes_padding_from_embedded_options(argv):
+    from gpustack.utils.motor_parameters import parse_motor_parameters
+
+    expected = {"log_level": "INFO", "kv_affinity_hit_rate_threshold": 0.7}
+    assert parse_motor_parameters(argv, tokenized=True) == expected
+
+
 @pytest.mark.asyncio
 async def test_private_motor_launch_requires_worker_and_exact_fence(
     monkeypatch, config
@@ -388,6 +416,18 @@ async def test_private_motor_launch_requires_worker_and_exact_fence(
     assert material["launch_identity"] == launch_fence(instance)
     assert material["management_key"] == management_key(config.jwt_secret_key, instance)
     assert material["management_key"] not in str(material["coordinator_config"])
+
+    router = locked.plan.roles["router"]
+    router.backend_parameters = ["--log-level", " debug "]
+    material = await model_instances.get_motor_router_launch_config(**query)
+    coordinator = material["coordinator_config"]["motor_coordinator_config"]
+    assert coordinator["logging_config"]["log_level"] == "DEBUG"
+
+    router.backend_parameters = [
+        "--log-level=INFO --kv-affinity-hit-rate-threshold=0.7"
+    ]
+    with pytest.raises(ConflictException):
+        await model_instances.get_motor_router_launch_config(**query)
 
 
 def test_motor_counts_claimed_devices_when_gpu_indexes_are_not_reported():

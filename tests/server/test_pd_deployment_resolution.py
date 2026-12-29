@@ -975,7 +975,9 @@ def test_motor_router_respects_quoted_parameter_values(image, parameters, invali
     )
     draft.image_name = None
     draft.backend_version = "0.30.0"
-    draft.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake", topology="pd")
+    draft.disaggregation = DisaggregationSpec(
+        mode="vllm-ascend-mooncake", topology="pd"
+    )
     result = resolve_pd_deployment(
         draft,
         {"ascend"},

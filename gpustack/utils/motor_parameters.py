@@ -31,10 +31,17 @@ def _parse_hit_rate_threshold(value: str) -> float:
     return float(threshold) or 0.0
 
 
-def parse_motor_parameters(parameters: Optional[List[str]]) -> MotorTuningArgs:
-    """Validate one layer of Motor flags and normalize its values."""
+def parse_motor_parameters(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> MotorTuningArgs:
+    """Validate Motor flags from editable rows or an already resolved argv."""
     try:
-        argv = iter(flatten_to_argv(parameters))
+        # Saved plans may contain padding around a value. Keep token boundaries.
+        argv = (
+            map(str.strip, parameters or [])
+            if tokenized
+            else iter(flatten_to_argv(parameters))
+        )
     except ValueError:
         raise ValueError('Invalid Motor backend parameter syntax.') from None
     tuning: MotorTuningArgs = {}

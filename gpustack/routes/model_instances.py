@@ -490,7 +490,7 @@ async def get_motor_router_launch_config(
             instance,
             conductor=endpoint,
             tuning=parse_motor_parameters(
-                config.plan.roles["router"].backend_parameters
+                config.plan.roles["router"].backend_parameters, tokenized=True
             ),
         )
         key = management_key(get_global_config().jwt_secret_key, instance)
