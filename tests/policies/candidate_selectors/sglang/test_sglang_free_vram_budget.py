@@ -533,6 +533,47 @@ async def test_manual_pipeline_prefers_balanced_free_vram(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [2, 3], ids=["whole-workers", "split-stages"])
+@pytest.mark.parametrize(
+    "sizes,low_ram,expected",
+    [
+        ([52, 52], "a", "ba"),
+        ([80, 52, 51], "b", "cb"),
+        ([80, 52, 51], None, "bc"),
+    ],
+)
+async def test_manual_router_keeps_engine_only_workers_as_followers(
+    config, pinned, sizes, low_ram, expected
+):
+    workers = _workers_of({name: (pinned, size) for name, size in zip("abc", sizes)})
+    for worker in workers:
+        if worker.name == low_ram:
+            worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        run_command="--tp={{gpu_count}} --pp-size=2",
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._managed_sglang = True
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+
+    [candidate] = await selector.select_candidates(workers)
+
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.name == expected[0]
+    assert follower.worker_name == expected[1]
+    assert len(candidate.gpu_indexes) == len(follower.gpu_indexes) == 2
+    assert candidate.computed_resource_claim.ram == 3 * GIB
+    assert follower.computed_resource_claim.ram == GIB
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pinned", [2, 3])
 @pytest.mark.parametrize("shortage", ["ram", "vram"])
 async def test_manual_balance_does_not_introduce_overcommit(config, pinned, shortage):
