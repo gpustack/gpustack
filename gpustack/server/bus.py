@@ -26,6 +26,10 @@ _MISSING = object()
 # Local telemetry topic carrying status-only Worker updates for UI watch streams
 # without waking control-plane controllers or triggering coordinator broadcasts.
 WORKER_STATUS_TOPIC = "worker_status"
+# Internal topic for synthetic ModelController wakeups (e.g. from instance,
+# route, or worker controllers) so controller triggers do not fan out empty
+# Model UPDATED frames to every worker watch stream.
+MODEL_RECONCILE_TOPIC = "model_reconcile"
 
 
 class EventCountKind(Enum):
@@ -48,6 +52,8 @@ class EventCountKind(Enum):
 
 # Re-export for backward compatibility
 __all__ = [
+    'WORKER_STATUS_TOPIC',
+    'MODEL_RECONCILE_TOPIC',
     'Event',
     'EventType',
     'EventCountKind',
@@ -507,13 +513,14 @@ class EventBus:
     def attach_topic(self, topic: str, subscriber: Subscriber) -> None:
         """Attach an existing subscriber to an additional topic.
 
-        When a distributed coordinator is active, subscribes the auxiliary
-        topic on demand for the first local subscriber so replicas with no
-        active watchers incur no cross-instance traffic.
+        When a coordinator is active (local or distributed), subscribes the
+        auxiliary topic on demand for the first local subscriber so publishes
+        routed through the coordinator reach local subscribers while replicas
+        with no active watchers incur no cross-instance traffic.
         """
         first_subscriber = topic not in self.subscribers
         self._register_subscriber(topic, subscriber)
-        if first_subscriber and self.has_distributed_coordinator():
+        if first_subscriber and self._coordinator:
             self._spawn(self._subscribe_to_coordinator(topic))
 
     def add_remote_event_listener(
@@ -655,7 +662,7 @@ class EventBus:
         # pay for a distributed-mode optimisation.
         if self._coordinator is None or not self._coordinator.is_distributed:
             return
-        if topic == WORKER_STATUS_TOPIC:
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
             return
         # Unregistered topics return before the lookup in every mode.
         if get_model_for_topic(topic) is None:
@@ -668,8 +675,10 @@ class EventBus:
         else:
             detector.put(event.id, event.data)
 
-    async def _process_worker_status_coordinator_event(self, event: Event, topic: str):
-        """Hydrate a cross-instance telemetry event only when UI watchers exist."""
+    async def _process_stateless_coordinator_event(self, event: Event, topic: str):
+        """Hydrate a cross-instance event without diffing against a topic-local
+        ChangeDetector so synthetic wakeups and status telemetry never carry
+        stale ``changed_fields`` and skip DB fetches when unwatched."""
         from gpustack.server.db import async_session
 
         if not self.subscribers.get(topic):
@@ -726,8 +735,8 @@ class EventBus:
             )
             return
 
-        if topic == WORKER_STATUS_TOPIC:
-            await self._process_worker_status_coordinator_event(event, topic)
+        if topic in (WORKER_STATUS_TOPIC, MODEL_RECONCILE_TOPIC):
+            await self._process_stateless_coordinator_event(event, topic)
             return
 
         if not self.subscribers.get(topic) and self._remote_listeners.get(topic):
