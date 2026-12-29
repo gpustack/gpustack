@@ -55,8 +55,11 @@ def client(monkeypatch, session):
         cluster_id=3,
         owner_principal_id=10,
     )
-    monkeypatch.setattr(Model, "one_by_fields", AsyncMock(return_value=model))
+    monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=[model]))
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
+    )
     monkeypatch.setattr(
         ModelInstance, "all_by_field", AsyncMock(return_value=[instance])
     )
@@ -303,13 +306,117 @@ def test_batch_limits(client, count):
     Benchmark.create.assert_not_awaited()
 
 
-def test_missing_and_hidden_destination(client):
-    Model.one_by_fields.return_value = None
-    response = client.post("/benchmarks/import-config", json=_config())
+@pytest.mark.parametrize(
+    "target, lookup_setup, expected_message",
+    [
+        (
+            {"model_id": 6},
+            lambda: setattr(Model.one_by_id, "return_value", None),
+            "Model 6 not found",
+        ),
+        (
+            {"model_id": 6},
+            lambda: setattr(
+                Model.one_by_id,
+                "return_value",
+                Model(id=6, name="other-org-model", owner_principal_id=11),
+            ),
+            "Model 6 not found",
+        ),
+        (
+            {"model_name": "destination"},
+            lambda: setattr(Model.all_by_fields, "return_value", []),
+            "Model 'destination' not found",
+        ),
+        (
+            {"model_name": "destination"},
+            lambda: setattr(
+                Model.all_by_fields,
+                "return_value",
+                [Model(id=6, name="destination", owner_principal_id=11)],
+            ),
+            "Model 'destination' not found",
+        ),
+        (
+            {"model_instance_name": "other-1"},
+            lambda: setattr(ModelInstance.all_by_fields, "return_value", []),
+            "Model instance 'other-1' not found",
+        ),
+        (
+            {"model_instance_name": "other-1"},
+            lambda: setattr(
+                ModelInstance.all_by_fields,
+                "return_value",
+                [
+                    ModelInstance(
+                        id=8,
+                        name="other-1",
+                        model_id=6,
+                        model_name="other-org-model",
+                        owner_principal_id=11,
+                    )
+                ],
+            ),
+            "Model instance 'other-1' not found",
+        ),
+    ],
+)
+def test_missing_and_hidden_destination_return_identical_errors(
+    client, target, lookup_setup, expected_message
+):
+    lookup_setup()
+    response = client.post("/benchmarks/import-config", json=_config(target=target))
     assert response.status_code == 400
-    assert "Model 'destination' not found" in response.json()["message"]
-    Model.one_by_fields.return_value = Model(id=6, owner_principal_id=11)
-    assert client.post("/benchmarks/import-config", json=_config()).status_code == 404
+    assert response.json()["message"] == expected_message
+    assert "other-org-model" not in response.text
+    Benchmark.create.assert_not_awaited()
+
+
+def test_create_benchmark_hides_other_org_models_with_identical_error(client):
+    Model.one_by_id.return_value = None
+    missing = client.post(
+        "/benchmarks",
+        json={
+            "name": "probe-missing",
+            "model_id": 9999,
+            "model_instance_name": "",
+        },
+    )
+    Model.one_by_id.return_value = Model(
+        id=9999, name="secret-org-model", owner_principal_id=11
+    )
+    hidden = client.post(
+        "/benchmarks",
+        json={
+            "name": "probe-hidden",
+            "model_id": 9999,
+            "model_instance_name": "",
+        },
+    )
+    assert missing.status_code == hidden.status_code == 400
+    assert (
+        missing.json()["message"] == hidden.json()["message"] == "Model 9999 not found"
+    )
+    assert "secret-org-model" not in hidden.text
+    Benchmark.create.assert_not_awaited()
+
+
+def test_hidden_target_rejected_before_name_conflict_check(client):
+    Model.one_by_id.return_value = Model(
+        id=6, name="secret-org-model", owner_principal_id=11
+    )
+    Benchmark.one_by_field.return_value = _source(name="taken", owner_principal_id=11)
+    response = client.post(
+        "/benchmarks",
+        json={
+            "name": "taken",
+            "model_id": 6,
+            "model_instance_name": "",
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["message"] == "Model 6 not found"
+    Benchmark.one_by_field.assert_not_awaited()
     Benchmark.create.assert_not_awaited()
 
 

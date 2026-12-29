@@ -615,27 +615,119 @@ class TestSnapshot:
 
 
 class TestTargetModel:
+    def _tenant_ctx(self, principal_id: int = 10) -> TenantContext:
+        return TenantContext(
+            user=None,
+            is_platform_admin=False,
+            current_principal_id=principal_id,
+            org_role=None,
+        )
+
     @pytest.mark.asyncio
     async def test_an_instance_name_still_identifies_its_model(self):
         # The instance list page's "run benchmark" action names a member.
-        instance = _member("d", RoleNameEnum.DECODE.value, id=2)
-        model = _group_model()
+        instance = _member("d", RoleNameEnum.DECODE.value, id=2, owner_principal_id=10)
+        model = _group_model(owner_principal_id=10)
+        ctx = self._tenant_ctx(10)
         with (
             patch.object(
-                ModelInstance, "one_by_field", AsyncMock(return_value=instance)
-            ),
+                ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
+            ) as mock_instances,
             patch.object(Model, "one_by_id", AsyncMock(return_value=model)),
         ):
             resolved = await route._resolve_target_model(
-                None, BenchmarkCreate(name="bm", model_instance_name="d")
+                None, BenchmarkCreate(name="bm", model_instance_name="d"), ctx
             )
         assert resolved.name == "g"
+        conditions = mock_instances.await_args.kwargs["extra_conditions"]
+        assert any(
+            c.left.key == "owner_principal_id" and c.right.value == 10
+            for c in conditions
+        )
 
     @pytest.mark.asyncio
     async def test_naming_nothing_at_all_is_refused(self):
         with pytest.raises(BadRequestException) as excinfo:
-            await route._resolve_target_model(None, BenchmarkCreate(name="bm"))
+            await route._resolve_target_model(
+                None, BenchmarkCreate(name="bm"), self._tenant_ctx(10)
+            )
         assert "model_id" in excinfo.value.message
+
+    @pytest.mark.asyncio
+    async def test_model_name_lookup_scopes_to_caller_tenant(self):
+        other_model = _group_model(id=1, name="shared", owner_principal_id=20)
+        own_model = _group_model(id=2, name="shared", owner_principal_id=10)
+        ctx = self._tenant_ctx(10)
+        with patch.object(
+            Model,
+            "all_by_fields",
+            AsyncMock(return_value=[other_model, own_model]),
+        ) as mock_models:
+            resolved = await route._resolve_target_model(
+                None,
+                BenchmarkCreate(name="bm", model_name="shared", model_instance_name=""),
+                ctx,
+            )
+        assert resolved.id == own_model.id
+        conditions = mock_models.await_args.kwargs["extra_conditions"]
+        assert any(
+            c.left.key == "owner_principal_id" and c.right.value == 10
+            for c in conditions
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload, expected_message",
+        [
+            (
+                BenchmarkCreate(name="bm", model_id=99, model_instance_name=""),
+                "Model 99 not found",
+            ),
+            (
+                BenchmarkCreate(
+                    name="bm", model_name="other-model", model_instance_name=""
+                ),
+                "Model 'other-model' not found",
+            ),
+            (
+                BenchmarkCreate(name="bm", model_instance_name="other-inst"),
+                "Model instance 'other-inst' not found",
+            ),
+        ],
+    )
+    async def test_cross_tenant_targets_produce_same_error_as_missing(
+        self, payload, expected_message
+    ):
+        ctx = self._tenant_ctx(10)
+        other_model = _group_model(id=99, name="other-model", owner_principal_id=20)
+        other_instance = ModelInstance(
+            id=5,
+            name="other-inst",
+            model_id=99,
+            model_name="other-model",
+            owner_principal_id=20,
+        )
+        with (
+            patch.object(Model, "one_by_id", AsyncMock(return_value=other_model)),
+            patch.object(Model, "all_by_fields", AsyncMock(return_value=[other_model])),
+            patch.object(
+                ModelInstance,
+                "all_by_fields",
+                AsyncMock(return_value=[other_instance]),
+            ),
+            pytest.raises(BadRequestException) as hidden_exc,
+        ):
+            await route._resolve_target_model(None, payload, ctx)
+
+        with (
+            patch.object(Model, "one_by_id", AsyncMock(return_value=None)),
+            patch.object(Model, "all_by_fields", AsyncMock(return_value=[])),
+            patch.object(ModelInstance, "all_by_fields", AsyncMock(return_value=[])),
+            pytest.raises(BadRequestException) as missing_exc,
+        ):
+            await route._resolve_target_model(None, payload, ctx)
+
+        assert hidden_exc.value.message == missing_exc.value.message == expected_message
 
 
 class TestRouteMode:
