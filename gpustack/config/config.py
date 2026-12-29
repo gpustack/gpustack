@@ -1103,6 +1103,7 @@ class Config(WorkerConfig, BaseSettings):
 
     def init_auth(self):
         if self.oidc_issuer:
+            self._validate_oidc_issuer_config(self.oidc_issuer)
             self.external_auth_type = AuthProviderEnum.OIDC
             self.openid_configuration = get_openid_configuration(
                 self.oidc_issuer,
@@ -1117,11 +1118,33 @@ class Config(WorkerConfig, BaseSettings):
                     or bool(self.insecure_tls)
                 ),
             )
+            discovered_issuer = (
+                self.openid_configuration.get("issuer")
+                if isinstance(self.openid_configuration, dict)
+                else None
+            )
+            self._validate_oidc_issuer_config(discovered_issuer)
         elif self.saml_idp_server_url:
             self.external_auth_type = AuthProviderEnum.SAML
         elif self.cas_server_url:
             self.external_auth_type = AuthProviderEnum.CAS
             self._validate_cas_callback_config()
+
+    def _validate_oidc_issuer_config(self, issuer: Optional[str]) -> None:
+        """Reject tenant-independent templated OIDC issuers.
+
+        Endpoints such as Microsoft Entra ID ``/common/`` advertise an issuer
+        template containing ``{tenantid}`` that accepts tokens from arbitrary
+        external tenants when the IdP app is multi-tenant. Require a concrete
+        single-tenant issuer URL instead.
+        """
+        if isinstance(issuer, str) and "{tenantid}" in issuer.lower():
+            raise ValueError(
+                "Multi-tenant OIDC issuer templates containing '{tenantid}' "
+                "are not supported. Configure a tenant-specific '--oidc-issuer' "
+                "URL (for example, "
+                "'https://login.microsoftonline.com/<tenant-id>/v2.0')."
+            )
 
     def _validate_cas_callback_config(self) -> None:
         """Require an operator-configured CAS callback or external URL.
