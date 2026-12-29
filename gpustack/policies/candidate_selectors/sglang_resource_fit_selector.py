@@ -868,6 +868,259 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         return fits, fits_ratio, budget
 
+    def _candidate_members(
+        self,
+        candidate: ModelInstanceScheduleCandidate,
+        workers_by_id: Dict[int, Worker],
+    ) -> List[Tuple[Worker, Optional[str], List[int], object]]:
+        members = [
+            (
+                candidate.worker,
+                candidate.gpu_type,
+                candidate.gpu_indexes or [],
+                candidate.computed_resource_claim,
+            )
+        ]
+        for sw in candidate.subordinate_workers or []:
+            members.append(
+                (
+                    workers_by_id[sw.worker_id],
+                    sw.gpu_type,
+                    sw.gpu_indexes or [],
+                    sw.computed_resource_claim,
+                )
+            )
+        return members
+
+    def _candidate_requires_similar_vram(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> bool:
+        if not self._vram_balance_check_enabled() or not candidate.subordinate_workers:
+            return False
+        counts = [len(candidate.gpu_indexes or [])] + [
+            len(sw.gpu_indexes or []) for sw in candidate.subordinate_workers
+        ]
+        try:
+            layout = placement_parallelism(self._model, self._backend_family, counts)
+        except ValueError:
+            return False
+        return layout.tp > 1
+
+    def _candidate_has_similar_vram(
+        self,
+        candidate: ModelInstanceScheduleCandidate,
+        workers_by_id: Dict[int, Worker],
+    ) -> bool:
+        vrams = []
+        for worker, gpu_type, gpu_indexes, _ in self._candidate_members(
+            candidate, workers_by_id
+        ):
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            for index in gpu_indexes:
+                vrams.append(allocatable.vram.get(index, 0))
+        return bool(vrams) and max(vrams) * 0.9 <= min(vrams)
+
+    def _manual_candidate_fits_parallelism(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> bool:
+        saved_messages = list(self._messages)
+        saved_warnings = list(candidate.validation_warnings)
+        try:
+            return self._fits_parallelism(candidate)
+        finally:
+            self._messages = saved_messages
+            candidate.validation_warnings = saved_warnings
+
+    def _manual_candidate_rank(
+        self,
+        candidate: ModelInstanceScheduleCandidate,
+        workers_by_id: Dict[int, Worker],
+        gpu_memory_utilization: float,
+        request: RequestEstimateUsage,
+    ) -> Tuple[bool, bool, int]:
+        fits_ratio = True
+        ram_ok = True
+        total_ram = 0
+        usable_list: List[int] = []
+        counts: List[int] = []
+        for worker, gpu_type, gpu_indexes, claim in self._candidate_members(
+            candidate, workers_by_id
+        ):
+            counts.append(len(gpu_indexes))
+            totals = self._get_worker_vram_totals(worker, gpu_type)
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            claim_ram = claim.ram if claim else None
+            total_ram += claim_ram or 0
+            if self._worker_ram_overcommit_message(worker, claim_ram, gpu_type):
+                ram_ok = False
+            for index in gpu_indexes:
+                total = totals.get(index, 0)
+                free = allocatable.vram.get(index, 0)
+                if gpu_memory_utilization > 0 and (
+                    not total or free / total < gpu_memory_utilization
+                ):
+                    fits_ratio = False
+                usable_list.append(
+                    self._usable_vram(total, free, gpu_memory_utilization)
+                )
+        if request.ram > 0 and total_ram < request.ram:
+            ram_ok = False
+        min_usable = min(usable_list, default=0)
+        vram_ok = bool(usable_list) and min_usable * len(usable_list) >= request.vram
+        if (
+            vram_ok
+            and not self._is_diffusion
+            and not should_skip_gpu_count_check(
+                self._model, backend_family=self._backend_family
+            )
+        ):
+            try:
+                layout = placement_parallelism(
+                    self._model, self._backend_family, counts
+                )
+            except ValueError:
+                pass
+            else:
+                if self._copy_vram_shortage(layout, [min_usable] * len(usable_list)):
+                    vram_ok = False
+        return (fits_ratio and vram_ok and ram_ok, fits_ratio, min_usable)
+
+    def _select_balanced_stage_workers(
+        self,
+        available: List[Worker],
+        gpu_memory_utilization: float,
+        gpu_type: Optional[str],
+    ) -> List[Worker]:
+        keys = {
+            w.id: self._manual_stage_sort_key(w, gpu_memory_utilization, gpu_type)
+            for w in available
+        }
+        fallback = available[: self._local_tp_stages]
+        balanced_choices = [
+            members[: self._local_tp_stages]
+            for members in self._similar_worker_sets(available, gpu_type)
+            if len(members) >= self._local_tp_stages
+        ]
+        if not balanced_choices:
+            return fallback
+        best_balanced = max(
+            balanced_choices,
+            key=lambda ch: (
+                min(keys[w.id] for w in ch),
+                tuple(keys[w.id] for w in ch),
+            ),
+        )
+        if all(keys[w.id][0] for w in best_balanced) or not all(
+            keys[w.id][0] for w in fallback
+        ):
+            return best_balanced
+        return fallback
+
+    def _balanced_manual_groups(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        gpu_type: Optional[str],
+    ) -> List[List[Worker]]:
+        non_empty = [w for w in workers if w.status and w.status.gpu_devices]
+        non_empty.sort(
+            key=lambda w: self._manual_multi_worker_sort_key(
+                w, gpu_memory_utilization, gpu_type
+            ),
+            reverse=True,
+        )
+        seen = set()
+        groups: List[List[Worker]] = []
+        for members in self._similar_worker_sets(non_empty, gpu_type):
+            for group in (*self._split_by_gpu_count(members), members):
+                if len(group) < 2:
+                    continue
+                sig = tuple(sorted(w.id for w in group))
+                if sig not in seen:
+                    seen.add(sig)
+                    groups.append(group)
+        return groups
+
+    def _manual_select_balanced_multi_worker_candidates(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str] = None,
+    ) -> List[ModelInstanceScheduleCandidate]:
+        initial_messages = list(self._messages)
+        default_candidates = super()._manual_select_multi_worker_multi_gpu_candidates(
+            workers, gpu_memory_utilization, request, gpu_type
+        )
+        default_messages = list(self._messages)
+        if (
+            len(workers) < 2
+            or not self._vram_balance_check_enabled()
+            or (
+                default_candidates
+                and not self._candidate_requires_similar_vram(default_candidates[0])
+            )
+        ):
+            return default_candidates
+
+        workers_by_id = {w.id: w for w in workers}
+        balanced_candidates: List[
+            Tuple[Tuple[bool, bool, int], ModelInstanceScheduleCandidate]
+        ] = []
+        for group in self._balanced_manual_groups(
+            workers, gpu_memory_utilization, gpu_type
+        ):
+            saved = list(self._messages)
+            try:
+                eligible = [
+                    w for w in group if self._validate_distributed_limit_per_worker(w)
+                ]
+            finally:
+                self._messages = saved
+            if len(eligible) < 2:
+                continue
+            saved = list(self._messages)
+            try:
+                trial = super()._manual_select_multi_worker_multi_gpu_candidates(
+                    eligible, gpu_memory_utilization, request, gpu_type
+                )
+            finally:
+                self._messages = saved
+            for candidate in trial:
+                if (
+                    self._candidate_requires_similar_vram(candidate)
+                    and self._candidate_has_similar_vram(candidate, workers_by_id)
+                    and self._manual_candidate_fits_parallelism(candidate)
+                ):
+                    rank = self._manual_candidate_rank(
+                        candidate, workers_by_id, gpu_memory_utilization, request
+                    )
+                    balanced_candidates.append((rank, candidate))
+
+        if not balanced_candidates:
+            self._messages = default_messages
+            return default_candidates
+
+        best_rank, best_candidate = max(balanced_candidates, key=lambda item: item[0])
+        if default_candidates:
+            default_cand = default_candidates[0]
+            default_fits_par = self._manual_candidate_fits_parallelism(default_cand)
+            default_rank = self._manual_candidate_rank(
+                default_cand, workers_by_id, gpu_memory_utilization, request
+            )
+            default_balanced = self._candidate_has_similar_vram(
+                default_cand, workers_by_id
+            )
+            if default_balanced and default_fits_par and default_rank >= best_rank:
+                self._messages = default_messages
+                return default_candidates
+            if default_fits_par and default_rank[0] and not best_rank[0]:
+                self._messages = default_messages
+                return default_candidates
+
+        self._messages = initial_messages
+        return [best_candidate]
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -877,7 +1130,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> List[ModelInstanceScheduleCandidate]:
         width = self._manual_stage_width()
         if not width or all(len(w.status.gpu_devices) <= width for w in workers):
-            return super()._manual_select_multi_worker_multi_gpu_candidates(
+            return self._manual_select_balanced_multi_worker_candidates(
                 workers, gpu_memory_utilization, request, gpu_type
             )
 
@@ -905,10 +1158,15 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             ),
             reverse=True,
         )
+        selected = available[: self._local_tp_stages]
+        if self._requires_similar_vram(width):
+            selected = self._select_balanced_stage_workers(
+                available, gpu_memory_utilization, gpu_type
+            )
         return [
             _create_candidate(
                 self._model,
-                available[: self._local_tp_stages],
+                selected,
                 gpu_memory_utilization,
                 offloaded_ram=self._offloaded_ram,
             )
@@ -1302,14 +1560,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         return candidates
 
+    def _vram_balance_check_enabled(self) -> bool:
+        check = (self._model.env or {}).get(_VRAM_BALANCE_CHECK_ENV)
+        return str(check).lower() not in ("false", "0", "no", "n")
+
     def _requires_similar_vram(self, gpus_per_worker: int) -> bool:
         """Whether SGLang refuses to start on workers with different free VRAM.
 
         With tensor parallelism, every GPU of all pipeline stages needs at least 90%
         of the free VRAM of any other.
         """
-        check = (self._model.env or {}).get(_VRAM_BALANCE_CHECK_ENV)
-        if str(check).lower() in ("false", "0", "no", "n"):
+        if not self._vram_balance_check_enabled():
             return False
         layout = placement_parallelism(
             self._model, self._backend_family, [gpus_per_worker] * 2

@@ -932,3 +932,271 @@ async def test_stage_pool_excludes_gpus_without_usable_memory(
     [other] = candidate.subordinate_workers
     assert {candidate.worker.id, other.worker_id} == {w.id for w in workers[:2]}
     assert not candidate.overcommit
+
+
+def _balanced_vram_workers(gpu_counts, vram_gibs):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ][: len(gpu_counts)]
+    for worker, count, gib in zip(workers, gpu_counts, vram_gibs):
+        # Some fixture workers only include 2 GPUs; clone the first GPU entry when 3 are needed.
+        devices = list(worker.status.gpu_devices)
+        while len(devices) < count:
+            extra = devices[0].model_copy(deep=True)
+            extra.index = len(devices)
+            devices.append(extra)
+        worker.status.gpu_devices = devices[:count]
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = gib << 30
+            gpu.memory.used = 0
+            gpu.memory.allocated = 0
+    return workers
+
+
+def _balanced_selector(
+    config,
+    workers,
+    *,
+    run_command=None,
+    backend_parameters=None,
+    gpus_per_replica=4,
+    extra_env=None,
+    used=None,
+    instances=None,
+    ram_claim_gib=None,
+):
+    from tests.policies.candidate_selectors.sglang.test_sglang_free_vram_budget import (
+        _selector,
+    )
+
+    gpu_ids = [
+        f"{worker.name}:cuda:{gpu.index}"
+        for worker in workers
+        for gpu in worker.status.gpu_devices
+    ]
+    selector = _selector(
+        config,
+        workers,
+        used or {},
+        2 << 30,
+        0.5,
+        run_command=run_command,
+        parameters=backend_parameters or [],
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=gpus_per_replica),
+    )
+    if extra_env:
+        selector._model.env.update(extra_env)
+    if ram_claim_gib is not None:
+        selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(ram_claim_gib << 30)
+        selector._ram_claim = ram_claim_gib << 30
+    if instances:
+        selector._model_instances = instances
+    return selector
+
+
+def _selected_worker_names(candidate):
+    return {
+        candidate.worker.name,
+        *(sw.worker_name for sw in candidate.subordinate_workers or []),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpu_counts,run_command,backend_parameters",
+    [
+        ([2, 2, 2], COMMAND, []),
+        ([3, 3, 3], COMMAND, []),
+        ([2, 2, 2], None, ["--tp=2", "--pp-size=2"]),
+    ],
+    ids=["local-tp-2gpu", "local-tp-3gpu", "fixed-tp2-pp2"],
+)
+@pytest.mark.parametrize(
+    "vram_gibs,expected_indices",
+    [
+        ([80, 48, 48], {1, 2}),
+        ([80, 80, 48], {0, 1}),
+    ],
+    ids=["80-48-48", "80-80-48"],
+)
+async def test_manual_placement_prefers_balanced_vram_workers(
+    config,
+    catalog,
+    gpu_counts,
+    run_command,
+    backend_parameters,
+    vram_gibs,
+    expected_indices,
+):
+    workers = _balanced_vram_workers(gpu_counts, vram_gibs)
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=run_command,
+        backend_parameters=backend_parameters,
+        gpus_per_replica=4,
+    )
+    candidates = await selector.select_candidates(workers)
+    assert candidates, selector.get_messages()
+    [candidate] = candidates
+    assert _selected_worker_names(candidate) == {
+        workers[i].name for i in expected_indices
+    }
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    assert len(candidate.gpu_indexes) == 2
+    assert len(candidate.subordinate_workers[0].gpu_indexes) == 2
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpu_counts,run_command,backend_parameters,gpus_per_replica",
+    [
+        ([2, 2, 2], COMMAND, [], 2),
+        ([2, 2, 2], None, ["--tp=1", "--pp-size=4"], 4),
+    ],
+    ids=["local-tp1", "fixed-tp1-pp4"],
+)
+async def test_manual_placement_vram_balance_skips_tp1(
+    config, catalog, gpu_counts, run_command, backend_parameters, gpus_per_replica
+):
+    workers = _balanced_vram_workers(gpu_counts, [80, 48, 48])
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=run_command,
+        backend_parameters=backend_parameters,
+        gpus_per_replica=gpus_per_replica,
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpu_counts,run_command,backend_parameters",
+    [
+        ([2, 2, 2], COMMAND, []),
+        ([3, 3, 3], COMMAND, []),
+        ([2, 2, 2], None, ["--tp=2", "--pp-size=2"]),
+    ],
+    ids=["local-tp-2gpu", "local-tp-3gpu", "fixed-tp2-pp2"],
+)
+async def test_manual_placement_vram_balance_respects_check_disabled(
+    config, catalog, gpu_counts, run_command, backend_parameters
+):
+    workers = _balanced_vram_workers(gpu_counts, [80, 48, 48])
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=run_command,
+        backend_parameters=backend_parameters,
+        gpus_per_replica=4,
+        extra_env={"SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false"},
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vram_gibs", [[80, 48], [80, 48, 24]])
+async def test_manual_placement_vram_balance_falls_back_when_no_balanced_group(
+    config, catalog, vram_gibs
+):
+    workers = _balanced_vram_workers([2] * len(vram_gibs), vram_gibs)
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=COMMAND,
+        gpus_per_replica=4,
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_count", [2, 3])
+async def test_manual_placement_vram_balance_falls_back_when_balanced_peer_lacks_ram(
+    config, catalog, gpu_count
+):
+    workers = _balanced_vram_workers([gpu_count] * 3, [80, 48, 48])
+    workers[2].system_reserved.ram = workers[2].status.memory.total - (2 << 30)
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=COMMAND,
+        gpus_per_replica=4,
+        ram_claim_gib=30,
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+async def test_manual_placement_vram_balance_uses_allocatable_vram(config, catalog):
+    # Worker A has 80 GiB total but 40% used -> 48 GiB allocatable, matching B and C.
+    workers = _balanced_vram_workers([2, 2, 2], [80, 48, 48])
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=COMMAND,
+        gpus_per_replica=4,
+        used={workers[0].name: [0.4, 0.4]},
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+async def test_manual_placement_vram_balance_skips_busy_distributed_peer(
+    config, catalog
+):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from tests.utils.model import new_model, new_model_instance
+
+    workers = _balanced_vram_workers([2, 2, 2], [80, 48, 48])
+    existing_model = new_model(
+        99,
+        "other-dist",
+        backend=BackendEnum.SGLANG,
+        huggingface_repo_id="test/other",
+    )
+    busy = new_model_instance(
+        99,
+        "busy-inst",
+        existing_model.id,
+        worker_id=workers[2].id,
+        gpu_indexes=[],
+    )
+    busy.model = existing_model
+    busy.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=999,
+                worker_ip="10.0.0.99",
+                total_gpus=1,
+                gpu_indexes=[0],
+            )
+        ]
+    )
+    selector = _balanced_selector(
+        config,
+        workers,
+        run_command=COMMAND,
+        gpus_per_replica=4,
+        instances=[busy],
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
+    assert not candidate.overcommit
+    assert not any("only one distributed" in msg for msg in selector.get_messages())
