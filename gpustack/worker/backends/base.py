@@ -562,6 +562,7 @@ class InferenceServer(ABC):
             model.backend_parameters[i] = param.replace("{data_dir}", data_dir)
 
         self._model = model
+        _warn_removed_model_env(model)
 
     def _until_model_instance_starting(self):
         self._clientset.model_instances.watch(
@@ -1865,7 +1866,7 @@ class InferenceServer(ABC):
                 )
                 declared.add(model_dir)
 
-        chat_templates_mount = self._get_chat_templates_mount(declared)
+        chat_templates_mount = _chat_templates_mount(self, declared)
         if chat_templates_mount is not None:
             mounts.append(chat_templates_mount)
             declared.add(chat_templates_mount.path)
@@ -1885,29 +1886,6 @@ class InferenceServer(ABC):
                 )
                 declared.add(norm_path)
         return mounts
-
-    def _get_chat_templates_mount(self, declared: set) -> Optional[ContainerMount]:
-        """Mount the worker's bundled chat_templates directory read-only in
-        non-mirrored deployments when backend parameters reference it."""
-        import posixpath
-
-        if runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
-            return None
-        config = getattr(self, "_config", None)
-        data_dir = getattr(config, "data_dir", None)
-        if not data_dir:
-            return None
-        raw_dir = f"{data_dir}/chat_templates"
-        chat_templates_dir = posixpath.normpath(raw_dir)
-        if chat_templates_dir in declared:
-            return None
-        params = getattr(self._model, "backend_parameters", None) or []
-        if not any(chat_templates_dir in p or raw_dir in p for p in params):
-            return None
-        return ContainerMount(
-            path=chat_templates_dir,
-            mode=ContainerMountModeEnum.ROX,
-        )
 
     def _get_configured_files(self) -> List[ContainerFile]:
         """Bind the PD role's host files read-only, including in mirrored deployments.
@@ -3261,3 +3239,40 @@ def _refuse_unrendered_router(
         "has no image on this worker: check that the model's backend version "
         "exists and, if it is a custom one, that its image is pullable here."
     )
+
+
+def _chat_templates_mount(server, declared: set) -> Optional[ContainerMount]:
+    """Mount the worker's bundled chat_templates directory read-only in
+    non-mirrored deployments when backend parameters reference it."""
+    import posixpath
+
+    if runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
+        return None
+    config = getattr(server, "_config", None)
+    data_dir = getattr(config, "data_dir", None)
+    if not data_dir:
+        return None
+    raw_dir = f"{data_dir}/chat_templates"
+    chat_templates_dir = posixpath.normpath(raw_dir)
+    if chat_templates_dir in declared:
+        return None
+    model = getattr(server, "_model", None)
+    params = getattr(model, "backend_parameters", None) or []
+    if not any(chat_templates_dir in p or raw_dir in p for p in params):
+        return None
+    return ContainerMount(
+        path=chat_templates_dir,
+        mode=ContainerMountModeEnum.ROX,
+    )
+
+
+def _warn_removed_model_env(model: Model) -> None:
+    model_env = getattr(model, "env", None) or {}
+    if to_bool(model_env.get("GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES")):
+        logger.warning(
+            "Model %s sets GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES, which is no "
+            "longer supported and has no effect. Configure vLLM (>= 0.14.0) with "
+            "--chat-template={data_dir}/chat_templates/qwen3_reranker.jinja "
+            "(or qwen3_vl_reranker.jinja) instead.",
+            getattr(model, "name", "<unknown>"),
+        )

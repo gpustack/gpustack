@@ -87,6 +87,39 @@ def test_capture_is_detached_from_model_and_backend_mutations(role):
     client.model_instances.update.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "env,expect_warning",
+    [
+        ({"GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES": "true"}, True),
+        ({"GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES": "1"}, True),
+        ({"GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES": "false"}, False),
+        ({}, False),
+    ],
+)
+def test_get_model_warns_on_removed_qwen3_reranker_templates_env(
+    caplog, env, expect_warning
+):
+    model = _model(env=env)
+    client = MagicMock()
+    client.models.get.return_value = model
+    server = SimpleNamespace(
+        _clientset=client,
+        _model_instance=SimpleNamespace(
+            model_id=1, group_id=None, role=None, distributed_servers=None
+        ),
+        _config=SimpleNamespace(data_dir="/worker"),
+    )
+    with caplog.at_level(logging.WARNING, logger=base.__name__):
+        InferenceServer.get_model(server)
+
+    matched = [
+        record
+        for record in caplog.records
+        if "GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES" in record.getMessage()
+    ]
+    assert bool(matched) is expect_warning
+
+
 @pytest.mark.parametrize('group_id', [None, 'pd-generation'])
 def test_managed_launch_reads_latest_config_while_other_replicas_are_stale(group_id):
     model = _model(stale=True, backend_parameters=['--max-model-len=4096'])
