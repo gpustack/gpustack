@@ -141,6 +141,21 @@ def test_registration_rejects_disallowed_network_fields(registration, overrides)
     registration.persist.assert_not_awaited()
 
 
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "reregister"])
+def test_registration_rejects_null_status(registration, existing):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    payload = {**_payload(100, existing), "status": None}
+
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 422
+    assert response.json()["message"] == "status must not be null"
+    registration.persist.assert_not_awaited()
+
+
 def test_registration_accepts_disabled_metrics_port_and_empty_advertise_address(
     registration,
 ):
