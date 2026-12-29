@@ -1523,6 +1523,33 @@ def test_only_a_placeholder_that_could_name_a_policy_is_unknown(run_command, exp
     assert request_priority_target(model) == expected
 
 
+@pytest.mark.parametrize("pd", [False, True], ids=["ordinary", "pd"])
+@pytest.mark.parametrize(
+    "backend,parameters",
+    [
+        ("SGLang", ['--chat-template="it\'s"']),
+        ("vLLM", ['--chat-template="it\'s"']),
+        ("SGLang", ['--chat-template="some --schedule-low-priority-values-first"']),
+        ("SGLang", ['--chat-template="some --enable-priority-scheduling=false"']),
+        ("vLLM", ['--chat-template="some --scheduling-policy=fcfs"']),
+        ("SGLang", ["--chat-template", "it's"]),
+        ("vLLM", ["--chat-template", "it's"]),
+    ],
+)
+def test_request_priority_respects_quoted_engine_values(pd, backend, parameters):
+    roles = None
+    if pd:
+        roles = [
+            RoleSpec(name=name, backend_parameters=parameters)
+            for name in ("prefill", "decode")
+        ]
+    model = _managed(backend, roles=roles, backend_parameters=[] if pd else parameters)
+
+    assert request_priority_problems(model) == []
+    assert request_priority_target(model) == backend.lower()
+    assert request_priority_warnings(model) == []
+
+
 def test_a_pd_deployment_reads_the_seeds_of_each_of_its_engines():
     """A PD plan resolves each role with its backend version's defaults
     before the role's own parameters, and the worker starts the role with
