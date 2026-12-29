@@ -1361,6 +1361,8 @@ async def test_manual_pipeline_prefers_balanced_free_vram(
         ([52, 52], "a", True, {}, "ba"),
         ([52, 52], "a", True, CHECK_OFF, "ba"),
         ([80, 52, 51], "a", True, CHECK_OFF, "ba"),
+        ([52, 51, 50], "ab", True, CHECK_OFF, "ca"),
+        ([52, 51, 50], "ab", True, {**CHECK_OFF, "GPUSTACK_MAIN_WORKER": "a"}, None),
         ([52, 52], "a", True, {"GPUSTACK_MAIN_WORKER": "other"}, "ba"),
         ([52, 51], "a", True, {"GPUSTACK_MAIN_WORKER": " a "}, None),
         ([80, 52, 51], "b", True, {"GPUSTACK_MAIN_WORKER": "b"}, None),
@@ -1418,14 +1420,16 @@ async def test_manual_router_keeps_engine_only_workers_as_followers(
 
 
 @pytest.mark.asyncio
-async def test_manual_router_promotion_with_an_ineligible_extra_worker(config):
+@pytest.mark.parametrize("busy", [False, True], ids=["no-ram", "busy-gpus"])
+async def test_manual_router_promotion_with_an_ineligible_extra_worker(config, busy):
     workers = _workers_of({"a": (2, 52), "b": (2, 51), "c": (2, 50)})
     workers[0].system_reserved.ram = workers[0].status.memory.total - GIB
-    workers[2].system_reserved.ram = workers[2].status.memory.total
+    if not busy:
+        workers[2].system_reserved.ram = workers[2].status.memory.total
     selector = _selector(
         config,
         workers,
-        {},
+        {"c": [0.9, 0.9]} if busy else {},
         2 * GIB,
         0.5,
         parameters=["--attn-dp-size=2"],

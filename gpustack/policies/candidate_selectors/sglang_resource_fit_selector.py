@@ -1124,11 +1124,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         elif self._manual_minimum is not None and not self._managed_sglang:
             pools = [eligible]
         else:
-            # With balancing disabled, only reorder the original group.
-            if len(eligible) != len(workers):
+            # An extra busy Worker must not prevent a complete group from
+            # finding a router host, even beyond the first count Workers.
+            if len(eligible) < count:
                 return []
-            pools = [eligible[:count]]
-        return self._manual_group_with_primary(pools, count, fraction, gpu_type)
+            pools = [eligible]
+        return self._manual_group_with_primary(
+            pools, count, fraction, gpu_type, balance=balance
+        )
 
     def _can_relax_estimate(self) -> bool:
         """Only a single manual replica can fall back on an estimated budget."""
@@ -1153,6 +1156,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         count: int,
         fraction: float,
         gpu_type: Optional[str],
+        *,
+        balance: bool = True,
     ) -> List[Worker]:
         """Keep a complete group starting at a viable primary whenever possible."""
         can_host = {}
@@ -1161,9 +1166,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             if len(pool) < count:
                 continue
             ordered, start = self._rank_router_pool(pool, fraction, gpu_type, can_host)
-            group = self._manual_group_at_minimum(pool[start:], count)
-            if group:
-                return group
+            # Without balancing, retain the highest-budget followers when
+            # promoting a later primary instead of dropping the whole prefix.
+            if balance or start == 0:
+                group = self._manual_group_at_minimum(pool[start:], count)
+                if group:
+                    return group
             if ordered and not fallback:
                 fallback = self._manual_group_at_minimum(ordered, count)
 
