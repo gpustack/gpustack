@@ -1941,13 +1941,14 @@ async def test_router_promotion_keeps_the_participating_gpu_budget(
 
 
 @pytest.mark.asyncio
-async def test_auto_router_reports_single_worker_budget_without_router_ram(config):
+@pytest.mark.parametrize("used", [0.9, 0.45], ids=["missing-budget", "wrong-worker"])
+async def test_auto_router_reports_best_budget_without_router_ram(config, used):
     workers = _workers_of({"a": (2, 48), "b": (2, 48)})
     workers[0].system_reserved.ram = workers[0].status.memory.total - GIB
     selector = _selector(
         config,
         workers,
-        {"b": [0.9, 0.9]},
+        {"b": [used, used]},
         80 * GIB,
         0.5,
         parameters=["--attn-dp-size=2"],
@@ -1957,7 +1958,8 @@ async def test_auto_router_reports_single_worker_budget_without_router_ram(confi
     selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
 
     assert not await selector.select_candidates(workers)
-    assert "The optimal combination ['a'] provides" in " ".join(selector.get_messages())
+    message = " ".join(selector.get_messages())
+    assert "The optimal combination ['a'] provides 48.0 GiB" in message
 
 
 @pytest.mark.asyncio
