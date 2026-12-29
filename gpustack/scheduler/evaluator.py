@@ -1829,23 +1829,44 @@ def summarize_candidate_resource_claim(
     return ResourceClaim(ram=ram, vram=vram)
 
 
+def _needs_gguf_file_path(model: ModelSpec) -> bool:
+    if model.source == SourceEnum.HUGGING_FACE:
+        return (
+            not model.huggingface_filename
+            and "gguf" in (model.huggingface_repo_id or "").lower()
+        )
+    if model.source == SourceEnum.MODEL_SCOPE:
+        return (
+            not model.model_scope_file_path
+            and "gguf" in (model.model_scope_model_id or "").lower()
+        )
+    return False
+
+
+async def _set_default_pool_width(model: ModelSpec, family: str) -> bool:
+    # File discovery can select GGUF and its metadata can still select Omni.
+    # A width inferred before then would look like an explicit pin.
+    if family == BackendEnum.VLLM and model.gpu_selector:
+        if _needs_gguf_file_path(model):
+            return False
+        if is_gguf_model(model) and not is_omni_model(model, backend_family=family):
+            if not model.categories:
+                return False
+            return await scheduler.set_gguf_pool_width(model, family)
+    return await scheduler.set_placement_gpus_per_replica(model, backend_family=family)
+
+
 async def set_gguf_model_file_path(config: Config, model: ModelSpec):
-    if (
-        model.source == SourceEnum.HUGGING_FACE
-        and "gguf" in model.huggingface_repo_id.lower()
-        and not model.huggingface_filename
-    ):
+    if not _needs_gguf_file_path(model):
+        return
+    if model.source == SourceEnum.HUGGING_FACE:
         model.huggingface_filename = await run_in_thread(
             get_hugging_face_model_min_gguf_path,
             timeout=15,
             model_id=model.huggingface_repo_id,
             token=config.huggingface_token,
         )
-    elif (
-        model.source == SourceEnum.MODEL_SCOPE
-        and "gguf" in model.model_scope_model_id.lower()
-        and not model.model_scope_file_path
-    ):
+    else:
         model.model_scope_file_path = await run_in_thread(
             get_model_scope_model_min_gguf_path,
             timeout=15,
@@ -2672,9 +2693,7 @@ async def set_default_spec(
         and not is_omni_model(model, backend_family=family)
     ):
         return modified
-    gpus_per_replica_modified = await scheduler.set_placement_gpus_per_replica(
-        model, backend_family=family
-    )
+    gpus_per_replica_modified = await _set_default_pool_width(model, family)
     return modified or gpus_per_replica_modified
 
 
