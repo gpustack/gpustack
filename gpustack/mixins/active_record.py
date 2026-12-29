@@ -253,7 +253,13 @@ def find_history(session: Session, flush_context, instances):
         obj = event.data
         relationship_keys = {rel.key for rel in obj.__mapper__.relationships}
         state = inspect(obj)
-        for key in list(state.committed_state.keys()):
+        # Include loaded relationships alongside committed_state because
+        # in-place collection mutations (e.g. list.append) do not record the
+        # relationship key in committed_state.
+        keys_to_check = set(state.committed_state.keys()) | (
+            relationship_keys & state.dict.keys()
+        )
+        for key in keys_to_check:
             hist = get_history(obj, key)
             if hist.has_changes():
                 if key in relationship_keys:
@@ -1114,11 +1120,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         rtn = [self]
         state: InstanceState = inspect(self)
         dirty_objs = [obj for obj in session.dirty]
-        committed = state.committed_state
+        state_dict = state.dict
         for rel in self.__mapper__.relationships:
             if rel.direction.name != "MANYTOMANY":
                 continue
-            if rel.key not in committed:
+            if rel.key not in state_dict:
                 continue
             hist = get_history(self, rel.key)
             if not hist.has_changes():

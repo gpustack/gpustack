@@ -240,12 +240,9 @@ def _fast_delete_memory_cache_key(key: str) -> bool:
     """Synchronously evict ``key`` from the default in-memory cache."""
     if not _is_fast_memory_cache(cache):
         return False
-    if (
-        key not in cache._cache
-        and key not in _cache_locks
-        and key not in cache._handlers
-    ):
-        return True
+    # Always bump the key version even when the key is currently absent so an
+    # in-flight read whose lock was removed by an earlier invalidation cannot
+    # populate stale data on completion.
     _bump_cache_version(key)
     cache._cache.pop(key, None)
     handler = cache._handlers.pop(key, None)

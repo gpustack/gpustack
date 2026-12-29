@@ -720,8 +720,8 @@ class PrincipalService:
         return result
 
 
-def _gpu_configs_history_changed(worker: Worker, committed: dict) -> bool:
-    if "gpu_device_configs" not in committed:
+def _gpu_configs_history_changed(worker: Worker, state_dict: dict) -> bool:
+    if "gpu_device_configs" not in state_dict:
         return False
     attr_history = get_history(worker, "gpu_device_configs")
     return bool(attr_history.deleted) or any(
@@ -819,7 +819,7 @@ class WorkerService:
     async def update(
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
-        committed = inspect(worker).committed_state
+        state = inspect(worker)
         gpu_configs_changed = (
             (isinstance(source, dict) and "gpu_device_configs" in source)
             or (
@@ -827,9 +827,9 @@ class WorkerService:
                 and not isinstance(source, dict)
                 and hasattr(source, "gpu_device_configs")
             )
-            or _gpu_configs_history_changed(worker, committed)
+            or _gpu_configs_history_changed(worker, state.dict)
         )
-        old_key = _worker_old_cluster_name_key(worker, committed)
+        old_key = _worker_old_cluster_name_key(worker, state.committed_state)
         result = await worker.update(self.session, source, **kwargs)
         await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker.name, sync_coordinator=False)
@@ -857,10 +857,10 @@ class WorkerService:
         old_keys = []
         gpu_configs_changed_ids = []
         for worker in workers:
-            committed = inspect(worker).committed_state
-            if _gpu_configs_history_changed(worker, committed):
+            state = inspect(worker)
+            if _gpu_configs_history_changed(worker, state.dict):
                 gpu_configs_changed_ids.append(worker.id)
-            old_keys.append(_worker_old_cluster_name_key(worker, committed))
+            old_keys.append(_worker_old_cluster_name_key(worker, state.committed_state))
         if publish_event_ids is None:
             updated = await Worker.batch_update(self.session, workers)
         else:

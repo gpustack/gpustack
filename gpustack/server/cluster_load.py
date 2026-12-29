@@ -39,24 +39,24 @@ logger = logging.getLogger(__name__)
 def raw_worker_status_text_column():
     """Select ``workers.status`` as plain text so PostgreSQL/asyncpg skips
     decoding large JSON payloads synchronously on the main event loop."""
-    return cast(literal_column("workers.status"), Text)
+    return cast(Worker.status, Text)
 
 
 def raw_worker_labels_text_column():
     """Select ``workers.labels`` as plain text for off-loop or fast-path parsing."""
-    return cast(literal_column("workers.labels"), Text)
+    return cast(Worker.labels, Text)
 
 
 def raw_worker_maintenance_text_column():
     """Select ``workers.maintenance`` as plain text to skip Pydantic validation
     for default inactive rows during large-fleet scans."""
-    return cast(literal_column("workers.maintenance"), Text)
+    return cast(Worker.maintenance, Text)
 
 
 def raw_worker_system_reserved_text_column():
     """Select ``workers.system_reserved`` as plain text to skip Pydantic
     validation when unchanged or null during status flushes."""
-    return cast(literal_column("workers.system_reserved"), Text)
+    return cast(Worker.system_reserved, Text)
 
 
 _INACTIVE_MAINTENANCE_JSON = frozenset(

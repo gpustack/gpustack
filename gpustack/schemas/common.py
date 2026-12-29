@@ -1,5 +1,6 @@
 from datetime import timezone, datetime
 import json
+import math
 from typing import (
     Annotated,
     Any,
@@ -184,6 +185,31 @@ class PreSerializedJSON:
         self.raw_json = raw_json
 
 
+def has_non_finite_float(obj: Any) -> bool:
+    """Return True if ``obj`` contains ``NaN`` or ``Infinity`` float values."""
+    obj_type = type(obj)
+    if obj_type is float:
+        return not math.isfinite(obj)
+    if obj_type is int or obj_type is str or obj_type is bool or obj is None:
+        return False
+    if obj_type is list or obj_type is tuple:
+        for item in obj:
+            if has_non_finite_float(item):
+                return True
+        return False
+    if obj_type is dict:
+        for val in obj.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    if isinstance(obj, BaseModel):
+        for val in obj.__dict__.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    return False
+
+
 def _dump_pydantic_column_json(
     adapter: TypeAdapter,
     value: Any,
@@ -200,6 +226,10 @@ def _dump_pydantic_column_json(
         if (is_direct_type and isinstance(value, pydantic_type))
         else adapter.validate_python(value)
     )
+    # Reject NaN/Infinity explicitly rather than letting pydantic-core coerce
+    # them into JSON null (which breaks required float fields on readback).
+    if has_non_finite_float(value_to_dump):
+        raise ValueError("Out of range float values are not JSON compliant")
     try:
         if isinstance(value_to_dump, BaseModel):
             return value_to_dump.model_dump_json(

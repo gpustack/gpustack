@@ -10,7 +10,12 @@ from sqlalchemy.orm import defer
 from sqlmodel import select
 
 from gpustack import envs
-from gpustack.schemas.common import PreSerializedJSON, UTCDateTime
+from gpustack.mixins.active_record import _clear_replay_index_for_class
+from gpustack.schemas.common import (
+    PreSerializedJSON,
+    UTCDateTime,
+    has_non_finite_float,
+)
 from gpustack.schemas.workers import (
     GPUDeviceStatus,
     Worker,
@@ -19,6 +24,7 @@ from gpustack.schemas.workers import (
 )
 from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_bus
 from gpustack.server.cache import (
+    class_key,
     get_cache_by_key_sync,
     invalidate_cache_by_key_sync,
     is_distributed_cache_enabled,
@@ -492,6 +498,26 @@ def _spawn_distributed_telemetry_publish(telemetry_workers: List[Worker]) -> Non
     task.add_done_callback(_telemetry_publish_tasks.discard)
 
 
+async def _load_locked_status_workers(
+    session,
+    reports: Dict[int, dict],
+    worker_ids: List[int],
+) -> List[Worker]:
+    """Fetch and lock Worker rows in primary-key order for status updates."""
+    load_options = (
+        [defer(Worker.status)]
+        if all("status" in reports[wid] for wid in worker_ids)
+        else None
+    )
+    return await Worker.all_by_ids(
+        session,
+        worker_ids,
+        for_update=True,
+        refresh=True,
+        options=load_options,
+    )
+
+
 async def _write_worker_status_orm(
     session,
     reports: Dict[int, dict],
@@ -499,20 +525,14 @@ async def _write_worker_status_orm(
     flush_updated_at: datetime.datetime,
     *,
     auto_commit: bool = True,
+    locked_workers: Optional[List[Worker]] = None,
 ) -> Tuple[List[Worker], Dict[int, int], Set[int]]:
     """Apply status reports via locked Worker ORM rows (handles cache misses and
     control-plane state/metadata transitions)."""
-    load_options = (
-        [defer(Worker.status)]
-        if all("status" in reports[wid] for wid in worker_ids)
-        else None
-    )
-    workers = await Worker.all_by_ids(
-        session,
-        worker_ids,
-        for_update=True,
-        refresh=True,
-        options=load_options,
+    workers = (
+        locked_workers
+        if locked_workers is not None
+        else await _load_locked_status_workers(session, reports, worker_ids)
     )
     control_plane_ids: Set[int] = set()
     workers = [worker for worker in workers if worker.deleted_at is None]
@@ -555,10 +575,14 @@ _PRE_SERIALIZE_STATUS_THRESHOLD = 50
 def _serialize_worker_statuses(
     statuses: Dict[int, WorkerStatus],
 ) -> Dict[int, PreSerializedJSON]:
-    return {
-        wid: PreSerializedJSON(status.model_dump_json(by_alias=True))
-        for wid, status in statuses.items()
-    }
+    result: Dict[int, PreSerializedJSON] = {}
+    for wid, status in statuses.items():
+        if has_non_finite_float(status):
+            # Leave invalid reports for post-lock bind_processor rejection so
+            # only the offending worker's report is dropped.
+            continue
+        result[wid] = PreSerializedJSON(status.model_dump_json(by_alias=True))
+    return result
 
 
 async def _write_worker_status(reports: Dict[int, dict]) -> None:  # noqa: C901
@@ -613,6 +637,9 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:  # noqa: C901
         now_utc = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         flush_updated_at = now_utc.replace(tzinfo=None)
         if not warm_cache or not session_dialect_name(session):
+            locked_workers = await _load_locked_status_workers(
+                session, reports, ordered_ids
+            )
             try:
                 workers, commit_gens_before, control_plane_ids = (
                     await _write_worker_status_orm(
@@ -621,6 +648,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:  # noqa: C901
                         ordered_ids,
                         flush_updated_at,
                         auto_commit=True,
+                        locked_workers=locked_workers,
                     )
                 )
             except Exception as e:
@@ -719,7 +747,27 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:  # noqa: C901
                 raise _ReportsRejected(str(e)) from e
 
             ttl = _status_cache_ttl()
+            if fast_updates:
+                # Mirror ORM telemetry-only batch_update local cache evictions
+                # so watch replays and name/cluster lookups do not serve stale
+                # worker status after a Core UPDATE flush.
+                _clear_replay_index_for_class(Worker)
+                invalidate_cache_by_key_sync(
+                    _key=class_key("cached_all")(None, Worker),
+                    sync_coordinator=False,
+                )
             for wid, prev_cached, status_val, eff_hb, gen_before in fast_updates:
+                invalidate_cache_by_key_sync(
+                    WorkerService.get_by_name,
+                    prev_cached.name,
+                    sync_coordinator=False,
+                )
+                invalidate_cache_by_key_sync(
+                    WorkerService.get_by_cluster_id_name,
+                    prev_cached.cluster_id,
+                    prev_cached.name,
+                    sync_coordinator=False,
+                )
                 if get_worker_commit_gen(wid) != gen_before:
                     continue
                 cached = _clone_cached_worker_telemetry(
