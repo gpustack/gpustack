@@ -675,6 +675,9 @@ def test_sglang_valid_policy_preserves_saved_argv(parameters):
         ('', '--dp-rank-policy least_in_flight'),
         (None, '--policy=least_in_flight'),
         (None, '--policy=cache_aware'),
+        (None, '--policy=session_aware --session-id-header=session-id'),
+        (None, '--policy=cache_aware --dp-rank-policy=least_tokens'),
+        (None, '--policy=cache_aware --policy=manual'),
     ],
 )
 async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, policy):
@@ -701,7 +704,9 @@ async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, pol
         ('1.0.0-custom', None, '--dp-rank-policy=round_robin'),
         (None, 'custom/sglang', '--policy=least_in_flight'),
         ('1.0.0', 'custom/sglang', '--dp-rank-policy=round_robin'),
-        (None, 'gpustack/runner:cuda13.0-sglang1.0.0', '--policy=cache_aware'),
+        ('0.5.23', None, '--policy=session_aware'),
+        ('0.5.23', None, '--dp-rank-policy=least_tokens'),
+        (None, 'custom/sglang:1.0.0', '--dp-rank-policy=least_tokens'),
         (None, 'vendor/runner:cuda13.0-sglang1.0.0', '--policy=least_in_flight'),
     ],
 )
@@ -748,6 +753,23 @@ async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, me
         (["--tp=2", "--attn-dp-size=2"], ["--policy round_robin"], "round_robin"),
         (["--dp=2"], ["--dp-rank-policy=round_robin"], "round_robin"),
         (["--dp=2"], ["--dp-rank-policy", "least_in_flight"], "least_in_flight"),
+        (
+            ["--dp=2"],
+            ["--policy=least_in_flight --dp-rank-policy=round_robin"],
+            "round_robin",
+        ),
+        (["--dp-size=2"], ["--policy=cache_aware"], "least_in_flight"),
+        (
+            ["--tp=2", "--attn-dp-size=2"],
+            ["--policy=session_aware --session-id-header=session-id"],
+            "least_in_flight",
+        ),
+        (["--dp=2"], ["--dp-rank-policy=least_tokens"], "least_tokens"),
+        (
+            ["--dp=2"],
+            ["--dp-rank-policy=least_tokens", "--policy=cache_aware"],
+            "least_tokens",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -755,7 +777,7 @@ async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, me
     [("1.0.0", None), (None, "docker.io/gpustack/runner:cuda13.0-sglang1.0.0")],
 )
 def test_sglang_native_rank_policy(parallelism, options, expected, version, image):
-    from gpustack.utils.model_instance_workers import sglang_policy_parameters
+    from gpustack.utils.model_instance_workers import parse_sglang_routing
 
     parameters = parallelism + options
     model = ModelCreate(
@@ -768,21 +790,83 @@ def test_sglang_native_rank_policy(parallelism, options, expected, version, imag
         backend_parameters=list(parameters),
     )
     models._validate_sglang_smg_policy(model)
-    engine, policy, _ = sglang_policy_parameters(parameters, native=True)
+    engine, routing = parse_sglang_routing(parameters, native=True)
     assert engine == parallelism
-    assert policy == expected
+    assert routing.rank_policy == expected
     assert model.backend_parameters == parameters
     assert model.image_name == image and model.backend_version == version
 
 
 @pytest.mark.parametrize(
+    "options,policy,rank,chat",
+    [
+        (
+            "--dp-rank-policy=least_tokens --chat-routing legacy",
+            None,
+            "least_tokens",
+            "legacy",
+        ),
+        (
+            "--policy=cache_aware --dp-rank-policy round_robin",
+            "cache_aware",
+            "round_robin",
+            "reorg",
+        ),
+        (
+            "--dp-rank-policy round_robin --policy=cache_aware",
+            "cache_aware",
+            "round_robin",
+            "reorg",
+        ),
+        (
+            "--dp-rank-policy=least_in_flight --policy=round_robin",
+            None,
+            "round_robin",
+            None,
+        ),
+    ],
+)
+def test_sglang_native_policy_and_rank_order(options, policy, rank, chat):
+    from gpustack.utils.model_instance_workers import parse_sglang_routing
+
+    engine, routing = parse_sglang_routing(
+        ["--dp=2", options, "--schedule-policy=lpm"], native=True
+    )
+    assert engine == ["--dp=2", "--schedule-policy=lpm"]
+    assert (routing.policy, routing.rank_policy, routing.chat_routing) == (
+        policy,
+        rank,
+        chat,
+    )
+
+
+@pytest.mark.parametrize(
     "parameters,message",
     [
-        (["--dp=2", "--policy=cache_aware"], "cache_aware"),
+        (["--dp=2", "--dp-rank-policy=cache_aware"], "--policy=cache_aware"),
         (["--dp=2", "--policy=manual"], "manual"),
         (["--dp=2", "--policy=random"], "random"),
         (["--dp=2", "--policy=power_of_two"], "power_of_two"),
-        (["--dp=2", "--dp-rank-policy=least_tokens"], "least_tokens"),
+        (["--dp=2", "--policy=least_tokens"], "--dp-rank-policy=least_tokens"),
+        (["--dp=2", "--session-id-header=session-id"], "session_aware"),
+        (["--dp=2", "--policy=cache_aware --session-id-header=x-id"], "session_aware"),
+        (["--dp=2", "--policy=session_aware --session-id-header=x:id"], "header"),
+        (["--dp=2", "--policy=cache_aware --policy=session_aware"], "--policy"),
+        (["--dp=2", "--policy=round_robin --policy=cache_aware"], "--dp-rank-policy"),
+        (["--dp=2", "--policy=cache_aware --chat-routing=legacy"], "reorg"),
+        (["--dp=2", "--chat-routing=arbitrary"], "--chat-routing"),
+        (["--dp=2", "--policy=session_aware --session-id-header="], "nonempty"),
+        (["--dp=2", "--policy=cache_aware --disable-radix-cache"], "radix"),
+        (["--dp=2", "--policy=cache_aware --skip-tokenizer-init"], "tokenizer"),
+        (["--dp=2", "--policy=cache_aware --tokenizer-path=/other"], "tokenizer"),
+        (
+            ["--dp=2", "--dp-rank-policy=least_tokens --kv-events-config={}"],
+            "kv-events",
+        ),
+        (
+            ["--dp=2", "--dp-rank-policy=least_tokens --load-publish-endpoint=off"],
+            "load-publish",
+        ),
         (["--dp-rank-policy=round_robin"], "multi-rank"),
         (["--enable-dp-attention"], "Remove --enable-dp-attention"),
         (["--dp=2", "--enable-dp-attention"], "--attn-dp-size 2"),
@@ -812,6 +896,50 @@ def test_sglang_native_rejects_incompatible_configuration(parameters, message):
     if message == 'multi-rank':
         assert '--dp-rank-policy' in exc.value.message
     models._validate_sglang_smg_policy(model, stopping_only=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,policy,command,error",
+    [
+        ("1.0.0", "--policy=cache_aware", "--nnodes=2", "one worker"),
+        (None, "--dp-rank-policy=least_tokens", "--nnodes=2", "one worker"),
+        ("1.0.0", "--policy=session_aware", "--nnodes=2", None),
+        ("0.5.23", "--policy=cache_aware", "--nnodes=2", None),
+        ("1.0.0", "--policy=cache_aware", "--kv-events-config={}", "kv-events"),
+        ("1.0.0", "--policy=cache_aware", "--tokenizer-revision=dev", "tokenizer"),
+        ("1.0.0", "--policy=cache_aware", "--chat-template 'text --tokenizer'", None),
+        ("1.0.0", "--policy=cache_aware", "--chat-routing=reorg", "Backend Parameters"),
+        ("1.0.0", "--dp-rank-policy=least_tokens", "--tokenizer-path=/other", None),
+        ("1.0.0", "--policy=cache_aware --nnodes 1", "--nnodes 2", None),
+    ],
+)
+async def test_sglang_managed_routing_checks_effective_engine_command(
+    version, policy, command, error
+):
+    from gpustack.scheduler import evaluator
+
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        run_command=command,
+        backend_parameters=["--tp=2 --attn-dp-size=2", policy],
+        scheduler_validation="warn",
+    )
+    session = MagicMock()
+    if error:
+        with pytest.raises(BadRequestException) as exc:
+            await models.validate_model_in(session, model, backend_families={})
+        assert error in exc.value.message
+    else:
+        await models.validate_model_in(session, model, backend_families={})
+    accepted, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    assert accepted == (error is None), messages
+    if error:
+        assert messages == [exc.value.message]
 
 
 @pytest.mark.parametrize("version", ["0.5.15", "0.5.23", "1.0.0-custom", None])

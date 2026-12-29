@@ -973,11 +973,15 @@ async def test_tunnel_preserves_native_rank_payload(path, chunked):
                     'Content-Type': 'application/json; charset=utf-8',
                     'X-Data-Parallel-Rank': '9',
                     'X-SMG-Routing-Key': 'conversation-123',
+                    'X-Session-Id': 'router-session',
+                    'Session-Id': 'gateway-session',
                 },
             )
     assert response.status_code == 200
     data, headers, sent = received[0]
     assert headers['x-smg-routing-key'] == 'conversation-123'
+    assert headers['x-session-id'] == 'router-session'
+    assert headers['session-id'] == 'gateway-session'
     assert data == {'prompt': '你好', 'routed_dp_rank': 9, 'data_parallel_rank': 8}
     assert sent == raw
     assert headers['x-data-parallel-rank'] == '9'

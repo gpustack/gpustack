@@ -5750,6 +5750,77 @@ def test_native_smg_uses_status_only_readyz_and_checks_engine_ranks(
 
 
 @pytest.mark.parametrize(
+    'field,value',
+    [
+        ('publisher', 'null'),
+        ('endpoint_host', '0.0.0.0'),
+        ('endpoint_port_base', 42001),
+        ('dp_size', 1),
+        ('topic', 'other'),
+        ('block_size', True),
+        ('block_size', 0),
+        ('load_endpoint_port_base', 42004),
+        ('load_topic', None),
+    ],
+)
+def test_native_smg_publisher_readiness_reports_and_clears_mismatch(
+    component_health, field, value
+):
+    from gpustack.schemas.models import ModelInstanceWorkloadStateEnum, PortBand
+
+    s = component_health
+    engine, smg = s.mi.distributed_servers.workloads
+    engine.component.image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    engine.component.router_version = '0.1.0'
+    smg.component.metrics_port = None
+    smg.state = ModelInstanceWorkloadStateEnum.PENDING
+    s.mi.named_ports = {'_sglang_kv_events': PortBand(base=42000, count=2)}
+    events = dict(
+        publisher='zmq',
+        endpoint_host='127.0.0.1',
+        endpoint_port_base=42000,
+        topic='',
+        dp_size=2,
+        block_size=32,
+    )
+    if field.startswith('load_'):
+        s.mi.named_ports['_sglang_load'] = PortBand(base=42002, count=2)
+        events.update(load_endpoint_port_base=42002, load_topic='load')
+    s.json['/server_info'] = dict(
+        dp_size=1, attn_dp_size=2, kv_events={**events, field: value}
+    )
+    s.sync()
+    s.finish()
+    s.sync()
+    assert not s.mi.distributed_servers.workloads[0].component.ready
+    assert f'kv_events.{field}' in s.mi.state_message
+    assert s.mi.state == ModelInstanceStateEnum.STARTING
+    s.now += 100
+    s.sync()
+    s.finish()
+    s.sync()
+    assert len(s.reports) == 1
+    s.json['/server_info']['kv_events'] = events
+    s.now += 100
+    s.sync()
+    s.finish()
+    s.sync()
+    assert s.mi.distributed_servers.workloads[0].component.ready
+    assert not s.mi.state_message
+
+
+def test_legacy_smg_does_not_probe_unused_auto_publisher_band(component_health):
+    from gpustack.schemas.models import PortBand
+
+    s = component_health
+    s.mi.named_ports = {'_sglang_kv_events': PortBand(base=42000, count=2)}
+    s.sync()
+    s.finish()
+    s.sync()
+    assert all(w.component.ready for w in s.mi.distributed_servers.workloads)
+
+
+@pytest.mark.parametrize(
     'fault',
     [
         'missing_rank',

@@ -1,22 +1,192 @@
 """Read-only tokenizer directory mounts for native SGLang Router."""
 
+import hashlib
 import os
+import shutil
 import stat
+from contextlib import ExitStack, suppress
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Dict, Optional, Tuple
 
 from docker.types import Mount
 from kubernetes import client as k
 
 from gpustack.utils.model_tokenizer import (
+    TOKENIZER_CACHE_SUBDIR,
     TOKENIZER_FILES,
     TokenizerAssetError,
     read_tokenizer_files,
 )
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 
 SGLANG_TOKENIZER_DIR = '/run/gpustack-sgl-router-tokenizer'
 _ROUTER_UID = 1000
 _ROUTER_GID = 1000
 _TOKENIZER_VOLUME = 'gpustack-router-tokenizer'
+_SMG_ROUTER = 'SGLang cache-aware Router'
+
+
+def _smg_snapshot_path(
+    cache_dir: str,
+    worker_id: int,
+    instance_id: int,
+    restart_count: int,
+    *,
+    create: bool = False,
+) -> Path:
+    if (
+        any(type(value) is not int for value in (worker_id, instance_id, restart_count))
+        or min(worker_id, instance_id) < 1
+        or restart_count < 0
+    ):
+        raise TokenizerAssetError('Invalid SGLang tokenizer generation')
+    cache = resolve_safe_path(cache_dir)
+    root = cache / TOKENIZER_CACHE_SUBDIR
+    worker = root / 'sglang-smg' / str(worker_id)
+    path = worker / f'{instance_id}-r{restart_count}'
+    # Links to another generation inside the same cache are also unsafe.
+    if resolve_safe_path(path, base_dir=cache) != path:
+        raise TokenizerAssetError('SGLang tokenizer cache cannot contain links')
+    if create:
+        # A recursive mkdir applies its mode only to the leaf. Keep the
+        # tokenizer root shared with PD private on first use as well.
+        for directory in (root, worker.parent, worker):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def _remove_smg_snapshot(path: Path) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        try:
+            generation_fd = os.open(path, flags)
+        except FileNotFoundError:
+            return
+        stack.callback(os.close, generation_fd)
+        # Only the asset directory is sealed. Never chmod the target of a link.
+        with suppress(FileNotFoundError):
+            assets_fd = os.open('assets', flags, dir_fd=generation_fd)
+            stack.callback(os.close, assets_fd)
+            os.fchmod(assets_fd, 0o700)
+    shutil.rmtree(path)
+
+
+def _clear_smg_staging(path: Path) -> None:
+    # Preparation and retirement are serialized by the instance lifecycle lock.
+    for staging in path.parent.glob(f'.{path.name}.staging-*'):
+        _remove_smg_snapshot(staging)
+
+
+def cleanup_sglang_tokenizer(
+    cache_dir: str, worker_id: int, instance_id: int, restart_count: int
+) -> None:
+    """Discard only one confirmed stopped Engine generation's private snapshot."""
+    try:
+        path = _smg_snapshot_path(cache_dir, worker_id, instance_id, restart_count)
+        _clear_smg_staging(path)
+        _remove_smg_snapshot(path)
+    except (OSError, PathSecurityError):
+        raise TokenizerAssetError(
+            'Could not remove the SGLang tokenizer snapshot'
+        ) from None
+
+
+def _snapshot_digest(source: Path, files: Dict[str, bytes]) -> bytes:
+    digest = hashlib.sha256(os.fsencode(source))
+    for name, data in sorted(files.items()):
+        digest.update(b'\0' + name.encode() + b'\0' + hashlib.sha256(data).digest())
+    return digest.digest()
+
+
+def _verify_smg_snapshot(path: Path, source: Path, digest: bytes) -> Path:
+    mismatch = TokenizerAssetError(
+        'SGLang tokenizer source or snapshot changed. Restart the model deployment.'
+    )
+    assets = path / 'assets'
+    if assets.lstat().st_mode != stat.S_IFDIR | 0o555:
+        raise mismatch
+    files = read_tokenizer_files(
+        assets, router=_SMG_ROUTER, follow_directory_link=False
+    )
+    if (
+        _snapshot_digest(source, files) != digest
+        or {item.name for item in assets.iterdir()} != files.keys()
+        or any(
+            (assets / name).lstat().st_mode != stat.S_IFREG | 0o444 for name in files
+        )
+    ):
+        raise mismatch
+    fd = os.open(path / 'digest', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if (
+            not stat.S_ISREG(os.fstat(fd).st_mode)
+            or stream.read(len(digest) + 1) != digest
+        ):
+            raise mismatch
+    return assets
+
+
+def read_sglang_tokenizer_source(
+    resolved_path: Optional[str],
+) -> Tuple[Path, Dict[str, bytes]]:
+    """Validate the model's tokenizer without creating a Router snapshot."""
+    try:
+        source = Path(resolved_path or '')
+        if not source.is_absolute() or source == source.parent or source.is_symlink():
+            raise TokenizerAssetError(
+                'SGLang cache-aware routing requires a local model directory '
+                'with regular tokenizer files.'
+            )
+        resolved = resolve_safe_path(source, reject_dotdot_segments=True)
+        files = read_tokenizer_files(
+            source, router=_SMG_ROUTER, follow_directory_link=False
+        )
+        return resolved, files
+    except (OSError, PathSecurityError):
+        raise TokenizerAssetError(
+            'Could not read the SGLang tokenizer source'
+        ) from None
+
+
+def prepare_sglang_tokenizer(
+    cache_dir: str,
+    worker_id: int,
+    instance_id: int,
+    restart_count: int,
+    resolved_path: Optional[str],
+) -> Path:
+    """Publish only tokenizer files from the Engine's model under its generation."""
+    resolved, files = read_sglang_tokenizer_source(resolved_path)
+    digest = _snapshot_digest(resolved, files)
+    try:
+        path = _smg_snapshot_path(
+            cache_dir, worker_id, instance_id, restart_count, create=True
+        )
+        _clear_smg_staging(path)
+        if path.exists():
+            return _verify_smg_snapshot(path, resolved, digest)
+        with TemporaryDirectory(
+            dir=path.parent, prefix=f'.{path.name}.staging-'
+        ) as temporary:
+            staging = Path(temporary)
+            assets = staging / 'assets'
+            assets.mkdir()
+            for name, data in files.items():
+                asset = assets / name
+                asset.write_bytes(data)
+                asset.chmod(0o444)
+            assets.chmod(0o555)
+            validate_tokenizer_directory(assets)
+            # Publish the identity and sealed files in one atomic rename. Only
+            # the assets subdirectory is visible to the Router.
+            (staging / 'digest').write_bytes(digest)
+            staging.rename(path)
+        return path / 'assets'
+    except (OSError, PathSecurityError):
+        raise TokenizerAssetError(
+            'Could not prepare the SGLang tokenizer snapshot'
+        ) from None
 
 
 def _router_mode(info: os.stat_result) -> int:

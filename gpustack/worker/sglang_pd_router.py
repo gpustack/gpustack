@@ -81,26 +81,57 @@ def validate_sglang_peer_readiness(
                     )
 
 
+def sglang_publisher_error(
+    info: dict,
+    *,
+    hosts: Tuple[str, ...],
+    port: int,
+    ranks: int,
+    load_port: Optional[int] = None,
+) -> Optional[str]:
+    """Check the Engine's discovery contract without echoing its response."""
+    events = info.get('kv_events')
+    if not isinstance(events, dict):
+        return 'missing kv_events publisher'
+    if events.get('endpoint_host') not in hosts:
+        return 'kv_events.endpoint_host does not match the publisher'
+    block_size = events.get('block_size')
+    if type(block_size) is not int or block_size <= 0:
+        return 'kv_events.block_size must be a positive integer'
+    expected = {
+        'publisher': 'zmq',
+        'endpoint_port_base': port,
+        'dp_size': ranks,
+        'topic': '',
+    }
+    if load_port is not None:
+        expected.update(load_endpoint_port_base=load_port, load_topic='load')
+    for field, value in expected.items():
+        actual = events.get(field)
+        if type(actual) is not type(value) or actual != value:
+            return f'kv_events.{field} must be {value!r}'
+    return None
+
+
 def _is_expected_publisher(info: dict, peer: "PeerAddress") -> bool:
     expected_port = peer.ports.get('kv_events')
-    events = info.get('kv_events')
     # The Router subscribes using the publisher count but dispatches using
     # the top-level replica and attention sizes. Both must cover the same ranks.
     dp = 1 if info.get('dp_size') is None else info['dp_size']
     attention = 1 if info.get('attn_dp_size') is None else info['attn_dp_size']
     return (
         expected_port is not None
-        and isinstance(events, dict)
-        and events.get('publisher') == 'zmq'
-        and events.get('endpoint_host') in ('*', '0.0.0.0', '::', '[::]', peer.ip)
-        and events.get('endpoint_port_base') == expected_port
-        and all(
-            type(n) is int and n > 0 for n in (dp, attention, events.get('dp_size'))
-        )
-        and events['dp_size'] == peer.kv_events_count == dp * attention
+        and all(type(n) is int and n > 0 for n in (dp, attention))
+        and peer.kv_events_count == dp * attention
         and 0 < expected_port <= 65536 - peer.kv_events_count
-        and events.get('block_size') == 128
-        and events.get('topic') == ''
+        and sglang_publisher_error(
+            info,
+            hosts=('*', '0.0.0.0', '::', '[::]', peer.ip),
+            port=expected_port,
+            ranks=peer.kv_events_count,
+        )
+        is None
+        and info['kv_events']['block_size'] == 128
     )
 
 

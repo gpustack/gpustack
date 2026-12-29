@@ -407,6 +407,29 @@ async def test_fixed_tp_independent_dp_requires_one_worker(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "policy", ["--policy=cache_aware", "--dp-rank-policy=least_tokens"]
+)
+async def test_sglang_publisher_budget_rejects_spanning_preview(
+    config, monkeypatch, catalog, policy
+):
+    catalog.return_value[0].version_configs.root[VERSION].run_command = None
+    options = dict(
+        backend_version="1.0.0",
+        backend_parameters=["--tp=2", "--attn-dp-size=2", policy],
+    )
+    candidate, messages, _ = await _select(config, monkeypatch, [1, 1], **options)
+    assert candidate is None
+    assert "one worker" in " ".join(messages)
+
+    candidate, messages, _ = await _select(config, monkeypatch, [2], **options)
+    assert candidate, messages
+    assert len(candidate.planned_ports) == (
+        18 if policy == "--policy=cache_aware" else 20
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "command,parameters",
     [
         ("--tp=2 --dp-size=2", []),
