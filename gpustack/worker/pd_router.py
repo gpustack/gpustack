@@ -160,6 +160,8 @@ class PeerAddress(NamedTuple):
     port: int
     ports: Mapping[str, int] = {}
     """Named port bands of this peer, base only, by declared name."""
+    kv_events_count: int = 1
+    """Number of consecutive publisher ports behind this peer's single URL."""
 
 
 PeerMap = Mapping[str, Sequence[PeerAddress]]
@@ -847,7 +849,10 @@ def group_peer_addresses(
     for instance, ip, port, named in active_router_peers(
         instances, group_id, worker_ip_by_id
     ):
-        peers.setdefault(instance.role, []).append(PeerAddress(ip, port, named))
+        events = (getattr(instance, 'named_ports', None) or {}).get('kv_events')
+        peers.setdefault(instance.role, []).append(
+            PeerAddress(ip, port, named, getattr(events, 'count', 1))
+        )
 
     for instance in instances:
         if (

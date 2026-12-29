@@ -40,6 +40,7 @@ from gpustack.schemas.models import (
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
+    SGLANG_WEIGHT_OPTIONS,
     backend_version_in_range,
     find_bool_parameter,
     find_last_parameter,
@@ -821,8 +822,10 @@ class SGLangServer(InferenceServer):
             else:
                 arguments.extend(["--served-model-name", name])
 
-        self._port_layout(arguments).validate_runtime_port_demand(
-            self._model_instance, arguments
+        layout = self._port_layout(arguments)
+        layout.validate_runtime_port_demand(
+            self._model_instance,
+            [*(entrypoint or []), *arguments] if layout.kv_events else arguments,
         )
         if port_bindings.enforce_parameters:
             port_bindings.validate_parameters(arguments)
@@ -1230,21 +1233,7 @@ def get_auto_parallelism_arguments(
 
     arguments = []
 
-    parallelism = find_parameter(
-        backend_parameters,
-        [
-            "tensor-parallel-size",
-            "tp-size",
-            "tp",
-            "pipeline-parallel-size",
-            "pp-size",
-            "data-parallel-size",
-            "dp-size",
-            "dp",
-        ],
-    )
-
-    if parallelism is not None:
+    if find_parameter(backend_parameters, SGLANG_WEIGHT_OPTIONS) is not None:
         return []
 
     # A command declaring only DPA still needs TP inferred from the allocation.

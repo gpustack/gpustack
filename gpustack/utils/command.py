@@ -18,6 +18,17 @@ from gpustack.utils.version import version_in_range
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
 
+SGLANG_WEIGHT_OPTIONS = (
+    "tensor-parallel-size",
+    "tp-size",
+    "tp",
+    "pipeline-parallel-size",
+    "pp-size",
+    "data-parallel-size",
+    "dp-size",
+    "dp",
+)
+
 GGUF_GPU_LAYER_ALIASES = (
     "ngl",
     "gpu-layers",

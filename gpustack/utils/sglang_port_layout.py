@@ -8,7 +8,7 @@ omit the standalone SMG metrics reservation during admission.
 
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from gpustack.schemas.models import (
     Model,
@@ -17,13 +17,18 @@ from gpustack.schemas.models import (
     is_image_or_video_model,
 )
 from gpustack.utils.command import (
+    SGLANG_WEIGHT_OPTIONS,
     find_bool_parameter,
     find_last_int_parameter,
     find_last_parameter,
+    find_parameter,
+    flatten_to_argv,
+    sglang_run_command_args,
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     sglang_parallelism,
+    sglang_routing_ranks,
     sglang_smg_mode,
     uses_native_sglang_router,
 )
@@ -32,6 +37,44 @@ SGLANG_CONNECTING_BAND = '_sglang_connecting'
 SGLANG_ENGINE_API_BAND = '_sglang_engine_api'
 SGLANG_SMG_API_BAND = '_sglang_smg_api'
 SGLANG_SMG_METRICS_BAND = '_sglang_smg_metrics'
+
+
+def sglang_kv_event_parallelism(
+    entrypoint: Optional[List[str]],
+    command: Optional[str],
+    env: Optional[Dict[str, str]],
+    parameters: List[str],
+    *,
+    nnodes: Optional[int] = None,
+) -> Tuple[int, bool]:
+    """Resolve the publisher count and DPA port demand from a Prefill's argv."""
+    argv = [*(entrypoint or []), *sglang_run_command_args(command, env), *parameters]
+    ranks, attention = sglang_routing_ranks(argv)
+    nodes = nnodes or find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1
+    # Without a weight override a distributed PD Worker injects at least one
+    # pipeline stage per node. Only the first stage publishes KV Events.
+    if (
+        ranks > 1
+        and nodes > 1
+        and find_parameter(parameters, SGLANG_WEIGHT_OPTIONS, tokenized=True)
+        is not None
+    ):
+        _check_publisher_nodes(argv, nodes)
+    return ranks, attention
+
+
+def _check_publisher_nodes(argv: List[str], nodes: int) -> None:
+    pp = (
+        find_last_int_parameter(
+            argv, ['pp-size', 'pipeline-parallel-size'], tokenized=True
+        )
+        or 1
+    )
+    if nodes // pp > 1:
+        raise ValueError(
+            'SGLang KV Events advertises one host per Prefill. Keep all publishing '
+            'ranks on the head node or disable KV Event Routing.'
+        )
 
 
 def cp_uses_attention_tcp(
@@ -114,6 +157,7 @@ class SGLangPortLayout:
     rendezvous_override: Optional[str]
     cp_model_is_mla: Optional[bool] = None
     native_router: bool = False
+    kv_events: bool = False
 
     @property
     def api_band(self) -> str:
@@ -199,6 +243,16 @@ class SGLangPortLayout:
         self, instance: ModelInstance, parameters: List[str]
     ) -> None:
         """Check rendered DPA port demand without changing parallelism or ports."""
+        if self.kv_events:
+            publishers = (instance.named_ports or {}).get('kv_events')
+            ranks, _ = sglang_routing_ranks(parameters)
+            if publishers is None or publishers.count != ranks:
+                raise ValueError(
+                    f'SGLang KV Events requires {ranks} consecutive publisher ports. '
+                    'Recreate the deployment with a new PD plan.'
+                )
+            if ranks > 1:
+                _check_publisher_nodes(parameters, self.nnodes)
         band = (instance.named_ports or {}).get(SGLANG_CONNECTING_BAND)
         implicit_dpa = cp_uses_attention_tcp(
             parameters, tokenized=True, is_mla=self.cp_model_is_mla
@@ -367,9 +421,26 @@ def sglang_port_layout(
         'prefill',
         'decode',
     ) and not is_image_or_video_model(model)
-    ranks, _, attention = (
-        sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
+    mode = getattr(model, '_frozen_pd_mode', None)
+    kv_events = bool(
+        engine
+        and role == 'prefill'
+        and mode
+        and mode.router
+        and mode.router.sglang_kv_events
     )
+    if kv_events:
+        ranks, attention = sglang_kv_event_parallelism(
+            getattr(model, '_frozen_pd_entrypoints', {}).get(role),
+            model.run_command,
+            model.env,
+            flatten_to_argv(model.backend_parameters),
+            nnodes=len(gpu_per_node),
+        )
+    else:
+        ranks, _, attention = (
+            sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
+        )
     env = getattr(model, 'env', None) or {}
     components = (
         engine
@@ -387,6 +458,7 @@ def sglang_port_layout(
         in ('1', 'true', 'yes', 'y'),
         managed=managed,
         components=components,
+        kv_events=kv_events,
         native_router=components and uses_native_sglang_router(model),
         engine=engine,
         engine_version=model.backend_version,
