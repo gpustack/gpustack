@@ -1865,3 +1865,128 @@ async def test_metrics_targets_excludes_soft_deleted_workers_in_sql(monkeypatch)
             ]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_metrics_cache_does_not_mask_commit_between_cluster_and_worker_queries(
+    monkeypatch,
+):
+    from gpustack.exporter import exporter as exporter_mod
+    from gpustack.schemas.clusters import ClusterProvider, ClusterStateEnum
+    from gpustack.server.bus import Event, EventType
+
+    cluster_call = 0
+
+    async def _cluster_all(*_args, **_kwargs):
+        nonlocal cluster_call
+        cluster_call += 1
+        if cluster_call == 1:
+            # Simulate a worker state change committing after the first session
+            # query has already established a REPEATABLE READ snapshot, before
+            # the workers query executes.
+            exporter_mod._bump_worker_metrics_version(
+                Event(
+                    type=EventType.UPDATED,
+                    id=10,
+                    data=None,
+                    changed_fields={"state": (["ready"], ["not_ready"])},
+                )
+            )
+        return [
+            SimpleNamespace(
+                id=1,
+                name="default",
+                provider=ClusterProvider.Docker,
+                state=ClusterStateEnum.READY,
+                cluster_models=[],
+            )
+        ]
+
+    monkeypatch.setattr(
+        "gpustack.exporter.exporter.CacheService.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr("gpustack.exporter.exporter.Cluster.all", _cluster_all)
+
+    state_by_call = [WorkerStateEnum.READY, WorkerStateEnum.NOT_READY]
+    exec_idx = 0
+
+    class _Session:
+        async def exec(self, *_args, **_kwargs):
+            nonlocal exec_idx
+            idx = exec_idx
+            exec_idx += 1
+            return SimpleNamespace(
+                all=lambda: [(10, 1, "worker-10", state_by_call[idx], {})]
+            )
+
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    session = _Session()
+
+    m1 = await exporter._collect_metrics(session)
+    assert _sample_labels(m1, "gpustack:worker_status")["state"] == (
+        WorkerStateEnum.READY
+    )
+    # Next collect must see the version mismatch and refresh to NOT_READY.
+    m2 = await exporter._collect_metrics(session)
+    assert exec_idx == 2
+    assert _sample_labels(m2, "gpustack:worker_status")["state"] == (
+        WorkerStateEnum.NOT_READY
+    )
+
+
+@pytest.mark.asyncio
+async def test_render_exposition_offloads_large_dynamic_metrics_with_cached_worker_bytes(
+    monkeypatch,
+):
+    from prometheus_client import generate_latest
+    from prometheus_client.core import GaugeMetricFamily, InfoMetricFamily
+    from gpustack.exporter import exporter as exporter_mod
+
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    worker_info = InfoMetricFamily("gpustack:worker", "Worker info")
+    worker_info.add_metric(["worker_id"], {"worker_id": "1"})
+    worker_status = GaugeMetricFamily(
+        "gpustack:worker_status", "Worker status", labels=["worker_id"]
+    )
+    worker_status.add_metric(["1"], 1)
+    worker_bytes = generate_latest(
+        exporter_mod._StaticMetricsCollector((worker_info, worker_status))
+    )
+    exporter._worker_metrics_cache = exporter_mod._WorkerMetricsCache(
+        cached_at=0.0,
+        version=1,
+        cluster_sig=((1, "default"),),
+        worker_info=worker_info,
+        worker_status=worker_status,
+        worker_names_by_cluster={1: {1: "w1"}},
+        worker_count=1,
+        worker_bytes=worker_bytes,
+    )
+
+    instance_status = GaugeMetricFamily(
+        "gpustack:model_instance_status",
+        "Instance status",
+        labels=["model_instance_id"],
+    )
+    for i in range(exporter_mod._EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES + 10):
+        instance_status.add_metric([str(i)], 1)
+
+    offloaded = []
+    orig_to_thread = exporter_mod.asyncio.to_thread
+
+    async def _recording_to_thread(func, *args, **kwargs):
+        offloaded.append((func, kwargs.get("worker_bytes")))
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(exporter_mod.asyncio, "to_thread", _recording_to_thread)
+
+    base_bytes, runtime_bytes = await exporter._render_exposition_for_cache(
+        [worker_info, worker_status, instance_status]
+    )
+    assert len(offloaded) == 1
+    assert offloaded[0][0] is exporter_mod._render_exporter_exposition
+    assert offloaded[0][1] == worker_bytes
+    assert b'gpustack:worker_status{worker_id="1"} 1.0' in base_bytes
+    assert b'gpustack:model_instance_status{model_instance_id="0"} 1.0' in base_bytes
+    assert runtime_bytes == b""

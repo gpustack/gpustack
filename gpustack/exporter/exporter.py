@@ -67,6 +67,7 @@ _EXPORTER_DEFAULT_INTERVAL_SECONDS = 3.0
 _EXPORTER_LARGE_FLEET_INTERVAL_SECONDS = 10.0
 _EXPORTER_LARGE_FLEET_MIN_WORKERS = 500
 _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS = 100
+_EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES = 100
 _WORKER_METRICS_SAFETY_TTL_SECONDS = 60.0
 _RUNTIME_INFO_FAMILIES = frozenset(
     ("gpustack:model_instance_source", "gpustack:model_instance_placement")
@@ -292,31 +293,38 @@ class MetricExporter(Collector):
                 continue
             yield metric
 
+    async def _render_exposition_for_cache(
+        self, metrics: Sequence[Any]
+    ) -> Tuple[bytes, bytes]:
+        worker_cache = self._worker_metrics_cache
+        cached_worker_bytes = (
+            worker_cache.worker_bytes
+            if worker_cache is not None
+            and any(m is worker_cache.worker_info for m in metrics)
+            else None
+        )
+        dynamic_samples = sum(
+            len(m.samples)
+            for m in metrics
+            if cached_worker_bytes is None or m.name not in _WORKER_METRIC_FAMILIES
+        )
+        if dynamic_samples > _EXPORTER_THREAD_OFFLOAD_MIN_SAMPLES:
+            return await asyncio.to_thread(
+                _render_exporter_exposition,
+                metrics,
+                worker_bytes=cached_worker_bytes,
+            )
+        return _render_exporter_exposition(metrics, worker_bytes=cached_worker_bytes)
+
     async def generate_metrics_cache(self):
         while True:
             try:
                 async with async_session() as session:
                     metrics = await self._collect_metrics(session)
                     collected_at = monotonic()
-                    worker_cache = self._worker_metrics_cache
-                    cached_worker_bytes = (
-                        worker_cache.worker_bytes
-                        if worker_cache is not None
-                        and any(m is worker_cache.worker_info for m in metrics)
-                        else None
+                    base_bytes, runtime_bytes = await self._render_exposition_for_cache(
+                        metrics
                     )
-                    if (
-                        cached_worker_bytes is None
-                        and self._last_worker_count
-                        > _EXPORTER_THREAD_OFFLOAD_MIN_WORKERS
-                    ):
-                        base_bytes, runtime_bytes = await asyncio.to_thread(
-                            _render_exporter_exposition, metrics
-                        )
-                    else:
-                        base_bytes, runtime_bytes = _render_exporter_exposition(
-                            metrics, worker_bytes=cached_worker_bytes
-                        )
                     self._cache_metrics = (metrics, collected_at)
                     self._cached_exposition = (base_bytes, runtime_bytes, collected_at)
             except asyncio.CancelledError:
@@ -339,15 +347,13 @@ class MetricExporter(Collector):
         session: AsyncSession,
         cluster_sig: Tuple[Tuple[Any, str], ...],
         worker_labels: List[str],
+        worker_version: int,
     ) -> Tuple[InfoMetricFamily, GaugeMetricFamily, Dict[Any, Dict[int, str]]]:
         now_mono = monotonic()
-        # Capture the version before querying so a commit landing while the
-        # query or thread build is in flight invalidates the cache on the next tick.
-        worker_version = _worker_metrics_version
         cached = self._worker_metrics_cache
         if (
             cached is not None
-            and cached.version == worker_version
+            and cached.version == _worker_metrics_version
             and cached.cluster_sig == cluster_sig
             and (now_mono - cached.cached_at) < _WORKER_METRICS_SAFETY_TTL_SECONDS
         ):
@@ -530,6 +536,11 @@ class MetricExporter(Collector):
             pd_mode_info,
         ]
 
+        # Capture the worker metrics version before the first query on this
+        # session so REPEATABLE READ snapshots (e.g. MySQL/OceanBase) fixed by
+        # earlier reads cannot tag a pre-commit worker row with a newer version.
+        worker_version = _worker_metrics_version
+
         cache_service_names = {
             service.id: service.name
             for service in await CacheService.all_by_fields(
@@ -561,7 +572,7 @@ class MetricExporter(Collector):
                 worker_status,
                 worker_names_by_cluster,
             ) = await self._load_or_build_worker_metrics(
-                session, cluster_sig, worker_labels
+                session, cluster_sig, worker_labels, worker_version
             )
             metrics[2] = worker_info
             metrics[3] = worker_status
