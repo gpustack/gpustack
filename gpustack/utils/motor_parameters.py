@@ -4,8 +4,6 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, TypedDict
 
-from gpustack.utils.command import flatten_to_argv
-
 _LOG_LEVEL = '--log-level'
 _HIT_RATE_THRESHOLD = '--kv-affinity-hit-rate-threshold'
 MOTOR_TUNING_FLAGS = (_LOG_LEVEL, _HIT_RATE_THRESHOLD)
@@ -31,19 +29,10 @@ def _parse_hit_rate_threshold(value: str) -> float:
     return float(threshold) or 0.0
 
 
-def parse_motor_parameters(
-    parameters: Optional[List[str]], *, tokenized: bool = False
-) -> MotorTuningArgs:
-    """Validate Motor flags from editable rows or an already resolved argv."""
-    try:
-        # Saved plans may contain padding around a value. Keep token boundaries.
-        argv = (
-            map(str.strip, parameters or [])
-            if tokenized
-            else iter(flatten_to_argv(parameters))
-        )
-    except ValueError:
-        raise ValueError('Invalid Motor backend parameter syntax.') from None
+def parse_motor_parameters(parameters: Optional[List[str]]) -> MotorTuningArgs:
+    """Validate and normalize the resolved Motor Router arguments."""
+    # Saved plans may contain padding around a value. Keep token boundaries.
+    argv = map(str.strip, parameters or [])
     tuning: MotorTuningArgs = {}
     seen = set()
     for token in argv:

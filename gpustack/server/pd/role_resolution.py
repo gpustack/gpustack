@@ -667,7 +667,7 @@ def refresh_resolved_router_role(
             validate_motor_environment,
         )
 
-        parse_motor_parameters(resolved.backend_parameters, tokenized=True)
+        parse_motor_parameters(resolved.backend_parameters)
         validate_motor_environment(resolved.env)
     return resolved
 
@@ -1590,7 +1590,7 @@ def resolve_router_role(  # noqa: C901
             validate_motor_environment,
         )
 
-        parse_motor_parameters(resolved.backend_parameters, tokenized=True)
+        parse_motor_parameters(resolved.backend_parameters)
         validate_motor_environment(resolved.env)
         if image.capabilities is None:
             resolved.capabilities = list(

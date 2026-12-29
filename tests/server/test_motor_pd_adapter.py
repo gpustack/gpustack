@@ -325,18 +325,11 @@ def test_motor_recipe_resolves_the_verified_cpu_image_and_management_ports(
     assert resolution.plan.mode_spec.router.health_path == "/v1/models"
 
 
-def test_motor_tuning_distinguishes_parameter_rows_from_resolved_tokens():
+def test_motor_tuning_rejects_an_empty_value_before_a_valid_token():
     from gpustack.utils.motor_parameters import parse_motor_parameters
 
-    row = "--log-level=debug --kv-affinity-hit-rate-threshold=0.7"
-    expected = {"log_level": "DEBUG", "kv_affinity_hit_rate_threshold": 0.7}
-    assert parse_motor_parameters([row]) == expected
-    argv = ["--log-level", "debug", "--kv-affinity-hit-rate-threshold=0.7"]
-    assert parse_motor_parameters(argv, tokenized=True) == expected
     with pytest.raises(ValueError, match="--log-level requires"):
-        parse_motor_parameters([row], tokenized=True)
-    with pytest.raises(ValueError, match="--log-level requires"):
-        parse_motor_parameters(["--log-level", "", "debug"], tokenized=True)
+        parse_motor_parameters(["--log-level", "", "debug"])
 
 
 @pytest.mark.parametrize(
@@ -346,11 +339,11 @@ def test_motor_tuning_distinguishes_parameter_rows_from_resolved_tokens():
         ["--log-level", " INFO ", "--kv-affinity-hit-rate-threshold", " 0.7 "],
     ],
 )
-def test_motor_tuning_distinguishes_padding_from_embedded_options(argv):
+def test_motor_tuning_accepts_padded_tokens_in_saved_plans(argv):
     from gpustack.utils.motor_parameters import parse_motor_parameters
 
     expected = {"log_level": "INFO", "kv_affinity_hit_rate_threshold": 0.7}
-    assert parse_motor_parameters(argv, tokenized=True) == expected
+    assert parse_motor_parameters(argv) == expected
 
 
 @pytest.mark.asyncio
