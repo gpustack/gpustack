@@ -863,6 +863,187 @@ async def test_manual_pool_prefers_free_pins_across_capacities(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters,used,expected",
+    [
+        (["--tp=4"], {"c": [0.3, 0.3]}, "ab"),
+        (["--pp-size=4"], {}, "ca"),
+    ],
+)
+@pytest.mark.parametrize("spares", [False, True], ids=["two-per-node", "with-singles"])
+async def test_manual_distributed_overcommit_keeps_a_legal_group_and_warning(
+    config, text_model, parameters, used, expected, spares
+):
+    # The 80 GiB devices can supply four ranks only as 2+1+1. Adding
+    # the two single-GPU Workers must not displace a valid 2+2 fallback.
+    sizes = {"a": (2, 24), "b": (2, 24), "c": (2, 80)}
+    if spares:
+        sizes.update({"d": (1, 80), "e": (1, 80)})
+    workers = _workers_of(sizes)
+    selector = _selector(
+        config,
+        workers,
+        used,
+        80 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    [candidate] = await selector.select_candidates(workers)
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit
+    message = " ".join(selector.get_messages())
+    assert "Manual GPU selection resulted in resource overcommit" in message
+    assert "nnodes" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,mode,replicas,expected,overcommit",
+    [
+        (30, "strict", 1, "ab", False),
+        (80, "strict", 1, "ab", True),
+        (80, "warn", 1, "cd", False),
+        (80, "strict", 2, "cd", False),
+    ],
+)
+async def test_manual_distributed_balance_respects_overcommit_policy(
+    config, text_model, claim, mode, replicas, expected, overcommit
+):
+    # c+d has ample VRAM but fails SGLang's 90% TP balance check.
+    # Only a single strict replica can prefer an overcommitted a+b to c+d.
+    workers = _workers_of({"a": (2, 24), "b": (2, 24), "c": (2, 48), "d": (2, 80)})
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        claim * GIB,
+        None,
+        parameters=["--tp=4"],
+        backend_version="1.0.0",
+        scheduler_validation=mode,
+        replicas=replicas,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit is overcommit
+
+
+@pytest.mark.asyncio
+async def test_manual_distributed_overcommit_can_still_host_the_router(
+    config, text_model
+):
+    workers = _workers_of({name: (2, 80) for name in "abcd"})
+    # Only a+b have enough VRAM for the estimate. Only c+d have room for SMG.
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total - GIB
+    selector = _selector(
+        config,
+        workers,
+        {"c": [0.18] * 2, "d": [0.18] * 2},
+        220 * GIB,
+        None,
+        parameters=["--tp=4", "--attn-dp-size=2"],
+        backend_version="1.0.0",
+        managed_sglang=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+    [candidate] = await selector.select_candidates(workers)
+    assert set(_placement(candidate)) == {"c", "d"}
+    assert candidate.overcommit
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters", [[], ["--tp=4"]])
+@pytest.mark.parametrize("fraction", [None, 0.8])
+async def test_manual_distributed_skips_an_unusable_worker_width(
+    config, text_model, parameters, fraction
+):
+    workers = _workers_of({"wide": (3, 80), "a": (2, 80), "b": (2, 80)})
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        fraction,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert set(_placement(candidate)) == {"a", "b"}
+    assert not candidate.overcommit
+    assert candidate.computed_resource_claim.vram_utilization == (
+        fraction or (0.819 if parameters else 0.831)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters,expected", [([], 0.831), (["--tp=4"], 0.819)])
+async def test_manual_layout_counts_only_participating_pins(
+    config, text_model, parameters, expected
+):
+    workers = _workers_of({"a": (3, 80), "b": (2, 80)})
+    workers[0].status.gpu_devices[0].memory.total = 24 * GIB
+    [candidate] = await _select(
+        config,
+        workers,
+        {},
+        100 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    assert _placement(candidate) == {
+        "a": _reserved(workers[0], expected, [1, 2]),
+        "b": _reserved(workers[1], expected, [0, 1]),
+    }
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "nnodes,expected,overcommit",
+    [(None, "cdef", False), (2, "ab", True), (4, "cdef", False), (1, "", None)],
+)
+async def test_manual_distributed_compares_only_permitted_layouts(
+    config, text_model, nnodes, expected, overcommit
+):
+    workers = _workers_of(
+        {**{"a": (2, 24), "b": (2, 24)}, **{name: (1, 80) for name in "cdef"}}
+    )
+    parameters = ["--tp=4"]
+    if nnodes:
+        parameters.append(f"--nnodes={nnodes}")
+    selector = _selector(
+        config,
+        workers,
+        {},
+        80 * GIB,
+        None,
+        parameters=parameters,
+        backend_version="1.0.0",
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    candidates = await selector.select_candidates(workers)
+    message = " ".join(selector.get_messages())
+    if not expected:
+        assert not candidates
+        assert "nnodes" in message
+        return
+    [candidate] = candidates
+    assert set(_placement(candidate)) == set(expected)
+    assert candidate.overcommit is overcommit
+    assert (
+        "Manual GPU selection resulted in resource overcommit" in message
+    ) is overcommit
+    assert "nnodes" not in message
+
+
+@pytest.mark.asyncio
 async def test_manual_distributed_pool_prefers_largest_rank_budget(config, text_model):
     workers = _workers_of({"a": (2, 80), "b": (2, 80), "c": (2, 48), "d": (2, 48)})
     [candidate] = await _select(

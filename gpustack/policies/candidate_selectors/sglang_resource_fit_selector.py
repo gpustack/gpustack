@@ -746,16 +746,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 f"SGLang model {self._model.readable_source}, filter candidates with resource fit selector: {candidate_func.__name__}"
             )
 
-            candidates = candidate_func(workers)
-            if not self._is_diffusion:
-                candidates = [c for c in candidates if self._fits_parallelism(c)]
-            if self._managed_sglang and candidates:
-                candidates = reserve_sglang_smg_ram(candidates, self)
-                if not candidates:
-                    self._add_message(
-                        "The primary Worker requires an additional "
-                        f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
-                    )
+            candidates = self._filter_launchable_candidates(candidate_func(workers))
 
             if len(candidates) == 1 and candidates[0].overcommit:
                 self._set_messages()
@@ -773,6 +764,21 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         self._set_messages()
         return []
+
+    def _filter_launchable_candidates(
+        self, candidates: List[ModelInstanceScheduleCandidate]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Apply the same launch constraints to trial groups and final placements."""
+        if not self._is_diffusion:
+            candidates = [c for c in candidates if self._fits_parallelism(c)]
+        if self._managed_sglang and candidates:
+            candidates = reserve_sglang_smg_ram(candidates, self)
+            if not candidates:
+                self._add_message(
+                    "The primary Worker requires an additional "
+                    f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
+                )
+        return candidates
 
     def _compute_ram_claim(
         self, vram_claim: Dict[int, int], static_ram: Optional[int] = None
@@ -922,28 +928,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         ):
             return candidates
 
-        # Prefer balanced groups when spare pins leave a choice.
-        balanced = []
-        for candidate in candidates:
-            if not self._requires_similar_vram(len(candidate.gpu_indexes)):
-                balanced.append(candidate)
-                continue
-            free = self._free_vram_per_gpu(candidate)
-            if min(free) >= max(free) * 0.9:
-                balanced.append(candidate)
-        candidates = balanced or candidates
-        if not candidates[0].subordinate_workers:
-            return candidates
+        balanced = [c for c in candidates if self._manual_group_balanced(c)]
+        return balanced or candidates
 
-        # Capacity trials can produce multiple groups of the same type. Keep
-        # the largest per-rank budget, as in _prefer_balanced_manual_pool.
-        groups = defaultdict(list)
-        for candidate in candidates:
-            groups[candidate.gpu_type].append(candidate)
-        return [
-            max(group, key=lambda c: c.usable_vram_per_gpu or 0)
-            for group in groups.values()
-        ]
+    def _manual_group_balanced(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        if not self._requires_similar_vram(len(candidate.gpu_indexes)):
+            return True
+        free = self._free_vram_per_gpu(candidate)
+        return min(free) >= max(free) * 0.9
 
     def _manual_stage_width(self) -> Optional[int]:
         stages = self._local_tp_stages
@@ -1072,32 +1064,45 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         layout = placement_parallelism(
             self._model, self._backend_family, [width] * count
         )
-        eligible = []
-        for worker in workers:
+        eligible, fallback = [], []
+        available = workers if split_stages else self._available_manual_workers(workers)
+        for worker in available:
             if len(worker.status.gpu_devices) != width:
                 continue
             # The base selector takes the primary's original pins. Never promote
             # a Worker whose pinned devices were filtered out by maintenance.
             if not split_stages and len(pins.get(worker.name, [])) != width:
                 continue
+            if not self._manual_worker_ram_fits(worker, fraction, gpu_type):
+                continue
+            fallback.append(worker)
             if not self._worker_gpus_meet_ratio(worker, gpu_type, fraction):
                 continue
             budget = self._worker_gpu_budget(worker, gpu_type, fraction)
             if (
                 budget * self._gpu_count >= self._vram_claim
                 and not self._copy_vram_shortage(layout, [budget])
-                and self._manual_worker_ram_fits(worker, fraction, gpu_type)
             ):
                 eligible.append(worker)
 
-        # Manual placement prefers the group with the largest per-rank budget.
-        if not split_stages and len(eligible) >= count:
-            eligible = self._available_manual_workers(eligible)
-        eligible.sort(
-            key=lambda w: self._worker_gpu_budget(w, gpu_type, fraction), reverse=True
-        )
+        # Prefer the largest per-rank budget within a group.
+        def rank_budget(worker):
+            return self._worker_gpu_budget(worker, gpu_type, fraction)
+
+        eligible.sort(key=rank_budget, reverse=True)
         if balance:
             pools = self._similar_worker_sets(eligible, gpu_type)
+            ranked = self._manual_group_with_primary(pools, count, fraction, gpu_type)
+            if (
+                ranked
+                or not self._can_relax_estimate()
+                or len(eligible) == len(fallback)
+            ):
+                return ranked
+            # Relax the estimate only after trying complete, fully funded groups.
+            # Router RAM and TP balance still apply to the fallback.
+            fallback.sort(key=rank_budget, reverse=True)
+            pools = self._similar_worker_sets(fallback, gpu_type)
         elif self._manual_minimum is not None and not self._managed_sglang:
             pools = [eligible]
         else:
@@ -1106,6 +1111,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 return []
             pools = [eligible[:count]]
         return self._manual_group_with_primary(pools, count, fraction, gpu_type)
+
+    def _can_relax_estimate(self) -> bool:
+        """Only a single manual replica can fall back on an estimated budget."""
+        return (
+            not self._param_mem_fraction_static
+            and self._model.replicas == 1
+            and self._validation.mode == "strict"
+        )
 
     def _manual_group_at_minimum(self, pool: List[Worker], count: int) -> List[Worker]:
         """Keep the primary first and include a Worker that sets the trial fraction."""
@@ -1187,6 +1200,43 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         finally:
             self._messages = messages
 
+    def _manual_worker_layouts(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> Iterator[Tuple[List[Worker], Optional[int], float]]:
+        """Only compare groups that can give every node the same number of ranks."""
+        stage_width = self._manual_stage_width()
+        calculator = self._layout_calculators.get(gpu_type)
+        totals = {
+            gpu.memory.total
+            for worker in workers
+            for gpu in worker.status.gpu_devices
+            if gpu.memory and gpu.memory.total
+        }
+        for minimum, fraction in self._capacity_options(gpu_type, totals):
+            # Width is measured after filtering pins. A mixed Worker can
+            # contribute a different width at each capacity threshold.
+            pool = []
+            for worker in workers:
+                devices = [
+                    gpu
+                    for gpu in worker.status.gpu_devices
+                    if gpu.memory and (gpu.memory.total or 0) >= (minimum or 1)
+                ]
+                if len(devices) >= (stage_width or 1):
+                    pool.append(copy_worker_with_gpu_devices(worker, devices))
+            groups = [pool] if stage_width else self._split_by_gpu_count(pool)
+            for group in groups:
+                width = stage_width or len(group[0].status.gpu_devices)
+                count, remainder = divmod(self._gpu_count, width)
+                if remainder or count < 2 or len(group) < count:
+                    continue
+                if calculator:
+                    fractions = calculator.fractions_for_layout([width] * count)
+                    capacity = minimum or min(self._worker_capacity(w) for w in group)
+                    fraction = fractions.get(capacity, 0)
+                if fraction > 0:
+                    yield group, minimum, fraction
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -1194,47 +1244,92 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         request: RequestEstimateUsage,
         gpu_type: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
-        if gpu_type not in self._fractions_by_capacity:
+        workers = [w for w in workers if w.status and w.status.gpu_devices]
+        # Exact pins and user-managed rank layouts keep their original diagnostics.
+        fixed = self._gpu_count == len(self._model.gpu_selector.gpu_ids)
+        if fixed or should_skip_gpu_count_check(
+            self._model, backend_family=self._backend_family
+        ):
             return self._manual_worker_group(
                 workers, gpu_memory_utilization, request, gpu_type
             )
 
-        totals = {
-            (w.id, g.index): g.memory.total
-            for w in workers
-            for g in w.status.gpu_devices
-            if g.memory and g.memory.total
-        }
-        candidates = []
-        for minimum, fraction in self._capacity_options(gpu_type, totals.values()):
-            # The base selector reads both the Worker inventory and the pin map.
-            # Narrow both for this trial without changing the requested width.
-            selector = copy(self)
-            selector._manual_minimum = minimum
-            pins, pool = {}, []
-            for worker in workers:
-                devices = [
-                    g
-                    for g in worker.status.gpu_devices
-                    if totals.get((worker.id, g.index), 0) >= minimum
-                ]
-                if devices:
-                    pins[worker.name] = sorted(g.index for g in devices)
-                    pool.append(copy_worker_with_gpu_devices(worker, devices))
-            selector._selected_gpu_indexes_by_gpu_type_and_worker = {gpu_type: pins}
-            for candidate in selector._manual_worker_group(
+        candidates, errors = [], []
+        for pool, minimum, fraction in self._manual_worker_layouts(workers, gpu_type):
+            trial = copy(self)
+            # A rejected layout must not hide the chosen group's overcommit warning.
+            trial._messages = []
+            trial._manual_minimum = minimum
+            trial._selected_gpu_indexes_by_gpu_type_and_worker = {
+                gpu_type: {
+                    w.name: sorted(g.index for g in w.status.gpu_devices) for w in pool
+                }
+            }
+            for candidate in trial._manual_worker_group(
                 pool, fraction, request, gpu_type
             ):
-                # A subordinate can contribute only a subset of its pins.
-                used = [(candidate.worker.id, candidate.gpu_indexes)] + [
-                    (m.worker_id, m.gpu_indexes)
-                    for m in candidate.subordinate_workers or []
-                ]
-                if any(
-                    totals[wid, i] == minimum for wid, indexes in used for i in indexes
-                ):
+                if trial._manual_trial_fits(candidate, pool, request, fraction):
                     candidates.append(candidate)
-        return candidates
+            errors.extend(trial._messages)
+        if candidates:
+            return [max(candidates, key=self._manual_group_priority)]
+        if errors:
+            for message in errors:
+                self._add_message(message)
+        elif self._local_tp_stages:
+            self._report_local_tp_mismatch()
+        else:
+            self._add_message(
+                f"SGLang needs {self._gpu_count} GPUs distributed evenly across the selected Workers."
+            )
+        return []
+
+    def _manual_group_priority(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Tuple[bool, bool, int]:
+        """Keep a balanced group if possible, then prefer a fit over an overcommit."""
+        return (
+            self._manual_group_balanced(candidate)
+            and (not candidate.overcommit or self._can_relax_estimate()),
+            not candidate.overcommit,
+            min(self._usable_vram_per_gpu(candidate)),
+        )
+
+    def _manual_trial_fits(
+        self,
+        candidate: ModelInstanceScheduleCandidate,
+        pool: List[Worker],
+        request: RequestEstimateUsage,
+        fraction: float,
+    ) -> bool:
+        if not self._uses_manual_minimum(candidate, pool):
+            return False
+        if not self._validate_distributed_limit_per_worker(candidate.worker):
+            return False
+        # Per-copy checks use the idle reservation for manual overcommit.
+        candidate.overcommit, _, _ = (
+            self._generate_manual_selected_gpus_overcommit_message(
+                candidate, self._evaluated_workers, request, fraction
+            )
+        )
+        # SMG reserves RAM on a copy. Keep the engine claim until final selection.
+        return bool(self._filter_launchable_candidates([candidate]))
+
+    def _uses_manual_minimum(
+        self, candidate: ModelInstanceScheduleCandidate, pool: List[Worker]
+    ) -> bool:
+        if self._manual_minimum is None:
+            return True
+        # Split stages can contribute only a subset of each Worker's pins.
+        ids = {
+            candidate.worker.id,
+            *(w.worker_id for w in candidate.subordinate_workers),
+        }
+        return any(
+            self._worker_capacity(w) == self._manual_minimum
+            for w in pool
+            if w.id in ids
+        )
 
     def _manual_worker_group(
         self,
@@ -1244,32 +1339,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_type: Optional[str],
     ) -> List[ModelInstanceScheduleCandidate]:
         width = self._manual_stage_width()
-        # A Worker may still have devices after maintenance, but no usable pins.
-        workers = [w for w in workers if w.status and w.status.gpu_devices]
-        calculator = self._layout_calculators.get(gpu_type)
-        if calculator and workers:
-            # The base selector fills the widest Workers first. A local TP
-            # template instead contributes the same number of ranks per Worker.
-            remaining = self._gpu_count
-            counts = []
-            for available in sorted(
-                (len(w.status.gpu_devices) for w in workers), reverse=True
-            ):
-                ranks = min(width or available, remaining)
-                counts.append(ranks)
-                remaining -= ranks
-                if not remaining:
-                    break
-            if remaining and width:
-                self._report_local_tp_mismatch()
-                return []
-            fractions = calculator.fractions_for_layout(counts)
-            capacity = self._manual_minimum or min(
-                self._worker_capacity(w) for w in workers
-            )
-            gpu_memory_utilization = fractions.get(capacity, 0)
-            if gpu_memory_utilization <= 0:
-                return []
         if not width or all(len(w.status.gpu_devices) <= width for w in workers):
             candidates = super()._manual_select_multi_worker_multi_gpu_candidates(
                 workers, gpu_memory_utilization, request, gpu_type
