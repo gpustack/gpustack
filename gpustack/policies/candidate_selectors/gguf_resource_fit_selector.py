@@ -62,6 +62,7 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.vllm_topology import vllm_lb_mode
+from gpustack.validation.scheduler import EngineCompatibilityError
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,6 @@ async def vllm_gguf_pool_width(model: Model, family: str) -> Optional[int]:
         or model.disaggregation
         or getattr(model, "_frozen_pd_mode", None)
         or is_omni_model(model, backend_family=family)
-        or should_skip_gpu_count_check(model, backend_family=family)
         or vllm_lb_mode(model.backend_parameters) != "internal"
         or find_last_parameter(
             model.backend_parameters, ["ts", "tensor-split", "tensor_split"]
@@ -118,10 +118,11 @@ async def vllm_gguf_pool_width(model: Model, family: str) -> Optional[int]:
         or len(group_gpu_ids_by_worker(selector.gpu_ids)) != 1
     ):
         return None
-    if selector.gpus_per_replica:
-        if selector.gpus_per_replica < 0:
-            raise ValueError("gpus_per_replica must be positive.")
-        return selector.gpus_per_replica
+    pinned = selector.gpus_per_replica
+    if pinned is not None and pinned < 0:
+        raise ValueError("gpus_per_replica must be positive.")
+    if should_skip_gpu_count_check(model, backend_family=family):
+        return pinned or None
 
     name = get_backend(model)
     version = model.backend_version
@@ -147,8 +148,17 @@ async def vllm_gguf_pool_width(model: Model, family: str) -> Optional[int]:
 
     # Backend defaults render the command but cannot waive deployment checks.
     placement = model.model_copy(update={"run_command": command, "env": env})
-    width, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(placement)
-    return width
+    world_size, _ = VLLMResourceFitSelector.get_world_size_from_backend_parameters(
+        placement
+    )
+    # A saved width can outlive the launch command that determined it.
+    if pinned and world_size and pinned < world_size:
+        raise EngineCompatibilityError(
+            f"gpus_per_replica={pinned} is too small for the vLLM launch, "
+            f"which requires {world_size} GPUs per replica. Increase "
+            "gpus_per_replica or reduce the parallelism settings."
+        )
+    return pinned or world_size
 
 
 class GGUFResourceFitSelector(ScheduleCandidatesSelector):

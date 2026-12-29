@@ -12,7 +12,8 @@ from gpustack.scheduler.calculator import (
     ModelResourceClaim,
 )
 from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
-from gpustack.schemas.models import BackendEnum, GPUSelector, SourceEnum
+from gpustack.schemas.models import BackendEnum, GPUSelector, ModelInstance, SourceEnum
+from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
 from tests.utils.model import new_model
 
@@ -61,9 +62,12 @@ def deployment(monkeypatch):
     return model, worker, backend
 
 
-async def _select(model, worker):
+async def _select(model, worker, instances=()):
     selector = gguf.GGUFResourceFitSelector(
-        model, [], resource_view=ResourceView([]), backend_family=BackendEnum.VLLM
+        model,
+        list(instances),
+        resource_view=ResourceView(instances),
+        backend_family=BackendEnum.VLLM,
     )
     return await selector.select_candidates([worker])
 
@@ -102,6 +106,107 @@ async def test_manual_gguf_layout(
     assert model.run_command == command
     assert model.backend_parameters == parameters
     assert len(worker.status.gpu_devices) == 4
+
+
+@pytest.mark.asyncio
+async def test_saved_width_cannot_underallocate_after_tp_edit(deployment, config):
+    model, worker, _ = deployment
+    model.image_name = "example/vllm"
+    model.backend_parameters = ["--tp=2"]
+    await scheduler.evaluate_gguf_model(model, [worker])
+    assert model.gpu_selector.gpus_per_replica == 2
+    model.backend_parameters = ["--tp=4"]
+    await scheduler.evaluate_gguf_model(model, [worker])
+    session = AsyncMock()
+    session.in_transaction = lambda: False
+    candidate, messages = await scheduler.find_candidate(
+        session,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate is None
+    assert any("gpus_per_replica=2" in msg and "4 GPUs" in msg for msg in messages)
+    assert model.gpu_selector.gpus_per_replica == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["parameters", "command", "version", "pp", "dp"])
+async def test_explicit_width_must_cover_the_effective_world_size(deployment, source):
+    model, worker, backend = deployment
+    model.gpu_selector.gpus_per_replica = 2
+    if source == "version":
+        backend.version_configs.root["custom"].run_command = "--tp=4"
+    elif source == "command":
+        model.run_command = "--tp=4"
+    else:
+        model.backend_parameters = [
+            "--tp=4" if source == "parameters" else f"--{source}=2"
+        ]
+    with pytest.raises(EngineCompatibilityError, match="gpus_per_replica=2.*4 GPUs"):
+        await _select(model, worker)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["GPUSTACK_MANUAL_DP", "GPUSTACK_SKIP_GPU_COUNT_CHECK"])
+async def test_count_opt_out_keeps_pinned_width(deployment, key):
+    model, worker, _ = deployment
+    model.env = {key: "1"}
+    model.gpu_selector.gpus_per_replica = 1
+    candidates = await _select(model, worker)
+    assert candidates and all(len(c.gpu_indexes) == 1 for c in candidates)
+    InferenceBackend.cached_all.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_gguf_pinned_width_survives_catalog_retry(deployment):
+    model, worker, backend = deployment
+    model.gpu_selector.gpus_per_replica = 4
+    InferenceBackend.cached_all.side_effect = [TimeoutError(), [backend]]
+    with pytest.raises(TimeoutError):
+        await _select(model, worker)
+    assert model.gpu_selector.gpus_per_replica == 4
+    assert len((await _select(model, worker))[0].gpu_indexes) == 4
+
+
+@pytest.mark.asyncio
+async def test_gguf_width_uses_the_owners_version(deployment):
+    model, worker, backend = deployment
+    owner = backend.model_copy(deep=True, update={"owner_principal_id": 7})
+    owner.version_configs.root["custom"].run_command = "--tp=4"
+    InferenceBackend.cached_all.return_value = [backend, owner]
+    model.gpu_selector.gpus_per_replica = 2
+    model.owner_principal_id = 7
+    with pytest.raises(EngineCompatibilityError, match="gpus_per_replica=2.*4 GPUs"):
+        await _select(model, worker)
+    model.owner_principal_id = 8
+    assert len((await _select(model, worker))[0].gpu_indexes) == 2
+
+
+@pytest.mark.asyncio
+async def test_default_width_leaves_room_for_the_second_replica(deployment):
+    model, worker, backend = deployment
+    backend.version_configs.root["custom"].run_command = "serve {{model_path}}"
+    model.replicas = 2
+    await scheduler.evaluate_gguf_model(model, [worker])
+    assert model.gpu_selector.gpus_per_replica == 2
+    first = (await _select(model, worker))[0]
+    instance = ModelInstance(
+        id=1,
+        name="first",
+        model_id=model.id,
+        model_name=model.name,
+        worker_id=worker.id,
+        gpu_indexes=first.gpu_indexes,
+        computed_resource_claim=first.computed_resource_claim,
+    )
+    second = (await _select(model, worker, [instance]))[0]
+    assert len(first.gpu_indexes) == len(second.gpu_indexes) == 2
+    assert set(first.gpu_indexes).isdisjoint(second.gpu_indexes)
 
 
 @pytest.mark.asyncio
