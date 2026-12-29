@@ -350,9 +350,7 @@ async def server_auth(
 
     if policy != AccessPolicyEnum.PUBLIC:
         # llm_scope will raise exception if the api key is not allowed to access llm.
-        scope_result = inference_scope(request, user)
-        if hasattr(scope_result, "__await__"):
-            await scope_result
+        await inference_scope(request, user)
         if not await UserService(session).model_allowed_for_user(
             model_name=model_name,
             user_id=user.id,

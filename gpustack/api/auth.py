@@ -7,7 +7,9 @@ import inspect
 import ipaddress
 import logging
 from pathlib import Path
-from fastapi import Depends, Request, WebSocket
+from fastapi import Depends, FastAPI, Request, WebSocket
+from fastapi.encoders import jsonable_encoder
+from fastapi.routing import APIRoute
 from starlette.datastructures import Headers
 from starlette.requests import cookie_parser
 from starlette.types import Scope
@@ -1011,18 +1013,69 @@ async def verify_api_key(api_key: ApiKey, plaintexts: List[str]) -> bool:
     return await _verify_secret_against_key(api_key, plaintexts)
 
 
-def _get_cached_api_key_sync(access_key: str) -> Optional[ApiKey]:
-    getter = getattr(APIKeyService, "get_by_access_key", None)
-    if not callable(getter) or not getattr(getter, "__qualname__", None):
-        return None
-    return get_cache_by_key_sync(getter, access_key)
+_OPENAPI_AUTH_SCHEMES = (
+    basic_auth,
+    bearer_auth,
+    api_key_header_auth,
+    cookie_auth,
+)
 
 
-def _get_cached_user_sync(user_id: int) -> Optional[User]:
-    getter = getattr(UserService, "get_by_id", None)
-    if not callable(getter) or not getattr(getter, "__qualname__", None):
-        return None
-    return get_cache_by_key_sync(getter, user_id)
+def _dependant_uses_current_user(dependant) -> bool:
+    stack = [dependant]
+    seen = set()
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "call", None) is get_current_user:
+            return True
+        stack.extend(getattr(current, "dependencies", ()) or ())
+    return False
+
+
+def apply_auth_openapi_security(app: FastAPI) -> None:
+    """Attach HTTPBasic/HTTPBearer/APIKeyHeader/APIKeyCookie OpenAPI security
+    metadata to routes depending on ``get_current_user`` without adding
+    per-request runtime security sub-dependencies."""
+    base_openapi = app.openapi
+
+    def _custom_openapi():
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+        schema = base_openapi()
+        secured_ops = set()
+        for route in app.routes:
+            if not isinstance(route, APIRoute) or not route.include_in_schema:
+                continue
+            if _dependant_uses_current_user(route.dependant):
+                for method in route.methods or ():
+                    secured_ops.add((route.path_format, method.lower()))
+        if secured_ops:
+            security_schemes = schema.setdefault("components", {}).setdefault(
+                "securitySchemes", {}
+            )
+            scheme_requirements = []
+            for scheme in _OPENAPI_AUTH_SCHEMES:
+                security_schemes.setdefault(
+                    scheme.scheme_name,
+                    jsonable_encoder(scheme.model, by_alias=True, exclude_none=True),
+                )
+                scheme_requirements.append({scheme.scheme_name: []})
+            paths = schema.get("paths", {})
+            for path, method in secured_ops:
+                operation = paths.get(path, {}).get(method)
+                if not isinstance(operation, dict):
+                    continue
+                op_security = operation.setdefault("security", [])
+                for req in scheme_requirements:
+                    if req not in op_security:
+                        op_security.append(req)
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = _custom_openapi
 
 
 async def _get_api_token_candidates(
@@ -1030,7 +1083,7 @@ async def _get_api_token_candidates(
 ) -> List[ApiKey]:
     """An exact key owns its credential; legacy markers are independent candidates."""
     if access_key and parse_hyphen_uuid(access_key) is None:
-        cached_key = _get_cached_api_key_sync(access_key)
+        cached_key = get_cache_by_key_sync(APIKeyService.get_by_access_key, access_key)
         if cached_key is not None:
             return [cached_key]
         api_key = await APIKeyService(session).get_by_access_key(access_key)
@@ -1081,7 +1134,9 @@ async def get_user_from_api_token(
                     plaintexts.append(token)
 
             if await verify_api_key(api_key, plaintexts):
-                user: Optional[User] = _get_cached_user_sync(api_key.user_id)
+                user: Optional[User] = get_cache_by_key_sync(
+                    UserService.get_by_id, api_key.user_id
+                )
                 if user is None:
                     user = await UserService(session).get_by_id(
                         user_id=api_key.user_id,

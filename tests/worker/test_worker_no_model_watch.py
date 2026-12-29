@@ -1,12 +1,13 @@
-"""Regression tests verifying workers do not open cluster-wide Model watch streams
-and fetch assigned models on demand with bounded TTL caching."""
+"""Regression tests verifying workers fetch assigned models on demand with
+bounded caching/throttling instead of opening cluster-wide Model watch streams."""
 
-import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from gpustack.schemas.models import BackendEnum, Model, ModelInstance
+from gpustack.worker import serve_manager as serve_manager_mod
 from gpustack.worker.runtime_metrics_aggregator import RuntimeMetricsAggregator
-from gpustack.worker.worker import Worker
+from gpustack.worker.serve_manager import ServeManager
 
 
 def _make_aggregator(instances, *, model_by_id=None, watch_started=False):
@@ -40,10 +41,58 @@ def _make_aggregator(instances, *, model_by_id=None, watch_started=False):
     return agg, client
 
 
-def test_worker_startup_does_not_schedule_cluster_wide_model_watch():
-    source = inspect.getsource(Worker.start_async)
-    assert "watch_models" not in source
-    assert "watch_model_instances_event" in source
+def test_serve_manager_has_no_cluster_wide_watch_models_loop():
+    assert not hasattr(ServeManager, "watch_models")
+
+
+def test_serve_manager_refresh_model_throttles_empty_backend_version_polling(
+    monkeypatch,
+):
+    """Repeated sync passes for an instance whose model has no backend_version
+    must not poll GET /v2/models/{id} on every 3s tick."""
+    now = [1000.0]
+    monkeypatch.setattr(serve_manager_mod.time, "monotonic", lambda: now[0])
+
+    model = Model(
+        id=11,
+        name="custom-img-model",
+        cluster_id=1,
+        source="huggingface",
+        huggingface_repo_id="org/repo",
+        backend=BackendEnum.VLLM,
+        image_name="vllm/vllm-openai:custom",
+        backend_version=None,
+    )
+    mi = ModelInstance(
+        id=101,
+        name="custom-img-model-1",
+        model_id=11,
+        model_name="custom-img-model",
+        cluster_id=1,
+        source="huggingface",
+    )
+
+    clientset = SimpleNamespace(
+        models=SimpleNamespace(get=Mock(return_value=model)),
+    )
+    manager = ServeManager.__new__(ServeManager)
+    manager._clientset_getter = lambda: clientset
+    manager._model_cache_by_instance = {}
+    manager._model_refresh_at_by_instance = {}
+
+    # Simulate 20 consecutive 3s sync ticks (0s..57s): only the initial read hits HTTP.
+    for tick in range(20):
+        now[0] = 1000.0 + tick * 3.0
+        cached = manager._get_model(mi)
+        if not cached.backend_version:
+            cached = manager._refresh_model(mi)
+        assert cached.id == 11
+    assert clientset.models.get.call_count == 1
+
+    # Once the cooldown window elapses, a single refresh hits HTTP again.
+    now[0] = 1000.0 + manager._MODEL_REFRESH_MIN_INTERVAL_SECONDS + 1.0
+    manager._refresh_model(mi)
+    assert clientset.models.get.call_count == 2
 
 
 def test_idle_worker_makes_zero_model_requests_in_runtime_metrics():

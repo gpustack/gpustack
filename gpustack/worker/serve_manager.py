@@ -583,11 +583,13 @@ class ServeManager(ContainerLogPersister):
     The mapping of model instance ID to error model instances.
     Used to restart error model instances.
     """
+    _MODEL_REFRESH_MIN_INTERVAL_SECONDS: float = 60.0
     _model_cache_by_instance: Dict[int, Model]
     """
     The cache of models by model instance ID.
     Used to avoid redundant API calls to get model information.
     """
+    _model_refresh_at_by_instance: Dict[int, float]
     _model_instance_by_instance_id: Dict[int, ModelInstance]
 
     _clientset_getter: Callable[[], ClientSet]
@@ -615,6 +617,7 @@ class ServeManager(ContainerLogPersister):
         self._error_model_instances = {}
         self._pending_model_instance_errors: Dict[int, dict] = {}
         self._model_cache_by_instance = {}
+        self._model_refresh_at_by_instance = {}
         self._model_instance_by_instance_id = {}
         self._starting_model_instances: Set[int] = set()
         self._model_instance_start_lock = threading.Lock()
@@ -2387,24 +2390,6 @@ class ServeManager(ContainerLogPersister):
             self._managed_stopping.pop(key, None)
         self._legacy_stop_names.pop(record, None)
         return True
-
-    async def watch_models(self):
-        """
-        Loop to watch models to keep the cache updated.
-
-        """
-
-        logger.debug("Watching models.")
-
-        while True:
-            try:
-                # Watch models without callback to keep the cache updated.
-                await self._clientset.models.awatch(callback=None)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Error watching models: {e}")
-                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances_event(self):
         """
@@ -6128,6 +6113,9 @@ class ServeManager(ContainerLogPersister):
         self._error_model_instances.pop(mi.id, None)
         self._pending_model_instance_errors.pop(mi.id, None)
         self._model_cache_by_instance.pop(mi.id, None)
+        refresh_times = getattr(self, "_model_refresh_at_by_instance", None)
+        if refresh_times is not None:
+            refresh_times.pop(mi.id, None)
         getattr(self, "_observed_managed_runtime_workloads", {}).pop(mi.id, None)
         with self._model_instance_start_lock:
             if not retain_instance:
@@ -6258,13 +6246,21 @@ class ServeManager(ContainerLogPersister):
             and model.stale is True
         )
 
+    def _record_model_cache(self, mi_id: int, model: Model) -> None:
+        self._model_cache_by_instance[mi_id] = model
+        refresh_times = getattr(self, "_model_refresh_at_by_instance", None)
+        if refresh_times is None:
+            refresh_times = {}
+            self._model_refresh_at_by_instance = refresh_times
+        refresh_times[mi_id] = time.monotonic()
+
     def _get_launch_model(
         self, mi: ModelInstance
     ) -> Tuple[Model, Optional[InferenceBackend]]:
         """Use one definition for launch planning and the child process."""
         if mi.role == 'router':
             model, definition = self._read_role_model(mi)
-            self._model_cache_by_instance[mi.id] = model
+            self._record_model_cache(mi.id, model)
             return model, definition
 
         model = self._get_model(mi)
@@ -6286,7 +6282,7 @@ class ServeManager(ContainerLogPersister):
         model = self._model_cache_by_instance.get(mi.id)
         if model is None:
             model, _ = self._read_role_model(mi)
-            self._model_cache_by_instance[mi.id] = model
+            self._record_model_cache(mi.id, model)
         return model
 
     def _read_role_model(
@@ -6312,17 +6308,28 @@ class ServeManager(ContainerLogPersister):
 
     def _refresh_model(self, mi: ModelInstance) -> Model:
         """
-        Refresh the model information from the server.
+        Refresh the model information from the server, throttled per instance
+        when a recent cached copy already exists.
 
         Args:
             mi: The model instance whose model to refresh.
 
         Returns:
-            The refreshed model.
+            The refreshed (or recently cached) model.
         """
+        cached = self._model_cache_by_instance.get(mi.id)
+        refresh_times = getattr(self, "_model_refresh_at_by_instance", None)
+        last_refresh = refresh_times.get(mi.id) if refresh_times is not None else None
+        if (
+            cached is not None
+            and last_refresh is not None
+            and (time.monotonic() - last_refresh)
+            < self._MODEL_REFRESH_MIN_INTERVAL_SECONDS
+        ):
+            return cached
         logger.debug(f"Refreshing model {mi.model_name} information from server.")
         refreshed_model, _ = self._read_role_model(mi)
-        self._model_cache_by_instance[mi.id] = refreshed_model
+        self._record_model_cache(mi.id, refreshed_model)
         return refreshed_model
 
     def _get_engine_backend(

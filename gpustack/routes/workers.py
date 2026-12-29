@@ -1414,18 +1414,15 @@ async def create_worker_status(
         worker_status_flush_buffer[user.worker.id] = input_dict
 
     if include_identity:
-        get_by_id = getattr(WorkerService, "get_by_id", None)
-        worker = None
-        if callable(get_by_id) and getattr(get_by_id, "__qualname__", None):
-            from gpustack.server.cache import fast_memory_cache_dict_and_affixes
+        from gpustack.server.cache import fast_memory_cache_dict_and_affixes
 
-            fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(
-                get_by_id
-            )
-            if fast_dict is not None:
-                worker = fast_dict.get(f"{key_prefix}{user.worker.id}{key_suffix}")
-            else:
-                worker = get_cache_by_key_sync(get_by_id, user.worker.id)
+        fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(
+            WorkerService.get_by_id
+        )
+        if fast_dict is not None:
+            worker = fast_dict.get(f"{key_prefix}{user.worker.id}{key_suffix}")
+        else:
+            worker = get_cache_by_key_sync(WorkerService.get_by_id, user.worker.id)
         if worker is None:
             worker = await WorkerService().get_by_id(user.worker.id)
         if worker is not None and worker.deleted_at is None:

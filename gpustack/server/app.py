@@ -12,7 +12,7 @@ from starlette.routing import Route
 
 from fastapi.middleware.cors import CORSMiddleware
 from gpustack.api import exceptions, middlewares
-from gpustack.api.auth import BearerTokenAuthenticator
+from gpustack.api.auth import BearerTokenAuthenticator, apply_auth_openapi_security
 from gpustack.config.config import Config
 from gpustack import envs
 from gpustack.logging import log_export_configured
@@ -179,6 +179,7 @@ def create_app(cfg: Config) -> FastAPI:
     )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)
+    apply_auth_openapi_security(app)
     if not native_inference:
         # Starlette's last-added middleware is outermost. Added after the
         # extension plugins, which may add middleware of their own, so marker

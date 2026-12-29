@@ -67,6 +67,54 @@ def test_hot_path_dependencies_are_coroutines_and_minimal_signature():
     assert params == ["request"]
 
 
+def test_openapi_preserves_auth_security_schemes_and_secured_operations():
+    """Overriding get_current_user's runtime signature must still expose all
+    four auth schemes and per-operation security in the generated OpenAPI schema."""
+    from fastapi import FastAPI
+    from gpustack.api.auth import apply_auth_openapi_security
+    from gpustack.routes.routes import api_router
+
+    app = FastAPI()
+    app.include_router(api_router)
+    apply_auth_openapi_security(app)
+    schema = app.openapi()
+
+    schemes = schema.get("components", {}).get("securitySchemes", {})
+    assert set(schemes) >= {"HTTPBasic", "HTTPBearer", "APIKeyHeader", "APIKeyCookie"}
+    assert schemes["HTTPBasic"] == {"type": "http", "scheme": "basic"}
+    assert schemes["HTTPBearer"] == {"type": "http", "scheme": "bearer"}
+    assert schemes["APIKeyHeader"] == {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+    }
+    assert schemes["APIKeyCookie"] == {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "gpustack_session",
+    }
+
+    expected_security = [
+        {"HTTPBasic": []},
+        {"HTTPBearer": []},
+        {"APIKeyHeader": []},
+        {"APIKeyCookie": []},
+    ]
+    paths = schema["paths"]
+    assert paths["/v2/models"]["get"]["security"] == expected_security
+    assert paths["/v2/workers"]["get"]["security"] == expected_security
+    assert "security" not in paths["/healthz"]["get"]
+    assert "security" not in paths["/auth/login"]["post"]
+
+    secured_ops = sum(
+        1
+        for ops in paths.values()
+        for op in ops.values()
+        if isinstance(op, dict) and op.get("security")
+    )
+    assert secured_ops >= 300
+
+
 @pytest.mark.asyncio
 async def test_get_list_params_constructs_equivalent_list_params():
     params = await get_list_params(page=2, perPage=50, watch=True, sort_by="-name")

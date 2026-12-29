@@ -286,7 +286,7 @@ def fast_memory_cache_dict_and_affixes(
     """
     if _bypass_locked_cache.get():
         return None, None, None
-    target_cache = getattr(func, "cache", cache)
+    target_cache = getattr(func, "cache", None)
     if (
         not _is_fast_memory_cache(target_cache)
         or getattr(func, "cache_key", None) is not None
@@ -335,6 +335,8 @@ def get_cache_by_key_sync(func=None, *args, **kwargs) -> Any:
     if key is None:
         if func is None:
             raise ValueError("Either func or key must be provided")
+        if getattr(func, "cache", None) is not cache:
+            return None
         key = build_cache_key(func, *args, **kwargs)
     return cache._cache.get(key)
 
