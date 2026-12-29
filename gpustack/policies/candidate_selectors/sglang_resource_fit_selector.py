@@ -101,6 +101,7 @@ def reserve_sglang_smg_ram(
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
 _VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
+_MAX_BALANCED_MANUAL_GROUPS = 16
 _TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
 _PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
 _DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
@@ -872,8 +873,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self,
         candidate: ModelInstanceScheduleCandidate,
         workers_by_id: Dict[int, Worker],
-    ) -> List[Tuple[Worker, Optional[str], List[int], object]]:
-        members = [
+    ) -> Optional[
+        List[Tuple[Worker, Optional[str], List[int], Optional[ComputedResourceClaim]]]
+    ]:
+        members: List[
+            Tuple[Worker, Optional[str], List[int], Optional[ComputedResourceClaim]]
+        ] = [
             (
                 candidate.worker,
                 candidate.gpu_type,
@@ -882,6 +887,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
         ]
         for sw in candidate.subordinate_workers or []:
+            if sw.worker_id is None or sw.worker_id not in workers_by_id:
+                return None
             members.append(
                 (
                     workers_by_id[sw.worker_id],
@@ -911,14 +918,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         candidate: ModelInstanceScheduleCandidate,
         workers_by_id: Dict[int, Worker],
     ) -> bool:
+        members = self._candidate_members(candidate, workers_by_id)
+        if members is None:
+            return False
         vrams = []
-        for worker, gpu_type, gpu_indexes, _ in self._candidate_members(
-            candidate, workers_by_id
-        ):
+        for worker, gpu_type, gpu_indexes, _ in members:
             allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            vram_dict = (allocatable.vram or {}) if allocatable else {}
             for index in gpu_indexes:
-                vrams.append(allocatable.vram.get(index, 0))
-        return bool(vrams) and max(vrams) * 0.9 <= min(vrams)
+                vrams.append(vram_dict.get(index, 0))
+        return bool(vrams) and min(vrams) > 0 and max(vrams) * 0.9 <= min(vrams)
 
     def _manual_candidate_fits_parallelism(
         self, candidate: ModelInstanceScheduleCandidate
@@ -938,24 +947,26 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_memory_utilization: float,
         request: RequestEstimateUsage,
     ) -> Tuple[bool, bool, int]:
+        members = self._candidate_members(candidate, workers_by_id)
+        if members is None:
+            return (False, False, 0)
         fits_ratio = True
         ram_ok = True
         total_ram = 0
         usable_list: List[int] = []
         counts: List[int] = []
-        for worker, gpu_type, gpu_indexes, claim in self._candidate_members(
-            candidate, workers_by_id
-        ):
+        for worker, gpu_type, gpu_indexes, claim in members:
             counts.append(len(gpu_indexes))
             totals = self._get_worker_vram_totals(worker, gpu_type)
             allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            vram_dict = (allocatable.vram or {}) if allocatable else {}
             claim_ram = claim.ram if claim else None
             total_ram += claim_ram or 0
             if self._worker_ram_overcommit_message(worker, claim_ram, gpu_type):
                 ram_ok = False
             for index in gpu_indexes:
                 total = totals.get(index, 0)
-                free = allocatable.vram.get(index, 0)
+                free = vram_dict.get(index, 0)
                 if gpu_memory_utilization > 0 and (
                     not total or free / total < gpu_memory_utilization
                 ):
@@ -1010,9 +1021,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 tuple(keys[w.id] for w in ch),
             ),
         )
-        if all(keys[w.id][0] for w in best_balanced) or not all(
-            keys[w.id][0] for w in fallback
-        ):
+        if all(keys[w.id][0] for w in best_balanced):
             return best_balanced
         return fallback
 
@@ -1021,7 +1030,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         workers: List[Worker],
         gpu_memory_utilization: float,
         gpu_type: Optional[str],
-    ) -> List[List[Worker]]:
+    ) -> List[Tuple[int, List[Worker]]]:
         non_empty = [w for w in workers if w.status and w.status.gpu_devices]
         non_empty.sort(
             key=lambda w: self._manual_multi_worker_sort_key(
@@ -1029,17 +1038,42 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             ),
             reverse=True,
         )
+        max_usable_by_worker: Dict[int, int] = {}
+        for worker in non_empty:
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            vram_dict = (allocatable.vram or {}) if allocatable else {}
+            totals = self._get_worker_vram_totals(worker, gpu_type)
+            max_usable_by_worker[worker.id] = max(
+                (
+                    self._usable_vram(
+                        totals.get(gpu.index, 0),
+                        vram_dict.get(gpu.index, 0),
+                        gpu_memory_utilization,
+                    )
+                    for gpu in worker.status.gpu_devices
+                ),
+                default=0,
+            )
         seen = set()
-        groups: List[List[Worker]] = []
+        groups: List[Tuple[int, List[Worker]]] = []
         for members in self._similar_worker_sets(non_empty, gpu_type):
             for group in (*self._split_by_gpu_count(members), members):
                 if len(group) < 2:
                     continue
+                if (
+                    self._gpu_count
+                    and sum(len(w.status.gpu_devices) for w in group) < self._gpu_count
+                ):
+                    continue
                 sig = tuple(sorted(w.id for w in group))
                 if sig not in seen:
                     seen.add(sig)
-                    groups.append(group)
-        return groups
+                    top_two = sorted(
+                        (max_usable_by_worker[w.id] for w in group), reverse=True
+                    )[:2]
+                    groups.append((top_two[1], group))
+        groups.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        return groups[:_MAX_BALANCED_MANUAL_GROUPS]
 
     def _manual_select_balanced_multi_worker_candidates(
         self,
@@ -1064,25 +1098,45 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return default_candidates
 
         workers_by_id = {w.id: w for w in workers}
-        balanced_candidates: List[
-            Tuple[Tuple[bool, bool, int], ModelInstanceScheduleCandidate]
-        ] = []
-        for group in self._balanced_manual_groups(
-            workers, gpu_memory_utilization, gpu_type
+        if default_candidates:
+            default_cand = default_candidates[0]
+            default_fits_par = self._manual_candidate_fits_parallelism(default_cand)
+            default_rank = self._manual_candidate_rank(
+                default_cand, workers_by_id, gpu_memory_utilization, request
+            )
+            default_balanced = self._candidate_has_similar_vram(
+                default_cand, workers_by_id
+            )
+            if default_balanced and default_fits_par and default_rank[0]:
+                self._messages = default_messages
+                return default_candidates
+
+        saved = list(self._messages)
+        try:
+            eligible_workers = [
+                w
+                for w in workers
+                if w.status
+                and w.status.gpu_devices
+                and self._validate_distributed_limit_per_worker(w)
+            ]
+        finally:
+            self._messages = saved
+        if len(eligible_workers) < 2:
+            self._messages = default_messages
+            return default_candidates
+
+        best_rank: Optional[Tuple[bool, bool, int]] = None
+        best_candidate: Optional[ModelInstanceScheduleCandidate] = None
+        for upper_bound, group in self._balanced_manual_groups(
+            eligible_workers, gpu_memory_utilization, gpu_type
         ):
-            saved = list(self._messages)
-            try:
-                eligible = [
-                    w for w in group if self._validate_distributed_limit_per_worker(w)
-                ]
-            finally:
-                self._messages = saved
-            if len(eligible) < 2:
-                continue
+            if best_rank is not None and upper_bound <= best_rank[2]:
+                break
             saved = list(self._messages)
             try:
                 trial = super()._manual_select_multi_worker_multi_gpu_candidates(
-                    eligible, gpu_memory_utilization, request, gpu_type
+                    group, gpu_memory_utilization, request, gpu_type
                 )
             finally:
                 self._messages = saved
@@ -1095,28 +1149,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     rank = self._manual_candidate_rank(
                         candidate, workers_by_id, gpu_memory_utilization, request
                     )
-                    balanced_candidates.append((rank, candidate))
+                    if rank[0] and (best_rank is None or rank > best_rank):
+                        best_rank = rank
+                        best_candidate = candidate
 
-        if not balanced_candidates:
+        if best_candidate is None:
             self._messages = default_messages
             return default_candidates
-
-        best_rank, best_candidate = max(balanced_candidates, key=lambda item: item[0])
-        if default_candidates:
-            default_cand = default_candidates[0]
-            default_fits_par = self._manual_candidate_fits_parallelism(default_cand)
-            default_rank = self._manual_candidate_rank(
-                default_cand, workers_by_id, gpu_memory_utilization, request
-            )
-            default_balanced = self._candidate_has_similar_vram(
-                default_cand, workers_by_id
-            )
-            if default_balanced and default_fits_par and default_rank >= best_rank:
-                self._messages = default_messages
-                return default_candidates
-            if default_fits_par and default_rank[0] and not best_rank[0]:
-                self._messages = default_messages
-                return default_candidates
 
         self._messages = initial_messages
         return [best_candidate]

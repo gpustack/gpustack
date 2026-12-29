@@ -1200,3 +1200,91 @@ async def test_manual_placement_vram_balance_skips_busy_distributed_peer(
     assert _selected_worker_names(candidate) == {workers[0].name, workers[1].name}
     assert not candidate.overcommit
     assert not any("only one distributed" in msg for msg in selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_manual_placement_vram_balance_rejects_infeasible_balanced_group(
+    config, catalog
+):
+    workers = _balanced_vram_workers([3, 2, 2], [80, 48, 48])
+    for worker in workers[1:]:
+        worker.system_reserved.ram = worker.status.memory.total - (2 << 30)
+    selector = _balanced_selector(
+        config,
+        workers,
+        backend_parameters=["--tp=2", "--pp-size=2"],
+        gpus_per_replica=4,
+        ram_claim_gib=30,
+    )
+    candidates = await selector.select_candidates(workers)
+    assert candidates == []
+
+
+def test_manual_placement_vram_balance_defensive_none_vram_and_missing_worker(
+    config, catalog, monkeypatch
+):
+    from dataclasses import replace
+
+    from gpustack.policies.base import (
+        Allocatable,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.policies.candidate_selectors.base_candidate_selector import (
+        RequestEstimateUsage,
+    )
+    from gpustack.schemas.models import (
+        ComputedResourceClaim,
+        ModelInstanceSubordinateWorker,
+    )
+
+    workers = _balanced_vram_workers([2, 2], [48, 48])
+    selector = _balanced_selector(
+        config,
+        workers,
+        backend_parameters=["--tp=2", "--pp-size=2"],
+        gpus_per_replica=4,
+    )
+    workers_by_id = {w.id: w for w in workers}
+    missing_candidate = ModelInstanceScheduleCandidate(
+        worker=workers[0],
+        gpu_indexes=[0, 1],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 2 << 30, 1: 2 << 30}),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=99999,
+                worker_name="missing",
+                worker_ip="10.0.0.99",
+                total_gpus=2,
+                gpu_indexes=[0, 1],
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={0: 2 << 30, 1: 2 << 30}
+                ),
+            )
+        ],
+    )
+    request = RequestEstimateUsage(ram=0, vram=4 << 30)
+    assert selector._candidate_members(missing_candidate, workers_by_id) is None
+    assert (
+        selector._candidate_has_similar_vram(missing_candidate, workers_by_id) is False
+    )
+    assert selector._manual_candidate_rank(
+        missing_candidate, workers_by_id, 0.5, request
+    ) == (False, False, 0)
+
+    valid_candidate = replace(
+        missing_candidate,
+        subordinate_workers=[
+            missing_candidate.subordinate_workers[0].model_copy(
+                update={"worker_id": workers[1].id, "worker_name": workers[1].name}
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        selector,
+        "get_worker_allocatable_resource",
+        lambda worker, gpu_type: Allocatable(vram=None, ram=0),
+    )
+    assert selector._candidate_has_similar_vram(valid_candidate, workers_by_id) is False
+    assert selector._manual_candidate_rank(
+        valid_candidate, workers_by_id, 0.5, request
+    ) == (False, False, 0)
