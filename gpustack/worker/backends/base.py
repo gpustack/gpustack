@@ -2568,6 +2568,9 @@ exec "$@"
         See _resolve_image for resolution details.
         """
         image_name, target_version = self._resolve_image(backend)
+        # Bundled programs are identified by the catalog reference before
+        # a registry or namespace override rewrites the pull address.
+        self._resolved_image_reference = image_name
         if image_name is None:
             return None
         # Update model backend service version at upper layer if we detected it

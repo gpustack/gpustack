@@ -704,6 +704,59 @@ async def test_sglang_dp_checks_allocated_workers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize(
+    'version,policy,local_only',
+    [
+        ('1.0.0', '--policy=cache_aware', True),
+        (None, '--policy=cache_aware', True),
+        ('1.0.0', '--dp-rank-policy=least_tokens', True),
+        ('1.0.0', '--policy=session_aware', False),
+        ('1.0.0', '--policy=round_robin', False),
+        ('0.5.23', '--policy=cache_aware', False),
+    ],
+)
+async def test_sglang_publisher_topology_filters_only_spanning_candidates(
+    config, manual_sglang_metadata, manual, version, policy, local_only
+):
+    workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:1]
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend=BackendEnum.SGLANG,
+        backend_version=version,
+        scheduler_validation='warn',
+        backend_parameters=['--tp=2', '--attn-dp-size=2', policy],
+        gpu_selector=(
+            GPUSelector(gpu_ids=[f'{w.name}:cuda:0' for w in workers])
+            if manual
+            else None
+        ),
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+    )
+    spanning = await selector.select_candidates(workers)
+    assert bool(spanning) is not local_only, selector.get_messages()
+    if local_only:
+        assert 'one worker' in ' '.join(selector.get_messages())
+
+    worker = linux_nvidia_5_a100_80gx2()
+    if manual:
+        model.gpu_selector = GPUSelector(
+            gpu_ids=[f'{worker.name}:cuda:{i}' for i in range(2)]
+        )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+    )
+    local = await selector.select_candidates([worker])
+    assert local and not local[0].subordinate_workers, selector.get_messages()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
 @pytest.mark.parametrize("policy", ["strict", "warn"])
 @pytest.mark.parametrize("manual", [False, True])

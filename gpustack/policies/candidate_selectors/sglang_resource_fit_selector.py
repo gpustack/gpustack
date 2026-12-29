@@ -81,7 +81,10 @@ from gpustack.utils.unit import byte_to_gib, byte_to_mib
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_instance_workers import (
     SGLANG_MULTI_NODE_DP_ERROR,
+    SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
+    parse_sglang_routing,
     sglang_attention_tp_error,
+    sglang_native_router_mode,
     sglang_parallelism,
     sglang_runner_version,
     sglang_speculative_algorithm,
@@ -212,6 +215,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             families_by_owner=families_by_owner,
         )
         self._managed_sglang = managed_sglang
+        self._requires_local_publishers = False
+        if managed_sglang and model.disaggregation is None:
+            _, routing = parse_sglang_routing(
+                model.backend_parameters, native=sglang_native_router_mode(model)
+            )
+            self._requires_local_publishers = routing.needs_kv_events
 
         self._vram_claim = 0
         self._ram_claim = 0
@@ -420,6 +429,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
         declared = self._get_nnodes()
         actual = 1 + len(candidate.subordinate_workers or [])
+        # A single advertised loopback endpoint cannot reach remote publishers,
+        # even if the deployment permits engine compatibility warnings.
+        if actual > 1 and self._requires_local_publishers:
+            self._add_message(SGLANG_ROUTING_PUBLISHER_NODE_ERROR)
+            return False
         # The Worker renders TP from its own devices. Each stage therefore
         # fills one Worker, and all Workers must render the same TP.
         if self._local_tp_stages is not None and (

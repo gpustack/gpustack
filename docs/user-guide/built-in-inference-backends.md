@@ -132,11 +132,32 @@ SGLang Diffusion also supports image and video generation. Verified image models
 
 #### Data-parallel routing
 
-For non-PD language models, GPUStack starts a CPU Router on the primary worker when the Engine has multiple DP ranks. All ranks share one Engine API.
+When a non-PD language model has multiple DP ranks, the gateway selects a replica. GPUStack runs a CPU Router on each replica's primary worker. All ranks share one Engine API. The native `sgl-router` serves `/metrics` on the Router API port.
 
-- With a SGLang 1.0+ Runner, use `--dp-size=2` on one worker or `--tp-size=2 --attn-dp-size=2` across two workers with one GPU each. Use only one of the two DP options. Replace the legacy `--dp-size=N --enable-dp-attention` with `--attn-dp-size=N`.
-- The native `sgl-router` defaults to `least_in_flight`. Set `--policy=round_robin` or `--dp-rank-policy=round_robin` to alternate ranks. The Router serves `/metrics` on its API port.
-- For `cache_aware`, `random`, `power_of_two`, or `manual`, select SGLang `0.5.23` with `sglang-router` `0.3.2`. Its default is `cache_aware`. GPUStack rejects unsupported explicit policies.
+With a SGLang 1.0+ Runner, use `--dp-size=2` on one worker or `--tp-size=2 --attn-dp-size=2` for attention DP on one or two workers. Use only one of the two DP options. Replace the legacy `--dp-size=N --enable-dp-attention` with `--attn-dp-size=N`.
+
+On compatible GPUStack Runners, `--policy` selects the Engine policy and `--dp-rank-policy` breaks ties or selects a rank when there is no match.
+
+- `--policy=session_aware` keeps requests with the same nonempty `x-session-id` on the same rank within the replica. Only this policy accepts a custom header such as `--session-id-header=session-id`.
+- `--policy=cache_aware` gives `x-session-id` priority. Without it, the Router prefers the longest cached prefix. GPUStack mounts a read-only tokenizer copy. Use a model directory with regular `tokenizer.json` and `tokenizer_config.json` files.
+- The default rank policy is `least_in_flight`. Use `--dp-rank-policy=round_robin` to alternate ranks or `--dp-rank-policy=least_tokens` to balance token load. Missing or stale reports fall back to `least_in_flight`. The aliases `--policy=round_robin` and `--policy=least_in_flight` still work.
+
+Native `cache_aware` and `least_tokens` require one worker per replica. GPUStack reserves one loopback KV event port per rank. With `least_tokens` it also reserves one load port per rank, even without cache routing. Load ports listen on all interfaces. Restrict access to these ports and let GPUStack configure both publishers.
+
+To use the same key at both layers, set `--dp-size=2 --policy=cache_aware`, configure [Policy routing](../tutorials/routing-with-lb-policies.md) with the following route settings and send `x-session-id: conversation-42` on each request. Gateway policies can move a conversation to another replica with a separate cache.
+
+```json
+{
+  "plugins": {
+    "session-affinity": {
+      "enabled": true,
+      "sessionKeys": [{"header": "x-session-id"}]
+    }
+  }
+}
+```
+
+SGLang `0.5.23` with `sglang-router` `0.3.2` defaults to the legacy `cache_aware` policy and also supports `random`, `power_of_two`, `round_robin` and `manual`. GPUStack rejects incompatible explicit policies.
 
 Upgrade the server and participating workers before deploying a native Router.
 

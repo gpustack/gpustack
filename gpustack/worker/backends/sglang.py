@@ -1,6 +1,5 @@
 import logging
 import os
-from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum
@@ -74,17 +73,24 @@ from gpustack.worker.backends.base import (
 )
 
 from gpustack.validation.scheduler import EngineValidation
+from gpustack.worker.tokenizer_assets import (
+    SGLANG_TOKENIZER_DIR,
+    read_sglang_tokenizer_source,
+)
 from gpustack.utils.model_instance_workers import (
+    SGLangRouting,
     explicit_sglang_runner,
     sglang_algorithm_name,
     get_model_instance_workloads,
     is_native_sglang_version,
-    sglang_policy_parameters,
+    parse_sglang_routing,
     sglang_smg_mode,
     sglang_parallelism,
+    sglang_runner_for_image,
     uses_native_sglang_router,
     validate_sglang_dpa_version,
     validate_sglang_diffusion_version,
+    validate_sglang_routing_engine,
 )
 
 
@@ -143,19 +149,43 @@ def split_sglang_smg_parameters(
     router_version: Optional[str],
     *,
     tokenized: bool = False,
-) -> Tuple[List[str], str]:
+) -> Tuple[List[str], SGLangRouting]:
     """Split policy flags for the supported SMG command and reject known mismatches."""
     version = normalize_sglang_smg_router_version(router_version)
-    engine, policy, _ = sglang_policy_parameters(
+    return parse_sglang_routing(
         parameters, tokenized=tokenized, native=version == SGLANG_NATIVE_ROUTER_VERSION
     )
-    return engine, policy
+
+
+def _native_router_arguments(routing: SGLangRouting) -> List[str]:
+    args = []
+    if routing.needs_tokenizer:
+        # Tokenize for routing, but leave the Engine in charge of rendering
+        # the original messages and applying its own template defaults.
+        args.extend(
+            [
+                "--tokenizer-path",
+                f"{SGLANG_TOKENIZER_DIR}/tokenizer.json",
+                "--disable-input-ids-forwarding",
+            ]
+        )
+    else:
+        args.append("--no-tokenizer")
+    for option, value in (
+        ("--chat-routing", routing.chat_routing),
+        ("--policy", routing.policy),
+        ("--session-id-header", routing.session_id_header),
+        ("--dp-rank-policy", routing.rank_policy),
+    ):
+        if value is not None:
+            args.extend((option, value))
+    return args
 
 
 def build_sglang_smg_workload(
     name: str,
     image: str,
-    policy: str,
+    routing: SGLangRouting,
     component: ModelInstanceComponent,
     worker_ip: str,
     engine_url: str,
@@ -180,9 +210,7 @@ def build_sglang_smg_workload(
                 "Native sgl-router requires a model name and shared metrics"
             )
         command = ["sgl-router"]
-        args.extend(
-            [f"--model-id={model_name}", "--no-tokenizer", "--dp-rank-policy", policy]
-        )
+        args.extend([f"--model-id={model_name}", *_native_router_arguments(routing)])
     else:
         if component.metrics_port is None:
             raise ValueError("sglang-router requires a separate metrics port")
@@ -190,7 +218,7 @@ def build_sglang_smg_workload(
         args.extend(
             [
                 "--policy",
-                policy,
+                routing.policy,
                 "--prometheus-host",
                 worker_ip,
                 "--prometheus-port",
@@ -334,10 +362,10 @@ class SGLangServer(InferenceServer):
                 "Managed components require ordinary multi-rank SGLang DP/DPA"
             )
         if not managed and self._model.disaggregation is None:
-            _, _, policy_requested = sglang_policy_parameters(
+            _, routing = parse_sglang_routing(
                 self._model.backend_parameters, native=None
             )
-            if policy_requested:
+            if routing.requested:
                 raise ValueError(
                     "--policy and --dp-rank-policy require a managed paired SMG component"
                 )
@@ -374,9 +402,11 @@ class SGLangServer(InferenceServer):
                         else "sglang-router 0.3.2"
                     ),
                 )
-            split_sglang_smg_parameters(
+            _, routing = split_sglang_smg_parameters(
                 self._model.backend_parameters, self._smg_router_version
             )
+            if routing.needs_kv_events or routing.policy == "session_aware":
+                self._validate_bundled_router(image, routing)
 
         command = self._get_configured_entrypoint(["sglang", "serve"])
 
@@ -410,6 +440,10 @@ class SGLangServer(InferenceServer):
             for message in validation.warnings:
                 logger.warning("Instance %s: %s", self._model_instance.name, message)
 
+        if managed and routing.needs_tokenizer:
+            # Reject unusable files before handing the GPU workload to the
+            # parent. Snapshot creation still rechecks the files after startup.
+            read_sglang_tokenizer_source(self._model_path)
         self._record_injected_parameters(injected, env)
 
         self._create_workload(
@@ -420,6 +454,23 @@ class SGLangServer(InferenceServer):
             env=env,
             image=image,
         )
+
+    def _validate_bundled_router(self, image: str, routing: SGLangRouting) -> None:
+        # The standalone 0.1.0 distribution and the Runner's native binary
+        # share a version number but do not support the same rank policies.
+        reference = getattr(self, "_resolved_image_reference", None) or image
+        runner = sglang_runner_for_image(reference)
+        measured = (self._resolved_image_dependencies or {}).get("sglang")
+        if (
+            not runner
+            or not is_native_sglang_version(runner.service_version)
+            or (measured and Version(measured).public != runner.service_version)
+        ):
+            option = routing.policy or routing.rank_policy
+            raise ValueError(
+                f"SGLang routing with {option} requires a known SGLang 1.0+ "
+                "Runner with a compatible bundled sgl-router."
+            )
 
     def _create_workload(
         self,
@@ -525,7 +576,7 @@ class SGLangServer(InferenceServer):
         if not callable(callback):
             raise ValueError("Managed SGLang requires the parent preparation channel")
         router_version = normalize_sglang_smg_router_version(self._smg_router_version)
-        _, policy = split_sglang_smg_parameters(
+        _, routing = split_sglang_smg_parameters(
             self._model.backend_parameters, router_version
         )
         mi, worker = self._model_instance, self._worker
@@ -533,8 +584,6 @@ class SGLangServer(InferenceServer):
         dp_size, _, _ = sglang_parallelism(self._model.backend_parameters)
         bands = mi.named_ports or {}
         native = router_version == SGLANG_NATIVE_ROUTER_VERSION
-        # Auto placement can reserve ports before the Runner has been selected.
-        layout = replace(layout, native_router=native)
         required = tuple(name for name, _, _ in layout.port_requests())
         if any(name not in bands for name in required):
             raise ValueError("SGLang component ports have not been reserved")
@@ -572,7 +621,7 @@ class SGLangServer(InferenceServer):
                 metrics_port=None if native else bands[SGLANG_SMG_METRICS_BAND].base,
             )
             name = f"{mi.name}-r{mi.restart_count or 0}-smg-a0"
-            smg = self._smg_workload_plan(name, image, policy, component)
+            smg = self._smg_workload_plan(name, image, routing, component)
             manifests.append(
                 ModelInstanceWorkload(
                     name=name,
@@ -584,12 +633,12 @@ class SGLangServer(InferenceServer):
             plans.append(self._transform_workload_plan(smg, accelerator_free=True))
         callback(manifests, plans)
 
-    def _smg_workload_plan(self, name, image, policy, component) -> WorkloadPlan:
+    def _smg_workload_plan(self, name, image, routing, component) -> WorkloadPlan:
         """Build an independent CPU-only router using the selected Engine image."""
         return build_sglang_smg_workload(
             name,
             image,
-            policy,
+            routing,
             component,
             self._worker.ip,
             f"http://{self._model_instance.worker_ip}:{self._model_instance.port}",
@@ -777,8 +826,9 @@ class SGLangServer(InferenceServer):
 
         # Add user-defined backend parameters
         user_backend_parameters = self._flatten_backend_param()
+        routing = None
         if get_model_instance_workloads(self._model_instance) is not None:
-            user_backend_parameters, _ = split_sglang_smg_parameters(
+            user_backend_parameters, routing = split_sglang_smg_parameters(
                 user_backend_parameters, self._smg_router_version, tokenized=True
             )
         # A command or entrypoint can already set the fraction used for placement.
@@ -820,9 +870,18 @@ class SGLangServer(InferenceServer):
                 arguments.extend(["--served-model-name", name])
 
         layout = self._port_layout(arguments)
+        if routing is not None:
+            validate_sglang_routing_engine(
+                routing, [*(entrypoint or []), *arguments], model_path=self._model_path
+            )
+            arguments.extend(layout.publisher_arguments(self._model_instance))
         layout.validate_runtime_port_demand(
             self._model_instance,
-            [*(entrypoint or []), *arguments] if layout.kv_events else arguments,
+            (
+                [*(entrypoint or []), *arguments]
+                if layout.kv_events or layout.publishes_kv_events
+                else arguments
+            ),
         )
         if port_bindings.enforce_parameters:
             port_bindings.validate_parameters(arguments)
@@ -1033,8 +1092,12 @@ class SGLangServer(InferenceServer):
 
     def _port_layout(self, parameters: Optional[List[str]] = None) -> SGLangPortLayout:
         """Refine possible CP port demand using the launch's cached model config."""
+        native = self._smg_router_version == SGLANG_NATIVE_ROUTER_VERSION
         layout = sglang_port_layout_for_instance(
-            self._model, self._model_instance, backend_family=self._backend_family
+            self._model,
+            self._model_instance,
+            backend_family=self._backend_family,
+            native_router=native,
         )
         tokenized = parameters is not None
         parameters = (
@@ -1068,6 +1131,7 @@ class SGLangServer(InferenceServer):
             self._model_instance,
             is_mla=is_mla,
             backend_family=self._backend_family,
+            native_router=native,
         )
 
     def _port_bindings(

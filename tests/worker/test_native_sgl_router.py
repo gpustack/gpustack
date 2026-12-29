@@ -1,22 +1,30 @@
 """Native sgl-router creation and recovery with a shared Engine API."""
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from httpx import ReadTimeout
+from gpustack_runtime import envs as runtime_envs
+from gpustack_runtime.deployer import DockerDeployer, KubernetesDeployer
 
 from gpustack.api.exceptions import InvalidException
 from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstanceWorkloadStateEnum,
     ModelPublic,
+    PortBand,
 )
 from tests.worker import test_serve_manager_lifecycle as lifecycle
+from tests.worker import test_sglang_smg_deployer as deployer
 
 # Use the same two-worker runtime and reporting API as managed SMG recovery.
 manager = lifecycle.manager
 managed = lifecycle.managed
 smg = lifecycle.smg
+docker_client = deployer.docker_client
+kube_client = deployer.kube_client
 pytestmark = pytest.mark.parametrize('manager', [1], indirect=True)
 
 
@@ -133,6 +141,263 @@ def pending_native_router(existing_pending_router):
     s = existing_pending_router
     s.runtime.pop()
     return s
+
+
+@pytest.fixture
+def cache_router(pending_native_router, tmp_path, monkeypatch):
+    s = pending_native_router
+    s.serve._config.cache_dir = str(tmp_path / 'cache')
+    source = tmp_path / 'model'
+    source.mkdir()
+    for name in ('tokenizer.json', 'tokenizer_config.json', 'weights.safetensors'):
+        (source / name).write_text('{}')
+    s.instance.resolved_path = str(source)
+    s.instance.backend_version = '1.0.0'
+    s.instance.distributed_servers.workloads = lifecycle._local_manifest(s)
+    s.instance.distributed_servers.subordinate_workers = []
+    s.instance.named_ports = {
+        '_sglang_kv_events': PortBand(base=40100, count=2),
+        '_sglang_load': PortBand(base=40200, count=2),
+    }
+    s.instance.ports.extend([40100, 40200])
+    s.model.backend_parameters += [
+        '--policy=cache_aware',
+        '--dp-rank-policy=least_tokens',
+    ]
+    s.snapshots = []
+
+    def create(plan, directory, *, before_create):
+        before_create()
+        s.snapshots.append(directory)
+        s.create(plan)
+
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.create_sglang_smg_workload',
+        create,
+        raising=False,
+    )
+    return s
+
+
+def test_cache_router_reuses_snapshot_and_releases_it_only_after_engine_stop(
+    cache_router,
+):
+    s = cache_router
+    _sync(s)
+    _sync(s)
+    assert len(s.snapshots) == 1
+    snapshot = s.snapshots[0]
+    assert {p.name for p in snapshot.iterdir()} == {
+        'tokenizer.json',
+        'tokenizer_config.json',
+    }
+    inode = snapshot.stat().st_ino
+    first = s.create.call_args.args[0]
+    args = first.containers[0].execution.args
+    assert 'cache_aware' in args and 'least_tokens' in args
+    assert '--tokenizer-path' in args and '--no-tokenizer' not in args
+    assert first.containers[0].image == 'mirror/engine:v1'
+
+    item = lifecycle._local_manifest(s)[-1]
+    assert s.serve._stop_smg(s.instance, item)
+    assert snapshot.exists()
+    lifecycle._pending_cpu(s)
+    _sync(s)
+    assert s.snapshots == [snapshot, snapshot]
+    assert snapshot.stat().st_ino == inode
+    assert s.create.call_args.args[0].containers[0].execution.args == args
+    assert s.serve._stop_managed_model_instance(s.instance, delete_logs=False)
+    assert not snapshot.exists()
+
+
+@pytest.mark.parametrize('changed', ['path', 'ports'])
+def test_cache_router_does_not_claim_an_attempt_after_inputs_change(
+    cache_router, monkeypatch, changed
+):
+    from gpustack.worker.tokenizer_assets import prepare_sglang_tokenizer
+
+    s = cache_router
+
+    def prepare(*args, **kwargs):
+        directory = prepare_sglang_tokenizer(*args, **kwargs)
+        if changed == 'path':
+            s.instance.resolved_path += '-other'
+        else:
+            s.instance.named_ports['_sglang_load'].base += 10
+        return directory
+
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.prepare_sglang_tokenizer', prepare, raising=False
+    )
+    _sync(s)
+    assert s.instance.distributed_servers.smg_create_attempt is None
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+@pytest.mark.parametrize('fault', ['tokenizer', 'band', 'version'])
+def test_cache_router_preparation_failure_reports_reason_before_claim(
+    cache_router, fault
+):
+    s = cache_router
+    if fault == 'tokenizer':
+        s.instance.resolved_path += '-missing'
+    elif fault == 'band':
+        del s.instance.named_ports['_sglang_load']
+    else:
+        s.instance.backend_version = '0.5.23'
+    _sync(s)
+    s.create.assert_not_called()
+    s.delete.assert_not_called()
+    assert s.instance.distributed_servers.smg_create_attempt is None
+    assert any(
+        'SMG recovery is blocked' in (call.kwargs['report'].state_message or '')
+        for call in s.client.model_instances.report_workloads.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    'failure,reason',
+    [
+        ('docker', 'outside the Docker Worker mounts'),
+        ('kubernetes', 'requires the tokenizer Worker node'),
+        ('contract', '_container_matches_spec'),
+    ],
+)
+def test_cache_router_mount_failure_does_not_consume_attempt(
+    cache_router, request, monkeypatch, failure, reason
+):
+    s = cache_router
+    s.model.restart_on_error = True
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.create_sglang_smg_workload',
+        deployer.create_sglang_smg_workload,
+    )
+    if failure == 'kubernetes':
+        client = request.getfixturevalue('kube_client')
+        client.call_api.side_effect = deployer._kube_request
+        monkeypatch.setattr(runtime_envs, 'GPUSTACK_RUNTIME_KUBERNETES_NODE_NAME', '')
+        monkeypatch.setattr(
+            KubernetesDeployer, '_get_default_node_name', lambda self: 'node'
+        )
+    else:
+        client = request.getfixturevalue('docker_client')
+        if failure == 'contract':
+            monkeypatch.delattr(DockerDeployer, '_container_matches_spec')
+        else:
+            monkeypatch.setattr(
+                runtime_envs, 'GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT', True
+            )
+            monkeypatch.setattr(
+                DockerDeployer, '_find_self_container', lambda self: Mock(attrs={})
+            )
+
+    for _ in range(2):
+        engine, router = _sync(s)
+        assert engine.component.ready
+        assert router.state == ModelInstanceWorkloadStateEnum.PENDING
+        assert s.instance.distributed_servers.smg_create_attempt is None
+    reports = [
+        c.kwargs['report']
+        for c in s.client.model_instances.report_workloads.call_args_list
+    ]
+    assert all(report.smg_create_attempt is None for report in reports)
+    assert any(reason in (report.state_message or '') for report in reports)
+    if failure == 'kubernetes':
+        assert all(c.args[1] == 'GET' for c in client.call_api.call_args_list)
+    else:
+        client.containers.create.assert_not_called()
+    s.delete.assert_not_called()
+
+
+@pytest.mark.parametrize('create_fails', [False, True])
+def test_cache_router_uses_same_attempt_after_mount_is_fixed(
+    cache_router, docker_client, monkeypatch, create_fails
+):
+    s = cache_router
+    s.model.restart_on_error = False
+    mounts = []
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.create_sglang_smg_workload',
+        deployer.create_sglang_smg_workload,
+    )
+    monkeypatch.setattr(
+        runtime_envs, 'GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT', True
+    )
+    monkeypatch.setattr(
+        DockerDeployer,
+        '_find_self_container',
+        lambda self: Mock(attrs={'Mounts': mounts}),
+    )
+    assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.PENDING
+    assert s.instance.distributed_servers.smg_create_attempt is None
+    docker_client.containers.create.assert_not_called()
+    mounts.append(
+        dict(Type='bind', Source='/host/cache', Destination=s.serve._config.cache_dir)
+    )
+    router_name = s.instance.distributed_servers.workloads[-1].name
+
+    def create(**options):
+        assert s.instance.distributed_servers.smg_create_attempt == 0
+        if create_fails:
+            raise RuntimeError('runtime unavailable')
+        if options['name'] == f'{router_name}-run-0':
+            s.runtime.append(
+                SimpleNamespace(
+                    name=router_name,
+                    labels=options['labels'],
+                    state=lifecycle.WorkloadStatusStateEnum.RUNNING,
+                )
+            )
+        return Mock(id=options['name'], status='created')
+
+    docker_client.containers.create.side_effect = create
+    engine, router = _sync(s)
+    assert engine.component.ready
+    assert router.name == router_name
+    assert router.state == (
+        ModelInstanceWorkloadStateEnum.STOPPED
+        if create_fails
+        else ModelInstanceWorkloadStateEnum.RUNNING
+    )
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    assert docker_client.containers.create.call_count == (1 if create_fails else 2)
+    s.delete.assert_not_called()
+
+
+def test_load_only_router_recovery_does_not_mount_tokenizer(cache_router):
+    s = cache_router
+    s.model.backend_parameters.remove('--policy=cache_aware')
+    s.instance.resolved_path = None
+    _sync(s)
+    assert s.snapshots == []
+    args = s.create.call_args.args[0].containers[0].execution.args
+    assert 'least_tokens' in args and '--no-tokenizer' in args
+
+
+def test_cache_router_conflict_adopts_matching_attempt_without_delete(
+    cache_router, monkeypatch
+):
+    from gpustack.worker.sglang_smg_deployer import SGLangSMGConflict
+
+    s = cache_router
+
+    def conflict(plan, directory, *, before_create):
+        before_create()
+        s.snapshots.append(directory)
+        s.create(plan)
+        raise SGLangSMGConflict()
+
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.create_sglang_smg_workload',
+        conflict,
+        raising=False,
+    )
+    _sync(s)
+    assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.RUNNING
+    assert len(s.snapshots) == 1
+    assert s.create.call_count == 1
+    s.delete.assert_not_called()
 
 
 def test_pending_native_router_waits_during_runtime_outage(pending_native_router):

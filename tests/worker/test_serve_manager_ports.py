@@ -1553,6 +1553,15 @@ def test_sglang_component_ports_preserve_engine_and_connecting_layout(
             '40000-40012',
         ),
         ('SGLang', ['--dp=4'], [4], True, [], '40000-40003'),
+        ('SGLang', ['--dp=2', '--policy=cache_aware'], [2], True, [], '40000-40005'),
+        (
+            'SGLang',
+            ['--tp=2', '--attn-dp-size=2', '--dp-rank-policy=least_tokens'],
+            [2],
+            True,
+            [],
+            '40000-40020',
+        ),
         ('SGLang', ['--attn-dp-size=4', '--tp-size=4'], [4], True, [], '40000-40016'),
         (
             'SGLang',
@@ -1643,6 +1652,74 @@ def test_native_sglang_router_shares_its_api_without_reducing_engine_ports(
     }
     assert mi.named_ports['_sglang_connecting'].count == width
     assert model_instance_ports(mi, 1) == set(range(40000, 40002 + width))
+
+
+@pytest.mark.parametrize(
+    'options,rank_count,internal',
+    [
+        (['--dp-size=2'], 2, 1),
+        (['--tp-size=2', '--attn-dp-size=2'], 2, 14),
+        (['--data-parallel-size=4'], 4, 1),
+    ],
+)
+@pytest.mark.parametrize(
+    'policy', [[], ['--policy=cache_aware'], ['--policy=session_aware']]
+)
+def test_sglang_load_feed_reserves_distinct_per_rank_bands(
+    options, rank_count, internal, policy
+):
+    from gpustack.utils.sglang_port_layout import sglang_port_layout_for_instance
+    from gpustack.worker.port_reservations import model_instance_ports
+
+    manager = _manager()
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version='1.0.0',
+        backend_parameters=[*options, *policy, '--dp-rank-policy=least_tokens'],
+    )
+    unavailable = set()
+    for instance_id in (1, 2):
+        mi = _instance(instance_id, role=None, cards=rank_count)
+        mi.distributed_servers = DistributedServers(workloads=[])
+        manager._select_ports(
+            mi, model, BackendEnum.SGLANG, set(unavailable), PORT_RANGE
+        )
+        reserved = model_instance_ports(mi, 1)
+        assert len(reserved) == 2 + internal + 2 * rank_count
+        assert not reserved & unavailable
+        unavailable.update(reserved)
+        kv = mi.named_ports['_sglang_kv_events']
+        load = mi.named_ports['_sglang_load']
+        assert kv.count == load.count == rank_count
+        layout = sglang_port_layout_for_instance(model, mi)
+        layout.validate_runtime_port_demand(mi, options)
+        binding = layout.bind(mi, mi.worker_ip)
+        assert set(binding.declared_ports) == reserved - {
+            mi.named_ports['_sglang_smg_api'].base
+        }
+        args = layout.publisher_arguments(mi)
+        assert args[0] == '--kv-events-config'
+        assert f'tcp://127.0.0.1:{kv.base}' in args[1]
+        assert args[2:] == ['--load-publish-endpoint', f'tcp://*:{load.base}']
+
+
+def test_sglang_partial_load_range_never_publishes_an_allocation():
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version='1.0.0',
+        backend_parameters=['--dp=2', '--dp-rank-policy=least_tokens'],
+    )
+    mi = _instance(role=None, cards=2)
+    mi.distributed_servers = DistributedServers(workloads=[])
+    with pytest.raises(network.PortRangeExhaustedError):
+        _manager()._select_ports(mi, model, BackendEnum.SGLANG, set(), '40000-40005')
+    assert mi.port is None and not mi.ports and not mi.named_ports
 
 
 def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():

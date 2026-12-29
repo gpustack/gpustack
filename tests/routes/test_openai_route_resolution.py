@@ -387,6 +387,8 @@ async def test_server_proxy_sends_component_specific_payload(
             'Content-Type': 'application/json',
             'X-Data-Parallel-Rank': '9',
             'X-SMG-Routing-Key': 'conversation-123',
+            'X-Session-Id': 'router-session',
+            'Session-Id': 'gateway-session',
         }
         async with ClientSession() as client:
             request.app.state.http_client = client
@@ -403,6 +405,8 @@ async def test_server_proxy_sends_component_specific_payload(
     assert data == payload
     assert headers.get('X-Data-Parallel-Rank') == '9'
     assert headers.get('X-SMG-Routing-Key') == 'conversation-123'
+    assert headers.get('X-Session-Id') == 'router-session'
+    assert headers.get('Session-Id') == 'gateway-session'
     assert int(headers['Content-Length']) == len(raw)
 
 
