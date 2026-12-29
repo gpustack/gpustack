@@ -4740,7 +4740,7 @@ def test_benchmark_plan_rechecks_tenant_before_loading_members(
     reply, (result,) = _chat_tools(
         assistant_api, _tool("propose_benchmark", model_id=model.id, profile="Custom")
     )
-    assert result == {"status": "incompatible", "error": "Model not found"}
+    assert result == {"status": "incompatible", "error": f"Model {model.id} not found"}
     reads.assert_not_awaited()
     assert not reply["actions"]
 
