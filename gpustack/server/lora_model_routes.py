@@ -9,7 +9,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.api.exceptions import BadRequestException
-from gpustack.routes.plugins import dispatch_target_hooks
+from gpustack.routes.plugins import dispatch_route_hooks, dispatch_target_hooks
 from gpustack.schemas.models import (
     LoraListEntry,
     Model,
@@ -449,6 +449,12 @@ async def _mounted_lora_names(session: AsyncSession, model: Model) -> Set[str]:
     return mounted_names
 
 
+async def delete_deployment_route(session: AsyncSession, route: ModelRoute) -> None:
+    """Let each plugin clean up the whole route, including its target state."""
+    await dispatch_route_hooks("delete", route, None, session)
+    await ModelRouteService(session).delete(route, auto_commit=False)
+
+
 async def _remove_lora_targets(
     session: AsyncSession,
     route: ModelRoute,
@@ -463,9 +469,8 @@ async def _remove_lora_targets(
         for target in targets
         if target.overridden_model_name not in mounted_names
     ]
-    service = ModelRouteService(session)
     if len(removed) == len(route.route_targets):
-        await service.delete(route, auto_commit=False)
+        await delete_deployment_route(session, route)
         return True
     if not removed:
         return False
@@ -483,7 +488,7 @@ async def _remove_lora_targets(
         },
         auto_commit=False,
     )
-    await service.evict_route_caches(route, defer=True)
+    await ModelRouteService(session).evict_route_caches(route, defer=True)
     return True
 
 

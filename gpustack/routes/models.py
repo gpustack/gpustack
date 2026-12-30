@@ -182,7 +182,6 @@ from gpustack.schemas.model_routes import (
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
 from gpustack.server.services import (
-    ModelRouteService,
     ModelInstanceService,
     ModelService,
     WorkerService,
@@ -211,6 +210,7 @@ from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.server.lora_adapters_discovery import list_adapters_for_base
 from gpustack.server.lora_model_routes import (
     create_lora_model_routes,
+    delete_deployment_route,
     has_primary_route,
     is_lora_list_stale,
     is_primary_route,
@@ -3546,7 +3546,7 @@ async def _persist_model_update(
         # Safe because an overwrite only reaches a stopped deployment, so
         # nothing is being served through these.
         for route in own:
-            await ModelRouteService(session).delete(route, auto_commit=False)
+            await delete_deployment_route(session, route)
         return existing
     if not has_primary_route(existing, own):
         await _create_primary_route(

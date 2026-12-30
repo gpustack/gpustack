@@ -36,7 +36,10 @@ from gpustack.schemas.deployment_document import (
     dump_deployments,
     load_deployments,
 )
-from gpustack.routes.plugins.capability_policy import CapabilityPolicy
+from gpustack.routes.plugins.capability_policy import (
+    CapabilityPolicy,
+    store_capability_policy,
+)
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
@@ -3062,6 +3065,10 @@ async def test_disable_routing_checks_legacy_platform_children(
         child = await ModelRoute.one_by_field(session, "name", "rn-llm-a:sql")
         target = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
         target.route_name = "platform-alias"
+        child_id = child.id
+        await store_capability_policy(
+            session, "least-load", child_id, config={"enabled": True}, weight=None
+        )
         owner = OTHER_ORG_ID if binding == "other-org" else DEFAULT_ORG_ID
         await session.exec(
             update(ModelRoute)
@@ -3099,6 +3106,8 @@ async def test_disable_routing_checks_legacy_platform_children(
             await _import(session, ctx, disabled, overwrite=["rn-llm-a"])
             expected = [] if binding == "exclusive" else ["platform-alias"]
             assert await _route_names(session) == expected
+        policy = await CapabilityPolicy.one_by_field(session, "route_id", child_id)
+        assert (policy is None) == (binding == "exclusive")
 
 
 @pytest.mark.asyncio

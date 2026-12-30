@@ -5,6 +5,7 @@ created in, listed under and checked for name collisions against the base
 model's Org, exactly as the base model's own route is.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -389,6 +390,40 @@ async def _share_route(session: AsyncSession, child: ModelRoute) -> ModelRouteTa
             model_id=other.id,
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_adapter_cleanup_notifies_plugins_for_the_removed_object(
+    session, monkeypatch, shared
+):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    target = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
+    if shared:
+        await _share_route(session, child)
+    model.lora_list = []
+    await session.commit()
+
+    plugin = SimpleNamespace(
+        name="probe", on_route_write=AsyncMock(), on_target_write=AsyncMock()
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.plugins.registry.route_plugins", lambda: [plugin]
+    )
+    assert await cleanup_orphan_lora_routes(session, model)
+    await session.commit()
+
+    if shared:
+        plugin.on_target_write.assert_awaited_once_with(
+            "delete", target, None, session, removed=False
+        )
+        plugin.on_route_write.assert_not_awaited()
+    else:
+        plugin.on_route_write.assert_awaited_once_with(
+            "delete", child, None, session, removed=False
+        )
+        plugin.on_target_write.assert_not_awaited()
 
 
 @pytest.mark.asyncio
