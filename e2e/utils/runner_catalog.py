@@ -168,13 +168,17 @@ def inject_runner_catalog(
     expected_sha256: str,
     timeout: int = INJECTION_TIMEOUT,
     interval: int = INJECTION_INTERVAL,
-) -> dict:
+) -> Tuple[dict, Callable[[], None]]:
     """Make the server serve exactly the candidate runner catalog.
 
     The candidate stays the effective source after this returns — the
-    models deploy against it. Restoring the server's previous source is
-    the caller's job, at run teardown (``snapshot_runner_source`` before
-    this call, ``restore_runner_source`` after the last model is gone).
+    models deploy against it — and the source is a URL the server may
+    re-fetch at any time (a manual reload, a restart), so the loopback
+    server behind that URL keeps serving until the caller is done:
+    restore the server's previous source first
+    (``snapshot_runner_source`` before this call, ``restore_runner_source``
+    after the last model is gone), then call the returned ``stop_serving``.
+    On failure the loopback server is stopped before the error propagates.
 
     Args:
         client: GPUStack API client of the release server.
@@ -184,7 +188,9 @@ def inject_runner_catalog(
         interval: Poll interval in seconds.
 
     Returns:
-        Evidence dict for the manifest provenance block.
+        ``(evidence, stop_serving)`` — the evidence dict for the manifest
+        provenance block, and the callable that retires the loopback
+        server once the previous source is back.
 
     Raises:
         CatalogInjectionError: The document never matched (or the write
@@ -194,7 +200,13 @@ def inject_runner_catalog(
     try:
         body = {
             "remote_enabled": True,
-            "custom": {"source_type": "url", "url": url},
+            "custom": {
+                "source_type": "url",
+                "url": url,
+                # The custom slot never auto-refreshes mid-run: a tick
+                # would re-fetch this URL behind the run's back.
+                "auto_update_hours": 0,
+            },
             "official": {"auto_update_hours": 0},
         }
         try:
@@ -227,7 +239,7 @@ def inject_runner_catalog(
                     last["server_sha256"] = actual
                     last["entry_count"] = len(entries)
                     if actual == expected_sha256:
-                        return last
+                        return last, stop_serving
             if time.monotonic() >= deadline:
                 raise CatalogInjectionError(
                     f"Server runner catalog did not reach the candidate hash "
@@ -235,5 +247,6 @@ def inject_runner_catalog(
                     f"last seen {last}"
                 )
             time.sleep(min(interval, max(deadline - time.monotonic(), 0.001)))
-    finally:
+    except BaseException:
         stop_serving()
+        raise

@@ -457,10 +457,14 @@ class HelmCluster:
         """Whether the release in ``namespace`` belongs to this suite.
 
         No release at all — clean cluster, or leftovers already gone —
-        counts as ours: there is nothing to refuse. A release that exists
-        without the suite's ownership label is a deployment this suite
-        did not make, and must not be removed. When the cluster cannot
-        answer, cleanup stays best-effort as it always was.
+        counts as ours: there is nothing to refuse. When the cluster
+        cannot answer at all, cleanup stays best-effort as it always was.
+        But when a release is known to exist and its ownership cannot be
+        determined (the selector listing or its parsing fails), the
+        answer is deliberately No: refusing to remove a possibly-foreign
+        deployment is the safe direction, at the price of a transient
+        helm failure stranding this suite's own leftovers until the next
+        successful run.
         """
         release_filter = f"^{self.config.release}$"
         listing = self.helm(

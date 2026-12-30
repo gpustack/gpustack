@@ -2,6 +2,7 @@
 
 import json
 import re
+import urllib.error
 import urllib.request
 
 import pytest
@@ -77,7 +78,7 @@ def test_injection_leaves_the_candidate_as_the_effective_source():
     entries = _entries()
     server = _StatefulServer()
 
-    evidence = inject_runner_catalog(
+    evidence, stop_serving = inject_runner_catalog(
         server, json.dumps(entries), catalog_sha256(entries), timeout=5
     )
 
@@ -88,6 +89,7 @@ def test_injection_leaves_the_candidate_as_the_effective_source():
     )
     # The PUT body carries the URL only; the document travels over it.
     assert "content" not in sent["custom"]
+    assert sent["custom"]["auto_update_hours"] == 0
     assert sent["official"]["auto_update_hours"] == 0
     assert evidence["delivery"] == "custom-runner-source"
     assert evidence["server_sha256"] == evidence["expected_sha256"]
@@ -99,6 +101,15 @@ def test_injection_leaves_the_candidate_as_the_effective_source():
     effective = server.get_ota_source(RUNNER_KIND)
     assert json.loads(effective["custom"]["content"]) == entries
     assert effective["remote_enabled"] is True
+
+    # The server may re-fetch the URL at any moment during the session,
+    # so the loopback server keeps serving until the caller retires it —
+    # and is gone after that.
+    with urllib.request.urlopen(sent["custom"]["url"]) as response:
+        assert json.loads(response.read()) == entries
+    stop_serving()
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(sent["custom"]["url"])
 
 
 def test_snapshot_and_restore_round_trip_the_servers_own_source():
@@ -117,10 +128,12 @@ def test_snapshot_and_restore_round_trip_the_servers_own_source():
     previous = snapshot_runner_source(server)
     assert previous["official"]["auto_update_hours"] == 24
 
-    inject_runner_catalog(
+    stop_serving = inject_runner_catalog(
         server, json.dumps(entries), catalog_sha256(entries), timeout=5
-    )
+    )[1]
     assert restore_runner_source(server, previous) is True
+    # The restore precedes the retirement, the session teardown order.
+    stop_serving()
 
     assert len(server.puts) == 2
     restored = server.puts[-1]
@@ -141,10 +154,11 @@ def test_snapshot_of_a_fresh_server_restores_to_no_custom_source():
     previous = snapshot_runner_source(server)
     assert previous["custom"] is None
 
-    inject_runner_catalog(
+    stop_serving = inject_runner_catalog(
         server, json.dumps(entries), catalog_sha256(entries), timeout=5
-    )
+    )[1]
     assert restore_runner_source(server, previous) is True
+    stop_serving()
 
     effective = server.get_ota_source(RUNNER_KIND)
     assert effective["custom"] is None
@@ -191,10 +205,31 @@ def test_evidence_carries_no_credentials():
     entries = _entries()
     server = _StatefulServer()
 
-    evidence = inject_runner_catalog(
+    evidence, stop_serving = inject_runner_catalog(
         server, json.dumps(entries), catalog_sha256(entries), timeout=5
     )
 
     serialized = json.dumps(evidence)
     for forbidden in ("password", "api_key", "token", "Authorization"):
         assert forbidden not in serialized
+
+
+def test_failure_path_stops_the_loopback_server(monkeypatch):
+    stopped = []
+
+    class _FailingPut(_StatefulServer):
+        def put_ota_source(self, kind, body, timeout=None):
+            raise RuntimeError("401 unauthorized")
+
+    monkeypatch.setattr(
+        "e2e.utils.runner_catalog._serve_candidate",
+        lambda content: (
+            "http://127.0.0.1:1/candidate-runners.json",
+            lambda: stopped.append(True),
+        ),
+    )
+
+    with pytest.raises(CatalogInjectionError, match="401 unauthorized"):
+        inject_runner_catalog(_FailingPut(), "[]", "0" * 64, timeout=1)
+
+    assert stopped == [True]

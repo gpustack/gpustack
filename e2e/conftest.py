@@ -1216,11 +1216,13 @@ def release_catalog_preflight(request, e2e_config: E2EConfig):
     content = Path(e2e_config.runner_catalog_file).read_text(encoding="utf-8")
     expected = e2e_config.runner_catalog_sha256 or catalog_sha256(json.loads(content))
     previous = snapshot_runner_source(client)
+    stop_serving = None
     try:
-        evidence = inject_runner_catalog(client, content, expected)
+        evidence, stop_serving = inject_runner_catalog(client, content, expected)
     except (CatalogInjectionError, OSError, ValueError) as exc:
         # The server may hold a half-written source; put its own back
-        # before stopping the run.
+        # before stopping the run. The loopback server stopped itself on
+        # the failure path.
         restore_runner_source(client, previous)
         reporter.stop(ReleaseStatus.INCONCLUSIVE, f"Runner catalog injection: {exc}")
         pytest.exit(f"Runner catalog injection: {exc}", returncode=1)
@@ -1233,7 +1235,10 @@ def release_catalog_preflight(request, e2e_config: E2EConfig):
         }
     )
     yield
+    # The server may re-fetch the candidate URL at any moment; the
+    # previous source goes back before the loopback server retires.
     restore_runner_source(client, previous)
+    stop_serving()
 
 
 @pytest.fixture(scope="session")
