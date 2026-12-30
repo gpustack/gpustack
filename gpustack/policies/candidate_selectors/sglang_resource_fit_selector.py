@@ -1227,9 +1227,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._messages = messages
 
     def _manual_worker_layouts(
-        self, workers: List[Worker], gpu_type: Optional[str]
+        self, workers: List[Worker], gpu_type: Optional[str], skip_count: bool
     ) -> Iterator[Tuple[List[Worker], Optional[int], float]]:
-        """Only compare groups that can give every node the same number of ranks."""
+        """Try each capacity before deciding how to split ranks across Workers."""
         stage_width = self._manual_stage_width()
         calculator = self._layout_calculators.get(gpu_type)
         totals = {
@@ -1251,6 +1251,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 if len(devices) >= (stage_width or 1):
                     pool.append(copy_worker_with_gpu_devices(worker, devices))
             groups = [pool] if stage_width else self._split_by_gpu_count(pool)
+            # A user-managed layout can combine Workers of different widths
+            # or take only some GPUs on the last Worker. Keep the equal groups
+            # too: a greedy 3+1 may fail launch validation where 2+2 succeeds.
+            if skip_count and self._explicit_parallelism and len(pool) >= 2:
+                width = len(pool[0].status.gpu_devices)
+                if len(groups) > 1 or self._gpu_count % width:
+                    yield pool, minimum, fraction
             for group in groups:
                 width = stage_width or len(group[0].status.gpu_devices)
                 count, remainder = divmod(self._gpu_count, width)
@@ -1271,17 +1278,21 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_type: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
         workers = [w for w in workers if w.status and w.status.gpu_devices]
-        # Exact pins and user-managed rank layouts keep their original diagnostics.
+        # Exact pins already determine the minimum. Preserve the user-managed
+        # path when an explicit or uniform fraction leaves nothing to compare.
         fixed = self._gpu_count == len(self._model.gpu_selector.gpu_ids)
-        if fixed or should_skip_gpu_count_check(
+        skip_count = should_skip_gpu_count_check(
             self._model, backend_family=self._backend_family
-        ):
+        )
+        if fixed or (skip_count and gpu_type not in self._fractions_by_capacity):
             return self._manual_worker_group(
                 workers, gpu_memory_utilization, request, gpu_type
             )
 
         candidates, errors = [], []
-        for pool, minimum, fraction in self._manual_worker_layouts(workers, gpu_type):
+        for pool, minimum, fraction in self._manual_worker_layouts(
+            workers, gpu_type, skip_count
+        ):
             trial = copy(self)
             # A rejected layout must not hide the chosen group's overcommit warning.
             trial._messages = []
@@ -1294,14 +1305,25 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             for candidate in trial._manual_worker_group(
                 pool, fraction, request, gpu_type
             ):
-                if trial._manual_trial_fits(candidate, pool, request, fraction):
+                if trial._manual_trial_fits(candidate, pool, request, skip_count):
                     candidates.append(candidate)
             errors.extend(trial._messages)
         if candidates:
+            # Do not replace a feasible user-managed split with a balanced
+            # overcommit from a different capacity tier.
+            if skip_count:
+                candidates = [c for c in candidates if not c.overcommit] or candidates
             return [max(candidates, key=self._manual_group_priority)]
         if errors:
             for message in errors:
                 self._add_message(message)
+        elif skip_count:
+            # An inferred layout may have no equal-width trial. Explain why
+            # its original split cannot launch without admitting an unpriced group.
+            for candidate in self._manual_worker_group(
+                workers, gpu_memory_utilization, request, gpu_type
+            ):
+                self._fits_parallelism(candidate)
         elif self._local_tp_stages:
             self._report_local_tp_mismatch()
         else:
@@ -1326,13 +1348,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         candidate: ModelInstanceScheduleCandidate,
         pool: List[Worker],
         request: RequestEstimateUsage,
-        fraction: float,
+        skip_count: bool,
     ) -> bool:
-        if not self._uses_manual_minimum(candidate, pool):
+        if skip_count and self._explicit_parallelism:
+            self._price_manual_allocation(candidate, pool, request)
+        elif not self._uses_manual_minimum(candidate, pool):
             return False
         if not self._validate_distributed_limit_per_worker(candidate.worker):
             return False
         # Per-copy checks use the idle reservation for manual overcommit.
+        fraction = candidate.computed_resource_claim.vram_utilization
         candidate.overcommit, _, _ = (
             self._generate_manual_selected_gpus_overcommit_message(
                 candidate, self._evaluated_workers, request, fraction
@@ -1340,6 +1365,34 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         # SMG reserves RAM on a copy. Keep the engine claim until final selection.
         return bool(self._filter_launchable_candidates([candidate]))
+
+    def _price_manual_allocation(
+        self,
+        candidate: ModelInstanceScheduleCandidate,
+        pool: List[Worker],
+        request: RequestEstimateUsage,
+    ) -> None:
+        """A partial follower may leave the trial's smallest card unused."""
+        workers = {w.id: w for w in pool}
+        members = [(candidate.worker, candidate)] + [
+            (workers[sw.worker_id], sw) for sw in candidate.subordinate_workers
+        ]
+        minimum = min(
+            gpu.memory.total
+            for worker, member in members
+            for gpu in worker.status.gpu_devices
+            if gpu.index in member.gpu_indexes
+        )
+        fraction = self._fraction(candidate.gpu_type, minimum)
+        if fraction == candidate.computed_resource_claim.vram_utilization:
+            return
+        for worker, member in members:
+            claim = member.computed_resource_claim
+            claim.vram_utilization = fraction
+            claim.vram = self._get_worker_resource_claim(
+                worker, member.gpu_indexes, fraction, request, candidate.gpu_type
+            )
+            claim.ram = self._compute_ram_claim(claim.vram, request.ram)
 
     def _uses_manual_minimum(
         self, candidate: ModelInstanceScheduleCandidate, pool: List[Worker]
