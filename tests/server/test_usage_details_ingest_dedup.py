@@ -968,6 +968,62 @@ async def test_failed_flush_does_not_retry_on_every_over_cap_ingest(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_queued_over_cap_callers_honor_a_failed_in_flight_write(monkeypatch):
+    # Callers that exceed the cap while a write is in flight must re-check
+    # the failure cooldown after they acquire the flush lock, rather than
+    # retrying the database once per queued ingest call.
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    writing = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"count": 0}
+
+    async def fail_store(rollups, details):
+        calls["count"] += 1
+        writing.set()
+        await release.wait()
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    first = asyncio.create_task(flush_gateway_metrics())
+    await writing.wait()
+    # The in-flight write drained the buffer, so the first arrival sits at
+    # the cap and the next two callers go over it and queue on the flush.
+    await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
+    queued = [
+        asyncio.create_task(
+            accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+        ),
+        asyncio.create_task(
+            accumulate_gateway_metrics([_metric(request_id="queued-over-cap")])
+        ),
+    ]
+    for _ in range(50):
+        if (
+            all(not task.done() for task in queued)
+            and mc._gateway_flush_lock.locked()
+            and len(gateway_details_buffer) > 1
+        ):
+            break
+        await asyncio.sleep(0)
+    else:
+        release.set()
+        await asyncio.gather(first, *queued, return_exceptions=True)
+        raise AssertionError(
+            "queued over-cap callers did not wait on the in-flight flush"
+        )
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, *queued), timeout=2)
+
+    assert calls["count"] == 1
+    assert len(gateway_details_buffer) <= 1
+
+    await flush_gateway_metrics()
+    assert calls["count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_flush_aggregates_details_sharing_a_buffer_key(db):
     await accumulate_gateway_metrics(
         [

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Dict, List, Literal, Mapping, Optional, Set, Tuple
 
 from pydantic import BaseModel, field_validator, model_validator
-from sqlalchemy import and_, delete, insert, select, text, update
+from sqlalchemy import and_, delete, insert, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel import or_, select
@@ -817,15 +817,11 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
 
     # A healthy burst can exceed the cap inside one flush interval. Write
-    # those rows now rather than dropping them. After a failed write, keep
-    # the cap by trimming until the next periodic retry so a dead database
-    # is not hit once per ingest batch.
+    # those rows now rather than dropping them. The over-cap flush re-checks
+    # the buffer and the failure cooldown after waiting for any in-flight
+    # write, so queued callers do not retry a database that just failed.
     if over_cap:
-        if _over_cap_flush_in_cooldown():
-            async with gateway_buffers_lock:
-                _trim_details_buffer_locked()
-        else:
-            await flush_gateway_metrics()
+        await flush_gateway_metrics(over_cap_only=True)
 
 
 def _unknown_duration_count(detail: ModelUsageMetrics) -> int:
@@ -1024,7 +1020,24 @@ def _over_cap_flush_in_cooldown() -> bool:
     return time.monotonic() - _gateway_flush_failed_at < FLUSH_INTERVAL_SECONDS
 
 
-async def flush_gateway_metrics():
+async def _prepare_over_cap_flush_locked() -> bool:
+    """Decide whether an over-cap flush should write after acquiring the flush lock.
+
+    Returns True when the buffer is still over the cap and the failure
+    cooldown is inactive. Returns False when the buffer is no longer over
+    the cap, or after trimming back to the cap during cooldown. Caller must
+    hold ``_gateway_flush_lock``.
+    """
+    async with gateway_buffers_lock:
+        if len(gateway_details_buffer) <= envs.USAGE_DETAILS_BUFFER_MAX_SIZE:
+            return False
+        if _over_cap_flush_in_cooldown():
+            _trim_details_buffer_locked()
+            return False
+        return True
+
+
+async def flush_gateway_metrics(over_cap_only: bool = False):
     """Drain buffered usage reports and write them to the database.
 
     Concurrent callers wait for the in-flight write and then drain whatever
@@ -1033,6 +1046,15 @@ async def flush_gateway_metrics():
     on itself. After a successful write, keep draining while the buffer
     remains over the cap so arrivals during the write are not left to wait
     for the next interval.
+
+    Over-cap ingest passes ``over_cap_only=True`` so that, after waiting for
+    the flush lock, it writes only when the buffer is still over the cap and
+    the failure cooldown is inactive. Periodic and shutdown flushes leave
+    the default and attempt a write unconditionally.
+
+    Args:
+        over_cap_only: When True, skip the write if the buffer is no longer
+            over the cap or a recent write failure is still in cooldown.
     """
     global _gateway_flush_owner
     task = asyncio.current_task()
@@ -1040,6 +1062,8 @@ async def flush_gateway_metrics():
         return
     while True:
         async with _gateway_flush_lock:
+            if over_cap_only and not await _prepare_over_cap_flush_locked():
+                return
             _gateway_flush_owner = task
             wrote = False
             try:
