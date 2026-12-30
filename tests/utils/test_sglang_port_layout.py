@@ -84,6 +84,19 @@ def test_router_does_not_inherit_engine_port_rules():
     assert layout.port_requests() == [('_api', 1, None)]
 
 
+@pytest.mark.parametrize(
+    'version, count, offset', [('0.5.23', 14, 7), ('1.0.0', 16, 15), (None, 16, 15)]
+)
+def test_rust_server_on_reserves_scheduler_inputs_before_nccl(version, count, offset):
+    model = _model()
+    model.backend_version = version
+    model.backend_parameters = ['--tp=8', '--attn-dp-size=8']
+    model.env = {'SGLANG_RUST_SERVER': 'on'}
+    layout = sglang_port_layout(model, None, [8])
+    assert layout.internal_count == count
+    assert layout.nccl_offset == offset
+
+
 def test_native_layout_does_not_accept_connector_declarations():
     layout = sglang_port_layout(_model(pd=True), 'prefill', [1, 1])
     with pytest.raises(TypeError):

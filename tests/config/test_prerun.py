@@ -469,10 +469,28 @@ def test_log_collector_is_independent_of_builtin_observability(
         tmp_path / "data/log-collector/alloy"
     )
     assert 'otelcol.receiver.filelog "higress"' not in rendered
-    for name in ("container.log", "container.workload-*.log"):
+    for name in (
+        "container.log",
+        "container.workload-*.log",
+        "component.sglang_smg.log",
+    ):
         assert (
             str(tmp_path / f"logs/engine-export/archives/*/{name}.[0-9]*") in rendered
         )
+    archive = "/engine-export/archives/1.2.3.4.0.engine.567/"
+    pattern = re.compile(
+        re.search(r"regex = `(/engine-export/archives/[^`]+)`", rendered)[1]
+    )
+    prefix, role = re.search(
+        r'type = "add",\s+if = `attributes\["log.file.name"\] startsWith "([^"]+)"`,'
+        r'\s+field = "attributes.role",\s+value = "([^"]+)"',
+        rendered,
+    ).groups()
+    for name in ("component.sglang_smg.log", "component.sglang_smg.log.1"):
+        assert pattern.fullmatch(archive + name)
+        assert name.startswith(prefix) and role == "router"
+    assert not "container.log".startswith(prefix)
+    assert not pattern.fullmatch(archive + "component.other.log")
     assert 'endpoint = "https://collector.example/v1/logs"' in rendered
     assert 'headers = {"Authorization" = "Bearer literal$token"}' in rendered
 
@@ -977,6 +995,42 @@ def test_alloy_engine_format_accepts_pd_router_runtime_logs():
         assert not payload_drop_re.search(
             line
         ), f"router payload filter dropped normal log: {line!r}"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_native_sgl_router_access_log_correlates_the_platform_request(method):
+    pipeline = (
+        Path(__file__).parents[2] / "charts/gpustack-chart/files/alloy/common.alloy"
+    ).read_text()
+    ansi, access = re.findall(
+        r'(?:replace_pattern|ExtractPatterns)\(log\.cache\["sgl_router_access"\], '
+        r'("(?:[^"\\]|\\.)*")',
+        pipeline,
+    )
+    request_id = "43f63040-94b0-4fac-b0a5-049316636475"
+    line = (
+        "2026-12-14T08:06:18.484329Z  INFO sgl_router::server::app: "
+        f"http_request pod_id=router-1 request_id={request_id} method={method} "
+        'path=/v1/rerank status=200 engine_rid="0123456789abcdef"'
+    )
+    pattern = re.compile(json.loads(access))
+    colored = line.replace("request_id=", "\x1b[3mrequest_id\x1b[0m\x1b[2m=\x1b[0m")
+    for record in (line, colored):
+        match = pattern.search(re.sub(json.loads(ansi), "", record))
+        assert match and match.group("request_id") == request_id
+    assert not pattern.search(line.replace(request_id, "-"))
+    assert not pattern.search(line.replace("http_request", "other_event"))
+    assert not pattern.search(line.replace(f"method={method}", "method=GET"))
+
+    json_method, json_id = re.findall(
+        r'IsMatch\(log\.cache\["sgl_router_json"\]\["fields"\]\["(?:method|request_id)"\], "([^"]+)"\)',
+        pipeline,
+    )
+    assert re.fullmatch(json_method, method)
+    assert not re.fullmatch(json_method, "GET")
+    assert re.fullmatch(json_id, request_id)
+    assert re.fullmatch(json_id, request_id.replace("-", ""))
+    assert not re.fullmatch(json_id, "-")
 
 
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])
