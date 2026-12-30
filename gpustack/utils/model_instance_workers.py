@@ -1349,7 +1349,6 @@ def validate_sglang_dpa_version(
     Admission supplies the entrypoint and command before user parameters.
     The Worker supplies the full launch argv including its inferred widths.
     """
-    from gpustack.utils.command import sglang_command_parallelism
     from gpustack.utils.template import deployment_variables, placeholders
     from gpustack.utils.version import version_in_range
 
@@ -1358,11 +1357,18 @@ def validate_sglang_dpa_version(
         return 1, 1
     version = sglang_runner_version(model, backend_family=family)
     validation = validation or EngineValidation.for_model(model)
-    argv = (
-        launch_args
-        if launch_args is not None
-        else [*(command_prefix or []), *flatten_to_argv(model.backend_parameters)]
-    )
+    template_args = command_prefix
+    if launch_args is not None:
+        argv = launch_args
+    elif command_prefix is None and (
+        launch := getattr(model, "_sglang_pd_launch", None)
+    ):
+        # The selector can carry inferred widths and graph options. Validate
+        # the role's actual flags in their original override order.
+        argv = launch.argv
+        template_args = argv
+    else:
+        argv = [*(command_prefix or []), *flatten_to_argv(model.backend_parameters)]
     dp, attn_dp, attn_cp = _sglang_attention_sizes(
         argv, native=is_native_sglang_version(version), validation=validation
     )
@@ -1393,26 +1399,16 @@ def validate_sglang_dpa_version(
     if dp > 1 and attn_dp > 1:
         validation.check('SGLang cannot combine --dp-size > 1 with --attn-dp-size > 1.')
     tp_aliases = ['tp', 'tp-size', 'tensor-parallel-size']
-    if command_prefix and model.disaggregation:
-        # PD can inject TP after the role command. Only a preserved command
-        # width or an explicit user override is known before placement.
-        inherited = sglang_command_parallelism(
-            command_prefix, model.backend_parameters, pd_role=True
-        )
-        tp = find_last_int_parameter(
-            model.backend_parameters, tp_aliases
-        ) or inherited.get('tp-size')
-    else:
-        tp = find_last_int_parameter(argv, tp_aliases, tokenized=True)
+    tp = find_last_int_parameter(argv, tp_aliases, tokenized=True)
     # TP is still undecided before placement. Once the Worker has rendered
     # its command, omission means the Engine default of one.
     if launch_args is not None and tp is None:
         tp = 1
     # A not-yet-expanded option may enable prefill CP. Ordinary deployment
     # variables such as model_path cannot change the CP strategy.
-    if command_prefix and any(
+    if template_args and any(
         name not in deployment_variables()
-        for arg in command_prefix
+        for arg in template_args
         if arg.startswith('{{')
         for name in placeholders(arg)
     ):

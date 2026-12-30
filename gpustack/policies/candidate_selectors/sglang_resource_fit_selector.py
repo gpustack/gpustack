@@ -165,15 +165,15 @@ def get_local_tp_stages(
 ) -> Optional[int]:
     """Read PP only when TP will occupy a whole local allocation."""
     if (
-        model.roles
-        or isinstance(model, RoleEffectiveModel)
-        or model.gpu_type_selector
+        model.gpu_type_selector
         or is_image_or_video_model(model)
         or is_gguf_model(model)
     ):
         return None
     if command_args is None:
-        # Standalone selectors have no resolved backend template.
+        # PD stages require a resolved role command, including version defaults.
+        if model.roles or isinstance(model, RoleEffectiveModel):
+            return None
         if not model.run_command or "{{" not in model.run_command:
             return None
         command_args = command.sglang_run_command_args(model.run_command, model.env)

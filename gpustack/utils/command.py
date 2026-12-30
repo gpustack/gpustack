@@ -228,23 +228,26 @@ def sglang_run_command_args(
     return safe_split(render(command, variables, warn_unresolved=False))
 
 
+@dataclass(frozen=True)
+class SGLangPDLaunch:
+    """Role launch inputs before selector-only sizing and memory projections."""
+
+    argv: List[str]
+    env: Dict[str, str]
+
+
 def sglang_command_parallelism(
-    argv: List[str],
-    backend_parameters: Optional[List[str]] = None,
-    *,
-    pd_role: bool = False,
+    argv: List[str], backend_parameters: Optional[List[str]] = None
 ) -> Dict[str, int]:
     """Read the command's weight layout, respecting later deployment overrides."""
     user = flatten_to_argv(backend_parameters)
     result = {}
-    automatic = True
     for aliases in (
         ("tp-size", "tensor-parallel-size", "tp"),
         ("pp-size", "pipeline-parallel-size"),
         ("dp-size", "data-parallel-size", "dp"),
     ):
         if find_last_parameter(user, aliases, tokenized=True) is not None:
-            automatic = False
             continue
         value = find_last_int_parameter(argv, aliases, tokenized=True)
         if value is not None:
@@ -254,11 +257,6 @@ def sglang_command_parallelism(
             # would force the missing dimension to one before placement.
             return {}
 
-    # PD Workers inject TP and PP after the role command unless the user
-    # specified a weight dimension in backend_parameters. DP is never injected.
-    if pd_role and automatic:
-        result.pop("tp-size", None)
-        result.pop("pp-size", None)
     if "dp-size" in result:
         effective = [*argv, *user]
         # Legacy DPA shares the TP group. With --attn-dp-size, --dp instead

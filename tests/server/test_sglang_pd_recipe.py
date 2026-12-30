@@ -220,7 +220,10 @@ def test_sglang_admission_uses_bound_role_command_and_entrypoint():
     prefill.entrypoint = ['sglang', 'serve', '--attn-dp-size=2']
     prefill.run_command = '--tp=1'
     prefill.backend_parameters = []
-    # A PD Worker can inject its assigned TP after this command.
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=plan)
+    assert 'must be divisible' in error.value.message
+    prefill.backend_parameters = ['--tp-size=2']
     _validate_sglang_smg_policy(model, pd_plan=plan)
     prefill.backend_parameters = ['--dp=2']
     with pytest.raises(BadRequestException) as error:

@@ -327,7 +327,8 @@ async def test_sglang_memory_budget_for_legacy_command(
 
 
 @pytest.mark.asyncio
-async def test_sglang_pd_role_budget(config, monkeypatch, catalog):
+@pytest.mark.parametrize("bound", [False, True])
+async def test_sglang_pd_role_budget(config, monkeypatch, catalog, bound):
     from gpustack.scheduler.group_capacity import GroupCapacity
     from gpustack.schemas.models import RoleSpec
 
@@ -349,19 +350,22 @@ async def test_sglang_pd_role_budget(config, monkeypatch, catalog):
         backend_parameters=["--tp=4", "--attn-dp-size=4"],
         roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
     )
-    model._frozen_pd_entrypoints = {
-        role.name: ["sglang", "serve", "--cuda-graph-max-bs-decode=512"]
-        for role in model.roles
-    }
+    entry = ["sglang", "serve", "--cuda-graph-max-bs-decode=512"]
+    if bound:
+        model._frozen_pd_entrypoints = {role.name: entry for role in model.roles}
+    else:
+        catalog.return_value[0].version_configs = VersionConfigDict(
+            root={"1.0.0": {"entrypoint": " ".join(entry)}}
+        )
     capacity = GroupCapacity(
-        config, model, [worker], [], resource_view=ResourceView([])
+        config, model, [worker], [], session=AsyncMock(), resource_view=ResourceView([])
     )
     for role, expected in [("prefill", 0.846), ("decode", 0.708)]:
         assert await capacity(role, [worker.id], []) == {worker.id: 1}
         (candidate,) = await capacity.commit(role, [worker.id], [])
         assert candidate.computed_resource_claim.vram_utilization == expected
     assert model.backend_parameters == ["--tp=4", "--attn-dp-size=4"]
-    catalog.assert_not_awaited()
+    assert catalog.await_count == (0 if bound else 2)
 
 
 @pytest.mark.asyncio
@@ -676,12 +680,9 @@ async def test_bound_attention_uses_role_command_and_entrypoint(
     catalog.assert_not_awaited()
     assert prefill.backend_parameters == parameters
     if not reason:
-        # A PD Worker with automatic TP/PP can replace the command's widths.
         assert find_last_int_parameter(view.backend_parameters, ["attn-dp-size"]) == 2
-        assert (
-            find_last_int_parameter(view.backend_parameters, ["tp-size", "pp-size"])
-            is None
-        )
+        assert find_last_int_parameter(view.backend_parameters, ["tp-size"]) == 8
+        assert find_last_int_parameter(view.backend_parameters, ["pp-size"]) == 2
         return
     selector = scheduler.build_candidate_selector(
         config, view, [], resource_view=ResourceView([]), sglang_local_tp_stages=stages

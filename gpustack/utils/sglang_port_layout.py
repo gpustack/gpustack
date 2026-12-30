@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -19,11 +20,13 @@ from gpustack.schemas.models import (
     PortBand,
     SGLangRoutingPlan,
     get_backend,
+    is_frozen_pd_role,
     is_image_or_video_model,
     require_backend_family,
 )
 from gpustack.utils.command import (
     SGLANG_WEIGHT_OPTIONS,
+    SGLangPDLaunch,
     find_bool_parameter,
     find_last_int_parameter,
     find_last_parameter,
@@ -31,12 +34,12 @@ from gpustack.utils.command import (
     flatten_to_argv,
     sglang_run_command_args,
 )
+from gpustack.utils.inference_backend import versioned_run_command
 from gpustack.utils.model_instance_workers import (
     SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
     get_model_instance_workloads,
     is_native_sglang_version,
     parse_sglang_routing,
-    sglang_parallelism,
     sglang_routing_plan,
     sglang_routing_ranks,
     sglang_runner_version,
@@ -60,6 +63,45 @@ def uses_sglang_rust_server(model: Model, env: Dict[str, str]) -> bool:
     return value in ('1', 'true', 'yes', 'y')
 
 
+def sglang_pd_launch(
+    model: Model,
+    role: Optional[str],
+    definition: Optional[InferenceBackend] = None,
+) -> SGLangPDLaunch:
+    """Read a projected launch or use the Worker's selected backend definition."""
+    if launch := getattr(model, '_sglang_pd_launch', None):
+        return launch
+    entrypoint = getattr(model, '_frozen_pd_entrypoints', {}).get(role)
+    command = getattr(model, 'run_command', None)
+    env = getattr(model, 'env', None) or {}
+    if definition is not None and not is_frozen_pd_role(model, role):
+        version = model.backend_version
+        if not version and not model.image_name:
+            # Image selection fills the version before the Worker builds argv.
+            version = definition.resolve_target_version(None)
+        entrypoint = definition.get_container_entrypoint(version)
+        family = bool(
+            definition.backend_family and definition.backend_name == model.backend
+        )
+        if not command:
+            command, _ = versioned_run_command(
+                definition, version, family_backend=family
+            )
+        if family:
+            defaults = definition.get_backend_env(
+                definition.resolve_target_version(version)
+            )
+            env = {**defaults, **env}
+    return SGLangPDLaunch(
+        [
+            *(entrypoint or []),
+            *sglang_run_command_args(command, env),
+            *flatten_to_argv(model.backend_parameters),
+        ],
+        env,
+    )
+
+
 def sglang_kv_event_parallelism(
     entrypoint: Optional[List[str]],
     command: Optional[str],
@@ -70,6 +112,10 @@ def sglang_kv_event_parallelism(
 ) -> Tuple[int, bool]:
     """Resolve the publisher count and DPA port demand from a Prefill's argv."""
     argv = [*(entrypoint or []), *sglang_run_command_args(command, env), *parameters]
+    return _kv_event_parallelism(argv, nnodes)
+
+
+def _kv_event_parallelism(argv: List[str], nnodes: Optional[int]) -> Tuple[int, bool]:
     ranks, attention = sglang_routing_ranks(argv)
     nodes = nnodes or find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1
     # Without a weight override a distributed PD Worker injects at least one
@@ -77,8 +123,7 @@ def sglang_kv_event_parallelism(
     if (
         ranks > 1
         and nodes > 1
-        and find_parameter(parameters, SGLANG_WEIGHT_OPTIONS, tokenized=True)
-        is not None
+        and find_parameter(argv, SGLANG_WEIGHT_OPTIONS, tokenized=True) is not None
     ):
         _check_publisher_nodes(argv, nodes)
     return ranks, attention
@@ -356,6 +401,7 @@ class SGLangPortLayout:
         if not self.engine or (
             self.nnodes == 1
             and not self.components
+            and self.role is None
             and (band is None or band.count <= 1)
             and not implicit_dpa
         ):
@@ -445,9 +491,10 @@ class SGLangPortLayout:
             return ()
         if self.attention and (band is None or band.count < self.internal_count):
             raise ValueError(
-                'SGLang DPA requires a complete reserved internal port band; '
-                'restart the model deployment after all Workers are upgraded '
-                'to allocate it'
+                'SGLang DPA requires a complete reserved internal port band '
+                f'of {self.internal_count} ports. Check the command and '
+                'backend_parameters, then restart the model deployment after '
+                'all Workers are upgraded to allocate it.'
             )
         published = instance.ports or []
         if band is None and not published:
@@ -529,25 +576,24 @@ def sglang_port_layout(
         and mode.router
         and mode.router.sglang_kv_events
     )
+    env = getattr(model, 'env', None) or {}
+    parameters = model.backend_parameters
     ordinary = engine and role is None and model.disaggregation is None
     if ordinary:
         routing_plan = routing_plan or sglang_routing_plan(
             model, native_router=native_router, backend_family=backend_family
         )
         ranks, attention = routing_plan.ranks, routing_plan.attention
-    elif kv_events:
-        ranks, attention = sglang_kv_event_parallelism(
-            getattr(model, '_frozen_pd_entrypoints', {}).get(role),
-            model.run_command,
-            model.env,
-            flatten_to_argv(model.backend_parameters),
-            nnodes=len(gpu_per_node),
+    elif engine:
+        launch = sglang_pd_launch(model, role)
+        parameters, env = launch.argv, launch.env
+        ranks, attention = (
+            _kv_event_parallelism(parameters, len(gpu_per_node))
+            if kv_events
+            else sglang_routing_ranks(parameters)
         )
     else:
-        ranks, _, attention = (
-            sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
-        )
-    env = getattr(model, 'env', None) or {}
+        ranks, attention = 1, False
     components = (
         ordinary
         and managed
@@ -567,7 +613,10 @@ def sglang_port_layout(
         nnodes=max(1, len(gpu_per_node)),
         ranks=ranks,
         attention=attention
-        or (engine and cp_uses_attention_tcp(model.backend_parameters, is_mla=is_mla)),
+        or (
+            engine
+            and cp_uses_attention_tcp(parameters, tokenized=not ordinary, is_mla=is_mla)
+        ),
         rust=uses_sglang_rust_server(model, env),
         managed=managed,
         components=components,

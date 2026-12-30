@@ -54,7 +54,7 @@ from gpustack.schemas.links import (
 )
 from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
-from gpustack.utils.command import find_parameter, find_bool_parameter
+from gpustack.utils.command import SGLangPDLaunch, find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
@@ -1308,6 +1308,7 @@ class ModelSpecBase(SQLModel, ModelSource):
     _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
     _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
     _sglang_routing_plan: Optional[SGLangRoutingPlan] = PrivateAttr(default=None)
+    _sglang_pd_launch: Optional[SGLangPDLaunch] = PrivateAttr(default=None)
 
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
@@ -3390,6 +3391,14 @@ def get_engine_version(
         role_backend_field(role, "backend_version", model.backend_version)
         if role is not None
         else model.backend_version
+    )
+
+
+def is_frozen_pd_role(model: ModelSpecBase, role: Optional[str]) -> bool:
+    """A saved role owns its launch inputs even when its entrypoint is empty."""
+    return role is not None and (
+        getattr(model, "_frozen_pd_mode", None) is not None
+        or role in getattr(model, "_frozen_pd_entrypoints", {})
     )
 
 
