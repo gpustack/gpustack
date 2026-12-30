@@ -8,7 +8,7 @@ source "$SCRIPT_ROOT/base.sh"
 EXIT_CODE="$1"
 EXIT_SIGNAL="$2"
 # Delay failed starts without holding up an intentional shutdown.
-if [[ "${EXIT_CODE:-0}" -ne 0 && ! ( "${EXIT_CODE:-0}" -eq 256 && "${EXIT_SIGNAL:-0}" -eq 15 ) && "$(_serviceWantedUp)" == true ]]; then
+if [[ "${EXIT_CODE:-0}" -ne 0 && ! ( "${EXIT_CODE:-0}" -eq 256 && "${EXIT_SIGNAL:-0}" -eq 15 ) && "$(_serviceWantedUp)" == "true" ]]; then
     sleep 2
 fi
 handleOptionalServiceExit "gateway" "$EXIT_CODE" "$EXIT_SIGNAL"

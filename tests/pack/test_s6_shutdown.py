@@ -4,6 +4,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -971,7 +972,7 @@ def test_gateway_run_to_finish_restart_and_shutdown_contract(
             for _ in range(100):
                 if ready_file.exists():
                     break
-                subprocess.run(["sleep", "0.05"], check=False)
+                time.sleep(0.05)
             assert ready_file.exists(), "fake pilot-agent did not start"
             proc.terminate()
         _, run_stderr = proc.communicate(timeout=5)
