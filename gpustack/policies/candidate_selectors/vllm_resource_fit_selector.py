@@ -98,6 +98,8 @@ def parse_model_size_by_name(model_name: str) -> int:
 
 
 class VLLMResourceFitSelector(ScheduleCandidatesSelector):
+    supports_idle_profile_reuse: bool = True
+
     def __init__(
         self,
         cfg: Config,

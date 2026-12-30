@@ -4293,12 +4293,15 @@ async def _select_candidates_for_fleet(
     retiring_by_worker: Optional[Mapping[int, Set[int]]],
     cpu_only: bool = False,
     allow_unscoped_sample: bool = True,
+    defer_port_filter_out: Optional[List[bool]] = None,
 ) -> Optional[List[ModelInstanceScheduleCandidate]]:
     from gpustack.scheduler import port_budget
 
     async def _run_pass(
         fleet: List[Worker],
         target_messages: List[str],
+        *,
+        skip_port_filter: bool = False,
     ) -> Optional[List[ModelInstanceScheduleCandidate]]:
         candidates = await _select_candidates(
             candidates_selector,
@@ -4327,6 +4330,10 @@ async def _select_candidates_for_fleet(
             # they all tie at the tightest rung. It never empties the set, so a
             # role wider than any one machine still schedules.
             candidates = proximity.narrow_to_tightest_internal_spread(candidates)
+        if skip_port_filter and len(candidates) > 64:
+            if defer_port_filter_out is not None:
+                defer_port_filter_out.append(True)
+            return candidates
         candidates, port_messages = await port_budget.filter_candidates(
             session,
             model,
@@ -4391,7 +4398,9 @@ async def _select_candidates_for_fleet(
             if hasattr(candidates_selector, "_event_messages"):
                 candidates_selector._event_messages = []
 
-    return await _run_pass(workers, messages)
+    return await _run_pass(
+        workers, messages, skip_port_filter=defer_port_filter_out is not None
+    )
 
 
 async def _select_candidates(
@@ -4680,6 +4689,7 @@ async def find_candidate(
     # the deployment's original parameters.
     model = launch_model
     validation = EngineValidation.for_model(model, config=config)
+    port_filter_deferred: List[bool] = []
     candidates = await _select_candidates_for_fleet(
         session,
         candidates_selector,
@@ -4699,6 +4709,9 @@ async def find_candidate(
         retiring_by_worker=retiring_by_worker,
         cpu_only=cpu_only,
         allow_unscoped_sample=allow_unscoped_sample,
+        defer_port_filter_out=(
+            port_filter_deferred if (model.disaggregation or role is not None) else None
+        ),
     )
     if candidates is None:
         return None, messages
@@ -4742,11 +4755,68 @@ async def find_candidate(
     await end_read_transaction(session, enabled=release_read_tx)
     candidates = await CandidateScoreChain(candidate_scorers).score(candidates)
 
-    # Pick the highest score candidate.
-    candidate = pick_highest_score_candidate(candidates)
+    if port_filter_deferred and candidates:
+        candidate, port_messages = await _pick_port_verified_candidate(
+            session,
+            model,
+            role,
+            candidates,
+            workers,
+            model_instances,
+            exclude_instance_id,
+            backend_family=backend_family,
+            retiring_by_worker=retiring_by_worker,
+        )
+        messages.extend(port_messages)
+    else:
+        # Pick the highest score candidate.
+        candidate = pick_highest_score_candidate(candidates)
 
     messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
+
+
+async def _pick_port_verified_candidate(
+    session: AsyncSession,
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    scored_candidates: List[ModelInstanceScheduleCandidate],
+    workers: List[Worker],
+    model_instances: Sequence[ModelInstance],
+    exclude_instance_id: Optional[int],
+    *,
+    backend_family: Optional[str],
+    retiring_by_worker: Optional[Mapping[int, Set[int]]],
+    chunk_size: int = 32,
+) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
+    """Verify port layouts in score-descending chunks so large fleets probe only
+    the highest-scoring candidates instead of every eligible worker."""
+    from gpustack.scheduler import port_budget
+
+    ranked = sorted(
+        scored_candidates,
+        key=lambda c: float("inf") if c.score is None else -c.score,
+    )
+    all_messages: List[str] = []
+    for start in range(0, len(ranked), chunk_size):
+        chunk = ranked[start : start + chunk_size]
+        accepted, port_messages = await port_budget.filter_candidates(
+            session,
+            model,
+            role,
+            chunk,
+            workers,
+            model_instances,
+            exclude_instance_id,
+            backend_family=backend_family,
+            **(
+                {"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}
+            ),
+        )
+        all_messages.extend(port_messages)
+        if accepted:
+            return accepted[0], all_messages
+    return None, all_messages
 
 
 def _placement_messages(
