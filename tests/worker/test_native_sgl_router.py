@@ -1,21 +1,33 @@
 """Native sgl-router creation and recovery with a shared Engine API."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, call
 
+import docker.errors
 import pytest
-from httpx import ReadTimeout
+from docker.models.containers import Container as DockerContainer
 from gpustack_runtime import envs as runtime_envs
-from gpustack_runtime.deployer import DockerDeployer, KubernetesDeployer
+from gpustack_runtime.deployer import (
+    DockerDeployer,
+    DockerWorkloadStatus,
+    KubernetesDeployer,
+)
+from httpx import ReadTimeout
+from requests import Response
 
 from gpustack.api.exceptions import InvalidException
 from gpustack.schemas.models import (
+    Model,
     ModelInstanceStateEnum,
     ModelInstanceWorkloadStateEnum,
     ModelPublic,
     PortBand,
 )
+from gpustack.server.services import ModelInstanceService
+from gpustack.worker.serve_manager import ServeManager
 from tests.worker import test_serve_manager_lifecycle as lifecycle
 from tests.worker import test_sglang_smg_deployer as deployer
 
@@ -397,6 +409,138 @@ def test_cache_router_conflict_adopts_matching_attempt_without_delete(
     assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.RUNNING
     assert len(s.snapshots) == 1
     assert s.create.call_count == 1
+    s.delete.assert_not_called()
+
+
+@pytest.fixture
+def conflicted_pause(cache_router, docker_client, monkeypatch):
+    """Have Docker keep only our unstarted pause after a run-container race."""
+    s = cache_router
+    s.model.restart_on_error = True
+    monkeypatch.setattr(
+        'gpustack.worker.serve_manager.create_sglang_smg_workload',
+        deployer.create_sglang_smg_workload,
+    )
+    router_name = lifecycle._local_manifest(s)[-1].name
+    s.remove = docker_client.api.remove_container
+    s.pause_id = 'a' * 64
+
+    def create(**options):
+        if options['name'] == f'{router_name}-run-0':
+            response = Response()
+            response.status_code = 409
+            raise docker.errors.APIError('already exists', response=response)
+        assert options['name'] == f'{router_name}-pause'
+        s.pause = DockerContainer(
+            client=docker_client,
+            attrs={
+                'Id': s.pause_id,
+                'Name': '/' + options['name'],
+                'Created': '2026-01-01T00:00:00Z',
+                'Config': {'Labels': options['labels']},
+                'State': {'Status': 'created'},
+            },
+        )
+        s.runtime.append(DockerWorkloadStatus(router_name, [s.pause]))
+        return s.pause
+
+    docker_client.containers.create.side_effect = create
+    unavailable = Response()
+    unavailable.status_code = 503
+    s.remove.side_effect = docker.errors.APIError(
+        'Docker unavailable', response=unavailable
+    )
+    engine, router = _sync(s)
+    assert engine.component.ready
+    assert router.state == ModelInstanceWorkloadStateEnum.UNKNOWN
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    s.remove.assert_called_once_with(s.pause_id)
+    return s
+
+
+@pytest.mark.parametrize('already_gone', [False, True])
+def test_cache_router_retries_only_its_pause_until_confirmed_absent(
+    conflicted_pause, docker_client, already_gone
+):
+    s = conflicted_pause
+    engine = lifecycle._local_manifest(s)[0]
+    snapshot = next(Path(s.serve._config.cache_dir).rglob('assets'))
+    # A second failed removal must remain retryable.
+    assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.UNKNOWN
+    assert s.remove.call_args_list == [call(s.pause_id)] * 2
+    s.remove.side_effect = docker.errors.NotFound('gone') if already_gone else None
+    assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.UNKNOWN
+    assert s.remove.call_args_list == [call(s.pause_id)] * 3
+    # The removal response alone cannot authorize a replacement.
+    assert _sync(s)[-1].state == ModelInstanceWorkloadStateEnum.UNKNOWN
+    assert s.remove.call_count == 3
+    s.runtime.pop()
+    _sync(s)
+    current, router = _sync(s)
+    assert current == engine
+    assert router.state == ModelInstanceWorkloadStateEnum.STOPPED
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    assert docker_client.containers.create.call_count == 2
+    assert snapshot.is_dir()
+    s.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True])
+async def test_pause_cleanup_survives_worker_restart_and_respects_server_policy(
+    conflicted_pause, monkeypatch, restart
+):
+    s = conflicted_pause
+    s.model.restart_on_error = restart
+    s.remove.side_effect = lambda container_id: s.runtime.pop()
+    # Only the Docker and Server observations and the private cache survive.
+    s.serve = ServeManager(lambda: 1, lambda: s.client, s.serve._config)
+    s.serve._ensure_managed_log_persistence = Mock()
+    s.serve._sync_managed_rank_health = Mock()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        s.serve._managed_stop_executor = pool
+        _sync(s)
+        engine, router = _sync(s)
+    assert s.remove.call_args_list == [call(s.pause_id)] * 2
+    assert engine.component.ready
+    assert router.state == ModelInstanceWorkloadStateEnum.STOPPED
+    assert s.instance.distributed_servers.smg_create_attempt == 0
+    s.delete.assert_not_called()
+
+    service = ModelInstanceService(Mock())
+    service._managed_workers_ready = AsyncMock(return_value=True)
+    monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=s.model))
+    changes, _ = await service._managed_smg_reconcile(
+        s.instance, s.instance.distributed_servers.workloads, allow_restart=True
+    )
+    servers = changes['distributed_servers']
+    assert servers.workloads[0] == engine
+    assert servers.workloads[-1].component.attempt == (1 if restart else 0)
+    assert servers.smg_create_attempt == (None if restart else 0)
+
+
+@pytest.mark.parametrize(
+    'change', ['replacement', 'running', 'outage', 'foreign', 'unclaimed', 'ambiguous']
+)
+def test_cache_router_pause_cleanup_requires_same_unstarted_container(
+    conflicted_pause, change
+):
+    s = conflicted_pause
+    if change == 'replacement':
+        s.pause.attrs['Id'] = 'b' * 64
+    elif change == 'running':
+        s.pause.attrs['State']['Status'] = 'running'
+    elif change == 'outage':
+        s.list.side_effect = RuntimeError('Docker unavailable')
+    elif change == 'unclaimed':
+        s.instance.distributed_servers.smg_create_attempt = None
+    elif change == 'ambiguous':
+        s.runtime.append(s.runtime[-1])
+    else:
+        s.runtime[-1].labels['gpustack.ai/component-attempt'] = '1'
+    _sync(s)
+    _sync(s)
+    s.remove.assert_called_once_with(s.pause_id)
     s.delete.assert_not_called()
 
 

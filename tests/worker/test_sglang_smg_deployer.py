@@ -11,6 +11,7 @@ from gpustack_runtime.deployer import (
     ContainerFile,
     ContainerMount,
     DockerDeployer,
+    DockerWorkloadStatus,
     KubernetesDeployer,
 )
 
@@ -87,6 +88,17 @@ def test_smg_requires_create_only_runtime_hooks(
         create_sglang_smg_workload(plan, TOKENIZER, before_create=claim)
     claim.assert_not_called()
     assert not client.mock_calls
+
+
+def test_docker_requires_pause_inspection_before_claim(
+    plan, docker_client, monkeypatch
+):
+    monkeypatch.delattr(DockerWorkloadStatus, '_d_containers')
+    claim = Mock()
+    with pytest.raises(TokenizerAssetError, match='_d_containers'):
+        create_sglang_smg_workload(plan, TOKENIZER, before_create=claim)
+    claim.assert_not_called()
+    assert not docker_client.mock_calls
 
 
 @pytest.mark.parametrize('runtime', ['docker_client', 'kube_client'])
@@ -172,17 +184,23 @@ def test_docker_conflict_never_replaces_container(docker_client, plan, suffix, r
         pause.remove.assert_called_once_with()
 
 
-def test_docker_conflict_preserved_if_own_pause_cannot_be_released(docker_client, plan):
+def test_docker_conflict_preserved_if_own_pause_cannot_be_released(
+    docker_client, plan, tmp_path
+):
+    assets = tmp_path / 'assets'
+    assets.mkdir()
     other = Mock()
     docker_client.containers.get.side_effect = [docker.errors.NotFound('absent'), other]
     pause = Mock(id='pause-id', status='created')
     docker_client.containers.create.side_effect = [pause]
     pause.remove.side_effect = docker.errors.APIError('sensitive diagnostic')
     with pytest.raises(SGLangSMGConflict) as exc:
-        create_sglang_smg_workload(plan, TOKENIZER, before_create=Mock())
+        create_sglang_smg_workload(plan, assets, before_create=Mock())
     assert 'sensitive' not in str(exc.value)
     other.remove.assert_not_called()
     pause.remove.assert_called_once_with()
+    assert (tmp_path / 'pending-pause-pause-id').is_file()
+    assert not list(assets.iterdir())
 
 
 def test_docker_lookup_error_does_not_create_or_echo_details(docker_client, plan):

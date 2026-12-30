@@ -112,11 +112,14 @@ from gpustack.worker.sglang_pd_router import sglang_publisher_error
 from gpustack.worker.sglang_smg_deployer import (
     SGLangSMGConflict,
     create_sglang_smg_workload,
+    retry_smg_pause_cleanup,
+    unstarted_smg_pause,
 )
 from gpustack.worker.tokenizer_assets import (
     TokenizerAssetError,
     cleanup_sglang_tokenizer,
     prepare_sglang_tokenizer,
+    sglang_smg_snapshot_path,
 )
 from gpustack.worker.port_reservations import (
     PortReservationSnapshot,
@@ -1631,6 +1634,32 @@ class ServeManager(ContainerLogPersister):
         except Exception as exc:
             logger.warning('Cannot observe SGLang components %s: %s', mi.id, exc)
 
+    def _schedule_smg_pause_cleanup(self, current, report, runtime_workloads):
+        if SGLANG_KV_EVENTS_BAND not in (current.named_ports or {}):
+            return
+        for item in report:
+            if (
+                item.component.kind != 'sglang_smg'
+                or item.state != ModelInstanceWorkloadStateEnum.UNKNOWN
+                or item.component.attempt
+                != current.distributed_servers.smg_create_attempt
+            ):
+                continue
+            matches = runtime_workloads.get(item.name, [])
+            if len(matches) == 1 and (pause := unstarted_smg_pause(matches[0])):
+                self._schedule_managed_task(
+                    current,
+                    partial(self._retry_smg_pause_cleanup, pause=pause),
+                    teardown=True,
+                )
+
+    @_model_lifecycle
+    def _retry_smg_pause_cleanup(self, mi, pause):
+        generation = sglang_smg_snapshot_path(
+            self._config.cache_dir, self._worker_id, mi.id, mi.restart_count or 0
+        )
+        retry_smg_pause_cleanup(generation, pause)
+
     def _observe_sglang_components(
         self, current, *, background=False, checked_smg=None
     ):
@@ -1680,6 +1709,8 @@ class ServeManager(ContainerLogPersister):
                     partial(self._retry_smg_stop, item=failed[0]),
                     teardown=True,
                 )
+        elif not background and runtime_workloads:
+            self._schedule_smg_pause_cleanup(current, report, runtime_workloads)
         self._sync_managed_rank_health(current)
 
         # Observation can be the only lookup when preparation cannot run.

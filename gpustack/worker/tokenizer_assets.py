@@ -27,7 +27,7 @@ _TOKENIZER_VOLUME = 'gpustack-router-tokenizer'
 _SMG_ROUTER = 'SGLang cache-aware Router'
 
 
-def _smg_snapshot_path(
+def sglang_smg_snapshot_path(
     cache_dir: str,
     worker_id: int,
     instance_id: int,
@@ -35,6 +35,7 @@ def _smg_snapshot_path(
     *,
     create: bool = False,
 ) -> Path:
+    """Locate the private Engine generation directory outside the Router mount."""
     if (
         any(type(value) is not int for value in (worker_id, instance_id, restart_count))
         or min(worker_id, instance_id) < 1
@@ -83,7 +84,9 @@ def cleanup_sglang_tokenizer(
 ) -> None:
     """Discard only one confirmed stopped Engine generation's private snapshot."""
     try:
-        path = _smg_snapshot_path(cache_dir, worker_id, instance_id, restart_count)
+        path = sglang_smg_snapshot_path(
+            cache_dir, worker_id, instance_id, restart_count
+        )
         _clear_smg_staging(path)
         _remove_smg_snapshot(path)
     except (OSError, PathSecurityError):
@@ -160,7 +163,7 @@ def prepare_sglang_tokenizer(
     resolved, files = read_sglang_tokenizer_source(resolved_path)
     digest = _snapshot_digest(resolved, files)
     try:
-        path = _smg_snapshot_path(
+        path = sglang_smg_snapshot_path(
             cache_dir, worker_id, instance_id, restart_count, create=True
         )
         _clear_smg_staging(path)
