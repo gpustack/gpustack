@@ -422,15 +422,13 @@ class Scheduler:
                     return
 
                 # Only query cluster workers when metadata may need remote worker reads.
-                if _needs_remote_worker_evaluation(model):
-                    worker_fields = (
-                        {"cluster_id": model.cluster_id}
-                        if model.cluster_id is not None
-                        else {}
-                    )
+                if (
+                    _needs_remote_worker_evaluation(model)
+                    and model.cluster_id is not None
+                ):
                     workers = await Worker.all_by_fields(
                         session,
-                        fields=worker_fields,
+                        fields={"cluster_id": model.cluster_id},
                         extra_conditions=[Worker.deleted_at.is_(None)],
                         options=[defer(Worker.status)],
                     )

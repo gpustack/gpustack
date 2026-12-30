@@ -49,6 +49,7 @@ from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
 from gpustack.policies.worker_filters.gpu_schedulability_filter import (
     GPUSchedulabilityFilter,
 )
+from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.label_matching_filter import (
     LabelMatchingFilter,
 )
@@ -2491,6 +2492,15 @@ def _ignore_metadata_error(model, error: Exception) -> bool:
     )
 
 
+async def _scope_workers_to_model_cluster(
+    model: ModelSpec, workers: List[Worker]
+) -> List[Worker]:
+    if getattr(model, "cluster_id", None) is None:
+        return workers
+    filtered_workers, _ = await ClusterFilter(model).filter(workers)
+    return filtered_workers
+
+
 async def evaluate_model_metadata(
     config: Config,
     model: ModelSpec,
@@ -2500,6 +2510,7 @@ async def evaluate_model_metadata(
     backend_families: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, List[str]]:
     warnings = []
+    workers = await _scope_workers_to_model_cluster(model, workers)
     try:
         if model.source == SourceEnum.LOCAL_PATH:
             # Check if local path exists on server

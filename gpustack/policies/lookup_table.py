@@ -17,6 +17,7 @@ from gpustack.client.worker_filesystem_client import (
     WorkerFilesystemClient,
     probe_workers_until_first,
 )
+from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.utils import (
     get_ram_claim_from_model_env,
     get_vram_claim_from_model_env,
@@ -902,6 +903,13 @@ async def _read_lookup_tensors(
                 read_safetensors_tensors, model, None, token, **kwargs
             ),
         )
+
+    if getattr(model, "cluster_id", None) is not None:
+        workers, _ = await ClusterFilter(model).filter(workers)
+        if not workers:
+            raise FileNotFoundError(
+                f"Cannot read safetensors headers of {path} on workers"
+            )
 
     async with WorkerFilesystemClient() as client:
 
