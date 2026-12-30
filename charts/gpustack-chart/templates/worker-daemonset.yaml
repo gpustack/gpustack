@@ -198,11 +198,12 @@ spec:
               the model pods it deploys, and a device-selection variable
               would pin a class-carrying model pod to device 0 instead of the
               scheduler's allocation. The pod env replaces the image's
-              ignore list here; the ascend worker carries no NVIDIA MIG
-              declarations, so the replacement drops nothing.
+              ignore list, so it restates the MIG declarations the image
+              filters: envFrom can carry them onto any vendor's worker, and
+              a replaced list would let them mirror again.
             */}}
             - name: GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS
-              value: "ASCEND_VISIBLE_DEVICES"
+              value: "ASCEND_VISIBLE_DEVICES;NVIDIA_MIG_CONFIG_DEVICES;NVIDIA_MIG_MONITOR_DEVICES"
             {{- end }}
             {{- with (include "gpustack.observabilityEnv" (merge (dict "isWorker" true) $) | trim) }}
             {{- . | nindent 12 }}

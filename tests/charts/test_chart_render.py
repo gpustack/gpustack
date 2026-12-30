@@ -2059,10 +2059,10 @@ class TestWorkerEnvironment:
         # Mirrored deployment fills every env name this pod carries into the
         # model pods it deploys; a device-selection variable would pin a
         # class-carrying model pod to device 0 instead of the scheduler's
-        # allocation. The pod env replaces the image's ignore list (the
-        # ascend worker carries no NVIDIA MIG declarations, so the
-        # replacement drops nothing) and names the one variable this vendor
-        # block introduces.
+        # allocation. The pod env replaces the image's ignore list, so it
+        # restates the MIG declarations the image filters: envFrom can carry
+        # them onto any vendor's worker, and a replaced list would let them
+        # mirror again.
         docs = render(
             "--set",
             "worker.enabled=true",
@@ -2077,9 +2077,12 @@ class TestWorkerEnvironment:
         ][0]
         env = {entry["name"]: entry.get("value") for entry in vendor["env"]}
         assert env.get("ASCEND_VISIBLE_DEVICES") == "0"
-        assert (
-            env.get("GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS")
-            == "ASCEND_VISIBLE_DEVICES"
+        assert env.get(
+            "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS"
+        ) == (
+            "ASCEND_VISIBLE_DEVICES;"
+            "NVIDIA_MIG_CONFIG_DEVICES;"
+            "NVIDIA_MIG_MONITOR_DEVICES"
         )
         for name in ("gpustack-worker", "gpustack-worker-nvidia"):
             container = daemonsets[name]["spec"]["template"]["spec"]["containers"][0]
