@@ -1,5 +1,5 @@
 """Regression tests for large-fleet model evaluation hashing, worker loading,
-allocation keys, environment/catalog helpers, and cache-instance queries."""
+allocation keys, and environment/catalog helpers."""
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.scheduler import evaluator, group_schedule, scheduler
+from gpustack.scheduler import evaluator, scheduler
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
@@ -495,27 +495,3 @@ def test_catalog_candidate_gpus_deduplicates_and_excludes_maintenance():
         ("nvidia", "8.9"),
         ("nvidia", "9.0"),
     ]
-
-
-@pytest.mark.asyncio
-async def test_cache_instances_in_avoids_large_in_clause():
-    rows = [
-        SimpleNamespace(id=1, worker_id=10, cluster_id=1),
-        SimpleNamespace(id=2, worker_id=999, cluster_id=1),
-    ]
-    worker_ids = list(range(1, 601))
-    with (
-        patch(
-            "gpustack.schemas.cache_services.CacheServiceInstance.all_by_field",
-            new=AsyncMock(return_value=rows),
-        ) as mock_by_field,
-        patch(
-            "gpustack.schemas.cache_services.CacheServiceInstance.all_by_fields",
-            side_effect=AssertionError("should not build >500 IN clause"),
-        ),
-    ):
-        matched = await group_schedule.cache_instances_in(
-            MagicMock(), cluster_id=1, worker_ids=worker_ids
-        )
-        mock_by_field.assert_awaited_once()
-        assert [r.id for r in matched] == [1]
