@@ -50,7 +50,12 @@ def _checkpoint_source(variant: RecipeVariant, model: RecipeModel) -> ModelSourc
     return variant.model_source()
 
 
-async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
+async def _describe_checkpoints(
+    recipe: Recipe,
+    workers: List[Worker],
+    *,
+    allow_server_local_path: bool = False,
+) -> None:
     """Fill in what identifies each checkpoint the configurations deploy: its
     fingerprint and quantization, read off its ``config.json`` at its local
     path if it names one, else on its hub. A checkpoint whose hub cannot be
@@ -64,6 +69,7 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
     # A checkpoint no configuration deploys any longer identifies nothing.
     recipe.models = [m for m in recipe.models if m.repo_id in deployed]
     known = {m.repo_id: m for m in recipe.models}
+    read_kwargs = {"allow_server_local_path": True} if allow_server_local_path else {}
     for variant in recipe.variants:
         model = known.get(variant.repo_id)
         if model is None:
@@ -74,11 +80,16 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
         if model.fingerprint:
             continue
         source = _checkpoint_source(variant, model)
-        config = await read_model_file(source, workers)
+        config = await read_model_file(source, workers, **read_kwargs)
         if config is None and model.local_path:
+            location = (
+                "on the server or any worker"
+                if allow_server_local_path
+                else "on any worker"
+            )
             raise ValueError(
                 f"{variant.repo_id}: no config.json could be read at "
-                f"{model.local_path} on the server or any worker."
+                f"{model.local_path} {location}."
             )
         if config is None:
             continue
@@ -88,7 +99,9 @@ async def _describe_checkpoints(recipe: Recipe, workers: List[Worker]) -> None:
         description = (
             None
             if declares_quantization(config)
-            else await read_model_file(source, workers, MODELSLIM_DESCRIPTION)
+            else await read_model_file(
+                source, workers, MODELSLIM_DESCRIPTION, **read_kwargs
+            )
         )
         model.quantization_key = quantization_key(config, description)
     for variant in recipe.variants:
@@ -139,7 +152,10 @@ def validate_custom_recipe(recipe_in: CustomRecipeIn) -> None:
 
 
 async def prepare_custom_recipe(
-    recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
+    recipe_in: CustomRecipeIn,
+    workers: Optional[List[Worker]] = None,
+    *,
+    allow_server_local_path: bool = False,
 ) -> Recipe:
     """A recipe as submitted, as it is stored: every configuration from the
     UI, shown as custom, and its checkpoints identifiable.
@@ -169,7 +185,11 @@ async def prepare_custom_recipe(
             )
     recipe = Recipe(**data)
     if not generic:
-        await _describe_checkpoints(recipe, workers or [])
+        await _describe_checkpoints(
+            recipe,
+            workers or [],
+            allow_server_local_path=allow_server_local_path,
+        )
     return recipe
 
 

@@ -423,6 +423,11 @@ class CacheProviderL2Field(BaseModel):
     (host:port or URL) for this storage backend, added to the service's
     scrape targets. Never rendered into the adapter JSON or env."""
 
+    allow_secret_reuse_on_change: bool = False
+    """Whether modifying this field alone still allows reusing stored
+    placeholder secrets on update. Keep False for connection targets,
+    credentials, and fields that could redirect or expose stored secrets."""
+
     enabled_adapter_options: Optional[Dict[str, Any]] = None
     """For a boolean field, top-level adapter JSON options emitted only
     when enabled, instead of emitting the field name and boolean value."""
@@ -552,6 +557,11 @@ class CacheProviderField(BaseModel):
     step: Optional[float] = None
     """Numeric bounds and stepper increment for number-typed fields;
     the UI control and the API validation both honor them."""
+
+    allow_secret_reuse_on_change: bool = False
+    """Whether modifying this field alone still allows reusing stored
+    placeholder secrets on update. Keep False for connection targets,
+    credentials, and fields that could redirect or expose stored secrets."""
 
 
 class CacheProviderComponentPort(BaseModel):

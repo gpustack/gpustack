@@ -1138,11 +1138,15 @@ async def catalog_with_recipes(
 
 
 async def read_model_file(
-    source: ModelSource, workers: List[Worker], filename: str = "config.json"
+    source: ModelSource,
+    workers: List[Worker],
+    filename: str = "config.json",
+    *,
+    allow_server_local_path: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """A JSON file of the model's, ``config.json`` by default, from wherever the
-    model lives: the hub, the server's disk, or a worker's. None when it
-    cannot be read."""
+    model lives: the hub, a worker's disk, or (when explicitly allowed for
+    platform admins) the server's disk. None when it cannot be read."""
     from gpustack.scheduler.calculator import read_local_path_file_from_workers
     from gpustack.utils.hub import read_repo_file_content
 
@@ -1150,8 +1154,10 @@ async def read_model_file(
         if source.source == SourceEnum.LOCAL_PATH:
             if not source.local_path:
                 return None
-            if os.path.isdir(source.local_path):
+            if allow_server_local_path and os.path.isdir(source.local_path):
                 return await asyncio.to_thread(read_repo_file_content, source, filename)
+            if not workers:
+                return None
             return await read_local_path_file_from_workers(
                 ModelSpec(name="recipe-identify", **source.model_dump()),
                 filename,
@@ -1170,13 +1176,20 @@ async def read_model_file(
 
 
 async def read_quantization(
-    source: ModelSource, workers: List[Worker], config: Optional[Dict[str, Any]]
+    source: ModelSource,
+    workers: List[Worker],
+    config: Optional[Dict[str, Any]],
+    *,
+    allow_server_local_path: bool = False,
 ) -> str:
     """How the model's weights are stored: as ``config`` says, or, where it
     says nothing, as a ModelSlim description beside it does."""
     if not isinstance(config, dict) or declares_quantization(config):
         return quantization_key(config)
-    description = await read_model_file(source, workers, MODELSLIM_DESCRIPTION)
+    read_kwargs = {"allow_server_local_path": True} if allow_server_local_path else {}
+    description = await read_model_file(
+        source, workers, MODELSLIM_DESCRIPTION, **read_kwargs
+    )
     return quantization_key(config, description)
 
 
@@ -1227,6 +1240,8 @@ async def identify(
     source: ModelSource,
     workers: List[Worker],
     owner_principal_id: Optional[int] = None,
+    *,
+    allow_server_local_path: bool = False,
 ) -> RecipeIdentifyResponse:
     """The recipes written for a model, and which of their variants fit it.
 
@@ -1257,7 +1272,8 @@ async def identify(
     if response.matches:
         return response
 
-    config = await read_model_file(source, workers)
+    read_kwargs = {"allow_server_local_path": True} if allow_server_local_path else {}
+    config = await read_model_file(source, workers, **read_kwargs)
     fingerprint = model_fingerprint(config)
     if not fingerprint:
         return response
@@ -1265,7 +1281,9 @@ async def identify(
     # A ModelSlim checkpoint's config reads as unquantized; its description,
     # one more read, is worth it only where a recipe has such configurations.
     if any(_stores_modelslim(index.recipes[rid]) for rid in rids):
-        response.quantization_key = await read_quantization(source, workers, config)
+        response.quantization_key = await read_quantization(
+            source, workers, config, **read_kwargs
+        )
     else:
         response.quantization_key = quantization_key(config)
     for rid in rids:
@@ -2939,25 +2957,30 @@ async def load_backend_catalog(
 
 
 async def cluster_workers(
-    session: AsyncSession, cluster_id: Optional[int] = None
+    session: AsyncSession,
+    cluster_id: Optional[int] = None,
+    extra_conditions: Optional[List[Any]] = None,
 ) -> List[Worker]:
     """The cluster's workers that can take a model, as evaluation counts them;
     every cluster's without one."""
     fields = {"deleted_at": None}
     if cluster_id is not None:
         fields["cluster_id"] = cluster_id
+    conditions: List[Any] = [
+        ~(
+            Worker.state.in_(
+                [
+                    WorkerStateEnum.PROVISIONING,
+                    WorkerStateEnum.DELETING,
+                    WorkerStateEnum.ERROR,
+                ]
+            )
+        )
+    ]
+    if extra_conditions:
+        conditions.extend(extra_conditions)
     return await Worker.all_by_fields(
         session,
         fields=fields,
-        extra_conditions=[
-            ~(
-                Worker.state.in_(
-                    [
-                        WorkerStateEnum.PROVISIONING,
-                        WorkerStateEnum.DELETING,
-                        WorkerStateEnum.ERROR,
-                    ]
-                )
-            )
-        ],
+        extra_conditions=conditions,
     )

@@ -191,7 +191,13 @@ async def identify_recipes(
     session: SessionDep, ctx: TenantContextDep, request_in: RecipeIdentifyRequest
 ):
     workers, org = await _cluster_scope(session, ctx, request_in.cluster_id)
-    return await recipe_service.identify(session, _source(request_in), workers, org)
+    return await recipe_service.identify(
+        session,
+        _source(request_in),
+        workers,
+        org,
+        allow_server_local_path=ctx.is_platform_admin,
+    )
 
 
 @router.get("/{id}", response_model=RecipePublic)
