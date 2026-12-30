@@ -71,7 +71,10 @@ from gpustack.utils.model_ports import (
     port_accelerator_counts,
 )
 from gpustack.utils.network import parse_port_range
-from gpustack.utils.model_instance_workers import validate_sglang_dpa_version
+from gpustack.utils.model_instance_workers import (
+    bound_sglang_pd_launch,
+    validate_sglang_dpa_version,
+)
 from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
@@ -1251,7 +1254,7 @@ class GroupCapacity:
             projected.backend_family,
             projected.whole_card_width,
             projected.sglang_local_tp_stages,
-            _canonical_value(getattr(model, "_sglang_pd_launch", None)),
+            _canonical_value(bound_sglang_pd_launch(model)),
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
@@ -1398,7 +1401,7 @@ class GroupCapacity:
                 )
                 # A known command incompatibility is a measured refusal. The
                 # offer loop treats exceptions as unavailable Worker capacity.
-                if model._sglang_pd_launch is not None:
+                if bound_sglang_pd_launch(model) is not None:
                     validate_sglang_dpa_version(
                         model,
                         backend_family=family,

@@ -684,19 +684,30 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             EVENT_ACTION_AUTO_SINGLE_GPU: "",
         }
 
-        memory_messages = []
+        resource_messages = []
+        if (
+            self._gpu_count > 1
+            and not self._is_diffusion
+            and not self._selected_gpu_workers
+        ):
+            reported = sum(_worker_gpu_count(w) for w in self._evaluated_workers)
+            if 0 < reported < self._gpu_count:
+                resource_messages.append(
+                    f"SGLang requires {self._gpu_count} GPUs per replica, "
+                    f"but the matching workers report only {reported}."
+                )
         for event in self._event_collector.events:
             if event.action in (
                 _EVENT_ACTION_RAM_NOT_ENOUGH,
                 _EVENT_ACTION_VRAM_EXHAUSTED,
             ):
-                memory_messages.append(event.message)
+                resource_messages.append(event.message)
             else:
                 event_messages[event.action] = event.message
 
         messages = event_messages[EVENT_ACTION_DEFAULT] + "\n"
-        if memory_messages:
-            messages += str(ListMessageBuilder(memory_messages)) + "\n"
+        if resource_messages:
+            messages += str(ListMessageBuilder(resource_messages)) + "\n"
         for action in [
             EVENT_ACTION_MANUAL_MULTI,
             EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,

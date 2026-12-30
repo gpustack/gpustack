@@ -158,6 +158,7 @@ from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
     SMG_SERVER_UPGRADE_MESSAGE,
     WORKLOAD_RESTART_COUNT_LABEL,
+    bound_sglang_pd_launch,
     get_model_instance_workloads,
     model_instance_legacy_stop,
     has_model_instance_stop_barrier,
@@ -6421,7 +6422,7 @@ class ServeManager(ContainerLogPersister):
         if (
             mi.role not in ('encoder', 'prefill', 'decode')
             or is_frozen_pd_role(model, mi.role)
-            or getattr(model, '_sglang_pd_launch', None) is not None
+            or bound_sglang_pd_launch(model) is not None
         ):
             return model
         # Direct port selection knows the engine family but has no definition.

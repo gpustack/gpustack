@@ -37,6 +37,7 @@ from gpustack.utils.command import (
 from gpustack.utils.inference_backend import versioned_run_command
 from gpustack.utils.model_instance_workers import (
     SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
+    bound_sglang_pd_launch,
     get_model_instance_workloads,
     is_native_sglang_version,
     parse_sglang_routing,
@@ -69,7 +70,7 @@ def sglang_pd_launch(
     definition: Optional[InferenceBackend] = None,
 ) -> SGLangPDLaunch:
     """Read a projected launch or use the Worker's selected backend definition."""
-    if launch := getattr(model, '_sglang_pd_launch', None):
+    if launch := bound_sglang_pd_launch(model):
         return launch
     entrypoint = getattr(model, '_frozen_pd_entrypoints', {}).get(role)
     command = getattr(model, 'run_command', None)

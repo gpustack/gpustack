@@ -172,6 +172,7 @@ from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.utils.unit import cores_to_millicores
 from gpustack.utils.model_instance_workers import (
+    bound_sglang_pd_launch,
     bound_sglang_routing_plan,
     get_model_instance_workloads,
     is_native_sglang_version,
@@ -3762,7 +3763,7 @@ async def _placement_models(
     if role is not None:
         # Port admission needs the original argv, without selector-only options.
         launch = launch.model_copy()
-        launch._sglang_pd_launch = selector._sglang_pd_launch
+        launch._sglang_pd_launch = bound_sglang_pd_launch(selector)
         return launch, selector, stages, errors
     plan = bound_sglang_routing_plan(selector)
     if instance is not None and not is_image_or_video_model(launch):

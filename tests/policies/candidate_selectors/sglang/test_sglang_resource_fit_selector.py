@@ -2,6 +2,8 @@ import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from sqlmodel import Session, create_engine
+
 from tests.utils.mock import mock_async_session
 
 from tests.utils.model import make_model, new_model, new_model_instance
@@ -15,6 +17,7 @@ from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import scheduler
+from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
@@ -24,6 +27,7 @@ from gpustack.schemas.models import (
     ExtendedKVCacheConfig,
     GPUSelector,
     LoraListEntry,
+    Model,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     BackendEnum,
@@ -649,6 +653,74 @@ def manual_sglang_metadata(monkeypatch):
     monkeypatch.setattr(
         "gpustack.policies.utils.get_model_weight_size", lambda *args: 14 << 30
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manual,image,pp",
+    [
+        (False, False, None),
+        (False, False, 1),
+        (True, False, 1),
+        (False, True, 1),
+        (True, True, 1),
+        (False, False, 2),
+    ],
+)
+async def test_reloaded_sglang_model_placement(
+    config, monkeypatch, manual_sglang_metadata, manual, image, pp
+):
+    worker = linux_nvidia_1_4090_24gx1()
+    monkeypatch.setattr(
+        scheduler.BackendFrameworkFilter,
+        "filter",
+        AsyncMock(return_value=([worker], [])),
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    model = make_model(
+        gpus_per_replica=1,
+        gpu_ids=[f"{worker.name}:cuda:0"] if manual else None,
+        repo_id="Qwen/Qwen3-0.6B",
+        backend=BackendEnum.SGLANG,
+        backend_version=None if image else "0.5.23",
+        image_name="gpustack/runner:cuda13.0-sglang0.5.23" if image else None,
+        backend_parameters=["--tp=1", f"--pp-size={pp}"] if pp else None,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    engine = create_engine("sqlite://")
+    Model.__table__.create(engine)
+    with Session(engine) as session:
+        session.add(model)
+        session.commit()
+        model_id = model.id
+
+    with Session(engine) as session:
+        loaded = session.get(Model, model_id)
+        instance = new_model_instance(1, "pending", loaded.id)
+        candidate, messages = await scheduler.find_candidate(
+            None,
+            config,
+            loaded,
+            [worker],
+            [instance],
+            exclude_instance_id=instance.id,
+            resource_view=ResourceView([]),
+        )
+        if pp == 2:
+            assert candidate is None
+            diagnostic = " ".join(messages)
+            assert "requires 2 GPUs per replica" in diagnostic
+            assert "report only 1" in diagnostic
+        else:
+            assert candidate is not None, messages
+            assert not candidate.overcommit
+            assert candidate.worker.id == worker.id
+            assert candidate.gpu_indexes == [0]
+            capacity = GroupCapacity(
+                config, loaded, [worker], [], resource_view=ResourceView([])
+            )
+            assert await capacity(None, [worker.id], []) == {worker.id: 1}
+        assert not session.dirty
 
 
 @pytest.mark.asyncio
