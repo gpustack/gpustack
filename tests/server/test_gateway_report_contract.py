@@ -9,7 +9,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.routes import gateway_metrics
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.server.metrics_collector import (
@@ -47,7 +47,7 @@ def clear_buffers():
 async def test_plugin_image_report_is_stored_as_image_generation():
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -76,7 +76,7 @@ async def test_legacy_pinned_plugin_0_7_0_image_report_aliases_to_media_fields()
     ``media_pixels``."""
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
 
     legacy_payload = (
         '{"model":"flux","input_token":0,"output_token":0,"total_token":0,'
@@ -171,7 +171,7 @@ async def test_reported_operation_is_not_overridden():
 async def test_plugin_sync_video_report_is_stored_as_video_generation():
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
 
     payload = (
         '{"model":"minimax-h3","request_count":1,"completed":true,'

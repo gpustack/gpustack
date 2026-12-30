@@ -184,6 +184,20 @@ the [environment variables documentation](../environment-variables.md).
 
 ## Config File
 
+!!! warning "Gateway usage-report authentication"
+
+    Upgrade the server, the `gpustack-token-usage` module and its generated
+    configuration together. The module's 1.7.0 configuration uses
+    `report_header_add` exclusively for plugin-generated reports; `header_add`
+    remains a forwarding credential and cannot authorize usage ingestion.
+    Never place the report credential in forwarding or ext-auth headers.
+
+    Custom module URLs must point to the matching 1.7.0 build. Bundled deployments
+    require a plugin package containing that build. Mixed versions can lose usage
+    records when retries are exhausted. To roll back, stop inference traffic,
+    block external access to the internal metrics endpoint and restore the
+    server, module and configuration together. No database migration is required.
+
 You can configure start options using a YAML-format config file when starting GPUStack server or worker. Here is a
 complete example:
 

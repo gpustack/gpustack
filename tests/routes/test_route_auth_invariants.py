@@ -15,6 +15,7 @@ from starlette.routing import Route
 from starlette.websockets import WebSocketDisconnect
 
 from gpustack.api.auth import (
+    gateway_metrics_token_auth,
     gateway_token_auth,
     get_admin_user,
     get_cluster_principal,
@@ -65,6 +66,7 @@ CORE_AUTH_DEPENDENCIES: FrozenSet[Callable] = frozenset(
         get_admin_user,
         get_cluster_principal,
         get_worker_principal,
+        gateway_metrics_token_auth,
         gateway_token_auth,
     }
 )

@@ -475,6 +475,7 @@ class Config(WorkerConfig, BaseSettings):
 
     _set_worker_fields = {}
     _derive_gateway_token = None
+    _derive_gateway_metrics_token = None
     _derive_gateway_hop_marker = None
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
@@ -575,8 +576,13 @@ class Config(WorkerConfig, BaseSettings):
         if self.proxy_mode is None:
             self.proxy_mode = ModelInstanceProxyModeEnum.WORKER
 
+        # Keep this label stable to preserve deployed forwarding credentials.
         self._derive_gateway_token = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-metrics-push", hashlib.sha256
+        ).hexdigest()
+        # Reporting authority must never be attached to forwarded client requests.
+        self._derive_gateway_metrics_token = hmac.new(
+            self.jwt_secret_key.encode(), b"gateway-metrics-report", hashlib.sha256
         ).hexdigest()
         # This marker only continues gateway tracing context. A separate,
         # domain-separated value keeps it from authorizing metrics, identity,
@@ -1594,6 +1600,9 @@ class Config(WorkerConfig, BaseSettings):
 
     def get_derived_gateway_token(self) -> str:
         return self._derive_gateway_token
+
+    def get_derived_gateway_metrics_token(self) -> str:
+        return self._derive_gateway_metrics_token
 
     def get_derived_gateway_hop_marker(self) -> str:
         return self._derive_gateway_hop_marker

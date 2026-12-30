@@ -4,7 +4,7 @@ from typing import Annotated, List, Union
 from fastapi import APIRouter, Depends
 from pydantic import Field
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     ingest_gateway_metrics,
@@ -20,7 +20,7 @@ router = APIRouter()
 @router.post(
     "/gateway-metrics",
     include_in_schema=False,
-    dependencies=[Depends(gateway_token_auth)],
+    dependencies=[Depends(gateway_metrics_token_auth)],
 )
 async def report_gateway_metrics(
     payload: Union[

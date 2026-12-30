@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.routes import gateway_metrics
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
@@ -550,7 +550,7 @@ async def test_a_retried_array_of_reports_is_stored_once(db):
     # plugin sends and the retry of the same batch inside the window.
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
     batch = [
         {
             "model": "qwen3-0.6b",
