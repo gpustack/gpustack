@@ -14,9 +14,9 @@ GPUStack 支持 OIDC、SAML 和 CAS 等单点登录（SSO）认证方式，让�
 
 ## 将部署参数管理的 SSO 迁移到设置页面 { #move-sso-from-deployment-options-to-settings }
 
-迁移前，请确认是否依赖用户组同步、跳过 TLS 证书验证（`--external-auth-insecure-skip-tls-verify`）或自定义 `--saml-security` 参数。设置页面不支持这些选项，且身份提供商的地址必须使用 HTTPS，不能带查询参数。如果仍需使用这些选项、HTTP 地址或查询参数，请继续通过部署参数管理 SSO。
+迁移前，请确认是否依赖用户组同步、跳过 TLS 证书验证（`--external-auth-insecure-skip-tls-verify`）、自定义 SAML 安全设置（`--saml-security`）或自定义登出后重定向参数名（`--external-auth-post-logout-redirect-key`）。设置页面不支持这些选项，且身份提供商的地址必须使用 HTTPS，不能带查询参数。如果仍需使用这些选项、HTTP 地址或查询参数，请继续通过部署参数管理 SSO。
 
-只读升级期间，请保持身份提供商和用户名映射不变。如果与已记录的身份信息冲突，Server 会拒绝启动。请先恢复原部署参数并重启 Server，再继续升级。
+只读升级期间，请保持身份提供商、用户名映射、OIDC 客户端 ID（`--oidc-client-id`）、是否跳过 UserInfo 查询（`--oidc-skip-userinfo`）和 SAML SP 实体 ID（`--saml-sp-entity-id`）不变。任一项与已记录的身份信息冲突，Server 都会拒绝启动。请恢复原部署参数并重启 Server，再继续升级。如确需修改，请先完成升级并解除只读模式。
 
 1. **移除 SSO 参数前**，请保留原有参数，至少启动一次新版 GPUStack。滚动升级时，先完成所有 Server 的升级，再保留原有参数并解除 `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` 限制。GPUStack 会记录生效的身份提供商和用户名映射，不会复制部署中的密钥。
 2. 使用本地管理员账号登录。移除部署中的全部 SSO 参数，重启各 Server。在设置页启用 SSO 前，用户暂时无法通过 SSO 重新登录。

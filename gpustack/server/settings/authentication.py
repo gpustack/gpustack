@@ -441,10 +441,17 @@ async def _check_binding(session, values: dict) -> None:
 
 def _prepare_disabled(current: dict, values: dict) -> None:
     # Disabling must work with an expired certificate or an unreachable IdP.
-    # Keep the known token destination while the credential is retained.
     for key in ("saml_idp_x509_cert", "saml_sp_x509_cert"):
         if values.get(key):
             _certificate(values[key], check_dates=False)
+
+    # Reuse the recorded issuer without running discovery for a disabled draft.
+    issuer = values.get("oidc_issuer")
+    recorded = (values["_bindings"].get("oidc") or {}).get("oidc_issuer")
+    if issuer and recorded and _same_discovery_url(issuer, recorded):
+        values["oidc_issuer"] = recorded
+
+    # Keep the known token destination while the credential is retained.
     if (
         values.get("oidc_client_secret")
         and current.get("_openid_configuration")

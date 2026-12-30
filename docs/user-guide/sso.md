@@ -10,9 +10,9 @@ Before enabling or switching SSO, verify local administrator access in a separat
 
 ## Move SSO from deployment options to Settings
 
-Keep managing SSO through deployment options if you rely on group sync, disable TLS verification (`--external-auth-insecure-skip-tls-verify`) or use custom `--saml-security` options. Settings cannot carry these options over. Before migrating, also check that your provider URLs use HTTPS and contain no query strings.
+Keep managing SSO through deployment options if you rely on group sync, disabled TLS verification (`--external-auth-insecure-skip-tls-verify`), custom SAML security settings (`--saml-security`) or a custom post-logout redirect key (`--external-auth-post-logout-redirect-key`). Settings cannot carry these options over. Before migrating, also check that your provider URLs use HTTPS and contain no query strings.
 
-During a read-only upgrade, keep the same identity provider and username mapping. If they conflict with the recorded identity, the Server refuses to start. Restore the original options and restart the Server before continuing the upgrade.
+During a read-only upgrade, keep the identity provider, username mapping, OIDC client ID (`--oidc-client-id`), UserInfo behavior (`--oidc-skip-userinfo`) and SAML SP entity ID (`--saml-sp-entity-id`) unchanged. If any of these conflict with the recorded identity, the Server refuses to start. Restore the original options and restart the Server to continue the upgrade. For an intentional change, finish the upgrade and lift read-only mode first.
 
 1. Keep the existing SSO options and start the new GPUStack version at least once **before removing them**. For a rolling upgrade, finish upgrading all Servers and lift `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` with those options still in place. GPUStack records the active provider and username mapping without copying deployment secrets.
 2. Sign in as a local administrator. Remove all SSO options from the deployment and restart the Servers. New SSO sign-ins are unavailable until you enable SSO in Settings.

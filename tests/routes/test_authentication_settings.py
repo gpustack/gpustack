@@ -843,16 +843,26 @@ async def test_adopt_deployment_identity_with_existing_accounts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("published, entered", [("/", ""), ("/", "/"), ("", "/")])
-async def test_adopt_published_oidc_issuer(db, monkeypatch, published, entered):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_adopt_published_oidc_issuer(
+    db, monkeypatch, published, entered, enabled
+):
     db.discovery["issuer"] = ISSUER + published
     cfg = _deployment(db, monkeypatch, OIDC)
     db.account = "OIDC"
     await service.suspend_deployment_settings(db, cfg)
     assert not db.outbound
     assert cfg.oidc_issuer == ISSUER
-    view = await db.save(**{**OIDC, "oidc_issuer": ISSUER + entered})
+    view = await db.save(
+        **{**OIDC, "oidc_issuer": ISSUER + entered, "enabled": enabled}
+    )
     assert view.value["oidc_issuer"] == db.discovery["issuer"]
+    assert db.row.value["oidc_issuer"] == db.discovery["issuer"]
     assert db.row.value["_bindings"]["oidc"]["oidc_issuer"] == db.discovery["issuer"]
+    if not enabled:
+        assert not db.outbound and not view.value["enabled"]
+        assert "_openid_configuration" not in db.row.value
+        await db.save(enabled=True)
     _, active = await sso.resolve_authentication(db, db.cfg)
     assert (
         active.oidc_issuer
@@ -861,6 +871,20 @@ async def test_adopt_published_oidc_issuer(db, monkeypatch, published, entered):
     )
     # Re-entering the same provider URL must not require replacing its secret.
     await db.save(oidc_issuer=ISSUER + entered)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", [{"oidc_issuer": ISSUER + "/tenant"}, {"external_auth_name": "other"}]
+)
+async def test_disabled_oidc_draft_rejects_identity_changes(db, monkeypatch, change):
+    db.discovery["issuer"] = ISSUER + "/"
+    cfg = _deployment(db, monkeypatch, OIDC)
+    db.account = "OIDC"
+    await service.suspend_deployment_settings(db, cfg)
+    with pytest.raises(ConflictException):
+        await db.save(**{**OIDC, "enabled": False, **change})
+    assert not db.outbound and db.row.suspended
 
 
 @pytest.mark.asyncio
