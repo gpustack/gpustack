@@ -1,14 +1,18 @@
 import logging
-from typing import Optional, Set
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import (
+    LoraListEntry,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
+    ModelSpecBase,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.model_routes import (
@@ -28,12 +32,187 @@ from gpustack.utils.network import is_offline
 logger = logging.getLogger(__name__)
 
 
+async def load_model_routes(
+    session: AsyncSession, model_ids: List[int], owner_principal_id: int
+) -> List[ModelRoute]:
+    """Load the selected deployments' routes and live targets in their Org.
+
+    A route may already be in the session with an empty noload collection.
+    Refresh it so a rename or target edit is visible to reconciliation.
+    """
+    routes = await session.exec(
+        select(ModelRoute)
+        .where(
+            ModelRoute.created_model_id.in_(model_ids),
+            ModelRoute.owner_principal_id == owner_principal_id,
+            ModelRoute.deleted_at.is_(None),
+        )
+        .options(
+            selectinload(
+                ModelRoute.route_targets.and_(ModelRouteTarget.deleted_at.is_(None))
+            )
+        )
+        .execution_options(populate_existing=True)
+    )
+    return list(routes.all())
+
+
+def lora_names(route: ModelRoute, model_name: str) -> Set[str]:
+    """Return the creating deployment's LoRA overrides, empty for a primary.
+
+    Other deployments can share the route. Only the creator's targets identify
+    its role, and a plain target takes precedence over any adapter targets.
+    """
+    overrides = {
+        target.overridden_model_name
+        for target in route.route_targets
+        if target.model_id == route.created_model_id
+    }
+    if overrides:
+        return set() if None in overrides else overrides
+    # Without a creator target the generated name is the only evidence left.
+    if route.name != model_name and ":" in route.name:
+        return {route.name}
+    return set()
+
+
+def has_primary_route(model: Model, routes: List[ModelRoute]) -> bool:
+    """A primary serves the deployment itself, independent of its public name."""
+    return any(not lora_names(route, model.name) for route in routes)
+
+
+def serves_other_targets(route: ModelRoute) -> bool:
+    """Whether another deployment or a provider also uses this route."""
+    return any(t.model_id != route.created_model_id for t in route.route_targets)
+
+
+def _adapter_name(name: str) -> str:
+    # Deployment names may contain colons. Adapter short names cannot.
+    return name.rsplit(":", 1)[-1]
+
+
+def _lora_description(base: str, name: str) -> str:
+    return f"LoRA adapter {name!r} for base model {base}"
+
+
+class LoraRoutePlan(NamedTuple):
+    missing: Dict[str, LoraListEntry]
+    renames: List[Tuple[ModelRoute, ModelRouteTarget, str]]
+    dropped: List[ModelRoute]
+
+
+def plan_lora_routes(routes: List[ModelRoute], desired: ModelSpecBase) -> LoraRoutePlan:
+    """Match adapters within one deployment by short name, even across renames.
+
+    A public route alias is independent of the adapter the engine serves.
+    Only the creating deployment's live targets can follow a prefix change.
+    """
+    missing = {
+        lora_route_name_for(desired.name, entry.lora_name.strip()): entry
+        for entry in normalized_lora_list(desired)
+    }
+    by_adapter = {_adapter_name(name): name for name in missing}
+    renames, dropped = [], []
+    for route in routes:
+        names = lora_names(route, desired.name)
+        if not names:
+            continue
+        matches = {
+            name: by_adapter[_adapter_name(name)]
+            for name in names
+            if _adapter_name(name) in by_adapter
+        }
+        if not matches:
+            dropped.append(route)
+            continue
+        for name in matches.values():
+            missing.pop(name, None)
+        for target in route.route_targets:
+            if target.model_id != route.created_model_id:
+                continue
+            current = target.overridden_model_name
+            new_name = matches.get(current)
+            if new_name and new_name != current:
+                renames.append((route, target, new_name))
+    return LoraRoutePlan(missing, renames, dropped)
+
+
+async def _check_lora_route_name(
+    session: AsyncSession, model: Model, route_name: str
+) -> None:
+    conflict = await ModelRoute.one_by_fields(
+        session, {"name": route_name, "owner_principal_id": model.owner_principal_id}
+    )
+    if conflict:
+        raise BadRequestException(
+            message=(
+                f"LoRA route name {route_name!r} conflicts with existing "
+                f"model route id={conflict.id}; choose a different "
+                f"lora_name on base model {model.name!r}."
+            )
+        )
+
+
+async def _retarget_lora(
+    session: AsyncSession,
+    model: Model,
+    route: ModelRoute,
+    target: ModelRouteTarget,
+    desired_name: str,
+) -> None:
+    """Follow a deployment rename without replacing the route or its grants."""
+    old_name = target.overridden_model_name
+    old_address = route.name
+    target_patch = {"overridden_model_name": desired_name}
+    route_patch = {}
+    # Only a generated, unshared name follows the deployment. An operator's
+    # alias and the public address of other targets must remain stable.
+    if route.name == old_name and len(route.route_targets) == 1:
+        await _check_lora_route_name(session, model, desired_name)
+        route_patch["name"] = desired_name
+        target_patch["route_name"] = desired_name
+        if target.name == f"{old_name}-deployment":
+            target_patch["name"] = f"{desired_name}-deployment"
+    if (route.meta or {}).get("lora_name") == old_name:
+        route_patch["meta"] = {**route.meta, "lora_name": desired_name}
+    if route.description == _lora_description(old_name.rpartition(":")[0], old_name):
+        route_patch["description"] = _lora_description(model.name, desired_name)
+
+    if route_patch:
+        await route.update(session, route_patch, auto_commit=False)
+    await target.update(session, target_patch, auto_commit=False)
+    await ModelRouteService(session).evict_route_caches(route, old_address, defer=True)
+
+
+async def _platform_adapters(session: AsyncSession, model_id: int) -> Set[str]:
+    """Adapters this deployment already publishes through the platform Org.
+
+    A shared child or a name collision can keep a deployment's route in the
+    platform Org. Read only the deployment's own overrides so reconciliation
+    neither modifies those routes nor republishes them with default grants.
+    """
+    names = await session.exec(
+        select(ModelRouteTarget.overridden_model_name)
+        .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
+        .where(
+            ModelRoute.owner_principal_id == platform_principal_id(),
+            ModelRoute.created_model_id == model_id,
+            ModelRoute.deleted_at.is_(None),
+            ModelRouteTarget.model_id == model_id,
+            ModelRouteTarget.deleted_at.is_(None),
+            ModelRouteTarget.overridden_model_name.is_not(None),
+        )
+    )
+    return {_adapter_name(name) for name in names}
+
+
 async def create_lora_model_routes(
     session: AsyncSession,
     model: Model,
     *,
-    access_policy,
+    access_policy: AccessPolicyEnum,
     generic_proxy: bool,
+    plan: Optional[LoraRoutePlan] = None,
 ) -> None:
     """Ensure one ModelRoute + ModelRouteTarget per entry in model.lora_list.
 
@@ -41,21 +220,22 @@ async def create_lora_model_routes(
     route, so it is managed and addressed (``<owner-name>/<base>:<lora>``)
     in that Org.
 
-    Idempotent: skips entries whose route already exists for this base model.
+    A retained adapter keeps its route, target and independent permissions.
     Raises BadRequestException if the desired route name is already taken by a
     route of the same Org belonging to a different base model.
 
     Caller commits the session; all writes use auto_commit=False.
     """
-    entries = normalized_lora_list(model)
-    if not entries:
+    if not model.lora_list:
         return
-
-    existing = await ModelRoute.all_by_fields(
-        session,
-        fields={"created_model_id": model.id, "deleted_at": None},
-    )
-    existing_names = {r.name for r in existing}
+    if plan is None:
+        routes = await load_model_routes(session, [model.id], model.owner_principal_id)
+        plan = plan_lora_routes(routes, model)
+    if not plan.missing:
+        return
+    platform_adapters = set()
+    if model.owner_principal_id != platform_principal_id():
+        platform_adapters = await _platform_adapters(session, model.id)
 
     # Org-scoped models default to ALLOWED_PRINCIPALS; their routes are
     # made visible to the owning Org via a principal grant (see
@@ -72,28 +252,15 @@ async def create_lora_model_routes(
         and owner_org_id != platform_principal_id()
     )
 
-    for entry in entries:
-        route_name = lora_route_name_for(model.name, entry.lora_name)
-        if route_name in existing_names:
+    for route_name, entry in plan.missing.items():
+        if _adapter_name(route_name) in platform_adapters:
             continue
 
-        # Route names are unique within their owning Org, so only a route of
-        # the same Org can collide; another Org may serve the same name.
-        conflict = await ModelRoute.one_by_fields(
-            session, {"name": route_name, "owner_principal_id": owner_org_id}
-        )
-        if conflict and conflict.created_model_id != model.id:
-            raise BadRequestException(
-                message=(
-                    f"LoRA route name {route_name!r} conflicts with existing "
-                    f"model route id={conflict.id}; choose a different "
-                    f"lora_name on base model {model.name!r}."
-                )
-            )
+        await _check_lora_route_name(session, model, route_name)
 
         model_route = ModelRoute(
             name=route_name,
-            description=f"LoRA adapter {entry.lora_name!r} for base model {model.name}",
+            description=_lora_description(model.name, entry.lora_name),
             categories=model.categories or [],
             meta={
                 "lora_name": entry.lora_name,
@@ -135,6 +302,29 @@ async def create_lora_model_routes(
         )
 
 
+async def reconcile_lora_model_routes(
+    session: AsyncSession, model: Model, *, plan: Optional[LoraRoutePlan] = None
+) -> None:
+    """Sync adapters for routed deployments.
+
+    An overwrite supplies its plan after ensuring the primary exists. Other
+    callers must check the saved routing choice before publishing adapters.
+    """
+    if plan is None:
+        routes = await load_model_routes(session, [model.id], model.owner_principal_id)
+        if not has_primary_route(model, routes):
+            return
+        plan = plan_lora_routes(routes, model)
+    await create_lora_model_routes(
+        session,
+        model,
+        access_policy=model.access_policy,
+        generic_proxy=model.generic_proxy,
+        plan=plan,
+    )
+    await cleanup_orphan_lora_routes(session, model, plan=plan)
+
+
 def is_lora_list_stale(model: Model) -> bool:
     """True if any RUNNING instance's `mounted_loras` differs from
     `model.lora_list`. Requires `model.instances` to be eager-loaded.
@@ -156,36 +346,7 @@ def is_lora_list_stale(model: Model) -> bool:
     return False
 
 
-async def cleanup_orphan_lora_routes(
-    session: AsyncSession,
-    model: Model,
-    *,
-    exclude_route_ids: Optional[Set[int]] = None,
-) -> bool:
-    """Remove LoRA ModelRoutes no longer in model.lora_list, unless
-    still mounted on a non-stale RUNNING instance. Caller commits.
-    """
-    desired_names: Set[str] = {
-        lora_route_name_for(model.name, entry.lora_name)
-        for entry in normalized_lora_list(model)
-    }
-
-    existing = await ModelRoute.all_by_fields(
-        session,
-        fields={"created_model_id": model.id, "deleted_at": None},
-    )
-    # LoRA child routes are named `<base>:<lora>`; the primary auto-route
-    # for the Model itself has no `:` and must not be reaped here (nor should
-    # any primary route explicitly excluded after a rename containing `:`).
-    excluded = exclude_route_ids or set()
-    orphans = [
-        r
-        for r in existing
-        if r.id not in excluded and ":" in r.name and r.name not in desired_names
-    ]
-    if not orphans:
-        return False
-
+async def _mounted_lora_names(session: AsyncSession, model: Model) -> Set[str]:
     instances = await ModelInstance.all_by_fields(
         session,
         fields={"model_id": model.id, "deleted_at": None},
@@ -207,19 +368,46 @@ async def cleanup_orphan_lora_routes(
         for mounted in instance.mounted_loras:
             if mounted.lora_name:
                 mounted_names.add(mounted.lora_name)
+    return mounted_names
 
-    any_deleted = False
+
+async def cleanup_orphan_lora_routes(
+    session: AsyncSession,
+    model: Model,
+    *,
+    plan: Optional[LoraRoutePlan] = None,
+) -> bool:
+    """Retarget or remove obsolete overrides once no live instance uses them.
+
+    An instance may keep serving the old name until it restarts. The instance
+    controller retries on stop. Return whether the caller needs to commit.
+    """
+    if plan is None:
+        routes = await load_model_routes(session, [model.id], model.owner_principal_id)
+        plan = plan_lora_routes(routes, model)
+    orphans = [route for route in plan.dropped if not serves_other_targets(route)]
+    if not orphans and not plan.renames:
+        return False
+
+    mounted_names = await _mounted_lora_names(session, model)
+    changed = False
+    for route, target, desired_name in plan.renames:
+        if target.overridden_model_name in mounted_names:
+            continue
+        await _retarget_lora(session, model, route, target, desired_name)
+        changed = True
+
     service = ModelRouteService(session)
     for route in orphans:
-        if route.name in mounted_names:
+        if not mounted_names.isdisjoint(lora_names(route, model.name)):
             logger.debug(
                 f"Skip cleanup of LoRA route {route.name!r}: still mounted on a running instance"
             )
             continue
         await service.delete(route, auto_commit=False)
-        any_deleted = True
+        changed = True
         logger.info(
             f"Removed orphan LoRA model route {route.name!r} for base model "
             f"{model.name!r} (no longer in lora_list and not mounted)"
         )
-    return any_deleted
+    return changed

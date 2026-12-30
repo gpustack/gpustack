@@ -96,10 +96,7 @@ from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
 from gpustack.server.video_model_categories import VideoCategoryReconciler
-from gpustack.server.lora_model_routes import (
-    cleanup_orphan_lora_routes,
-    create_lora_model_routes,
-)
+from gpustack.server.lora_model_routes import reconcile_lora_model_routes
 from gpustack.utils.lora_model_source import normalized_lora_list
 from gpustack.utils.file import write_credential_file
 from gpustack.server.init_db import init_db, get_query_count
@@ -1059,21 +1056,11 @@ class Server:
             await init_data_func(session)
 
     async def _reconcile_lora_model_routes(self, session: AsyncSession):
-        """Bring per-LoRA ModelRoute rows in sync with each Model.lora_list:
-        create missing ones and remove orphans (LoRA child routes whose
-        name `<base>:<lora>` is no longer in lora_list and not mounted
-        on any RUNNING instance).
-        """
+        """Reconcile adapters for deployments with model routing enabled."""
         all_models = await Model.all_by_fields(session, fields={"deleted_at": None})
         models_with_lora = [m for m in all_models if normalized_lora_list(m)]
         for model in models_with_lora:
-            await create_lora_model_routes(
-                session,
-                model,
-                access_policy=model.access_policy,
-                generic_proxy=model.generic_proxy,
-            )
-            await cleanup_orphan_lora_routes(session, model)
+            await reconcile_lora_model_routes(session, model)
 
         await session.commit()
         logger.info(

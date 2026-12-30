@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union, Set
 from cachetools import LRUCache
-from sqlalchemy import delete, func, or_, inspect
+from sqlalchemy import delete, event as sa_event, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1362,11 +1362,15 @@ class ModelRouteService:
         await self.evict_route_caches(model_route, old_name)
         return result
 
-    async def evict_route_caches(self, model_route: ModelRoute, *old_names: str):
-        """Clear the route caches under the route's name and any former names,
-        raw and Org-prefixed. A caller that commits later (``auto_commit=False``)
-        calls this again after its commit, so a lookup made before the commit
-        cannot leave a stale entry behind."""
+    async def evict_route_caches(
+        self, model_route: ModelRoute, *old_names: str, defer: bool = False
+    ) -> None:
+        """Evict raw and Org-prefixed lookups under current and former names.
+
+        Inside a larger write, defer eviction until the outer transaction
+        ends. Releasing a savepoint still leaves concurrent readers able to
+        repopulate the caches with the old committed state.
+        """
         names = await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
@@ -1375,11 +1379,36 @@ class ModelRouteService:
                 names |= await collect_route_cache_names(
                     self.session, model_route.id, old_name
                 )
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        lookups = [
+            (method, name)
+            for name in names
+            for method in (
+                ModelRouteService.get_model_auth_info_by_name,
+                ModelRouteService.resolve_route_targets,
+                ModelRouteService.get_by_name,
+            )
+        ]
+        lookups.append((ModelRouteService.get_live_target_model_ids, model_route.id))
+        if defer:
+            self._defer_route_evictions(lookups)
+            return
+        for method, key in lookups:
+            await delete_cache_by_key(method, key)
+
+    def _defer_route_evictions(self, lookups) -> None:
+        pending = self.session.info.get("pending_route_evictions")
+        if pending is None:
+            pending = self.session.info["pending_route_evictions"] = set()
+
+            @sa_event.listens_for(self.session.sync_session, "after_transaction_end")
+            def invalidate(_session, transaction):
+                if transaction.parent is not None:
+                    return
+                for method, key in pending:
+                    invalidate_cache_by_key_sync(method, key)
+                pending.clear()
+
+        pending.update(lookups)
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.

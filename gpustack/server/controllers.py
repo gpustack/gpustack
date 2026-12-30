@@ -1112,13 +1112,13 @@ class ModelInstanceController:
                     and "state" in (event.changed_fields or {})
                     and model_instance.state != ModelInstanceStateEnum.RUNNING
                 )
-                any_lora_route_deleted = False
+                lora_routes_changed = False
                 if should_cleanup_lora_routes:
-                    any_lora_route_deleted = await cleanup_orphan_lora_routes(
+                    lora_routes_changed = await cleanup_orphan_lora_routes(
                         session, model
                     )
 
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     # Committed on its own: the status pass may dial routers
                     # and ends its read transaction before doing so.
                     await session.commit()
@@ -1128,7 +1128,7 @@ class ModelInstanceController:
                 if model is None:
                     return
                 await _notify_model_instance_endpoints(session, model, event)
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     await revoke_model_access_cache(session=session)
         except Exception as e:
             logger.error(

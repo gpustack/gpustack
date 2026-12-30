@@ -7,6 +7,7 @@ model's Org, exactly as the base model's own route is.
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -19,14 +20,30 @@ from gpustack.api.tenant import (
     tenant_list_conditions,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
-from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
-from gpustack.schemas.models import LoraListEntry, Model, SourceEnum
+from gpustack.schemas.model_routes import (
+    AccessPolicyEnum,
+    ModelRoute,
+    ModelRouteTarget,
+    TargetStateEnum,
+)
+from gpustack.schemas.models import (
+    LoraListEntry,
+    Model,
+    ModelInstance,
+    ModelInstanceStateEnum,
+    SourceEnum,
+)
 from gpustack.schemas.principals import (
     Principal,
     PrincipalType,
     platform_principal_id,
 )
-from gpustack.server.lora_model_routes import create_lora_model_routes
+from gpustack.server.cache import get_cache_by_key_sync, set_cache_by_key_sync
+from gpustack.server.lora_model_routes import (
+    cleanup_orphan_lora_routes,
+    create_lora_model_routes,
+)
+from gpustack.server.services import ModelRouteService
 
 PLATFORM_ID = platform_principal_id()
 ORG_A_ID = PLATFORM_ID + 1
@@ -158,3 +175,219 @@ async def test_lora_route_name_taken_in_the_same_org_is_rejected(session):
     with pytest.raises(BadRequestException) as exc_info:
         await _deploy_with_lora(session, ORG_A_ID)
     assert "conflicts with existing" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("address", [LORA_ROUTE_NAME, "alias", "custom:alias"])
+async def test_reconcile_preserves_primary_and_adapter_across_renames(session, address):
+    from gpustack.server.server import Server
+
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    target = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
+    child.name = target.route_name = address
+    child.description = "operator description"
+    child.meta = {**child.meta, "lb_mode": "weighted"}
+    child_id, target_id = child.id, target.id
+    primary = await ModelRoute.create(
+        session,
+        ModelRoute(
+            name="primary:v1", created_model_id=model.id, owner_principal_id=ORG_A_ID
+        ),
+    )
+    session.add(
+        ModelRouteTarget(
+            name="primary",
+            route_id=primary.id,
+            route_name=primary.name,
+            model_id=model.id,
+        )
+    )
+    model.name = "new:v2"
+    model.lora_list = [
+        LoraListEntry(lora_name="new:v2:adapter1", lora_repo_name="org/adapter1")
+    ]
+    await session.commit()
+
+    server = Server.__new__(Server)
+    await server._reconcile_lora_model_routes(session)
+    await server._reconcile_lora_model_routes(session)
+    expected = "new:v2:adapter1" if address == LORA_ROUTE_NAME else address
+    routes = await ModelRoute.all_by_fields(session)
+    assert {r.id: r.name for r in routes} == {
+        primary.id: "primary:v1",
+        child_id: expected,
+    }
+    child = await ModelRoute.one_by_id(session, child_id)
+    target = await ModelRouteTarget.one_by_id(session, target_id)
+    assert child.description == "operator description"
+    assert child.meta["lb_mode"] == "weighted"
+    assert child.meta["lora_name"] == target.overridden_model_name == "new:v2:adapter1"
+    assert target.route_name == child.name
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_publish_adapters_for_an_unrouted_model(session):
+    from gpustack.server.server import Server
+
+    session.add(
+        Model(
+            name="private",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/base",
+            owner_principal_id=PLATFORM_ID,
+            lora_list=[LoraListEntry(lora_name="private:sql")],
+        )
+    )
+    await session.commit()
+    await Server.__new__(Server)._reconcile_lora_model_routes(session)
+    assert await ModelRoute.all_by_fields(session) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rename", [False, True])
+async def test_cleanup_respects_the_mounted_adapter_behind_an_alias(session, rename):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    target = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
+    child.name = target.route_name = "alias"
+    instance = ModelInstance(
+        name="instance",
+        model_id=model.id,
+        model_name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        state=ModelInstanceStateEnum.RUNNING,
+        mounted_loras=model.lora_list,
+    )
+    if rename:
+        model.name = "new"
+        model.lora_list = [LoraListEntry(lora_name="new:adapter1")]
+    else:
+        model.lora_list = []
+    session.add(instance)
+    await session.commit()
+
+    await create_lora_model_routes(
+        session, model, access_policy=model.access_policy, generic_proxy=False
+    )
+    assert not await cleanup_orphan_lora_routes(session, model)
+    assert target.overridden_model_name == LORA_ROUTE_NAME
+    instance.state = ModelInstanceStateEnum.ERROR
+    await session.commit()
+    assert await cleanup_orphan_lora_routes(session, model)
+    await session.commit()
+    if rename:
+        assert target.overridden_model_name == "new:adapter1"
+        assert child.name == target.route_name == "alias"
+        assert len(await ModelRoute.all_by_fields(session)) == 1
+    else:
+        assert await ModelRoute.all_by_fields(session) == []
+
+
+async def _share_route(session: AsyncSession, child: ModelRoute) -> ModelRouteTarget:
+    other = await Model.create(
+        session,
+        Model(
+            name="other",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/other",
+            owner_principal_id=child.owner_principal_id,
+        ),
+    )
+    return await ModelRouteTarget.create(
+        session,
+        ModelRouteTarget(
+            name="other",
+            route_name=child.name,
+            route_id=child.id,
+            model_id=other.id,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_an_adapter_route_serving_other_targets(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    other = await _share_route(session, child)
+    model.lora_list = []
+    await session.commit()
+
+    assert not await cleanup_orphan_lora_routes(session, model)
+    assert await ModelRoute.one_by_id(session, child.id)
+    assert await ModelRouteTarget.one_by_id(session, other.id)
+
+
+@pytest.mark.asyncio
+async def test_renamed_lora_evicts_lookups_cached_during_the_write(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    target = await ModelRouteTarget.one_by_field(session, "model_id", model.id)
+    target.state = TargetStateEnum.ACTIVE
+    model.name = "new"
+    new_name = "new:adapter1"
+    model.lora_list = [LoraListEntry(lora_name=new_name, lora_repo_name="org/adapter1")]
+    assert await cleanup_orphan_lora_routes(session, model)
+    # Releasing a savepoint leaves the outer write invisible to other sessions.
+    async with session.begin_nested():
+        await session.exec(select(ModelRoute.id))
+    # Readers can still see the old committed state until the rename commits.
+    lookups = [
+        (method, prefix + name)
+        for method in (
+            ModelRouteService.resolve_route_targets,
+            ModelRouteService.get_model_auth_info_by_name,
+            ModelRouteService.get_by_name,
+        )
+        for prefix in ("", "org-a/")
+        for name in (LORA_ROUTE_NAME, new_name)
+    ]
+    for method, name in lookups:
+        assert set_cache_by_key_sync(method, name, value="stale")
+        assert get_cache_by_key_sync(method, name) == "stale"
+    await session.commit()
+
+    for method, name in lookups:
+        assert get_cache_by_key_sync(method, name) is None
+    child = await ModelRoute.one_by_field(session, "name", new_name)
+    assert child.description == "LoRA adapter 'new:adapter1' for base model new"
+    service = ModelRouteService(session)
+    try:
+        assert await service.resolve_route_targets(f"org-a/{LORA_ROUTE_NAME}") == []
+        (resolved,) = await service.resolve_route_targets(f"org-a/{new_name}")
+        assert resolved.model_id == model.id
+        assert resolved.overridden_model_name == new_name
+    finally:
+        await service.evict_route_caches(child, LORA_ROUTE_NAME)
+
+
+@pytest.mark.asyncio
+async def test_platform_owned_adapter_is_not_republished_in_the_deployment_org(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    # A shared adapter can remain in the platform Org while the deployment
+    # belongs to another Org. Only its owner may change that route.
+    child_id = child.id
+    await session.exec(
+        update(ModelRoute)
+        .where(ModelRoute.id == child_id)
+        .values(owner_principal_id=PLATFORM_ID)
+    )
+    await _share_route(session, child)
+    model.name = "new"
+    model.lora_list = [LoraListEntry(lora_name="new:adapter1")]
+    await session.commit()
+
+    await create_lora_model_routes(
+        session, model, access_policy=AccessPolicyEnum.AUTHED, generic_proxy=False
+    )
+    await session.commit()
+    (route,) = await ModelRoute.all_by_fields(session)
+    assert (route.id, route.name, route.owner_principal_id) == (
+        child_id,
+        LORA_ROUTE_NAME,
+        PLATFORM_ID,
+    )
+    assert route.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    target = await ModelRouteTarget.one_by_field(session, "model_id", model.id)
+    assert target.overridden_model_name == LORA_ROUTE_NAME
