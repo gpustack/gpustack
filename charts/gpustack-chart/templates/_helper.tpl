@@ -268,29 +268,34 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
 
 {{ define "server_external_url" -}}
 {{- if not (get (.Values.server.environmentConfig | default dict) "GPUSTACK_SERVER_EXTERNAL_URL") -}}
+{{- $ingress := (.Values.server | default dict).ingress | default dict -}}
+{{- $tls := $ingress.tls | default dict -}}
 {{- $schema := "http" -}}
-{{- if and .Values.server.ingress.tls.cert .Values.server.ingress.tls.key }}
+{{- if and $tls.cert $tls.key }}
 {{- $schema = "https" -}}
 {{- end }}
-{{- if .Values.server.ingress.hostname -}}
-GPUSTACK_SERVER_EXTERNAL_URL: {{ printf "%s://%s" $schema .Values.server.ingress.hostname }}
+{{- if $ingress.hostname -}}
+GPUSTACK_SERVER_EXTERNAL_URL: {{ printf "%s://%s" $schema $ingress.hostname }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 
 {{ define "tls_secret_name" -}}
-{{- if .Values.server.ingress.hostname -}}
-{{ printf "tls-%s" (.Values.server.ingress.hostname | replace "." "-") }}
+{{- $ingress := (.Values.server | default dict).ingress | default dict -}}
+{{- if $ingress.hostname -}}
+{{ printf "tls-%s" ($ingress.hostname | replace "." "-") }}
 {{- end -}}
 {{- end -}}
 
 
 {{ define "ingress_tls" -}}
-{{- if and .Values.server.ingress.tls.cert .Values.server.ingress.tls.key .Values.server.ingress.hostname }}
+{{- $ingress := (.Values.server | default dict).ingress | default dict -}}
+{{- $tls := $ingress.tls | default dict -}}
+{{- if and $tls.cert $tls.key $ingress.hostname }}
 tls:
   - secretName: {{ include "tls_secret_name" . }}
     hosts:
-      - {{ .Values.server.ingress.hostname }}
+      - {{ $ingress.hostname }}
 {{- end }}
 {{- end -}}
 
@@ -334,7 +339,8 @@ when it generates an Ingress per LLM route, so setting the bounds once here puts
 them on the whole gateway -- there is no second place to keep in step.
 */}}
 {{- define "ingress_tls_protocol_annotations" -}}
-{{- $tls := .Values.server.ingress.tls -}}
+{{- $ingress := (.Values.server | default dict).ingress | default dict -}}
+{{- $tls := $ingress.tls | default dict -}}
 {{- $min := "" -}}
 {{- $max := "" -}}
 {{/* An explicit nil/empty test rather than `with`, which also treats `false`

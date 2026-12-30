@@ -1,6 +1,5 @@
 import logging
 import math
-import re
 from typing import Any, List, Set, Tuple, Optional, Dict
 
 import yaml
@@ -79,6 +78,7 @@ from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.routes import SourceConfigSpec
 from gpustack.utils.inference_backend import version_config_matches_worker_gpu_types
+from gpustack.utils.yaml_error import describe_yaml_error
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -1334,9 +1334,8 @@ async def create_inference_backend(
         )
         backend = await InferenceBackend.create(session, backend)
     except Exception as e:
-        raise InternalServerErrorException(
-            message=f"Failed to create inference backend: {e}"
-        )
+        _log_route_failure("create inference backend", e)
+        raise InternalServerErrorException(message="Failed to create inference backend")
 
     return backend
 
@@ -1573,9 +1572,8 @@ async def update_inference_backend(  # noqa: C901
 
         await backend.update(session, update_data)
     except Exception as e:
-        raise InternalServerErrorException(
-            message=f"Failed to update inference backend: {e}"
-        )
+        _log_route_failure("update inference backend", e)
+        raise InternalServerErrorException(message="Failed to update inference backend")
 
     return backend
 
@@ -1723,7 +1721,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
     except HTTPException:
         raise
     except Exception as e:
-        _log_yaml_route_failure("create", e)
+        _log_route_failure("create inference backend from YAML", e)
         raise InternalServerErrorException(
             message="Failed to create inference backend from YAML"
         )
@@ -1820,37 +1818,10 @@ async def update_inference_backend_from_yaml(  # noqa: C901
     except HTTPException:
         raise
     except Exception as e:
-        _log_yaml_route_failure("update", e)
+        _log_route_failure("update inference backend from YAML", e)
         raise InternalServerErrorException(
             message="Failed to update inference backend from YAML"
         )
-
-
-# PyYAML quotes the submitted name after these words in its messages.
-_YAML_QUOTED_NAME = re.compile(r"\b(alias|anchor|tag handle|tag) ['\"].*", re.DOTALL)
-
-
-def _format_yaml_syntax_error(exc: yaml.YAMLError) -> str:
-    """Format a YAML syntax error with its reason and position.
-
-    ``str(exc)`` prints the offending source lines, which can hold environment
-    values, so only the parser's own wording and the marks are used.
-    """
-    if not isinstance(exc, yaml.MarkedYAMLError):
-        # A ReaderError names a character code and its position, not the text.
-        return f"Invalid YAML format: {exc}"
-    parts = []
-    for text, mark in (
-        (exc.context, exc.context_mark),
-        (exc.problem, exc.problem_mark),
-    ):
-        if not text:
-            continue
-        text = _YAML_QUOTED_NAME.sub(r"\1", text)
-        if mark is not None:
-            text += f" at line {mark.line + 1}, column {mark.column + 1}"
-        parts.append(text)
-    return f"Invalid YAML format: {': '.join(parts)}"
 
 
 def _format_yaml_validation_error(
@@ -1882,20 +1853,9 @@ def _load_yaml_mapping(payload: dict) -> dict:
         raise BadRequestException(message="'content' field must be a string")
     try:
         parsed = yaml.safe_load(yaml_content)
-    except yaml.YAMLError as e:
-        raise BadRequestException(message=_format_yaml_syntax_error(e))
-    except RecursionError:
+    except Exception as e:
         raise BadRequestException(
-            message="Invalid YAML format: the content is nested too deeply"
-        )
-    except Exception:
-        # PyYAML lets the errors of the conversions it runs (int(), datetime(),
-        # chr(), ...) through as they are. Their text can hold the value.
-        raise BadRequestException(
-            message=(
-                "Invalid YAML format: a date, number or explicitly tagged value "
-                "is not valid. Put it in quotes if it is meant to be text."
-            )
+            message=f"Invalid YAML format: {describe_yaml_error(e)}"
         )
     if not isinstance(parsed, dict):
         raise BadRequestException(message="YAML content must be a mapping")
@@ -1932,12 +1892,12 @@ async def _ensure_owner_exists(
         raise InvalidException(message=f"Principal {owner_principal_id} not found")
 
 
-def _log_yaml_route_failure(action: str, exc: Exception) -> None:
+def _log_route_failure(action: str, exc: Exception) -> None:
     """Log an unexpected failure without the bound SQL parameters, which can hold
-    environment values from the YAML."""
+    environment values."""
     if isinstance(exc, StatementError):
         exc.hide_parameters = True
-    logger.exception(f"Failed to {action} inference backend from YAML")
+    logger.exception(f"Failed to {action}")
 
 
 def _process_version_configs(

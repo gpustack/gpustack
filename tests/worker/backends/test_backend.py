@@ -3485,7 +3485,12 @@ def test_sglang_short_alias_prevents_conflicting_auto_parallelism_arguments(alia
         (["--enable-cfg-parallel"], [], []),
         ([], ["--num-gpus=2", "--ulysses-degree=2"], []),
         ([], ["--tp-size=2"], []),
-        (["sglang", "serve", "--model-path", "/models/flux"], [], ["--tp-size", "2"]),
+        ([], [], ["--num-gpus", "2"]),
+        (
+            ["sglang", "serve", "--model-path", "/models/flux"],
+            [],
+            ["--num-gpus", "2"],
+        ),
     ],
 )
 def test_sglang_diffusion_auto_parallelism_respects_declared_layout(
@@ -3505,21 +3510,23 @@ def test_sglang_diffusion_auto_parallelism_respects_declared_layout(
 
 
 @pytest.mark.parametrize(
-    "entrypoint,run_command,backend_parameters,expect_tp",
+    "entrypoint,run_command,backend_parameters,expect_num_gpus",
     [
         (["sglang", "serve", "--num-gpus=2", "--ulysses-degree=2"], None, [], False),
         (
             ["sglang", "serve"],
             "--model-path {{model_path}} --num-gpus=2 --ulysses-degree=2",
             [],
-            False,
+            True,
         ),
-        (["sglang", "serve"], None, ["--num-gpus=2", "--ulysses-degree=2"], False),
+        (["sglang", "serve"], None, ["--num-gpus=2", "--ulysses-degree=2"], True),
+        # Nothing declared: the device count is injected and the parallel width
+        # is left alone, so the engine starts (#7803).
         (["sglang", "serve"], None, [], True),
     ],
 )
 def test_sglang_build_command_args_for_diffusion_respects_declared_layout(
-    entrypoint, run_command, backend_parameters, expect_tp
+    entrypoint, run_command, backend_parameters, expect_num_gpus
 ):
     backend = SGLangServer.__new__(SGLangServer)
     backend.inference_backend = types.SimpleNamespace(
@@ -3553,10 +3560,10 @@ def test_sglang_build_command_args_for_diffusion_respects_declared_layout(
     if run_command is not None:
         assert "--num-gpus=2" in arguments
         assert "--ulysses-degree=2" in arguments
-    if expect_tp:
-        assert "--tp-size" in arguments
-    else:
-        assert "--tp-size" not in arguments
+    assert any(argument.startswith("--num-gpus") for argument in arguments) is (
+        expect_num_gpus
+    )
+    assert not any(argument.startswith("--tp-size") for argument in arguments)
 
 
 def test_vox_box_command_args_return_injected_parameters():

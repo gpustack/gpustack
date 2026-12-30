@@ -64,6 +64,12 @@ helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpust
   --set gateway.ingressClassname=<your-higress-ingressclass>
 ```
 
+### Isolating Watch Requests
+
+The server isolates its `/v2` API route from the inference Wasm filters by default (`gateway_watch_isolation=auto`: on with Higress 2.2.8 or newer), so long-lived Watch streams no longer hold old Wasm VMs after a rebuild. It creates the `<release>-api` Ingress and the `<release>-api-disable-wasm` EnvoyFilter itself; nothing in this chart needs to be set for that.
+
+For a server older than that, set `gateway.watchIsolation.enabled=true` on the server release. This requires the bundled Higress gateway with `higress-core.global.enableIstioAPI=true`. Only new `GET` requests with `watch=true` on the six exact Watch paths skip the inference filters. Authentication and request header cleanup stay enabled. Existing streams use their original route until they reconnect. If you manually created the `<release>-watch` Ingress or the `<release>-watch-disable-ai-wasm` EnvoyFilter, check Helm ownership before enabling this option.
+
 ### Installing Higress Separately
 
 If you set `higress-core.enabled=false`, install a compatible Higress instance before deploying GPUStack:
@@ -165,6 +171,7 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | server.extraVolumes                      | []                                | Extra volumes appended to the server StatefulSet                          |
 | server.nodeSelector                      | {}                                | Server pod nodeSelector; replaces `global.nodeSelector` when non-empty    |
 | gateway.ingressClassname                 | higress                           | Higress IngressClass name; enables in-cluster mode when found             |
+| gateway.watchIsolation.enabled           | false                             | Manual Watch isolation for servers that do not isolate the `/v2` route themselves; see [Isolating Watch Requests](#isolating-watch-requests). |
 | higress-core.enabled                     | true                              | Deploy Higress gateway as a sub-chart; disable if already installed       |
 | higress-core.global.ingressClass         | higress                           | Must match `gateway.ingressClassname`                                     |
 | higress-core.global.enablePluginServer   | false                             | GPUStack manages its own plugin server; keep disabled                     |

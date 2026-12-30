@@ -29,6 +29,8 @@ from typing import (
 import yaml
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
+from gpustack.utils.yaml_error import describe_yaml_error
+
 from .models import (
     Model,
     ModelCreate,
@@ -521,8 +523,8 @@ def load_deployments(text: str) -> List[LoadedEntry]:
     """
     try:
         documents = list(yaml.safe_load_all(text))
-    except yaml.YAMLError as e:
-        raise ValueError(f"the document is not valid YAML: {e}")
+    except Exception as e:
+        raise ValueError(f"the document is not valid YAML: {describe_yaml_error(e)}")
     raw_entries = _document_entries(documents)
 
     loaded: List[LoadedEntry] = []

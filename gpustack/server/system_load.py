@@ -3,10 +3,14 @@ import json
 import logging
 
 from typing import Any, Iterable, Tuple, Dict, List, Optional
-from sqlalchemy import literal_column
 from sqlmodel import select
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.system_load import SystemLoad
+from gpustack.server.cluster_load import (
+    raw_worker_status_text_column,
+    resolve_worker_statuses,
+    session_dialect_name,
+)
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -238,14 +242,29 @@ class SystemLoadCollector:
         self.interval = interval
 
     async def _collect_once(self) -> List[SystemLoad]:
-        """Collect system load using a raw JSON projection over active workers,
-        skipping full ORM and Pydantic ``WorkerStatus`` hydration."""
+        """Collect system load reusing warm worker caches and falling back to a
+        raw JSON projection over active workers without ORM/Pydantic hydration."""
         async with async_session() as session:
-            stmt = select(Worker.cluster_id, literal_column("workers.status")).where(
-                Worker.deleted_at.is_(None),
-                Worker.state.not_in(_PROVISIONING_STATES),
-            )
-            rows = (await session.exec(stmt)).all()
+            if session_dialect_name(session):
+                stmt = (
+                    select(Worker.id, Worker.updated_at, Worker.cluster_id)
+                    .where(
+                        Worker.deleted_at.is_(None),
+                        Worker.state.not_in(_PROVISIONING_STATES),
+                    )
+                    .execution_options(autoflush=False)
+                )
+                light_rows = (await session.exec(stmt)).all()
+                statuses_by_id = await resolve_worker_statuses(
+                    session, [(row[0], row[1]) for row in light_rows]
+                )
+                rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
+            else:
+                stmt = select(Worker.cluster_id, raw_worker_status_text_column()).where(
+                    Worker.deleted_at.is_(None),
+                    Worker.state.not_in(_PROVISIONING_STATES),
+                )
+                rows = (await session.exec(stmt)).all()
             if len(rows) > 100:
                 cpu_mem, gpu_vram = await asyncio.to_thread(
                     _accumulate_cluster_loads, rows

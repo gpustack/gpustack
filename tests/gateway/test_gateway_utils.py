@@ -1100,11 +1100,38 @@ async def test_anchor_mirroring_reads_hostname_tls_and_bounds():
 
     assert settings.hostname == "gpustack.example.com"
     assert settings.tls[0].secret_name == "tls-x"
+    assert settings.hosts == ["gpustack.example.com"]
     # Only the TLS bounds are mirrored; the anchor's own routing annotations
     # would send every generated route to the control plane.
     assert settings.tls_protocol_annotations == {
         "higress.io/tls-min-protocol-version": "TLSv1.2"
     }
+
+
+@pytest.mark.asyncio
+async def test_anchor_mirroring_keeps_every_rule_host_in_order():
+    # The server-written anchor serves a host-less rule and a named host; a
+    # sibling Ingress on one path has to serve exactly the same set, or it
+    # either widens what the anchor exposes or fails to shadow it for a host.
+    anchor = k8s_client.V1Ingress(
+        spec=k8s_client.V1IngressSpec(
+            rules=[
+                k8s_client.V1IngressRule(host=None),
+                k8s_client.V1IngressRule(host="gpustack.example.com"),
+            ],
+        ),
+    )
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(return_value=anchor)
+
+    settings = await mirror_from_anchor_ingress(
+        network_v1_client=api,
+        gateway_namespace="higress-system",
+        target_ingress_name="gpustack",
+    )
+
+    assert settings.hosts == [None, "gpustack.example.com"]
+    assert settings.hostname == "gpustack.example.com"
 
 
 @pytest.mark.asyncio
@@ -1124,6 +1151,7 @@ async def test_an_anchor_without_metadata_or_spec_mirrors_nothing():
     assert settings.hostname is None
     assert settings.tls is None
     assert settings.tls_protocol_annotations == {}
+    assert settings.hosts == []
 
 
 @pytest.mark.asyncio
@@ -1142,6 +1170,7 @@ async def test_a_missing_anchor_mirrors_nothing():
     assert settings.hostname is None
     assert settings.tls is None
     assert settings.tls_protocol_annotations == {}
+    assert settings.hosts == []
 
 
 def test_clearing_the_tls_bound_makes_a_live_ingress_unequal():
