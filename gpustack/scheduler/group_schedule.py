@@ -410,6 +410,16 @@ async def cache_instances_in(
     if worker_ids is not None:
         if not worker_ids:
             return []
+        if len(worker_ids) > 500:
+            allowed = set(worker_ids)
+            rows = (
+                await CacheServiceInstance.all_by_field(
+                    session, "cluster_id", cluster_id
+                )
+                if cluster_id is not None
+                else await CacheServiceInstance.all(session)
+            )
+            return [row for row in rows if row.worker_id in allowed]
         return list(
             await CacheServiceInstance.all_by_fields(
                 session,
