@@ -2081,6 +2081,7 @@ async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize("option", ["--dp-size=2", "--attn-dp-size=2"])
 @pytest.mark.parametrize(
     "image,router",
     [
@@ -2090,7 +2091,7 @@ async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
     ],
 )
 async def test_sglang_command_only_scale_up_keeps_running_engine(
-    monkeypatch, pinned, image, router
+    monkeypatch, pinned, option, image, router
 ):
     from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
 
@@ -2100,7 +2101,7 @@ async def test_sglang_command_only_scale_up_keeps_running_engine(
         is_built_in=True,
         default_version=version,
         version_configs=VersionConfigDict(
-            root={version: {"image_name": image, "run_command": "--attn-dp-size=2"}}
+            root={version: {"image_name": image, "run_command": option}}
         ),
     )
     monkeypatch.setattr(
@@ -2119,5 +2120,33 @@ async def test_sglang_command_only_scale_up_keeps_running_engine(
     servers = created.distributed_servers
     assert servers.workloads == ([] if router else None)
     assert servers.sglang_routing_plan.ranks == 2
-    assert servers.sglang_routing_plan.attention
+    assert servers.sglang_routing_plan.attention == (option == "--attn-dp-size=2")
     assert servers.sglang_routing_plan.router == router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings,reason",
+    [
+        ({"entrypoint": "sglang serve '"}, "No closing quotation"),
+        ({"run_command": "--model-path '"}, "No closing quotation"),
+        ({"run_command": "--dp-size=abc"}, "--dp-size requires a positive integer"),
+    ],
+)
+async def test_invalid_sglang_catalog_reports_replica_error(
+    monkeypatch, settings, reason
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(root={"release-custom": settings}),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    model = _model(backend="SGLang", backend_version="release-custom")
+    [replica] = (await _run(model, [])).created
+    assert replica.state == ModelInstanceStateEnum.ERROR
+    assert reason in replica.state_message
+    assert replica.worker_id is None

@@ -2065,7 +2065,7 @@ async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
 
     await controllers._sync_replicas_legacy(AsyncMock(), model)
 
-    probe.assert_called_once_with(model)
+    probe.assert_called_once_with(model, backend_family=BackendEnum.SGLANG)
     catalog.assert_awaited_once()
     request = create.await_args.args[0]
     assert request.backend == model.backend
@@ -3961,4 +3961,56 @@ async def test_managed_restart_rebinds_sglang_command_ranks(
         assert updated.workloads == []
         assert updated.sglang_routing_plan.ranks == ranks
         assert "computed_resource_claim" not in source
-    assert ("ports" in source) == (ranks != 2)
+    for field in ("port", "ports", "named_ports"):
+        if ranks == 2:
+            assert field not in source
+        else:
+            assert source[field] is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_sglang_restart_preserves_stopped_generation(
+    smg_recovery, monkeypatch
+):
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.models import SGLangRoutingPlan
+
+    ctx = smg_recovery
+    ctx.model.backend = ctx.instance.backend = BackendEnum.SGLANG
+    ctx.model.backend_version = "release-custom"
+    ctx.instance.state = ModelInstanceStateEnum.ERROR
+    ctx.instance.computed_resource_claim.ram = 3 << 30
+    servers = ctx.instance.distributed_servers
+    servers.sglang_routing_plan = SGLangRoutingPlan(
+        ranks=2, attention=True, router="native"
+    )
+    for workload in servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "image_name": "gpustack/runner:cuda13.0-sglang1.0.0",
+                    "run_command": "--attn-dp-size=bad",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[definition, None] * 2)
+    )
+    before = ctx.instance.model_dump(exclude={"state_message"})
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert "--attn-dp-size requires a positive integer" in ctx.instance.state_message
+    assert ctx.instance.model_dump(exclude={"state_message"}) == before
+
+    definition.version_configs.root["release-custom"].run_command = "--attn-dp-size=2"
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert ctx.instance.restart_count == 1
+    assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
+    assert (
+        ctx.instance.distributed_servers.sglang_routing_plan
+        == servers.sglang_routing_plan
+    )
+    assert ctx.instance.computed_resource_claim.ram == 3 << 30

@@ -3076,18 +3076,29 @@ class _ResolvedLaunchTemplate:
             updates["image_name"] = self.version_image
         view = model.model_copy(update=updates)
         view._sglang_routing_plan = sglang_routing_plan(
-            view, command_prefix=[*self.entrypoint_args, *args]
+            view,
+            command_prefix=[*self.entrypoint_args, *args],
+            backend_family=BackendEnum.SGLANG,
         )
         return view, args
 
 
+@dataclass(frozen=True)
+class OrdinaryReplicaLaunch:
+    """A malformed command must stay distinct from a valid Engine-only launch."""
+
+    family: str
+    plan: Optional[SGLangRoutingPlan] = None
+    error: Optional[str] = None
+
+
 async def ordinary_replica_launch(
     session: AsyncSession, model: ModelSpecBase, *, cached: bool
-) -> Tuple[str, Optional[SGLangRoutingPlan]]:
+) -> OrdinaryReplicaLaunch:
     """Resolve the family and multi-rank plan from one owner-scoped definition."""
     backend = get_backend(model)
     if is_built_in_backend(backend) and backend != BackendEnum.SGLANG:
-        return backend, None
+        return OrdinaryReplicaLaunch(backend)
     definition = await load_backend_definition(
         session, backend, model.owner_principal_id, cached=cached
     )
@@ -3097,11 +3108,18 @@ async def ordinary_replica_launch(
         or model.disaggregation is not None
         or is_image_or_video_model(model)
     ):
-        return family, None
-    template = await _load_launch_template(session, model, definition=definition)
-    view, _ = template.sglang_view(model)
-    plan = sglang_routing_plan(view)
-    return family, plan if plan.ranks > 1 else None
+        return OrdinaryReplicaLaunch(family)
+    try:
+        template = await _load_launch_template(session, model, definition=definition)
+        view, _ = template.sglang_view(model)
+        plan = sglang_routing_plan(view, backend_family=family)
+    except ValueError as exc:
+        return OrdinaryReplicaLaunch(
+            family,
+            error=f"Invalid SGLang launch configuration: {exc}. "
+            "Correct the configuration and use Restart Model.",
+        )
+    return OrdinaryReplicaLaunch(family, plan if plan.ranks > 1 else None)
 
 
 def _extract_definition_launch_config(
@@ -3304,9 +3322,10 @@ async def _load_launch_template(
 
     if definition is not _UNSET and definition is not None:
         if (
-            backend_name == BackendEnum.SGLANG
-            and not spec.image_name
+            not getattr(spec, "image_name", None)
             and hasattr(definition, "get_image_name")
+            and backend_family_from_definition(backend_name, definition)
+            == BackendEnum.SGLANG
         ):
             version_image, _ = definition.get_image_name(version)
         entrypoint_args, def_run_command, backend_env, resolved_version = (

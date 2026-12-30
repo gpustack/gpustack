@@ -1197,11 +1197,13 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     return sglang_algorithm_name(speculative_config.algorithm)
 
 
-def explicit_sglang_runner(model: Model) -> Optional[Runner]:
+def explicit_sglang_runner(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[Runner]:
     """Use an exact catalog image only when platforms agree on SMG support."""
     if (
         not model.image_name
-        or get_backend(model).lower() != BackendEnum.SGLANG.lower()
+        or (backend_family or get_backend(model)).lower() != BackendEnum.SGLANG.lower()
         or model.disaggregation is not None
         or is_image_or_video_model(model)
     ):
@@ -1233,9 +1235,11 @@ def sglang_runner_for_image(image: str) -> Optional[Runner]:
     return matches[0] if len(signatures) == 1 else None
 
 
-def sglang_runner_version(model: Model) -> Optional[str]:
+def sglang_runner_version(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[str]:
     """Use the explicit image's version without changing the deployment spec."""
-    if runner := explicit_sglang_runner(model):
+    if runner := explicit_sglang_runner(model, backend_family=backend_family):
         return runner.service_version
     version = get_engine_version(model)
     if not version:
@@ -1255,12 +1259,16 @@ def is_native_sglang_version(version: Optional[str]) -> bool:
     return bool(version) and version_in_range(version, '>=1.0.0') is True
 
 
-def uses_native_sglang_router(model: Model) -> bool:
-    """Plan for native routing only for a known built-in Runner version."""
+def uses_native_sglang_router(
+    model: Model, *, backend_family: Optional[str] = None
+) -> bool:
+    """Plan for native routing only for a known Runner version."""
     return (
         model.disaggregation is None
         and not is_image_or_video_model(model)
-        and is_native_sglang_version(sglang_runner_version(model))
+        and is_native_sglang_version(
+            sglang_runner_version(model, backend_family=backend_family)
+        )
     )
 
 
@@ -1348,7 +1356,7 @@ def validate_sglang_dpa_version(
     family = require_backend_family(get_backend(model), backend_family)
     if family != BackendEnum.SGLANG or is_image_or_video_model(model):
         return 1, 1
-    version = sglang_runner_version(model)
+    version = sglang_runner_version(model, backend_family=family)
     validation = validation or EngineValidation.for_model(model)
     argv = (
         launch_args
@@ -1423,11 +1431,14 @@ def bound_sglang_routing_plan(model: Model) -> Optional[SGLangRoutingPlan]:
 def sglang_routing_plan(
     model: Model,
     *,
+    backend_family: Optional[str] = None,
     command_prefix: Optional[List[str]] = None,
     instance: Optional[ModelInstanceBase] = None,
     native_router: Optional[bool] = None,
 ) -> SGLangRoutingPlan:
     """Use the instance's allocation or resolve an ordinary launch in argv order."""
+    if is_image_or_video_model(model):
+        return SGLangRoutingPlan(ranks=1, attention=False, router=None)
     if instance is not None:
         plan = getattr(instance.distributed_servers, 'sglang_routing_plan', None)
         if plan is not None:
@@ -1447,14 +1458,16 @@ def sglang_routing_plan(
     router = None
     if ranks > 1:
         if native_router is None:
-            native_router = sglang_native_router_mode(model)
+            native_router = sglang_native_router_mode(
+                model, backend_family=backend_family
+            )
             # A custom image might have only the standalone binary. Preserve
             # explicit legacy SMG deployments, but never introduce a Python
             # Router solely from command flags without identifying the image.
             if (
                 native_router is False
                 and command_prefix
-                and sglang_runner_version(model) is None
+                and sglang_runner_version(model, backend_family=backend_family) is None
                 and sglang_routing_ranks(parameters)[0] == 1
             ):
                 return SGLangRoutingPlan(ranks=ranks, attention=attention, router=None)
@@ -1477,11 +1490,15 @@ def sglang_smg_mode(
         or is_image_or_video_model(model)
     ):
         return False
-    plan = sglang_routing_plan(model, instance=instance, command_prefix=command_prefix)
+    plan = sglang_routing_plan(
+        model, instance=instance, command_prefix=command_prefix, backend_family=family
+    )
     return plan.router is not None
 
 
-def sglang_native_router_mode(model: Model) -> Optional[bool]:
+def sglang_native_router_mode(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[bool]:
     """Return None while Auto can still select either Router generation."""
     if (
         is_built_in_backend(get_backend(model))
@@ -1489,7 +1506,7 @@ def sglang_native_router_mode(model: Model) -> Optional[bool]:
         and not model.image_name
     ):
         return None
-    return uses_native_sglang_router(model)
+    return uses_native_sglang_router(model, backend_family=backend_family)
 
 
 @dataclass(frozen=True)
@@ -1656,7 +1673,9 @@ def validate_sglang_smg_policy(
     family = require_backend_family(get_backend(model), backend_family)
     if family != BackendEnum.SGLANG or model.disaggregation is not None:
         return
-    plan = sglang_routing_plan(model, command_prefix=command_prefix)
+    plan = sglang_routing_plan(
+        model, command_prefix=command_prefix, backend_family=family
+    )
     engine, routing = parse_sglang_routing(
         model.backend_parameters, native=plan.native_router if plan.router else None
     )
@@ -1668,7 +1687,7 @@ def validate_sglang_smg_policy(
             )
         if validation_warnings is not None:
             validation_warnings.append(SGLANG_UNKNOWN_COMMAND_ROUTER)
-    if routing.requested and (plan.router is None or is_image_or_video_model(model)):
+    if routing.requested and plan.router is None:
         raise ValueError(
             'Router options such as --policy and --dp-rank-policy require an '
             'ordinary multi-rank SGLang DP/DPA SMG component'

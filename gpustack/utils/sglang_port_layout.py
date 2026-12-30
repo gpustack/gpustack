@@ -55,7 +55,7 @@ def uses_sglang_rust_server(model: Model, env: Dict[str, str]) -> bool:
     value = str(env.get('SGLANG_RUST_SERVER', '')).lower()
     if value == 'on':
         # 0.5.x ignores "on". Reserve the Rust slots until Auto resolves the image.
-        version = sglang_runner_version(model)
+        version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
         return version is None or is_native_sglang_version(version)
     return value in ('1', 'true', 'yes', 'y')
 
@@ -532,7 +532,7 @@ def sglang_port_layout(
     ordinary = engine and role is None and model.disaggregation is None
     if ordinary:
         routing_plan = routing_plan or sglang_routing_plan(
-            model, native_router=native_router
+            model, native_router=native_router, backend_family=backend_family
         )
         ranks, attention = routing_plan.ranks, routing_plan.attention
     elif kv_events:

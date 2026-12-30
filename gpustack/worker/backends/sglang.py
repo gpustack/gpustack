@@ -397,11 +397,17 @@ class SGLangServer(InferenceServer):
             ):
                 self._model = self._model.model_copy(update={"image_name": reference})
             dependencies = self._resolved_image_dependencies
-            if dependencies is None and (runner := explicit_sglang_runner(self._model)):
+            if dependencies is None and (
+                runner := explicit_sglang_runner(
+                    self._model, backend_family=self._backend_family
+                )
+            ):
                 dependencies = runner.dependencies
             self._smg_router_version = resolve_sglang_smg_router_version(
                 dependencies,
-                native_if_unprobed=uses_native_sglang_router(self._model),
+                native_if_unprobed=uses_native_sglang_router(
+                    self._model, backend_family=self._backend_family
+                ),
             )
             plan = self._model_instance.distributed_servers.sglang_routing_plan
             native = self._smg_router_version == SGLANG_NATIVE_ROUTER_VERSION
@@ -887,19 +893,15 @@ class SGLangServer(InferenceServer):
             else:
                 arguments.extend(["--served-model-name", name])
 
-        layout = self._port_layout(arguments)
+        launch_args = [*(entrypoint or []), *arguments]
+        layout = self._port_layout(launch_args)
         if routing is not None:
             validate_sglang_routing_engine(
-                routing, [*(entrypoint or []), *arguments], model_path=self._model_path
+                routing, launch_args, model_path=self._model_path
             )
             arguments.extend(layout.publisher_arguments(self._model_instance))
         layout.validate_runtime_port_demand(
-            self._model_instance,
-            (
-                [*(entrypoint or []), *arguments]
-                if layout.kv_events or layout.components
-                else arguments
-            ),
+            self._model_instance, [*(entrypoint or []), *arguments]
         )
         if port_bindings.enforce_parameters:
             port_bindings.validate_parameters(arguments)

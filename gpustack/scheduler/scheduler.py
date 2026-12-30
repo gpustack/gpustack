@@ -2763,7 +2763,7 @@ def _sglang_command_constraints(model, argv, inherited) -> List[str]:
         attention_dp, _, attention = sglang_parallelism([*parameters, *overrides])
         if not attention:
             return parameters
-        version = sglang_runner_version(model)
+        version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
         if attention_dp > 1 or is_native_sglang_version(version):
             parameters.append(f"--dp-size={dp}")
         elif version and version_in_range(version, ">=0.5.22"):
@@ -2876,7 +2876,8 @@ async def _placement_models(
         # A catalog edit can change the command without changing the model.
         # Never price a different layout from the one the Worker will receive.
         selected = getattr(instance.distributed_servers, "sglang_routing_plan", None)
-        if selected is not None and selected != (plan or sglang_routing_plan(launch)):
+        plan = plan or sglang_routing_plan(launch, backend_family=family)
+        if selected is not None and selected != plan:
             return (
                 launch,
                 None,
@@ -2886,9 +2887,7 @@ async def _placement_models(
         if selected is not None:
             plan = selected
         elif get_model_instance_workloads(instance) is None:
-            plan = (plan or sglang_routing_plan(launch)).model_copy(
-                update={"router": None}
-            )
+            plan = plan.model_copy(update={"router": None})
     if plan:
         launch = launch.model_copy()
         launch._sglang_routing_plan = plan
@@ -3408,6 +3407,21 @@ async def _select_candidates(
     return candidates
 
 
+async def _sglang_preview_placement(session, model, family, role, exclude_instance_id):
+    """Resolve the preview once so Worker admission and pricing use the same plan."""
+    if (
+        exclude_instance_id is not None
+        or role is not None
+        or family != BackendEnum.SGLANG
+    ):
+        return None, False
+    placement = await _placement_models(session, model, family, role)
+    launch, selector, _, _ = placement
+    return placement, selector is not None and sglang_smg_mode(
+        launch, backend_family=family
+    )
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -3451,16 +3465,24 @@ async def find_candidate(
     )
     backend_family = get_backend_family(model, backend_families, find_role(model, role))
 
+    preview, preview_smg = await _sglang_preview_placement(
+        session, model, backend_family, role, exclude_instance_id
+    )
+
     # A retry can retain its previous resource claim. Counting that claim would
     # make the instance compete with its own reservation and reject otherwise
     # available workers. Exclude its main and subordinate bindings from both
     # placement rules and resource accounting.
     # Keep the caller's instance list intact for group membership checks.
     model_id = getattr(model, 'id', None)
-    require_managed = managed_sglang or (
-        model_id is not None
-        and model_requires_managed_worker_binding(
-            _model_cohort(model_instances, model_id), model_id
+    require_managed = (
+        managed_sglang
+        or preview_smg
+        or (
+            model_id is not None
+            and model_requires_managed_worker_binding(
+                _model_cohort(model_instances, model_id), model_id
+            )
         )
     )
     admission_message = _incompatible_cohort_message(
@@ -3574,15 +3596,13 @@ async def find_candidate(
     if len(workers) == 0:
         return None, messages
 
-    launch_model, model, stages, errors = await _placement_models(
+    launch_model, model, stages, errors = preview or await _placement_models(
         session, model, backend_family, role, instance
     )
     if model is None:
         return None, errors
-    # Previews price a new replica. A scheduled instance keeps the launch
-    # mode chosen at creation, including pre-upgrade Engine-only replicas.
-    managed_sglang = (
-        (managed_sglang or exclude_instance_id is None)
+    managed_sglang = preview_smg or (
+        managed_sglang
         and role is None
         and sglang_smg_mode(launch_model, backend_family=backend_family)
     )

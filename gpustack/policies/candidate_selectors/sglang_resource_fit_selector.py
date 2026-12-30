@@ -220,7 +220,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if managed_sglang and model.disaggregation is None:
             _, routing = parse_sglang_routing(
                 model.backend_parameters,
-                native=sglang_routing_plan(model).native_router,
+                native=sglang_routing_plan(
+                    model, backend_family=self._backend_family
+                ).native_router,
             )
             self._requires_local_publishers = routing.needs_kv_events
 
@@ -2352,7 +2354,7 @@ class MemFractionStaticCalculator:
         self.exhausted_sizes: set[int] = set()
         self.fractions_by_capacity: Dict[int, float] = {}
         self._argv = command.flatten_to_argv(model.backend_parameters)
-        self._version = sglang_runner_version(model)
+        self._version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
         self._role = find_last_parameter(
             self._argv, ["disaggregation-mode"], tokenized=True
         )
