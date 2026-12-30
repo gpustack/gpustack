@@ -18,8 +18,8 @@ GPUStack 支持使用 API 密钥进行身份验证。每位 GPUStack 用户都�
 
 5. 在 `Access Permissions` 部分选择 API 密钥的权限：
 
-   - **Platform Management**：允许访问平台管理端点（用户、模型、Worker 等）。
-   - **Model Access**：允许访问推理 API。选中后，选择 `All models` 或 `Allowed models`；若选择 `Allowed models`，请从列表中指定该 API 密钥可以访问的模型。
+   - **Platform Management**：允许访问平台管理端点（用户、模型、Worker 等）。使用 API 密钥管理其他 API 密钥时，不能授予超出其自身权限范围、模型列表、过期时间或请求优先级档位的权限。
+   - **Model Access**：允许访问推理 API。未同时选中 **Platform Management** 时，可选择 `All models` 或 `Allowed models`；若选择 `Allowed models`，请从列表中指定该 API 密钥可以访问的模型。模型白名单不能与 **Platform Management**（或通配符 `*` 范围）组合使用。
 
    如果未选择任何权限，该 API 密钥将没有访问权限。
 6. 单击 `Save` 按钮。
@@ -48,7 +48,7 @@ GPUStack 支持使用 API 密钥进行身份验证。每位 GPUStack 用户都�
 5. 在 `Access Permissions` 部分调整所选权限：
 
    - **Platform Management**：允许访问平台管理端点（用户、模型、Worker 等）。
-   - **Model Access**：允许访问推理 API。选中后，选择 `All models` 或 `Allowed models`；若选择 `Allowed models`，请从列表中指定该 API 密钥可以访问的模型。
+   - **Model Access**：允许访问推理 API。未同时选中 **Platform Management** 时，可选择 `All models` 或 `Allowed models`；若选择 `Allowed models`，请从列表中指定该 API 密钥可以访问的模型。
 
 6. 单击 `Save` 按钮。
 
