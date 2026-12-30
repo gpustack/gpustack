@@ -78,3 +78,38 @@ async def test_a_draft_follows_a_hub_models_own_source(draft_name, expected):
     assert getattr(draft, field) == value
     # A hub model's own source decides; the catalog is not read for it.
     on_modelscope.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,value,expected",
+    [
+        ("0.5.10", "TrUe", SourceEnum.MODEL_SCOPE),
+        ("0.5.10", "1", SourceEnum.MODEL_SCOPE),
+        ("0.5.10.post1", "yes", SourceEnum.HUGGING_FACE),
+        ("0.5.10", "Y", SourceEnum.HUGGING_FACE),
+        ("0.5.11", "yes", SourceEnum.MODEL_SCOPE),
+        ("0.5.11", "Y", SourceEnum.MODEL_SCOPE),
+        ("0.5.23", "on", SourceEnum.HUGGING_FACE),
+        ("1.0.0", "ON", SourceEnum.MODEL_SCOPE),
+        ("0.5.23", " true ", SourceEnum.HUGGING_FACE),
+        ("0.5.23", " yes ", SourceEnum.HUGGING_FACE),
+        ("1.0.0", " on ", SourceEnum.HUGGING_FACE),
+        (None, "on", SourceEnum.MODEL_SCOPE),
+        ("0.5.10-custom", "y", SourceEnum.MODEL_SCOPE),
+    ],
+)
+async def test_sglang_parameter_draft_hub(version, value, expected):
+    deployment = model(
+        SourceEnum.LOCAL_PATH,
+        "catalog-draft",
+        local_path="/models/m",
+        backend="SGLang",
+        backend_version=version,
+        env={"SGLANG_USE_MODELSCOPE": value},
+    )
+    draft = await get_draft_model_source(
+        MagicMock(), deployment, draft_model_override="org/Draft"
+    )
+    assert draft.source == expected
+    assert draft.model_source_key == "org/Draft"

@@ -13,6 +13,20 @@ from gpustack.schemas.models import (
 )
 from gpustack.server.catalog import catalog_on_modelscope, get_catalog_draft_models
 from gpustack.utils.inference_backend import load_backend_definition
+from gpustack.utils.model_instance_workers import sglang_runner_version
+from gpustack.utils.version import version_in_range
+
+
+def _sglang_uses_modelscope(model: Model, value: str) -> bool:
+    # Startup resolves the draft path before the weight loader sees it.
+    # SGLang lowercases boolean values without trimming whitespace.
+    if value not in ("yes", "y", "on"):
+        return value in ("true", "1")
+
+    version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
+    minimum = ">=1.0.0" if value == "on" else ">=0.5.11"
+    # Preserve the accepted spellings for unknown or custom runners.
+    return not version or version_in_range(version, minimum) is not False
 
 
 async def _engine_draft_hub(
@@ -38,7 +52,7 @@ async def _engine_draft_hub(
 
     value = env.get(key, "").lower()
     if family == BackendEnum.SGLANG:
-        use_modelscope = value in ("true", "1", "yes", "y", "on")
+        use_modelscope = _sglang_uses_modelscope(model, value)
     else:
         use_modelscope = value.strip() in ("true", "1")
     return SourceEnum.MODEL_SCOPE if use_modelscope else SourceEnum.HUGGING_FACE
