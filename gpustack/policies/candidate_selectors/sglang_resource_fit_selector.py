@@ -312,6 +312,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = 0
         self._ram_claim = 0
         self._offloaded_ram = 0
+        self._matched_workers: List[Worker] = []
         self._messages = []
         self._event_collector = EventCollector(self._model, logger)
 
@@ -715,30 +716,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             EVENT_ACTION_AUTO_SINGLE_GPU: "",
         }
 
-        resource_messages = []
-        if (
-            self._gpu_count > 1
-            and not self._is_diffusion
-            and not self._selected_gpu_workers
-        ):
-            reported = sum(_worker_gpu_count(w) for w in self._evaluated_workers)
-            if 0 < reported < self._gpu_count:
-                resource_messages.append(
-                    f"SGLang requires {self._gpu_count} GPUs per replica, "
-                    f"but the matching workers report only {reported}."
-                )
+        memory_messages = []
         for event in self._event_collector.events:
             if event.action in (
                 _EVENT_ACTION_RAM_NOT_ENOUGH,
                 _EVENT_ACTION_VRAM_EXHAUSTED,
             ):
-                resource_messages.append(event.message)
+                memory_messages.append(event.message)
             else:
                 event_messages[event.action] = event.message
 
         messages = event_messages[EVENT_ACTION_DEFAULT] + "\n"
-        if resource_messages:
-            messages += str(ListMessageBuilder(resource_messages)) + "\n"
+        if memory_messages:
+            messages += str(ListMessageBuilder(memory_messages)) + "\n"
         for action in [
             EVENT_ACTION_MANUAL_MULTI,
             EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
@@ -761,8 +751,38 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if message not in self._messages:
             self._messages.append(message)
 
+    def _gpu_count_shortfall(self) -> Optional[str]:
+        """Check the reported inventory before runtime memory excludes devices."""
+        if (
+            self._is_diffusion
+            or self._selected_gpu_workers
+            or (self._gpu_count or 0) <= 1
+        ):
+            return None
+        distributed = self._model.distributed_inference_across_workers
+        groups = group_workers_by_gpu_type(self._matched_workers)
+        reported = 0
+        for group in groups.values():
+            counts = [_worker_gpu_count(worker) for worker in group]
+            reported = max(reported, sum(counts) if distributed else max(counts))
+        if not 0 < reported < self._gpu_count:
+            return None
+        requirement = f"SGLang requires {self._gpu_count} GPUs per replica"
+        same_type = " of the same type" if len(groups) > 1 else ""
+        if not distributed:
+            return (
+                f"{requirement} on a single worker, but no matching worker "
+                f"reports more than {reported}{same_type}."
+            )
+        return f"{requirement}, but the matching workers report only {reported}{same_type}."
+
     def get_messages(self) -> List[str]:
-        return self._with_blocked_gpus(self._messages)
+        # GroupCapacity collects get_notes() from individual Worker probes.
+        # Only the final placement can describe the whole matching fleet.
+        messages = self._with_blocked_gpus(self._messages)
+        if messages and (shortfall := self._gpu_count_shortfall()):
+            return [f"{ListMessageBuilder(shortfall)}\n", *messages]
+        return messages
 
     def get_notes(self) -> List[str]:
         return self._messages
@@ -783,6 +803,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._model, self._config.huggingface_token, workers
             )
         else:
+            self._matched_workers = workers
             workers = self.cal_mem_fraction_static(workers)
             if not workers:
                 self._set_messages()
