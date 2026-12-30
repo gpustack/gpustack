@@ -238,6 +238,8 @@ def test_docker_health_timeout_environment_override(tmp_path, monkeypatch):
 
     monkeypatch.setenv("E2E_DOCKER_HEALTH_TIMEOUT", "900")
 
-    config = load_config(str(tmp_path / "missing.yaml"))
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("{}")
+    config = load_config(str(config_file))
 
     assert config.docker.health_timeout == 900

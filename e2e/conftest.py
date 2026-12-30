@@ -1187,21 +1187,27 @@ def release_hardware_preflight(request, e2e_config: E2EConfig) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def release_catalog_preflight(request, e2e_config: E2EConfig) -> None:
+def release_catalog_preflight(request, e2e_config: E2EConfig):
     """Inject the candidate runner catalog before any model deployment.
 
     The server must resolve runners from the candidate catalog, not the
     packaged one, or a PASS proves nothing about the candidate. The
     stored document is polled until its canonical hash equals the
     expected value; anything else stops the run as INCONCLUSIVE before
-    a single model deploys.
+    a single model deploys. The candidate stays the effective source for
+    the whole session — models deploy against it — and the server's own
+    source configuration is restored at session teardown, after the last
+    model is gone.
     """
     if not e2e_config.release_validation or not e2e_config.runner_catalog_file:
+        yield
         return
     from e2e.utils.catalog_plan import catalog_sha256
     from e2e.utils.runner_catalog import (
         CatalogInjectionError,
         inject_runner_catalog,
+        restore_runner_source,
+        snapshot_runner_source,
     )
 
     reporter = request.config._release_reporter
@@ -1209,9 +1215,13 @@ def release_catalog_preflight(request, e2e_config: E2EConfig) -> None:
     client = request.getfixturevalue("gpustack_client")
     content = Path(e2e_config.runner_catalog_file).read_text(encoding="utf-8")
     expected = e2e_config.runner_catalog_sha256 or catalog_sha256(json.loads(content))
+    previous = snapshot_runner_source(client)
     try:
         evidence = inject_runner_catalog(client, content, expected)
     except (CatalogInjectionError, OSError, ValueError) as exc:
+        # The server may hold a half-written source; put its own back
+        # before stopping the run.
+        restore_runner_source(client, previous)
         reporter.stop(ReleaseStatus.INCONCLUSIVE, f"Runner catalog injection: {exc}")
         pytest.exit(f"Runner catalog injection: {exc}", returncode=1)
     from e2e.utils.catalog_plan import installed_runner_package_version
@@ -1222,6 +1232,8 @@ def release_catalog_preflight(request, e2e_config: E2EConfig) -> None:
             "package_version": installed_runner_package_version(),
         }
     )
+    yield
+    restore_runner_source(client, previous)
 
 
 @pytest.fixture(scope="session")
@@ -1253,9 +1265,15 @@ def release_validator(
 def model_helper(
     gpustack_client: GPUStackClient,
     release_validator: Optional[ReleaseValidator],
-) -> ModelHelper:
-    """Model operation helper."""
-    return ModelHelper(gpustack_client, release_validator=release_validator)
+):
+    """Model operation helper.
+
+    Models the suite scaled to zero on a server it did not deploy itself
+    get their original replica counts back at session teardown.
+    """
+    helper = ModelHelper(gpustack_client, release_validator=release_validator)
+    yield helper
+    helper.restore_stopped_models()
 
 
 @pytest.fixture(scope="session")

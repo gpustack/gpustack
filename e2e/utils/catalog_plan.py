@@ -320,16 +320,23 @@ def build_plan(
     """
     routes = load_hardware_routes(hardware_path)
     if explicit is not None:
-        entries = [
-            {
-                "service": explicit["engine"],
-                "service_version": explicit["engine_version"],
-                "backend": explicit["accelerator"],
-                "backend_version": explicit["accelerator_version"],
-                "backend_variant": explicit.get("accelerator_variant", ""),
-                "platform": explicit.get("platform", "linux/amd64"),
-            }
-        ]
+        entry = {
+            "service": explicit["engine"],
+            "service_version": explicit["engine_version"],
+            "backend": explicit["accelerator"],
+            "backend_version": explicit["accelerator_version"],
+            "backend_variant": explicit.get("accelerator_variant", ""),
+            "platform": explicit.get("platform", "linux/amd64"),
+        }
+        # The manual target's fields are free-text dispatch inputs the
+        # workflow forwards verbatim; a coordinate that is not an actual
+        # catalog entry is rejected here rather than planned.
+        if _natural_key(entry) not in {_natural_key(item) for item in candidate}:
+            raise PlanError(
+                f"Manual target {dict(zip(NATURAL_KEY, _natural_key(entry)))} "
+                "is not in the candidate catalog"
+            )
+        entries = [entry]
         diff = None
     else:
         if baseline is None:

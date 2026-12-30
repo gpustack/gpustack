@@ -3,21 +3,58 @@
 import json
 import re
 import urllib.request
-from unittest.mock import Mock
 
 import pytest
 
 from e2e.utils.catalog_plan import RUNNER_KIND, catalog_sha256
-from e2e.utils.runner_catalog import CatalogInjectionError, inject_runner_catalog
+from e2e.utils.runner_catalog import (
+    CatalogInjectionError,
+    inject_runner_catalog,
+    restore_runner_source,
+    snapshot_runner_source,
+)
 
 
-def _client(server_entries):
-    client = Mock()
-    content = json.dumps(server_entries)
-    client.get_ota_source.return_value = {
-        "custom": {"source_type": "url", "content": content}
-    }
-    return client
+class _StatefulServer:
+    """A client stub that models the server's stored source configuration.
+
+    A URL source is fetched at PUT time and stored as content, exactly as
+    the real upsert endpoint behaves; ``None`` custom drops the custom
+    source back to the platform layers.
+    """
+
+    def __init__(self, state=None):
+        self.state = state or {
+            "remote_enabled": False,
+            "custom": None,
+            "official": {"auto_update_hours": 12},
+        }
+        self.puts = []
+
+    def get_ota_source(self, kind):
+        return {
+            "remote_enabled": self.state["remote_enabled"],
+            "custom": (
+                None if self.state["custom"] is None else dict(self.state["custom"])
+            ),
+            "official": dict(self.state["official"]),
+        }
+
+    def put_ota_source(self, kind, body, timeout=None):
+        self.puts.append(body)
+        custom = body.get("custom")
+        if custom is None:
+            self.state["custom"] = None
+        else:
+            stored = dict(custom)
+            if stored.get("source_type") == "url":
+                # The server fetches the URL at PUT time; do the same.
+                with urllib.request.urlopen(stored["url"]) as response:
+                    stored["content"] = response.read().decode("utf-8")
+                stored["url"] = None
+            self.state["custom"] = stored
+        self.state["remote_enabled"] = body.get("remote_enabled", True)
+        self.state["official"] = dict(body.get("official") or {})
 
 
 def _entries():
@@ -36,82 +73,126 @@ def _entries():
     ]
 
 
-def test_injection_puts_the_candidate_url_and_waits_for_the_hash():
+def test_injection_leaves_the_candidate_as_the_effective_source():
     entries = _entries()
-    client = _client(entries)
-    fetched = []
-
-    def put_and_fetch(kind, body, timeout=None):
-        # The server fetches the URL at PUT time; do the same to prove
-        # the loopback document is the candidate text.
-        with urllib.request.urlopen(body["custom"]["url"]) as response:
-            fetched.append(response.read().decode("utf-8"))
-
-    client.put_ota_source.side_effect = put_and_fetch
+    server = _StatefulServer()
 
     evidence = inject_runner_catalog(
-        client, json.dumps(entries), catalog_sha256(entries), timeout=5
+        server, json.dumps(entries), catalog_sha256(entries), timeout=5
     )
 
-    call = client.put_ota_source.call_args_list[0]
-    assert call.args[0] == RUNNER_KIND
-    sent = call.args[1]
+    sent = server.puts[0]
     assert sent["custom"]["source_type"] == "url"
     assert re.fullmatch(
         r"http://127\.0\.0\.1:\d+/candidate-runners\.json", sent["custom"]["url"]
     )
     # The PUT body carries the URL only; the document travels over it.
     assert "content" not in sent["custom"]
-    assert json.loads(fetched[0]) == entries
     assert sent["official"]["auto_update_hours"] == 0
     assert evidence["delivery"] == "custom-runner-source"
     assert evidence["server_sha256"] == evidence["expected_sha256"]
     assert evidence["entry_count"] == 1
 
-    # The previous source configuration is restored once the run is done,
-    # so the server is not left pointing at the now-dead loopback URL.
-    restore = client.put_ota_source.call_args_list[-1]
-    assert restore.args[0] == RUNNER_KIND
-    restored = restore.args[1]
-    assert restored["custom"]["source_type"] == "url"
-    assert restored["custom"]["url"] is None
-    assert restored["custom"]["content"] == json.dumps(entries)
+    # Models deploy after this returns, so the candidate must still be
+    # the effective source — the injection itself restores nothing.
+    assert len(server.puts) == 1
+    effective = server.get_ota_source(RUNNER_KIND)
+    assert json.loads(effective["custom"]["content"]) == entries
+    assert effective["remote_enabled"] is True
+
+
+def test_snapshot_and_restore_round_trip_the_servers_own_source():
+    entries = _entries()
+    server = _StatefulServer(
+        state={
+            "remote_enabled": True,
+            "custom": {
+                "source_type": "file",
+                "content": json.dumps(entries),
+                "auto_update_hours": 3,
+            },
+            "official": {"auto_update_hours": 24},
+        }
+    )
+    previous = snapshot_runner_source(server)
+    assert previous["official"]["auto_update_hours"] == 24
+
+    inject_runner_catalog(
+        server, json.dumps(entries), catalog_sha256(entries), timeout=5
+    )
+    assert restore_runner_source(server, previous) is True
+
+    assert len(server.puts) == 2
+    restored = server.puts[-1]
+    # The upsert endpoint refuses extra keys; the body carries only the
+    # writable shape even though the snapshot carried server state.
     assert "updated_at" not in restored["custom"]
     assert "content_hash" not in restored["custom"]
+    assert restored["custom"]["source_type"] == "file"
+    assert restored["custom"]["content"] == json.dumps(entries)
+    assert restored["custom"]["auto_update_hours"] == 3
+    assert restored["official"]["auto_update_hours"] == 24
+    assert restored["remote_enabled"] is True
+
+
+def test_snapshot_of_a_fresh_server_restores_to_no_custom_source():
+    entries = _entries()
+    server = _StatefulServer()
+    previous = snapshot_runner_source(server)
+    assert previous["custom"] is None
+
+    inject_runner_catalog(
+        server, json.dumps(entries), catalog_sha256(entries), timeout=5
+    )
+    assert restore_runner_source(server, previous) is True
+
+    effective = server.get_ota_source(RUNNER_KIND)
+    assert effective["custom"] is None
+    assert effective["remote_enabled"] is False
+    assert effective["official"]["auto_update_hours"] == 12
+
+
+def test_restore_without_a_snapshot_is_a_no_op():
+    server = _StatefulServer()
+    assert restore_runner_source(server, None) is False
+    assert server.puts == []
 
 
 def test_hash_mismatch_raises_instead_of_proceeding():
     entries = _entries()
-    client = _client(entries)
+    server = _StatefulServer()
 
     with pytest.raises(CatalogInjectionError, match="did not reach"):
         inject_runner_catalog(
-            client, json.dumps(entries), "0" * 64, timeout=0, interval=0
+            server, json.dumps(entries), "0" * 64, timeout=0, interval=0
         )
 
 
 def test_put_failure_raises_with_the_api_error():
-    client = Mock()
-    client.put_ota_source.side_effect = RuntimeError("401 unauthorized")
+    class _FailingServer(_StatefulServer):
+        def put_ota_source(self, kind, body, timeout=None):
+            raise RuntimeError("401 unauthorized")
 
     with pytest.raises(CatalogInjectionError, match="401 unauthorized"):
-        inject_runner_catalog(client, "[]", "0" * 64, timeout=1)
+        inject_runner_catalog(_FailingServer(), "[]", "0" * 64, timeout=1)
 
 
 def test_unreadable_server_content_keeps_waiting_then_fails():
-    client = Mock()
-    client.get_ota_source.return_value = {"custom": {"content": "not json"}}
+    class _GarbageServer(_StatefulServer):
+        def __init__(self):
+            super().__init__()
+            self.state["custom"] = {"source_type": "url", "content": "not json"}
 
     with pytest.raises(CatalogInjectionError):
-        inject_runner_catalog(client, "[]", "0" * 64, timeout=0, interval=0)
+        inject_runner_catalog(_GarbageServer(), "[]", "0" * 64, timeout=0, interval=0)
 
 
 def test_evidence_carries_no_credentials():
     entries = _entries()
-    client = _client(entries)
+    server = _StatefulServer()
 
     evidence = inject_runner_catalog(
-        client, json.dumps(entries), catalog_sha256(entries), timeout=5
+        server, json.dumps(entries), catalog_sha256(entries), timeout=5
     )
 
     serialized = json.dumps(evidence)

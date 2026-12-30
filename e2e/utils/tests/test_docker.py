@@ -55,7 +55,9 @@ def test_default_gateway_port_keeps_the_existing_command():
 def test_docker_port_environment_override(tmp_path, monkeypatch):
     monkeypatch.setenv("E2E_DOCKER_PORT", "8088")
 
-    config = load_config(str(tmp_path / "missing.yaml"))
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("{}")
+    config = load_config(str(config_file))
 
     assert config.docker.port == 8088
 

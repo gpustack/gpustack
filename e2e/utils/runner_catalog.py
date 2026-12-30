@@ -20,7 +20,7 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Tuple
+from typing import Callable, Optional, Tuple
 
 from e2e.utils.catalog_plan import (
     RUNNER_KIND,
@@ -104,6 +104,64 @@ def _serve_candidate(content: str) -> Tuple[str, Callable[[], None]]:
     return url, stop
 
 
+def snapshot_runner_source(client) -> Optional[dict]:
+    """The server's current runner-source configuration, for a later restore.
+
+    None when the configuration cannot be read: nothing is restorable
+    then, and the caller should treat the server as suite-owned for the
+    rest of the run.
+    """
+    try:
+        snapshot = client.get_ota_source(RUNNER_KIND)
+    except Exception as exc:
+        logger.warning(
+            f"Could not read the current {RUNNER_KIND} source; "
+            f"it cannot be restored after the run: {exc}"
+        )
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def restore_runner_source(client, previous: Optional[dict]) -> bool:
+    """Put a snapshotted source configuration back.
+
+    The upsert endpoint refuses extra keys, so the body is rebuilt to the
+    minimal shape from the state GET returned. The restore runs at run
+    teardown, after the last model is gone; its own failures only log —
+    the reason the run ended must stay the error the caller sees.
+
+    Returns:
+        Whether the previous configuration was sent back successfully.
+    """
+    if previous is None:
+        return False
+    custom = previous.get("custom") or None
+    body = {
+        "remote_enabled": bool(previous.get("remote_enabled", True)),
+        "custom": (
+            None
+            if custom is None
+            else {
+                "source_type": custom.get("source_type") or "file",
+                "url": custom.get("url"),
+                "content": custom.get("content"),
+                "auto_update_hours": int(custom.get("auto_update_hours") or 0),
+            }
+        ),
+        "official": {
+            "auto_update_hours": int(
+                (previous.get("official") or {}).get("auto_update_hours") or 0
+            )
+        },
+    }
+    try:
+        client.put_ota_source(RUNNER_KIND, body, timeout=INJECTION_PUT_TIMEOUT)
+    except Exception as exc:
+        logger.warning(f"Could not restore the {RUNNER_KIND} source: {exc}")
+        return False
+    return True
+
+
 def inject_runner_catalog(
     client,
     content: str,
@@ -112,6 +170,11 @@ def inject_runner_catalog(
     interval: int = INJECTION_INTERVAL,
 ) -> dict:
     """Make the server serve exactly the candidate runner catalog.
+
+    The candidate stays the effective source after this returns — the
+    models deploy against it. Restoring the server's previous source is
+    the caller's job, at run teardown (``snapshot_runner_source`` before
+    this call, ``restore_runner_source`` after the last model is gone).
 
     Args:
         client: GPUStack API client of the release server.
@@ -128,19 +191,7 @@ def inject_runner_catalog(
             failed); the caller must stop before model deployment.
     """
     url, stop_serving = _serve_candidate(content)
-    previous = None
     try:
-        try:
-            snapshot = client.get_ota_source(RUNNER_KIND)
-        except Exception as exc:
-            snapshot = None
-            logger.warning(
-                f"Could not read the current {RUNNER_KIND} source; "
-                f"it will not be restored after the injection: {exc}"
-            )
-        # A snapshot that is not the expected state dict carries nothing
-        # restorable.
-        previous = snapshot if isinstance(snapshot, dict) else None
         body = {
             "remote_enabled": True,
             "custom": {"source_type": "url", "url": url},
@@ -185,40 +236,4 @@ def inject_runner_catalog(
                 )
             time.sleep(min(interval, max(deadline - time.monotonic(), 0.001)))
     finally:
-        # The restore must never mask the reason the injection ended —
-        # any failure to rebuild or resend the previous configuration is
-        # a warning, not the error the caller sees.
-        try:
-            if previous is not None:
-                # The loopback server is about to stop; leave the server
-                # pointing at its previous source instead of a dead URL.
-                # The upsert endpoint refuses extra keys, so rebuild the
-                # minimal body from the state GET returned.
-                custom = previous.get("custom") or None
-                restore = {
-                    "remote_enabled": bool(previous.get("remote_enabled", True)),
-                    "custom": (
-                        None
-                        if custom is None
-                        else {
-                            "source_type": custom.get("source_type") or "file",
-                            "url": custom.get("url"),
-                            "content": custom.get("content"),
-                            "auto_update_hours": int(
-                                custom.get("auto_update_hours") or 0
-                            ),
-                        }
-                    ),
-                    "official": {
-                        "auto_update_hours": int(
-                            (previous.get("official") or {}).get("auto_update_hours")
-                            or 0
-                        )
-                    },
-                }
-                client.put_ota_source(
-                    RUNNER_KIND, restore, timeout=INJECTION_PUT_TIMEOUT
-                )
-        except Exception as exc:
-            logger.warning(f"Could not restore the {RUNNER_KIND} source: {exc}")
         stop_serving()

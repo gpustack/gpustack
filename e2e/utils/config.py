@@ -883,6 +883,15 @@ def load_config(config_path: Optional[str] = None) -> E2EConfig:
     if config_path is None:
         config_path = os.environ.get("E2E_CONFIG_FILE")
 
+    if config_path is not None and not Path(config_path).exists():
+        # An explicitly named config must exist: silently falling back to
+        # the defaults would point the suite at whatever server the
+        # defaults name — localhost in connect/auto mode.
+        raise ValueError(
+            f"E2E config file not found: {config_path} "
+            "(pass an existing file, or unset the path to search defaults)"
+        )
+
     if config_path is None:
         # Default config file paths
         default_paths = [

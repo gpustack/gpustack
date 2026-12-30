@@ -53,7 +53,9 @@ def test_provenance_env_priority(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "gpustack/gpustack")
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
-    config = load_config(str(tmp_path / "missing.yaml"))
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("{}")
+    config = load_config(str(config_file))
 
     _apply_target_env_overrides(config)
     assert config.run_url == "https://github.com/gpustack/gpustack/actions/runs/123"

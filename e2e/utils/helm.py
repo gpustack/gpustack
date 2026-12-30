@@ -286,6 +286,11 @@ class HelmCluster:
             "-n",
             self.config.namespace,
             "--create-namespace",
+            # Marks the release as suite-owned so cleanup can refuse a
+            # deployment it did not make (the defaults match the product
+            # install, so name alone proves nothing).
+            "--labels",
+            f"{self.OWNERSHIP_LABEL}=true",
             "--timeout",
             f"{self.config.install_timeout}s",
         ]
@@ -341,8 +346,16 @@ class HelmCluster:
         "csidriver",
     )
 
+    OWNERSHIP_LABEL = "gpustack.io/e2e-owned"
+
     def cleanup_release(self) -> None:
         """Remove the chart release and every cluster object it left behind.
+
+        A release the suite did not install is refused instead of removed:
+        the default release and namespace match the documented product
+        install, so an unconditional cleanup would delete a real
+        deployment. Suite installs carry the ownership label; leftovers
+        of an aborted suite run keep it, a product install does not.
 
         Best-effort on every object, and non-blocking wherever Kubernetes
         would wait out a finalizer. Survivors of a plain ``helm uninstall``
@@ -360,11 +373,20 @@ class HelmCluster:
           bootstrap then refuses to render objects another release
           "owns".
 
-        The namespace is force-finalized when it sticks in Terminating, and
-        the cleanup only returns once it is actually gone, so the next
-        install never lands in a terminating namespace.
+        The namespace deletion is given a bounded window to finish on its
+        own; force-finalization — which can drop the namespace object
+        before its contents are gone — only runs once that window shows
+        the namespace stuck in Terminating. The cleanup returns only once
+        the namespace is actually gone, so the next install never lands
+        in a terminating namespace.
         """
         namespace = self.config.namespace
+        if not self._release_is_ours(namespace):
+            raise HelmClusterError(
+                f"Release {self.config.release} in namespace {namespace} was "
+                "not installed by this suite (no "
+                f"{self.OWNERSHIP_LABEL} label); refusing to clean it up"
+            )
         self.helm(
             ["uninstall", self.config.release, "-n", namespace],
             timeout=300,
@@ -389,9 +411,9 @@ class HelmCluster:
         # reaches it, and its helm ownership annotation then makes the
         # next Register-Cluster bootstrap refuse to render
         for kind in ("role", "rolebinding"):
-            for namespace, name in self._release_annotated_namespaced(kind):
+            for item_namespace, name in self._release_annotated_namespaced(kind):
                 self.kubectl(
-                    ["delete", kind, name, "-n", namespace, "--ignore-not-found"],
+                    ["delete", kind, name, "-n", item_namespace, "--ignore-not-found"],
                     timeout=60,
                     check=False,
                 )
@@ -419,8 +441,65 @@ class HelmCluster:
             timeout=60,
             check=False,
         )
+        try:
+            # A delete with --wait=false normally completes on its own once
+            # its contents finish; finalization can drop the namespace
+            # object before its contents are gone, so it is reserved for a
+            # namespace stuck past this bounded window.
+            self._wait_namespace_gone(namespace, timeout=45)
+            return
+        except HelmClusterError:
+            pass
         self._force_finalize_namespace(namespace)
         self._wait_namespace_gone(namespace)
+
+    def _release_is_ours(self, namespace: str) -> bool:
+        """Whether the release in ``namespace`` belongs to this suite.
+
+        No release at all — clean cluster, or leftovers already gone —
+        counts as ours: there is nothing to refuse. A release that exists
+        without the suite's ownership label is a deployment this suite
+        did not make, and must not be removed. When the cluster cannot
+        answer, cleanup stays best-effort as it always was.
+        """
+        release_filter = f"^{self.config.release}$"
+        listing = self.helm(
+            ["list", "-n", namespace, "-f", release_filter, "-o", "json"],
+            timeout=60,
+            check=False,
+        )
+        if listing.returncode != 0:
+            logger.warning(
+                f"Could not list release {self.config.release} in {namespace} "
+                f"(exit {listing.returncode}); proceeding best-effort"
+            )
+            return True
+        try:
+            names = json.loads(listing.stdout) or []
+        except ValueError:
+            logger.warning("Unreadable helm list output; proceeding best-effort")
+            return True
+        if not names:
+            return True
+        owned = self.helm(
+            [
+                "list",
+                "-n",
+                namespace,
+                "-f",
+                release_filter,
+                "--selector",
+                f"{self.OWNERSHIP_LABEL}=true",
+                "-o",
+                "json",
+            ],
+            timeout=60,
+            check=False,
+        )
+        try:
+            return bool(json.loads(owned.stdout)) if owned.returncode == 0 else False
+        except ValueError:
+            return False
 
     def _release_annotated_names(self, kind: str) -> List[str]:
         """Names of ``kind`` objects carrying this suite's helm ownership."""

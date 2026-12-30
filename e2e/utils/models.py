@@ -202,6 +202,9 @@ class ModelHelper:
         self.client = client
         self.release_validator = release_validator
         self._default_cluster_id = None
+        # Models stop_running_models scaled to zero, with the replica
+        # counts to put back at session teardown
+        self._stopped_for_restore: list = []
 
     def validate_ready_model(self, model: dict) -> dict:
         """Validate release evidence after a model becomes ready."""
@@ -831,7 +834,10 @@ class ModelHelper:
         Frees the GPU resources held by other models so the model about to
         be deployed can be scheduled. Models that fail to stop are logged
         and skipped; a deployment that still cannot be scheduled fails on
-        its own readiness wait.
+        its own readiness wait. What was taken down is remembered, so
+        ``restore_stopped_models`` can put the original replica counts
+        back at session end — on a server the suite did not deploy
+        itself, those models belong to someone else.
 
         Args:
             exclude_ids: Model IDs to leave running, e.g. the model the
@@ -852,6 +858,13 @@ class ModelHelper:
             )
             try:
                 self.stop_model(model["id"], wait=True)
+                self._stopped_for_restore.append(
+                    {
+                        "id": model["id"],
+                        "name": model.get("name"),
+                        "replicas": model.get("replicas"),
+                    }
+                )
                 stopped.append(
                     f"{model.get('name')} (id={model['id']}, "
                     f"replicas={model['replicas']})"
@@ -859,6 +872,41 @@ class ModelHelper:
             except Exception as e:
                 logger.warning(f"Failed to stop model {model['id']}: {e}")
         return stopped
+
+    def restore_stopped_models(self) -> list:
+        """
+        Scale back the models ``stop_running_models`` took down.
+
+        Best-effort per model at session teardown: a model deleted in the
+        meantime is skipped, and one already back at its original replica
+        count is left alone.
+
+        Returns:
+            Descriptions of the models that were restored
+        """
+        restored = []
+        while self._stopped_for_restore:
+            entry = self._stopped_for_restore.pop()
+            try:
+                model = self.client.get_model(entry["id"])
+            except Exception as e:
+                logger.warning(
+                    f"Cannot look up {entry['name']} (id={entry['id']}) "
+                    f"for restore: {e}"
+                )
+                continue
+            if model.get("replicas") == entry["replicas"]:
+                continue
+            try:
+                self.client.update_model(entry["id"], replicas=entry["replicas"])
+                restored.append(
+                    f"{entry['name']} (id={entry['id']}, "
+                    f"replicas={entry['replicas']})"
+                )
+                logger.info(f"Restored model {entry['name']} to {entry['replicas']}")
+            except Exception as e:
+                logger.warning(f"Failed to restore model {entry['id']}: {e}")
+        return restored
 
     def get_model_instances(self, model_id: int) -> list:
         """
