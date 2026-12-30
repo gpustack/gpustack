@@ -1577,3 +1577,117 @@ async def test_the_seeded_commands_are_read_in_the_callers_scope_with_families_p
     )
 
     await models.validate_model_in(MagicMock(), model, backend_families={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'command,overrides,ranks',
+    [
+        (None, [], 4),
+        ('--dp=2', [], 2),
+        ('--dp=2', ['--data-parallel-size 1'], 1),
+        ('--dp=1 --attn-dp-size=2', ['--attention-data-parallel-size=4'], 4),
+        ("--chat-template 'text --dp-size=2'", [], 8),
+    ],
+)
+async def test_sglang_command_routing_order(monkeypatch, command, overrides, ranks):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.utils.sglang_port_layout import sglang_port_layout
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "entrypoint": "sglang serve --dp-size=8",
+                    "run_command": "--dp-size={{RANKS}}",
+                    "image_name": "docker.io/gpustack/runner:cuda13.0-sglang1.0.0",
+                }
+            }
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, 'load_backend_definition', lookup)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version="release-custom",
+        run_command=command,
+        env={"RANKS": "4"},
+        backend_parameters=[*overrides, "--dp-rank-policy=least_tokens"],
+    )
+    original = model.model_dump()
+    session = MagicMock()
+    valid, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    if ranks == 1:
+        assert not valid and "multi-rank" in messages[0]
+    else:
+        assert valid, messages
+        template = await evaluator._load_launch_template(session, model)
+        view, _ = template.sglang_view(model)
+        layout = sglang_port_layout(view, None, [ranks])
+        assert layout.ranks == ranks
+        assert layout.native_router
+        assert ('_sglang_load', ranks, None) in layout.port_requests()
+        assert ('_sglang_kv_events', ranks, None) in layout.port_requests()
+    assert model.model_dump() == original
+
+
+@pytest.mark.asyncio
+async def test_unknown_sglang_image_does_not_gain_an_unverified_router(monkeypatch):
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        image_name="vendor/runner:cuda13.0-sglang1.0.0",
+        run_command="--dp-size=2",
+    )
+    session = MagicMock()
+    monkeypatch.setattr(
+        evaluator, 'load_backend_definition', AsyncMock(return_value=None)
+    )
+    assert await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    ) == (True, [SGLANG_UNKNOWN_COMMAND_ROUTER])
+    model.backend_parameters = ["--policy=round_robin"]
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(session, model, backend_families={})
+    assert "known SGLang Runner" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_sglang_create_warns_when_command_router_is_unknown(monkeypatch):
+    from fastapi import Response
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    session = AsyncMock()
+    ctx = SimpleNamespace(current_principal_id=1, user=None)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        cluster_id=1,
+        enable_model_route=False,
+        backend="SGLang",
+        image_name="vendor/sglang:unknown",
+        run_command="--dp-size=2",
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        models, "_resolve_target_org", AsyncMock(return_value=(1, None))
+    )
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(models, "_assert_model_name_available", AsyncMock())
+    monkeypatch.setattr(
+        models, "_persist_model_create", AsyncMock(return_value=SimpleNamespace(id=1))
+    )
+    response = Response()
+    await models.create_model(session, ctx, model, response=response)
+    assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]

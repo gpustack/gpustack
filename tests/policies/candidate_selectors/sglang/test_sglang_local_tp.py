@@ -1512,3 +1512,148 @@ async def test_stage_pool_excludes_gpus_without_usable_memory(
     [other] = candidate.subordinate_workers
     assert {candidate.worker.id, other.worker_id} == {w.id for w in workers[:2]}
     assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["entrypoint", "version_command", "model_command"])
+@pytest.mark.parametrize("policy", [None, "--policy", "--dp-rank-policy"])
+@pytest.mark.parametrize("attention", [False, True])
+@pytest.mark.parametrize("widths", [[2], [1, 1]])
+async def test_command_ranks_plan_and_launch_smg(
+    config, monkeypatch, catalog, source, policy, attention, widths
+):
+    from gpustack.api.exceptions import BadRequestException
+    from gpustack.routes import models
+    from gpustack.routes.model_instances import _validate_sglang_component_layout
+    from gpustack.schemas.models import (
+        ModelInstance,
+        ROUTER_DEFAULT_MEMORY,
+        SourceEnum,
+    )
+    from gpustack.utils import network
+    from gpustack.worker.serve_manager import ServeManager
+    from tests.server.test_sync_replicas_roles import _run as sync_replicas
+    from tests.worker.backends.test_backend import _sglang_launch_backend
+
+    definition = catalog.return_value[0]
+    version = definition.version_configs.root[VERSION]
+    version.image_name = "gpustack/runner:cuda13.0-sglang1.0.0"
+    option = "--attn-dp-size=2 --tp=2" if attention else "--dp-size=2"
+    version.entrypoint = "sglang serve" + (
+        " " + option if source == "entrypoint" else ""
+    )
+    version.run_command = "--model-path {{model_path}}"
+    if source == "version_command":
+        version.run_command += " " + option
+    command = (
+        "--model-path {{model_path}} " + option if source == "model_command" else None
+    )
+    parameters = [f"{policy}=round_robin"] if policy else []
+    candidate, messages, model = await _select(
+        config,
+        monkeypatch,
+        widths,
+        backend_version=VERSION,
+        run_command=command,
+        backend_parameters=parameters,
+    )
+    if len(widths) == 2 and not attention:
+        assert candidate is None
+        assert SGLANG_MULTI_NODE_DP_ERROR in " ".join(messages)
+        return
+    assert candidate, messages
+    assert candidate.computed_resource_claim.ram == ROUTER_DEFAULT_MEMORY
+    assert len(candidate.planned_ports) == (16 if attention else 3)
+    model.id, model.source = 1, SourceEnum.HUGGING_FACE
+    session = AsyncMock()
+    await models.validate_model_in(session, model, backend_families={})
+    valid, errors = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    assert valid, errors
+
+    [replica] = (await sync_replicas(model, [])).created
+    mi = ModelInstance.model_validate(replica, update={"id": 1})
+    assert mi.distributed_servers.workloads == []
+    await scheduler.apply_candidate_to_instance(
+        session,
+        model,
+        mi,
+        candidate,
+        backend_families={},
+        commit=False,
+        admission={1: mi},
+    )
+    assert ServeManager._managed_launcher_available(mi, model)
+    monkeypatch.setattr(network, "is_port_available", lambda *args, **kwargs: True)
+    ServeManager._select_sglang_ports(mi, model, set(), "40000-40063")
+    assert mi.named_ports["_sglang_connecting"].count == (14 if attention else 1)
+    assert "_sglang_smg_metrics" not in mi.named_ports
+    assert not model.image_name and model.backend_parameters == parameters
+
+    for member in [mi, *(mi.distributed_servers.subordinate_workers or [])]:
+        backend = _sglang_launch_backend(config, monkeypatch)
+        backend._model = backend._model_spec = model
+        backend._model_instance = mi
+        backend.inference_backend = definition
+        backend._worker = SimpleNamespace(id=member.worker_id, ip=member.worker_ip)
+        backend._start()
+        manifests, plans = backend._workload_plan_callback.call_args.args
+        _validate_sglang_component_layout(mi, model, manifests)
+        engine = manifests[0].component
+        assert engine.router_version == "0.1.0"
+        if member is mi:
+            assert engine.dp_size == 2
+            router = plans[1].containers[0].execution
+            assert router.command == ["sgl-router"]
+            assert ("round_robin" if policy else "least_in_flight") in router.args
+            engine.dp_size = 1
+            with pytest.raises(BadRequestException) as error:
+                _validate_sglang_component_layout(mi, model, manifests)
+            assert "DP size differs" in error.value.message
+        else:
+            assert engine.dp_size is None and len(plans) == 1
+
+
+@pytest.mark.asyncio
+async def test_sglang_placement_respects_instance_routing_generation(catalog):
+    from gpustack.schemas.models import DistributedServers
+    from gpustack.utils.sglang_port_layout import sglang_port_layout
+    from tests.utils.model import new_model, new_model_instance
+
+    model = new_model(
+        1,
+        "sg",
+        huggingface_repo_id="test/model",
+        backend="SGLang",
+        backend_version=VERSION,
+    )
+    version = catalog.return_value[0].version_configs.root[VERSION]
+    version.image_name = "gpustack/runner:cuda13.0-sglang1.0.0"
+    version.run_command = "--dp-size=2"
+    instance = new_model_instance(1, "engine", 1)
+    session = AsyncMock()
+
+    async def placement():
+        return await scheduler._placement_models(
+            session, model, BackendEnum.SGLANG, None, instance
+        )
+
+    # Existing Engine-only instances must not be charged for a new Router.
+    launch, _, _, errors = await placement()
+    assert not errors and not sglang_port_layout(launch, None, [2]).components
+
+    _, plan = await evaluator.ordinary_replica_launch(session, model, cached=True)
+    instance.distributed_servers = DistributedServers(
+        workloads=[], sglang_routing_plan=plan
+    )
+    launch, _, _, errors = await placement()
+    layout = sglang_port_layout(launch, None, [2])
+    assert not errors and layout.components and layout.ranks == 2
+    version.run_command = "--dp-size=4"
+    _, selector, _, errors = await placement()
+    assert selector is None and "Restart Model" in errors[0]
+    with pytest.raises(ValueError, match="4 routing ranks"):
+        layout.validate_runtime_port_demand(instance, ["--dp=4"])
+    with pytest.raises(ValueError, match="attention DP"):
+        layout.validate_runtime_port_demand(instance, ["--attn-dp-size=2"])

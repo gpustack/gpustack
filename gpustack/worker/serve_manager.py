@@ -54,7 +54,6 @@ from gpustack.utils.sglang_port_layout import (
     SGLANG_CONNECTING_BAND,
     SGLANG_KV_EVENTS_BAND,
     SGLANG_LOAD_BAND,
-    sglang_port_layout,
     sglang_port_layout_for_instance,
 )
 from gpustack.utils.convert import safe_int
@@ -739,7 +738,10 @@ class ServeManager(ContainerLogPersister):
             and mi.role in (None, "prefill", "decode")
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or (mi.role is None and sglang_smg_mode(model, backend_family=family))
+        ) or (
+            mi.role is None
+            and sglang_smg_mode(model, backend_family=family, instance=mi)
+        )
 
     @staticmethod
     def _has_hybrid_components(mi: ModelInstance) -> bool:
@@ -1481,8 +1483,11 @@ class ServeManager(ContainerLogPersister):
         """Check the registered Engine contract without selecting a new image."""
         if not routing.needs_kv_events:
             return None
-        if current.backend_version and not is_native_sglang_version(
-            current.backend_version
+        plan = current.distributed_servers.sglang_routing_plan
+        if (plan is not None and plan.native_router is False) or (
+            not plan
+            and current.backend_version
+            and not is_native_sglang_version(current.backend_version)
         ):
             raise ValueError(
                 'The Engine version does not support native event routing.'
@@ -5720,9 +5725,8 @@ class ServeManager(ContainerLogPersister):
 
     @staticmethod
     def _select_sglang_ports(mi, model, unavailable, port_range) -> None:
-        counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
-        layout = sglang_port_layout(
-            model, mi.role, counts, backend_family=BackendEnum.SGLANG
+        layout = sglang_port_layout_for_instance(
+            model, mi, backend_family=BackendEnum.SGLANG
         )
         if not layout.components:
             raise ValueError(
@@ -5730,9 +5734,7 @@ class ServeManager(ContainerLogPersister):
             )
         bands = ServeManager._allocate_port_plan(
             mi,
-            model_port_requests(
-                model, mi.role, counts, backend_family=BackendEnum.SGLANG
-            ),
+            layout.port_requests(),
             unavailable,
             port_range,
         )
@@ -5766,9 +5768,14 @@ class ServeManager(ContainerLogPersister):
                 else None
             ),
         )
-        requests = model_port_requests(
-            model, mi.role, counts, managed=False, backend_family=backend
-        )
+        if backend == BackendEnum.SGLANG and mi.role is None:
+            requests = sglang_port_layout_for_instance(
+                model, mi, backend_family=backend
+            ).port_requests()
+        else:
+            requests = model_port_requests(
+                model, mi.role, counts, managed=False, backend_family=backend
+            )
         bands = self._allocate_port_plan(mi, requests, unavailable_ports, port_range)
         connector_names = [spec.name for spec in band_specs_for(model, mi.role)]
         named = dict(mi.named_ports or {})

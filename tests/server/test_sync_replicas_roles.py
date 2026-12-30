@@ -1745,8 +1745,12 @@ async def test_an_independent_auto_role_does_not_pin_its_instance_to_parent_vers
     ],
 )
 async def test_only_new_ordinary_sglang_instances_activate_components(
-    parameters, categories, managed
+    monkeypatch, parameters, categories, managed
 ):
+    monkeypatch.setattr(
+        "gpustack.scheduler.evaluator.load_backend_definition",
+        AsyncMock(return_value=None),
+    )
     model = _model(
         replicas=2,
         backend=BackendEnum.SGLANG,
@@ -2073,3 +2077,47 @@ async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
         expected_msg in record.message and model.name in record.message
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize(
+    "image,router",
+    [
+        ("gpustack/runner:cuda13.0-sglang1.0.0", "native"),
+        ("gpustack/runner:cuda13.0-sglang0.5.23", "legacy"),
+        ("private/sglang:latest", None),
+    ],
+)
+async def test_sglang_command_only_scale_up_keeps_running_engine(
+    monkeypatch, pinned, image, router
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    version = "release-custom"
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version,
+        version_configs=VersionConfigDict(
+            root={version: {"image_name": image, "run_command": "--attn-dp-size=2"}}
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    model = _model(
+        replicas=2,
+        backend=BackendEnum.SGLANG,
+        backend_version=version if pinned else None,
+    )
+    running = _instance(1)
+    running.port, running.ports = 40000, [40000]
+    before = running.model_dump()
+    [created] = (await _run(model, [running])).created
+    assert running.model_dump() == before
+    servers = created.distributed_servers
+    assert servers.workloads == ([] if router else None)
+    assert servers.sglang_routing_plan.ranks == 2
+    assert servers.sglang_routing_plan.attention
+    assert servers.sglang_routing_plan.router == router

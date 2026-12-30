@@ -28,6 +28,7 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadObservation,
     ModelInstancePreparation,
     ModelInstanceStateEnum,
+    SGLangRoutingPlan,
     find_role,
     get_backend,
     get_engine_version,
@@ -45,6 +46,7 @@ from gpustack.utils.command import (
     find_last_parameter,
     find_parameter,
     flatten_to_argv,
+    sglang_run_command_args,
 )
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 
@@ -1092,6 +1094,12 @@ SGLANG_MULTI_NODE_DP_ERROR = (
     'SGLang does not support multi-node data parallelism with independent DP ranks. '
     'Use one worker per instance or set --dp-size=1 and increase the replica count.'
 )
+SGLANG_UNKNOWN_COMMAND_ROUTER = (
+    'GPUStack cannot identify the Router in this custom SGLang image. '
+    'With DP ranks declared only in the command, the Engine handles routing '
+    'without a managed Router or Router metrics. Select a known GPUStack Runner '
+    'image to use managed routing.'
+)
 
 
 def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]:
@@ -1106,7 +1114,7 @@ def sglang_routing_ranks(argv: List[str]) -> tuple[int, bool]:
 
 
 def _sglang_parallelism(
-    tokens: List[str], *, include_ep: bool
+    tokens: List[str], *, include_ep: bool, allow_placeholders: bool = False
 ) -> tuple[int, int, bool]:
     aliases = {
         '--data-parallel-size': 'dp',
@@ -1141,6 +1149,9 @@ def _sglang_parallelism(
         options = effective.items()
     values = {'dp': 1, 'attention_dp': 1, 'ep': 1}
     for name, (key, value) in options:
+        if allow_placeholders and '{{' in value:
+            # Worker-local variables have no value before GPU selection.
+            continue
         try:
             number = int(value)
         except ValueError as exc:
@@ -1403,7 +1414,61 @@ def validate_sglang_dpa_version(
     return attn_dp, attn_cp
 
 
-def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
+def bound_sglang_routing_plan(model: Model) -> Optional[SGLangRoutingPlan]:
+    """Read a launch projection, including on rows hydrated by SQLAlchemy."""
+    private = getattr(model, '__pydantic_private__', None) or {}
+    return private.get('_sglang_routing_plan')
+
+
+def sglang_routing_plan(
+    model: Model,
+    *,
+    command_prefix: Optional[List[str]] = None,
+    instance: Optional[ModelInstanceBase] = None,
+    native_router: Optional[bool] = None,
+) -> SGLangRoutingPlan:
+    """Use the instance's allocation or resolve an ordinary launch in argv order."""
+    if instance is not None:
+        plan = getattr(instance.distributed_servers, 'sglang_routing_plan', None)
+        if plan is not None:
+            return plan
+    if plan := bound_sglang_routing_plan(model):
+        return plan
+    if command_prefix is None:
+        command_prefix = sglang_run_command_args(
+            getattr(model, 'run_command', None), getattr(model, 'env', None)
+        )
+    parameters = flatten_to_argv(model.backend_parameters)
+    ranks, _, attention = _sglang_parallelism(
+        [*command_prefix, *parameters],
+        include_ep=False,
+        allow_placeholders=True,
+    )
+    router = None
+    if ranks > 1:
+        if native_router is None:
+            native_router = sglang_native_router_mode(model)
+            # A custom image might have only the standalone binary. Preserve
+            # explicit legacy SMG deployments, but never introduce a Python
+            # Router solely from command flags without identifying the image.
+            if (
+                native_router is False
+                and command_prefix
+                and sglang_runner_version(model) is None
+                and sglang_routing_ranks(parameters)[0] == 1
+            ):
+                return SGLangRoutingPlan(ranks=ranks, attention=attention, router=None)
+        router = {None: 'auto', True: 'native', False: 'legacy'}[native_router]
+    return SGLangRoutingPlan(ranks=ranks, attention=attention, router=router)
+
+
+def sglang_smg_mode(
+    model,
+    *,
+    backend_family: Optional[str] = None,
+    instance: Optional[ModelInstanceBase] = None,
+    command_prefix: Optional[List[str]] = None,
+) -> bool:
     """Use a DP-aware SMG only when the Engine has multiple routing ranks."""
     family = require_backend_family(get_backend(model), backend_family)
     if (
@@ -1412,8 +1477,8 @@ def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
         or is_image_or_video_model(model)
     ):
         return False
-    dp, _, _ = sglang_parallelism(model.backend_parameters)
-    return dp > 1
+    plan = sglang_routing_plan(model, instance=instance, command_prefix=command_prefix)
+    return plan.router is not None
 
 
 def sglang_native_router_mode(model: Model) -> Optional[bool]:
@@ -1585,16 +1650,25 @@ def validate_sglang_smg_policy(
     *,
     backend_family: Optional[str] = None,
     command_prefix: Optional[List[str]] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> None:
     """Reject a policy without an ordinary paired SMG; PD retains its own argv."""
     family = require_backend_family(get_backend(model), backend_family)
     if family != BackendEnum.SGLANG or model.disaggregation is not None:
         return
+    plan = sglang_routing_plan(model, command_prefix=command_prefix)
     engine, routing = parse_sglang_routing(
-        model.backend_parameters,
-        native=sglang_native_router_mode(model),
+        model.backend_parameters, native=plan.native_router if plan.router else None
     )
-    if routing.requested and not sglang_smg_mode(model, backend_family=family):
+    if plan.ranks > 1 and plan.router is None:
+        if routing.requested:
+            raise ValueError(
+                'Router options in backend_parameters require a known SGLang Runner '
+                'when DP ranks are declared only in the command.'
+            )
+        if validation_warnings is not None:
+            validation_warnings.append(SGLANG_UNKNOWN_COMMAND_ROUTER)
+    if routing.requested and (plan.router is None or is_image_or_video_model(model)):
         raise ValueError(
             'Router options such as --policy and --dp-rank-policy require an '
             'ordinary multi-rank SGLang DP/DPA SMG component'

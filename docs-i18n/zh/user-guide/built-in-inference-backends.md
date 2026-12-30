@@ -139,6 +139,10 @@ SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括
 
 使用 SGLang 1.0+ Runner 时，单个 Worker 可设置 `--dp-size=2`，一个或两个 Worker 上的 Attention DP 可设置 `--tp-size=2 --attn-dp-size=2`。两种 DP 参数只能选一种。旧版 `--dp-size=N --enable-dp-attention` 应替换为 `--attn-dp-size=N`。
 
+GPUStack 依次读取版本的 `entrypoint`、启动命令和后端参数（`backend_parameters`）中的 DP 配置，同一选项以最后一次设置为准。模型的 `run_command` 会替换版本的 `run_command`。请将 `--policy`、`--dp-rank-policy` 等 Router 选项放在后端参数中。
+
+使用自定义版本时，GPUStack 会在 Runner 目录中匹配镜像，优先使用模型显式指定的镜像。如果镜像无法识别且仅在命令中声明了多个 rank，GPUStack 会发出警告，由 Engine 自行路由，此时无法使用托管 Router 的选项和指标。
+
 在兼容的 GPUStack Runner 中，`--policy` 设置 Engine 选择策略，`--dp-rank-policy` 在未命中或多个 rank 并列时选择 rank。
 
 - `--policy=session_aware` 将具有相同非空 `x-session-id` 的请求分配给副本内的同一个 rank。只有该策略支持通过 `--session-id-header=session-id` 等参数指定其他请求头。
@@ -162,7 +166,7 @@ SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括
 
 SGLang `0.5.23` 使用 `sglang-router` `0.3.2`，默认采用旧版 `cache_aware` 策略，也支持 `random`、`power_of_two`、`round_robin` 和 `manual`。GPUStack 会拒绝显式指定的不兼容策略。
 
-部署原生 Router 前，请升级服务端和所有参与部署的 Worker。
+请先升级服务端和所有参与部署的 Worker。存量副本保留原有工作负载和端口。如需启用托管路由，请使用 **重启模型（Restart Model）** 重建副本。每个启用托管 Router 的新建或重建的多 rank 副本都会在主 Worker 上新增一个工作负载，并额外预留 2 GiB 内存。
 
 #### 跨 Worker 分布式推理（实验性） { #distributed-inference-across-workers-experimental_1 }
 

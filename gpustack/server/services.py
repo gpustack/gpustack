@@ -2555,11 +2555,17 @@ class ModelInstanceService:
                     computed_resource_claim=None,
                 )
             return source, None
-        family = get_backend(model)
+        from gpustack.scheduler.evaluator import ordinary_replica_launch
+        from gpustack.utils.vllm_topology import vllm_lb_mode
+
+        family, plan = get_backend(model), None
         if instance.role is None:
-            family = await resolve_backend_family_name(
-                self.session, family, model.owner_principal_id, cached=False
+            family, plan = await ordinary_replica_launch(
+                self.session, model, cached=False
             )
+            if servers.sglang_routing_plan and servers.sglang_routing_plan != plan:
+                source.update(port=None, ports=None, named_ports=None)
+            servers.sglang_routing_plan = plan
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
             from gpustack.server.controllers import model_spec_digest
@@ -2582,9 +2588,6 @@ class ModelInstanceService:
                     backend_version=model.backend_version,
                     api_detected_backend_version=None,
                 )
-        from gpustack.utils.model_instance_workers import sglang_smg_mode
-        from gpustack.utils.vllm_topology import vllm_lb_mode
-
         sglang_engines = any(
             item.component is not None and item.component.kind == "sglang_engine"
             for item in workloads
@@ -2601,7 +2604,7 @@ class ModelInstanceService:
         single_entry = (
             vllm_lb_mode(model.backend_parameters) == 'internal'
             if family == BackendEnum.VLLM
-            else not sglang_smg_mode(model, backend_family=family)
+            else plan is None or plan.router is None
         )
         if (
             instance.role is None

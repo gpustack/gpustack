@@ -251,6 +251,7 @@ from gpustack.utils.lora_model_source import (
 )
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
+    SGLANG_UNKNOWN_COMMAND_ROUTER,
     is_motor_metrics_router,
     get_model_instance_workloads,
     requires_model_instance_stop_barrier,
@@ -1044,8 +1045,8 @@ def _sglang_validation_view(
     elif role:
         entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role.name)
     elif template is not None:
-        entrypoint = template.entrypoint_args
-        command, env = template.run_command, template.render_env
+        model, args = template.sglang_view(model)
+        return model, [*template.entrypoint_args, *args]
     return model, [*(entrypoint or []), *sglang_run_command_args(command, env)]
 
 
@@ -1082,6 +1083,7 @@ def _validate_sglang_smg_policy(
                 continue
             effective = validation_role_model(model, role.name) if role else model
             validation = EngineValidation.for_model(effective)
+            view = effective
             command_prefix = []
             if is_image_or_video_model(effective):
                 validate_sglang_diffusion_version(effective, validation)
@@ -1097,7 +1099,10 @@ def _validate_sglang_smg_policy(
                 )
             if role is None:
                 validate_sglang_smg_policy(
-                    effective, backend_family=family, command_prefix=command_prefix
+                    view,
+                    backend_family=family,
+                    command_prefix=command_prefix,
+                    validation_warnings=validation.warnings,
                 )
             if validation_warnings is not None:
                 validation_warnings.extend(
@@ -2365,7 +2370,7 @@ async def _validate_model_spec(
     plan_verified: bool = False,
     for_evaluation: bool = False,
     pd_plan: Optional[object] = None,
-) -> None:
+) -> List[str]:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
 
@@ -2380,11 +2385,13 @@ async def _validate_model_spec(
         validation["for_evaluation"] = True
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
+    warnings = []
     backend_families = await validate_model_in(
         session,
         model_in,
         owner_principal_id=target_org_id,
         backend_families=backend_families,
+        validation_warnings=warnings,
         **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
@@ -2397,6 +2404,7 @@ async def _validate_model_spec(
         model_in.cluster_id,
         backend_families=backend_families,
     )
+    return warnings
 
 
 async def _check_model_create(
@@ -2408,7 +2416,7 @@ async def _check_model_create(
     *,
     plan: Optional[PDDeploymentPlan] = None,
     for_evaluation: bool = False,
-) -> None:
+) -> List[str]:
     """Run every pre-insert check for a new model without writing anything.
 
     Mutates ``model_in`` in place, via :func:`_validate_model_spec`.
@@ -2424,7 +2432,7 @@ async def _check_model_create(
     validation = {"plan_verified": True, "pd_plan": plan} if plan is not None else {}
     if for_evaluation:
         validation["for_evaluation"] = True
-    await _validate_model_spec(session, model_in, target_org_id, **validation)
+    return await _validate_model_spec(session, model_in, target_org_id, **validation)
 
 
 async def _persist_model_create(
@@ -2591,6 +2599,7 @@ async def create_model(
     ctx: TenantContextDep,
     model_in: ModelCreate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.create", request) as audit:
         if model_in.cluster_id is None:
@@ -2631,9 +2640,13 @@ async def create_model(
                 probe=pd_probe,
             )
         plan_options = {"plan": plan} if plan is not None else {}
-        await _check_model_create(
+        warnings = await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
+        if response is not None and SGLANG_UNKNOWN_COMMAND_ROUTER in warnings:
+            response.headers["Warning"] = (
+                f'299 GPUStack "{SGLANG_UNKNOWN_COMMAND_ROUTER}"'
+            )
 
         try:
             model = await _persist_model_create(

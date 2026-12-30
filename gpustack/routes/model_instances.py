@@ -1903,6 +1903,7 @@ async def create_model_instance(
             model_instance_in.distributed_servers is not None
             and (
                 model_instance_in.distributed_servers.stop_requested
+                or model_instance_in.distributed_servers.sglang_routing_plan is not None
                 or model_instance_in.distributed_servers.smg_create_attempt is not None
                 or model_instance_in.distributed_servers.router_cpu_rejection
                 is not None
@@ -2295,16 +2296,16 @@ def _validate_sglang_component_layout(
 ) -> None:
     """Match component APIs and logical DP to the selected ordinary Engine."""
     from gpustack.utils.model_instance_workers import (
+        sglang_routing_plan,
         sglang_smg_mode,
-        sglang_parallelism,
     )
 
     try:
         if instance.role is not None or not sglang_smg_mode(
-            model, backend_family=backend_family
+            model, backend_family=backend_family, instance=instance
         ):
             raise ValueError("Components require ordinary multi-rank SGLang DP/DPA")
-        expected_dp, _, _ = sglang_parallelism(model.backend_parameters)
+        expected_dp = sglang_routing_plan(model, instance=instance).ranks
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
     for workload in workloads:
@@ -2936,28 +2937,23 @@ def _preserve_managed_fields(
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
-        and instance.distributed_servers.group_recovery is not None
+        and (
+            instance.distributed_servers.group_recovery is not None
+            or instance.distributed_servers.sglang_routing_plan is not None
+        )
     ):
         update.distributed_servers = instance.distributed_servers.model_copy(deep=True)
     if update.distributed_servers is not None:
-        policy = update.distributed_servers.group_recovery
-        stored_policy = (
-            instance.distributed_servers.group_recovery
-            if instance.distributed_servers is not None
-            else None
-        )
-        if policy is not None and policy != stored_policy:
-            raise ConflictException(message='Recovery policy is server-owned')
-        update.distributed_servers.group_recovery = stored_policy
-        stored_backend = (
-            instance.distributed_servers.recovery_backend
-            if instance.distributed_servers
-            else None
-        )
-        reported_backend = update.distributed_servers.recovery_backend
-        if reported_backend is not None and reported_backend != stored_backend:
-            raise ConflictException(message='Recovery backend is server-owned')
-        update.distributed_servers.recovery_backend = stored_backend
+        for field, label in (
+            ("group_recovery", "Recovery policy"),
+            ("recovery_backend", "Recovery backend"),
+            ("sglang_routing_plan", "SGLang routing plan"),
+        ):
+            stored_value = getattr(instance.distributed_servers, field, None)
+            reported = getattr(update.distributed_servers, field)
+            if reported is not None and reported != stored_value:
+                raise ConflictException(message=f"{label} is server-owned")
+            setattr(update.distributed_servers, field, stored_value)
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested

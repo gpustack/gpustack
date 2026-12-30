@@ -12,11 +12,15 @@ from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelInstance,
     ModelInstancePreparation,
     PortBand,
+    SGLangRoutingPlan,
+    get_backend,
     is_image_or_video_model,
+    require_backend_family,
 )
 from gpustack.utils.command import (
     SGLANG_WEIGHT_OPTIONS,
@@ -32,11 +36,10 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     is_native_sglang_version,
     parse_sglang_routing,
-    sglang_native_router_mode,
     sglang_parallelism,
+    sglang_routing_plan,
     sglang_routing_ranks,
     sglang_runner_version,
-    sglang_smg_mode,
 )
 
 SGLANG_CONNECTING_BAND = '_sglang_connecting'
@@ -317,13 +320,6 @@ class SGLangPortLayout:
                 find_last_int_parameter(parameters, ['nnodes'], tokenized=True) or 1
             ) > 1:
                 raise ValueError(SGLANG_ROUTING_PUBLISHER_NODE_ERROR)
-            ranks, _ = sglang_routing_ranks(parameters)
-            if ranks != self.ranks:
-                raise ValueError(
-                    f'SGLang requires {ranks} publishing ranks but the allocation '
-                    f'has {self.ranks}. Declare the final DP size in backend_parameters '
-                    'and use Restart Model.'
-                )
             self.validate_publisher_bands(instance)
         if self.kv_events:
             publishers = (instance.named_ports or {}).get('kv_events')
@@ -340,6 +336,18 @@ class SGLangPortLayout:
         self, instance: ModelInstance, parameters: List[str]
     ) -> None:
         """Check rendered publisher and DPA demand without expanding reservations."""
+        if self.components:
+            ranks, attention = sglang_routing_ranks(parameters)
+            if ranks != self.ranks:
+                raise ValueError(
+                    f'SGLang requires {ranks} routing ranks but the allocated DP/DPA '
+                    f'layout has {self.ranks}. Use Restart Model to reallocate ports.'
+                )
+            plan = getattr(instance.distributed_servers, 'sglang_routing_plan', None)
+            if plan and attention != plan.attention:
+                raise ValueError(
+                    'SGLang attention DP changed after allocation. Use Restart Model.'
+                )
         self._check_publisher_demand(instance, parameters)
         band = (instance.named_ports or {}).get(SGLANG_CONNECTING_BAND)
         implicit_dpa = cp_uses_attention_tcp(
@@ -382,8 +390,8 @@ class SGLangPortLayout:
         if band is None or band.count < required:
             raise ValueError(
                 f'SGLang DPA requires a complete reserved internal port band '
-                f'of {required} ports; declare DPA options in backend_parameters '
-                'and restart the model deployment after all Workers are upgraded'
+                f'of {required} ports. Check the command and backend_parameters, '
+                'then restart the model deployment after all Workers are upgraded.'
             )
 
     def _uses_native_ports(self, band: Optional[PortBand]) -> bool:
@@ -504,6 +512,7 @@ def sglang_port_layout(
     managed: bool = True,
     is_mla: Optional[bool] = None,
     native_router: Optional[bool] = None,
+    routing_plan: Optional[SGLangRoutingPlan] = None,
 ) -> SGLangPortLayout:
     """Describe native ports; PD connector ports are supplied by the catalog."""
     engine = role in (
@@ -520,7 +529,13 @@ def sglang_port_layout(
         and mode.router
         and mode.router.sglang_kv_events
     )
-    if kv_events:
+    ordinary = engine and role is None and model.disaggregation is None
+    if ordinary:
+        routing_plan = routing_plan or sglang_routing_plan(
+            model, native_router=native_router
+        )
+        ranks, attention = routing_plan.ranks, routing_plan.attention
+    elif kv_events:
         ranks, attention = sglang_kv_event_parallelism(
             getattr(model, '_frozen_pd_entrypoints', {}).get(role),
             model.run_command,
@@ -534,15 +549,16 @@ def sglang_port_layout(
         )
     env = getattr(model, 'env', None) or {}
     components = (
-        engine
+        ordinary
         and managed
-        and role is None
-        and sglang_smg_mode(model, backend_family=backend_family)
+        and require_backend_family(get_backend(model), backend_family)
+        == BackendEnum.SGLANG
+        and routing_plan.router is not None
     )
     routing = None
     if components:
         if native_router is None:
-            native_router = sglang_native_router_mode(model)
+            native_router = routing_plan.native_router
         _, routing = parse_sglang_routing(
             model.backend_parameters, native=native_router
         )
@@ -589,5 +605,6 @@ def sglang_port_layout_for_instance(
         managed=get_model_instance_workloads(instance) is not None,
         is_mla=is_mla,
         native_router=native_router,
+        routing_plan=getattr(servers, 'sglang_routing_plan', None),
         backend_family=backend_family,
     )

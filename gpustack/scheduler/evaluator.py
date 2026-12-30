@@ -29,6 +29,7 @@ from aiolimiter import AsyncLimiter
 
 from gpustack.utils.inference_backend import (
     ScopedBackendFamilies,
+    backend_family_from_definition,
     load_backend_definition,
     load_model_backend_families,
 )
@@ -98,12 +99,14 @@ from gpustack.schemas.models import (
     ModelInstance,
     member_worker_ids,
     ModelSpecBase,
+    SGLangRoutingPlan,
     BackendEnum,
     SourceEnum,
     find_role,
     get_backend_family,
     get_engine_version,
     is_gguf_model,
+    is_image_or_video_model,
     is_audio_model,
     is_llm_model,
     is_omni_model,
@@ -146,7 +149,11 @@ from gpustack.utils.gpu import (
     compare_compute_capability,
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
-from gpustack.utils.command import flatten_to_argv
+from gpustack.utils.command import flatten_to_argv, sglang_run_command_args
+from gpustack.utils.model_instance_workers import (
+    sglang_routing_plan,
+    sglang_runner_for_image,
+)
 from gpustack.utils.context_length import (
     MIN_CONTEXT_LENGTH,
     default_context_length_cap,
@@ -3055,6 +3062,46 @@ class _ResolvedLaunchTemplate:
     role_name: Optional[str] = None
     resolvable: bool = True
     resolved_version: Optional[str] = None
+    version_image: Optional[str] = None
+
+    def sglang_view(self, model: ModelSpecBase) -> Tuple[ModelSpecBase, List[str]]:
+        """Bind the selected image and routing dimensions only on a launch copy."""
+        args = sglang_run_command_args(self.run_command, self.render_env)
+        if not self.entrypoint_args and not args and not self.version_image:
+            return model, args
+        updates = {}
+        if self.version_image and (
+            not model.backend_version or sglang_runner_for_image(self.version_image)
+        ):
+            updates["image_name"] = self.version_image
+        view = model.model_copy(update=updates)
+        view._sglang_routing_plan = sglang_routing_plan(
+            view, command_prefix=[*self.entrypoint_args, *args]
+        )
+        return view, args
+
+
+async def ordinary_replica_launch(
+    session: AsyncSession, model: ModelSpecBase, *, cached: bool
+) -> Tuple[str, Optional[SGLangRoutingPlan]]:
+    """Resolve the family and multi-rank plan from one owner-scoped definition."""
+    backend = get_backend(model)
+    if is_built_in_backend(backend) and backend != BackendEnum.SGLANG:
+        return backend, None
+    definition = await load_backend_definition(
+        session, backend, model.owner_principal_id, cached=cached
+    )
+    family = backend_family_from_definition(backend, definition)
+    if (
+        family != BackendEnum.SGLANG
+        or model.disaggregation is not None
+        or is_image_or_video_model(model)
+    ):
+        return family, None
+    template = await _load_launch_template(session, model, definition=definition)
+    view, _ = template.sglang_view(model)
+    plan = sglang_routing_plan(view)
+    return family, plan if plan.ranks > 1 else None
 
 
 def _extract_definition_launch_config(
@@ -3205,11 +3252,15 @@ async def _load_launch_template(
     owner_principal_id: Any = _UNSET,
     cached_catalog: bool = False,
     use_worker_entrypoint: bool = False,
+    definition: Any = _UNSET,
 ) -> _ResolvedLaunchTemplate:
     """Load backend entrypoint, command template, and merged env for ``spec``."""
     backend_name = get_backend(spec)
     family_backend = not is_built_in_backend(backend_name)
     version = getattr(spec, "backend_version", None)
+    if backend_name == BackendEnum.SGLANG and version == "" and not spec.image_name:
+        version = None
+    version_image = None
     run_command = getattr(spec, "run_command", None)
     entrypoint_args: List[str] = []
     backend_env: Dict[str, Any] = {}
@@ -3227,7 +3278,7 @@ async def _load_launch_template(
         session is not None
         and (hasattr(session, "exec") or family_backend or bool(version))
     )
-    if should_load_def:
+    if definition is _UNSET and should_load_def:
         try:
             definition = await load_backend_definition(
                 session,
@@ -3251,20 +3302,25 @@ async def _load_launch_template(
                 resolvable=False,
             )
 
-        if definition is not None:
-            def_entrypoint, def_run_command, backend_env, resolved_version = (
-                _extract_definition_launch_config(
-                    definition,
-                    backend_name,
-                    version,
-                    family_backend,
-                    image_name=getattr(spec, "image_name", None),
-                    use_worker_entrypoint=use_worker_entrypoint,
-                )
+    if definition is not _UNSET and definition is not None:
+        if (
+            backend_name == BackendEnum.SGLANG
+            and not spec.image_name
+            and hasattr(definition, "get_image_name")
+        ):
+            version_image, _ = definition.get_image_name(version)
+        entrypoint_args, def_run_command, backend_env, resolved_version = (
+            _extract_definition_launch_config(
+                definition,
+                backend_name,
+                version,
+                family_backend,
+                image_name=getattr(spec, "image_name", None),
+                use_worker_entrypoint=use_worker_entrypoint,
             )
-            entrypoint_args = def_entrypoint
-            if not run_command:
-                run_command = def_run_command
+        )
+        if not run_command:
+            run_command = def_run_command
 
     merged_env = {**backend_env, **spec_env}
     effective_env = merged_env if family_backend else spec_env
@@ -3277,6 +3333,7 @@ async def _load_launch_template(
         role_name=role_name,
         resolvable=True,
         resolved_version=resolved_version,
+        version_image=version_image,
     )
 
 

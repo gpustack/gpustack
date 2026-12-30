@@ -1249,6 +1249,18 @@ def canonicalize_changed_role_backends(
     return canonical_roles
 
 
+class SGLangRoutingPlan(BaseModel):
+    """Routing dimensions fixed before an ordinary Engine is placed."""
+
+    ranks: PositiveInt
+    attention: bool
+    router: Optional[Literal["native", "legacy", "auto"]]
+
+    @property
+    def native_router(self) -> Optional[bool]:
+        return None if self.router == "auto" else self.router == "native"
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1295,6 +1307,7 @@ class ModelSpecBase(SQLModel, ModelSource):
     # Keep them out of model.env, which also controls resource overrides.
     _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
     _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
+    _sglang_routing_plan: Optional[SGLangRoutingPlan] = PrivateAttr(default=None)
 
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
@@ -2613,6 +2626,13 @@ class DistributedServers(BaseModel):
     )
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
+    )
+    # Only the resolved dimensions cross the Worker boundary. Version commands
+    # can contain private environment values and can change after placement.
+    sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
     )
     # There is one SMG per instance. Its create claim survives Worker restarts,
     # including loss of the runtime response before the first RUNNING report.
