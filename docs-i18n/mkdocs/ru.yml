@@ -85,6 +85,7 @@ nav_translations:
   Using Custom Inference Backend: Использование собственного движка инференса
   Adding a GPU Cluster Using DigitalOcean: Добавление кластера графических процессоров с помощью DigitalOcean
   Adding a GPU Cluster Using Shuihua: Добавление кластера графических процессоров с помощью Shuihua.
+  Adding a GPU Cluster Using Fluence: Добавление кластера GPU с помощью Fluence
   Adding a GPU Cluster Using Kubernetes: Добавление кластера графических процессоров с помощью Kubernetes
   Managing Model Routes: Управление маршрутами моделей
   Routing with LB Policies: Маршрутизация с политиками балансировки нагрузки

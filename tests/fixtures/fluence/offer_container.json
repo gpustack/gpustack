@@ -1,0 +1,104 @@
+{
+  "id": "346679e5-2370-5d4b-8b7c-e21fa3a794b8",
+  "offerKind": "market_profile",
+  "workload": "container",
+  "rentalType": "on_demand",
+  "preemption": null,
+  "hostTier": "unknown",
+  "provider": "fluence",
+  "region": {
+    "provider": "fluence",
+    "label": "PT-1",
+    "country": "PT"
+  },
+  "area": null,
+  "dataCenter": null,
+  "origin": {
+    "provider": "fluence",
+    "regionLabel": "PT-1",
+    "dataCenter": null,
+    "upstream": null
+  },
+  "certifications": null,
+  "hardware": {
+    "gpu": {
+      "vendor": "nvidia",
+      "model": "p4",
+      "vramGib": 8,
+      "interface": "pcie",
+      "count": 1,
+      "displayName": "Tesla P4",
+      "computeCapability": "6.1"
+    },
+    "vcpu": 2,
+    "memoryGib": 8,
+    "storage": {
+      "localGib": 20,
+      "kind": "unknown",
+      "included": true
+    },
+    "cpuArchitecture": "unknown"
+  },
+  "topology": {
+    "nvlink": null,
+    "interconnect": null,
+    "nodes": 1
+  },
+  "price": {
+    "currency": "USD",
+    "unit": "instance",
+    "perHour": "0.0746",
+    "gpuHour": "0.0746",
+    "stepSeconds": 60,
+    "perStep": "0.001243",
+    "minimumPeriodSeconds": 300,
+    "minimumCharge": "0.0063",
+    "components": [
+      {
+        "kind": "gpu",
+        "perHour": "0.0746"
+      }
+    ]
+  },
+  "priceRaise": null,
+  "provisioning": {
+    "typicalSeconds": 36,
+    "upperSeconds": 231,
+    "basis": "measured"
+  },
+  "reliability": {
+    "launchSuccessRate": 0.58,
+    "basis": "measured"
+  },
+  "available": 1,
+  "availability": {
+    "status": "available",
+    "capacity": null,
+    "capacityKind": "market",
+    "observedAt": "2026-12-17T10:43:29.926767Z",
+    "lastOutOfStockAt": null
+  },
+  "osImages": [],
+  "capabilities": {
+    "reboot": null,
+    "logs": true,
+    "events": true,
+    "update": true,
+    "portProtocols": [
+      "tcp",
+      "udp",
+      "http"
+    ],
+    "privateRegistry": true,
+    "environment": true,
+    "portRequired": true,
+    "machinePorts": null,
+    "udpReplies": null,
+    "ports": false,
+    "startupScript": false,
+    "startupScriptMaxBytes": null,
+    "volumes": 0,
+    "disk": null
+  },
+  "groupKey": "container:nvidia:p4:8:pcie:1"
+}

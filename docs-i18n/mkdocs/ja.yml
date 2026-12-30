@@ -86,6 +86,7 @@ nav_translations:
   Using Custom Inference Backend: カスタム推論バックエンドの利用
   Adding a GPU Cluster Using DigitalOcean: DigitalOcean を使用した GPU クラスターの追加
   Adding a GPU Cluster Using Shuihua: Shuihua を使用した GPU クラスターの追加
+  Adding a GPU Cluster Using Fluence: Fluence を使用した GPU クラスターの追加
   Adding a GPU Cluster Using Kubernetes: Kubernetes を使用した GPU クラスターの追加
   Managing Model Routes: モデルルートの管理
   Routing with LB Policies: ロードバランシングポリシーによるルーティング

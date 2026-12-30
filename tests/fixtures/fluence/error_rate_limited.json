@@ -1,0 +1,5 @@
+{
+  "code": "rate_limited",
+  "error": "Too many requests.",
+  "details": []
+}

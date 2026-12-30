@@ -281,6 +281,17 @@ Additional worker pools can be added after the cluster is created, the same way 
 
 Shuihua instances sit behind NAT with only ports 22 and 80 mapped, so the cluster uses the `tunnel` proxy mode by default and its workers serve inference through the server's WebSocket tunnel. Their listed IP is the instance's private address; use `View SSH Access` on the worker to get the endpoint that is actually reachable. See [Adding a GPU Cluster Using Shuihua](../tutorials/adding-gpucluster-using-shuihua.md) for the full walkthrough.
 
+### Creating Fluence Cluster
+
+1. In the `Basic Configuration` step, the `Name` field is required and `Description` is optional. Create or select a Cloud Credential for communicating with the Fluence API. Fluence has no regions to select, since the location comes with the offer. You must also configure the `GPUStack Server URL`, which will be accessible from the newly created instances.
+2. Click `Next`.
+3. Adding one or more `Worker Pools`. For each pool, `Name`, `Instance Type`, `OS Image`, `Replicas`, `Batch Size` and `Labels` can be specified. The `Instance Type` is a Fluence offer id from its public catalog. Volumes are not supported yet.
+4. Click `Save` after the worker pools are configured.
+
+Additional worker pools can be added after the cluster is created, the same way as for a DigitalOcean cluster.
+
+The cluster uses the `tunnel` proxy mode by default. See [Adding a GPU Cluster Using Fluence](../tutorials/adding-gpucluster-using-fluence.md) for the full walkthrough.
+
 ### Operating Worker Pools
 
 You can manage worker pools for cloud provider clusters on the `Clusters` page:

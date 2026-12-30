@@ -235,6 +235,7 @@ nav:
           - Using Custom Inference Backend: tutorials/using-custom-backends.md
           - Adding a GPU Cluster Using DigitalOcean: tutorials/adding-gpucluster-using-digitalocean.md
           - Adding a GPU Cluster Using Shuihua: tutorials/adding-gpucluster-using-shuihua.md
+          - Adding a GPU Cluster Using Fluence: tutorials/adding-gpucluster-using-fluence.md
           - Adding a GPU Cluster Using Kubernetes: tutorials/adding-gpucluster-using-kubernetes.md
           - Managing Model Routes: tutorials/managing-model-routes.md
           - Routing with LB Policies: tutorials/routing-with-lb-policies.md

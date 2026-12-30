@@ -71,6 +71,8 @@ def migration(monkeypatch):
         "_drop_router_source_tables",
         "_upgrade_dashboard_usage",
         "_downgrade_dashboard_usage",
+        "_upgrade_fluence_cluster_provider",
+        "_downgrade_fluence_cluster_provider",
     ):
         monkeypatch.setattr(module, step, lambda: None)
     return module

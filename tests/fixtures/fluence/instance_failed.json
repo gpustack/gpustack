@@ -1,0 +1,25 @@
+{
+  "id": "0b6c4f4e-2f0a-4d0e-9c7e-6f3b1c1d2a10",
+  "name": "pool-3-abc",
+  "createdVia": "v3",
+  "status": "failed",
+  "statusDetail": "unready_timeout",
+  "isTerminal": true,
+  "workload": "vm",
+  "labels": {
+    "cluster_id": "3",
+    "worker_id": "17"
+  },
+  "connection": null,
+  "failure": {
+    "code": "unready_timeout",
+    "reason": "start_timeout"
+  },
+  "vm": {
+    "osImage": "ubuntu-24.04-cuda12.8-docker",
+    "sshKey": "ssh-ed25519 AAAA",
+    "ports": [],
+    "startupScript": true
+  },
+  "createdAt": "2026-12-17T10:00:00Z"
+}

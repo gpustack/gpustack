@@ -8,7 +8,7 @@ GPUStack поддерживает управление облачными уче
 
 ## Поддерживаемые провайдеры { #supported-providers }
 
-Поддерживаются `DigitalOcean` и `SHUIHUA FUTURE`.
+Поддерживаются `DigitalOcean`, `SHUIHUA FUTURE` и `Fluence`.
 
 ## Создание облачных учетных данных { #create-cloud-credential }
 
@@ -20,6 +20,7 @@ GPUStack поддерживает управление облачными уче
    - Секрет провайдера, который является единственным полем учетных данных, которое необходимо каждому:
      - `DigitalOcean` — `Access Token`, токен API, сгенерированный на странице `Applications & API` DigitalOcean. Область токена должна быть `Full Access`.
      - `SHUIHUA FUTURE` — `API Key`, созданный на консоли [Shuihua](https://hub.do.top/cn/signin) и имеющий префикс `amp_live_`.
+     - `Fluence` - `API Key` с правами `gpu:read` и `gpu:write`.
    - `Description`: дополнительная информация об облачных учетных данных.
 
 4. Нажмите кнопку `Save`.

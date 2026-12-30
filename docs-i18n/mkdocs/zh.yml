@@ -91,6 +91,7 @@ nav_translations:
   Using Custom Inference Backend: 使用自定义推理后端
   Adding a GPU Cluster Using DigitalOcean: 使用 DigitalOcean 添加 GPU 集群
   Adding a GPU Cluster Using Shuihua: 使用 Shuihua 添加 GPU 集群
+  Adding a GPU Cluster Using Fluence: 使用 Fluence 添加 GPU 集群
   Adding a GPU Cluster Using Kubernetes: 使用 Kubernetes 添加 GPU 集群
   Managing Model Routes: 管理模型路由
   Routing with LB Policies: 使用负载均衡策略进行路由
