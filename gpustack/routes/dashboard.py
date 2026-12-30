@@ -1,8 +1,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
-from time import monotonic
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 import asyncio
 from fastapi import APIRouter, Query
 from sqlmodel import desc, distinct, select, func, col, and_, or_
@@ -32,16 +31,14 @@ from gpustack.schemas.users import User
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.schemas import Worker, Cluster
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus
-from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
     has_warm_worker_cache,
-    prepare_worker_cache_read,
     raw_worker_status_text_column,
     resolve_worker_statuses,
+)
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.server.system_load import summarize_worker_rows
 
@@ -57,30 +54,6 @@ _DASHBOARD_WORKER_SUMMARY_TTL_SECONDS = 5.0
 _DASHBOARD_WORKER_SUMMARY_LARGE_TTL_SECONDS = 10.0
 _DASHBOARD_WORKER_SUMMARY_LARGE_MIN_WORKERS = 500
 _DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS = 100
-_DASHBOARD_WORKER_SUMMARY_TTL_CACHE: Dict[
-    Tuple[Optional[int], Optional[int]], Tuple[float, Tuple[int, int, List[SystemLoad]]]
-] = {}
-_DASHBOARD_WORKER_SUMMARY_LOCKS: Dict[
-    Tuple[int, Tuple[Optional[int], Optional[int]]], asyncio.Lock
-] = {}
-
-
-def _dashboard_summary_lock(
-    cache_key: Tuple[Optional[int], Optional[int]],
-) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), cache_key)
-    lock = _DASHBOARD_WORKER_SUMMARY_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_DASHBOARD_WORKER_SUMMARY_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _DASHBOARD_WORKER_SUMMARY_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _DASHBOARD_WORKER_SUMMARY_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _DASHBOARD_WORKER_SUMMARY_LOCKS[loop_key] = lock
-    return lock
 
 
 def _dashboard_summary_ttl(summary: Tuple[int, int, List[SystemLoad]]) -> float:
@@ -89,20 +62,15 @@ def _dashboard_summary_ttl(summary: Tuple[int, int, List[SystemLoad]]) -> float:
     return _DASHBOARD_WORKER_SUMMARY_TTL_SECONDS
 
 
+_DASHBOARD_WORKER_SUMMARY_STORE: WorkerDerivedCache[
+    Tuple[Optional[int], Optional[int]], Tuple[int, int, List[SystemLoad]]
+] = WorkerDerivedCache(ttl=_dashboard_summary_ttl)
+_DASHBOARD_WORKER_SUMMARY_TTL_CACHE = _DASHBOARD_WORKER_SUMMARY_STORE.entries
+
+
 def invalidate_dashboard_worker_summary_cache() -> None:
     """Clear the short-TTL dashboard worker summary cache."""
-    _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.clear()
-
-
-def _invalidate_dashboard_summary_on_worker_event(_event: Any) -> None:
-    invalidate_dashboard_worker_summary_cache()
-
-
-register_post_commit_hook("worker", _invalidate_dashboard_summary_on_worker_event)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_dashboard_summary_on_worker_event
-)
-register_cache_clear_hook(invalidate_dashboard_worker_summary_cache)
+    _DASHBOARD_WORKER_SUMMARY_STORE.invalidate()
 
 
 @contextmanager
@@ -125,29 +93,7 @@ async def _load_dashboard_worker_summary(
     if cache is not None and cache_key in cache:
         return cache[cache_key]
 
-    ttl_entry = _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.get(cache_key)
-    if ttl_entry is not None and (monotonic() - ttl_entry[0]) < _dashboard_summary_ttl(
-        ttl_entry[1]
-    ):
-        summary = ttl_entry[1]
-        if cache is not None:
-            cache[cache_key] = summary
-        return summary
-
-    # Release the pooled connection before queueing on the lock: the lock holder
-    # checks one out again after its own commit, so waiters must not pin the pool.
-    await prepare_worker_cache_read(session, allow_commit=True)
-    async with _dashboard_summary_lock(cache_key):
-        ttl_entry = _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.get(cache_key)
-        if ttl_entry is not None and (
-            monotonic() - ttl_entry[0]
-        ) < _dashboard_summary_ttl(ttl_entry[1]):
-            summary = ttl_entry[1]
-            if cache is not None:
-                cache[cache_key] = summary
-            return summary
-
-        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
+    async def _load() -> Tuple[Tuple[int, int, List[SystemLoad]], bool]:
         if session_dialect_name(session) is not None and has_warm_worker_cache():
             stmt = select(Worker.id, Worker.updated_at, Worker.cluster_id, Worker.state)
             if cluster_id is not None:
@@ -174,14 +120,15 @@ async def _load_dashboard_worker_summary(
             summary = await asyncio.to_thread(summarize_worker_rows, rows)
         else:
             summary = summarize_worker_rows(rows)
-        if (
-            captured_version is not None
-            and worker_cache_version() == captured_version
-            and summary[0] > _DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS
-        ):
-            _DASHBOARD_WORKER_SUMMARY_TTL_CACHE[cache_key] = (monotonic(), summary)
-        else:
-            _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.pop(cache_key, None)
+        return summary, summary[0] > _DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS
+
+    summary = await _DASHBOARD_WORKER_SUMMARY_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
     if cache is not None:
         cache[cache_key] = summary
     return summary

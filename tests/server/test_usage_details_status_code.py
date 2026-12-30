@@ -172,4 +172,4 @@ async def test_failed_upstream_reports_are_incomplete_for_every_operation(
     assert row.completed is False
     assert row.prompt_token_count == 0
     assert row.completion_token_count == 0
-    assert row.image_count == 0
+    assert row.media_count == 0

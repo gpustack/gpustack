@@ -245,6 +245,27 @@ async def test_pd_manual_selection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("claim_gib,slots", [(256, 0), (2, 1)])
+async def test_pd_capacity_notes_do_not_count_one_worker_as_the_fleet(
+    config, deployment, claim_gib, slots
+):
+    model, _, _ = deployment
+    workers = _fleet("A100x2", 2, cards=1)
+    model.distributed_inference_across_workers = True
+    model.env["GPUSTACK_MODEL_VRAM_CLAIM"] = str(claim_gib << 30)
+    prefill = model.roles[0]
+    prefill.replicas = 2
+    prefill.backend_parameters = ["--tp=1", "--pp-size=2"]
+    capacity = GroupCapacity(config, model, workers, [], resource_view=ResourceView([]))
+
+    counts = await capacity("prefill", [w.id for w in workers], [])
+    notes = " ".join(capacity.notes_for("prefill"))
+    assert sum(counts.values()) == slots, notes
+    assert "VRAM" in notes
+    assert "requires 2 GPUs per replica" not in notes
+
+
+@pytest.mark.asyncio
 async def test_pd_unavailable_catalog_refuses_placement(config, deployment):
     model, workers, lookup = deployment
     lookup.side_effect = RuntimeError("private details")

@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import queue
-import time
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -171,8 +170,9 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
-from gpustack.utils.unit import byte_to_gib, cores_to_millicores
+from gpustack.utils.unit import cores_to_millicores
 from gpustack.utils.model_instance_workers import (
+    bound_sglang_pd_launch,
     bound_sglang_routing_plan,
     get_model_instance_workloads,
     is_native_sglang_version,
@@ -186,9 +186,8 @@ from gpustack.utils.model_instance_workers import (
     worker_supports_model_instance_workloads,
 )
 
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event, EventType, event_bus
-from gpustack.server.cache import register_cache_clear_hook
+from gpustack.server.bus import Event, EventType
+from gpustack.server.worker_derived_cache import WorkerDerivedCache
 from gpustack.server.db import async_session
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
@@ -1540,6 +1539,16 @@ async def _hydrate_workers_by_ids(
             workers.append(cached if cached is not None else worker)
         if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
             await asyncio.sleep(0)
+    return _order_workers_by_ids(workers, worker_ids)
+
+
+def _order_workers_by_ids(
+    workers: List[Worker], worker_ids: Sequence[int]
+) -> List[Worker]:
+    order: Dict[int, int] = {}
+    for wid in worker_ids:
+        order.setdefault(wid, len(order))
+    workers.sort(key=lambda w: order.get(getattr(w, "id", None), len(order)))
     return workers
 
 
@@ -1841,25 +1850,18 @@ def _can_presample_scheduling_workers(
 _EVENT_EVALUATION_CONCURRENCY = 8
 _REMOTE_EVAL_WORKER_HYDRATE_LIMIT = 64
 _LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS = 1.5
-_LIGHT_WORKER_SUMMARY_CACHE: Dict[
-    Tuple[int, Optional[int]], Tuple[float, List[Any]]
-] = {}
+_LIGHT_WORKER_SUMMARY_STORE: WorkerDerivedCache[
+    Tuple[int, Optional[int]], List[Any]
+] = WorkerDerivedCache(
+    ttl=_LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS,
+    max_entries=32,
+)
+_LIGHT_WORKER_SUMMARY_CACHE = _LIGHT_WORKER_SUMMARY_STORE.entries
 
 
 def clear_light_worker_summary_cache() -> None:
     """Clear the short-lived scheduler worker metadata snapshot cache."""
-    _LIGHT_WORKER_SUMMARY_CACHE.clear()
-
-
-def _invalidate_light_worker_summary_cache_on_commit(_event: Any) -> None:
-    _LIGHT_WORKER_SUMMARY_CACHE.clear()
-
-
-register_post_commit_hook("worker", _invalidate_light_worker_summary_cache_on_commit)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_light_worker_summary_cache_on_commit
-)
-register_cache_clear_hook(clear_light_worker_summary_cache)
+    _LIGHT_WORKER_SUMMARY_STORE.invalidate()
 
 
 def _light_worker_summary_cache_key(
@@ -2021,11 +2023,9 @@ async def _load_light_worker_summaries(
     JSON/Pydantic column decoding, falling back to ``Worker.all_by_fields`` for
     mocked sessions."""
     from gpustack.server.cluster_load import (
-        prepare_worker_cache_read,
         raw_worker_labels_text_column,
         raw_worker_maintenance_text_column,
         session_dialect_name,
-        worker_cache_version,
     )
 
     if session_dialect_name(session) is None:
@@ -2036,55 +2036,50 @@ async def _load_light_worker_summaries(
             options=[defer(Worker.status)],
         )
 
+    async def _query_summaries() -> List[Any]:
+        stmt = select(
+            Worker.id,
+            Worker.name,
+            Worker.cluster_id,
+            Worker.state,
+            raw_worker_labels_text_column(),
+            Worker.unreachable,
+            raw_worker_maintenance_text_column(),
+            Worker.worker_version,
+            Worker.updated_at,
+            Worker.deleted_at,
+            Worker.system_principal_id,
+            Worker.owner_principal_id,
+            Worker.provider,
+        )
+        for key, value in (fields or {}).items():
+            col_attr = getattr(Worker, key)
+            stmt = stmt.where(
+                col_attr.is_(None) if value is None else col_attr == value
+            )
+        for cond in extra_conditions or ():
+            stmt = stmt.where(cond)
+
+        conn = await session.connection()
+        rows = (await conn.execute(stmt)).fetchall()
+        if len(rows) > 100:
+            return await asyncio.to_thread(_build_light_worker_summaries, rows)
+        return _build_light_worker_summaries(rows)
+
     cache_key = _light_worker_summary_cache_key(session, fields, extra_conditions)
-    if cache_key is not None:
-        cached = _LIGHT_WORKER_SUMMARY_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and (time.monotonic() - cached[0]) < _LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS
-        ):
-            return list(cached[1])
+    if cache_key is None:
+        return list(await _query_summaries())
 
-    cache_version = (
-        await prepare_worker_cache_read(session, allow_commit=False)
-        if cache_key is not None
-        else None
-    )
-    stmt = select(
-        Worker.id,
-        Worker.name,
-        Worker.cluster_id,
-        Worker.state,
-        raw_worker_labels_text_column(),
-        Worker.unreachable,
-        raw_worker_maintenance_text_column(),
-        Worker.worker_version,
-        Worker.updated_at,
-        Worker.deleted_at,
-        Worker.system_principal_id,
-        Worker.owner_principal_id,
-        Worker.provider,
-    )
-    for key, value in (fields or {}).items():
-        col_attr = getattr(Worker, key)
-        stmt = stmt.where(col_attr.is_(None) if value is None else col_attr == value)
-    for cond in extra_conditions or ():
-        stmt = stmt.where(cond)
+    async def _load() -> Tuple[List[Any], bool]:
+        return await _query_summaries(), True
 
-    conn = await session.connection()
-    rows = (await conn.execute(stmt)).fetchall()
-    if len(rows) > 100:
-        summaries = await asyncio.to_thread(_build_light_worker_summaries, rows)
-    else:
-        summaries = _build_light_worker_summaries(rows)
-    if (
-        cache_key is not None
-        and cache_version is not None
-        and worker_cache_version() == cache_version
-    ):
-        if len(_LIGHT_WORKER_SUMMARY_CACHE) >= 32:
-            _LIGHT_WORKER_SUMMARY_CACHE.clear()
-        _LIGHT_WORKER_SUMMARY_CACHE[cache_key] = (time.monotonic(), summaries)
+    summaries = await _LIGHT_WORKER_SUMMARY_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=False,
+        singleflight=False,
+    )
     return list(summaries)
 
 
@@ -3768,7 +3763,7 @@ async def _placement_models(
     if role is not None:
         # Port admission needs the original argv, without selector-only options.
         launch = launch.model_copy()
-        launch._sglang_pd_launch = selector._sglang_pd_launch
+        launch._sglang_pd_launch = bound_sglang_pd_launch(selector)
         return launch, selector, stages, errors
     plan = bound_sglang_routing_plan(selector)
     if instance is not None and not is_image_or_video_model(launch):
@@ -4298,12 +4293,15 @@ async def _select_candidates_for_fleet(
     retiring_by_worker: Optional[Mapping[int, Set[int]]],
     cpu_only: bool = False,
     allow_unscoped_sample: bool = True,
+    defer_port_filter_out: Optional[List[bool]] = None,
 ) -> Optional[List[ModelInstanceScheduleCandidate]]:
     from gpustack.scheduler import port_budget
 
     async def _run_pass(
         fleet: List[Worker],
         target_messages: List[str],
+        *,
+        skip_port_filter: bool = False,
     ) -> Optional[List[ModelInstanceScheduleCandidate]]:
         candidates = await _select_candidates(
             candidates_selector,
@@ -4332,6 +4330,10 @@ async def _select_candidates_for_fleet(
             # they all tie at the tightest rung. It never empties the set, so a
             # role wider than any one machine still schedules.
             candidates = proximity.narrow_to_tightest_internal_spread(candidates)
+        if skip_port_filter and len(candidates) > 64:
+            if defer_port_filter_out is not None:
+                defer_port_filter_out.append(True)
+            return candidates
         candidates, port_messages = await port_budget.filter_candidates(
             session,
             model,
@@ -4396,7 +4398,9 @@ async def _select_candidates_for_fleet(
             if hasattr(candidates_selector, "_event_messages"):
                 candidates_selector._event_messages = []
 
-    return await _run_pass(workers, messages)
+    return await _run_pass(
+        workers, messages, skip_port_filter=defer_port_filter_out is not None
+    )
 
 
 async def _select_candidates(
@@ -4437,14 +4441,19 @@ async def _select_candidates(
         and not isinstance(candidates_selector, SGLangResourceFitSelector)
     ):
         from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+            format_sglang_smg_ram_message,
             reserve_sglang_smg_ram,
         )
 
+        rejected = candidates
         candidates = reserve_sglang_smg_ram(candidates, candidates_selector)
         if not candidates:
             messages.append(
-                f"The primary Worker requires an additional "
-                f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
+                format_sglang_smg_ram_message(
+                    rejected,
+                    candidates_selector,
+                    router_memory=ROUTER_DEFAULT_MEMORY,
+                )
             )
 
     return candidates
@@ -4680,6 +4689,7 @@ async def find_candidate(
     # the deployment's original parameters.
     model = launch_model
     validation = EngineValidation.for_model(model, config=config)
+    port_filter_deferred: List[bool] = []
     candidates = await _select_candidates_for_fleet(
         session,
         candidates_selector,
@@ -4699,6 +4709,9 @@ async def find_candidate(
         retiring_by_worker=retiring_by_worker,
         cpu_only=cpu_only,
         allow_unscoped_sample=allow_unscoped_sample,
+        defer_port_filter_out=(
+            port_filter_deferred if (model.disaggregation or role is not None) else None
+        ),
     )
     if candidates is None:
         return None, messages
@@ -4742,11 +4755,68 @@ async def find_candidate(
     await end_read_transaction(session, enabled=release_read_tx)
     candidates = await CandidateScoreChain(candidate_scorers).score(candidates)
 
-    # Pick the highest score candidate.
-    candidate = pick_highest_score_candidate(candidates)
+    if port_filter_deferred and candidates:
+        candidate, port_messages = await _pick_port_verified_candidate(
+            session,
+            model,
+            role,
+            candidates,
+            workers,
+            model_instances,
+            exclude_instance_id,
+            backend_family=backend_family,
+            retiring_by_worker=retiring_by_worker,
+        )
+        messages.extend(port_messages)
+    else:
+        # Pick the highest score candidate.
+        candidate = pick_highest_score_candidate(candidates)
 
     messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
+
+
+async def _pick_port_verified_candidate(
+    session: AsyncSession,
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    scored_candidates: List[ModelInstanceScheduleCandidate],
+    workers: List[Worker],
+    model_instances: Sequence[ModelInstance],
+    exclude_instance_id: Optional[int],
+    *,
+    backend_family: Optional[str],
+    retiring_by_worker: Optional[Mapping[int, Set[int]]],
+    chunk_size: int = 32,
+) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
+    """Verify port layouts in score-descending chunks so large fleets probe only
+    the highest-scoring candidates instead of every eligible worker."""
+    from gpustack.scheduler import port_budget
+
+    ranked = sorted(
+        scored_candidates,
+        key=lambda c: float("inf") if c.score is None else -c.score,
+    )
+    all_messages: List[str] = []
+    for start in range(0, len(ranked), chunk_size):
+        chunk = ranked[start : start + chunk_size]
+        accepted, port_messages = await port_budget.filter_candidates(
+            session,
+            model,
+            role,
+            chunk,
+            workers,
+            model_instances,
+            exclude_instance_id,
+            backend_family=backend_family,
+            **(
+                {"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}
+            ),
+        )
+        all_messages.extend(port_messages)
+        if accepted:
+            return accepted[0], all_messages
+    return None, all_messages
 
 
 def _placement_messages(

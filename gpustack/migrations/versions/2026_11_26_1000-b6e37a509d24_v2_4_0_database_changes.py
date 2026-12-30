@@ -8,10 +8,16 @@ Bundles the pre-release schema changes for v2.4.0:
    ``workers.gpu_device_configs``: per-GPU control-plane labels and
    maintenance settings keyed by GPU UUID with slot fallback.
 
-2. ``image_count`` / ``image_pixel_count`` on ``model_usages``,
-   ``model_usage_details`` and ``model_usage_details_archive``: image
-   generation metered in images and pixels. Non-null with a zero server
-   default, so existing rows read as zero.
+2. Generic physical-unit media metering columns on ``model_usages``,
+   ``model_usage_details`` and ``model_usage_details_archive``
+   (``media_count``, ``media_pixels``, ``output_duration_ms``,
+   ``input_duration_ms``, ``input_characters``, plus
+   ``unknown_duration_requests`` on ``model_usages`` and raw
+   ``media_width`` / ``media_height`` on detail/archive tables), disambiguated
+   by ``operation``. Where an earlier pre-release v2.4.0 build created legacy
+   ``image_count`` / ``image_pixel_count`` columns, existing values are carried
+   over into ``media_count`` / ``media_pixels`` before dropping the legacy
+   columns.
 
 3. ``model_usage_details.status_code`` / ``model_usage_details_archive.status_code``:
    the per-request outcome as a two-valued code — ``200`` for a request that
@@ -124,6 +130,10 @@ Bundles the pre-release schema changes for v2.4.0:
 15. ``system_settings``: one versioned row per configured group.
     Deployment settings stay with the deployment and are never imported.
 
+16. Asynchronous video metering ledger & operation enum: ``VIDEO_GENERATION``
+    operation enum value (plus widening MySQL ``model_usages.operation`` to
+    ``VARCHAR(32)``) and the ``video_usage_jobs`` idempotency ledger.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -132,6 +142,7 @@ Create Date: 2026-11-26 10:00:00.000000
 
 from typing import Sequence, Union
 import logging
+import re
 
 from alembic import op
 import sqlalchemy as sa
@@ -146,6 +157,7 @@ from gpustack.migrations.utils import (
     table_exists,
 )
 from gpustack.schemas.stmt import worker_after_drop_view_stmt_postgres
+import gpustack.utils.sql_enum as sql_enum
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -177,7 +189,34 @@ _USAGE_TABLES = (
     'model_usage_details',
     'model_usage_details_archive',
 )
-_IMAGE_USAGE_COLUMNS = ('image_count', 'image_pixel_count')
+_DETAIL_USAGE_TABLES = (
+    'model_usage_details',
+    'model_usage_details_archive',
+)
+_LEGACY_IMAGE_USAGE_COLUMNS = (
+    ('image_count', 'media_count'),
+    ('image_pixel_count', 'media_pixels'),
+)
+_MEDIA_ROLLUP_COLUMNS = (
+    'media_count',
+    'media_pixels',
+    'output_duration_ms',
+    'input_duration_ms',
+    'input_characters',
+    'unknown_duration_requests',
+)
+_MEDIA_DETAIL_NONNULL_COLUMNS = (
+    'media_count',
+    'media_pixels',
+    'input_characters',
+)
+_MEDIA_DETAIL_NULLABLE_BIGINT_COLUMNS = (
+    'output_duration_ms',
+    'input_duration_ms',
+)
+_MEDIA_DETAIL_DIMENSION_COLUMNS = ('media_width', 'media_height')
+_VIDEO_OPERATION_ENUM_VALUE = 'VIDEO_GENERATION'
+_MYSQL_OPERATION_MIN_WIDTH = 32
 
 # A user's default inference request priority, and the per-key grant that
 # overrides it. Each is a nullable column where NULL means "nothing
@@ -401,7 +440,8 @@ def upgrade() -> None:
     _upgrade_request_priority_mode()
     _create_request_priority_classes()
     _settle_request_priority_users()
-    _upgrade_image_usage_columns()
+    _upgrade_media_usage_columns()
+    _upgrade_video_usage_schema()
     _upgrade_usage_details_status_code()
     _upgrade_usage_details_request_path()
     _upgrade_usage_details_request_method()
@@ -758,7 +798,8 @@ def downgrade() -> None:
     _downgrade_usage_details_request_method()
     _downgrade_usage_details_request_path()
     _downgrade_usage_details_status_code()
-    _downgrade_image_usage_columns()
+    _downgrade_video_usage_schema()
+    _downgrade_media_usage_columns()
 
     if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
         if is_opengauss(op.get_bind()):
@@ -776,30 +817,79 @@ def downgrade() -> None:
     _downgrade_dashboard_usage()
 
 
-def _upgrade_image_usage_columns() -> None:
+def _add_column_if_missing(table: str, column: sa.Column) -> None:
+    if not column_exists(table, column.name):
+        op.add_column(table, column)
+
+
+def _carry_over_legacy_image_usage_columns() -> None:
+    """Carry over interim pre-release v2.4.0 image columns into generic columns."""
+    conn = op.get_bind()
     for table in _USAGE_TABLES:
         if not table_exists(table):
             continue
-        for column in _IMAGE_USAGE_COLUMNS:
-            if column_exists(table, column):
+        for legacy_col, target_col in _LEGACY_IMAGE_USAGE_COLUMNS:
+            if not column_exists(table, legacy_col):
                 continue
+            if conn is not None and hasattr(conn, 'execute'):
+                conn.execute(
+                    sa.text(
+                        f"UPDATE {table} SET {target_col} = {legacy_col} "
+                        f"WHERE {target_col} = 0 AND {legacy_col} != 0"
+                    )
+                )
+            op.drop_column(table, legacy_col)
+
+
+def _upgrade_media_usage_columns() -> None:
+    if table_exists('model_usages'):
+        for column in _MEDIA_ROLLUP_COLUMNS:
             # ``server_default`` backfills existing rows to 0 on every
             # supported database without a separate UPDATE.
-            op.add_column(
-                table,
-                sa.Column(
-                    column, sa.BigInteger(), nullable=False, server_default='0'
-                ),
+            _add_column_if_missing(
+                'model_usages',
+                sa.Column(column, sa.BigInteger(), nullable=False, server_default='0'),
             )
 
+    for table in _DETAIL_USAGE_TABLES:
+        if not table_exists(table):
+            continue
+        for column in _MEDIA_DETAIL_NONNULL_COLUMNS:
+            _add_column_if_missing(
+                table,
+                sa.Column(column, sa.BigInteger(), nullable=False, server_default='0'),
+            )
+        for column in _MEDIA_DETAIL_NULLABLE_BIGINT_COLUMNS:
+            _add_column_if_missing(table, sa.Column(column, sa.BigInteger(), nullable=True))
+        for column in _MEDIA_DETAIL_DIMENSION_COLUMNS:
+            _add_column_if_missing(table, sa.Column(column, sa.Integer(), nullable=True))
 
-def _downgrade_image_usage_columns() -> None:
+    _carry_over_legacy_image_usage_columns()
+
+
+def _downgrade_media_usage_columns() -> None:
+    for table in _DETAIL_USAGE_TABLES:
+        if not table_exists(table):
+            continue
+        for column in (
+            _MEDIA_DETAIL_DIMENSION_COLUMNS
+            + _MEDIA_DETAIL_NULLABLE_BIGINT_COLUMNS
+            + _MEDIA_DETAIL_NONNULL_COLUMNS
+        ):
+            if column_exists(table, column):
+                op.drop_column(table, column)
+
+    if table_exists('model_usages'):
+        for column in reversed(_MEDIA_ROLLUP_COLUMNS):
+            if column_exists('model_usages', column):
+                op.drop_column('model_usages', column)
+
     for table in _USAGE_TABLES:
         if not table_exists(table):
             continue
-        for column in _IMAGE_USAGE_COLUMNS:
-            if column_exists(table, column):
-                op.drop_column(table, column)
+        for legacy_col, _ in _LEGACY_IMAGE_USAGE_COLUMNS:
+            if column_exists(table, legacy_col):
+                op.drop_column(table, legacy_col)
 
 
 def _upgrade_usage_details_status_code() -> None:
@@ -1370,3 +1460,154 @@ def _upgrade_metrics_config() -> None:
 def _downgrade_metrics_config() -> None:
     if table_exists(METRICS_CONFIGS):
         op.drop_table(METRICS_CONFIGS)
+
+
+def _widen_mysql_operation_varchar(conn, table_name: str, min_width: int) -> None:
+    """Widen a MySQL/OceanBase ``varchar(N)`` operation column when N < min_width."""
+    result = conn.execute(
+        sa.text(
+            "SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_NAME = :table_name "
+            "AND COLUMN_NAME = 'operation' "
+            "AND TABLE_SCHEMA = DATABASE()"
+        ),
+        {"table_name": table_name},
+    )
+    row = result.fetchone() if hasattr(result, "fetchone") else result.first()
+    if not row or not hasattr(row, "__len__") or len(row) < 3:
+        return
+    col_type, is_nullable, default = row[0], row[1], row[2]
+    if not col_type:
+        return
+    match = re.match(r"^varchar\((\d+)\)", str(col_type).strip(), re.IGNORECASE)
+    if not match or int(match.group(1)) >= min_width:
+        return
+    constraints = " NULL" if is_nullable == "YES" else " NOT NULL"
+    if default is not None:
+        escaped_default = str(default).replace("'", "''")
+        constraints += f" DEFAULT '{escaped_default}'"
+    conn.execute(
+        sa.text(
+            f"ALTER TABLE `{table_name}` MODIFY COLUMN `operation` "
+            f"VARCHAR({min_width}){constraints}"
+        )
+    )
+
+
+def _upgrade_video_operation_enum() -> None:
+    conn = op.get_bind()
+    dialect_name = getattr(getattr(conn, 'dialect', None), 'name', None)
+    if dialect_name == 'postgresql':
+        existing = [
+            row[0]
+            for row in conn.execute(
+                sa.text("SELECT unnest(enum_range(NULL::operationenum))::text")
+            ).fetchall()
+        ]
+        if _VIDEO_OPERATION_ENUM_VALUE not in existing:
+            # PostgreSQL / openGauss forbid ALTER TYPE ... ADD VALUE inside an
+            # open transaction block.
+            with op.get_context().autocommit_block():
+                conn.execute(
+                    sa.text(
+                        f"ALTER TYPE operationenum ADD VALUE '{_VIDEO_OPERATION_ENUM_VALUE}'"
+                    )
+                )
+    elif dialect_name == 'mysql':
+        # Widen model_usages.operation (varchar(16) on MySQL) to varchar(32) so
+        # AUDIO_TRANSCRIPTION (19 chars) fits without MySQL error 1406.
+        if table_exists('model_usages') and column_exists('model_usages', 'operation'):
+            _widen_mysql_operation_varchar(
+                conn, 'model_usages', _MYSQL_OPERATION_MIN_WIDTH
+            )
+        table_columns = {
+            table: 'operation'
+            for table in _USAGE_TABLES
+            if table_exists(table) and column_exists(table, 'operation')
+        }
+        if table_columns:
+            # sql_enum.modify_mysql_table_column_enum safely skips non-ENUM
+            # (varchar) columns while still updating any legacy ENUM column.
+            sql_enum.add_mysql_enum_values(table_columns, _VIDEO_OPERATION_ENUM_VALUE)
+
+
+def _downgrade_video_operation_enum() -> None:
+    conn = op.get_bind()
+    dialect_name = getattr(getattr(conn, 'dialect', None), 'name', None)
+    if dialect_name not in ('postgresql', 'mysql'):
+        return
+    tables_with_op = [
+        table
+        for table in _USAGE_TABLES
+        if table_exists(table) and column_exists(table, 'operation')
+    ]
+    for table in tables_with_op:
+        conn.execute(
+            sa.text(
+                f"UPDATE {table} SET operation = NULL "
+                f"WHERE operation = '{_VIDEO_OPERATION_ENUM_VALUE}'"
+            )
+        )
+    if dialect_name == 'mysql':
+        for table in tables_with_op:
+            sql_enum.modify_mysql_table_column_enum(
+                conn, table, 'operation', [], [_VIDEO_OPERATION_ENUM_VALUE]
+            )
+    # PostgreSQL does not support DROP VALUE on an enum in place; nulling out
+    # rows above keeps older binaries safe on downgrade.
+
+
+def _upgrade_video_usage_schema() -> None:
+    _upgrade_video_operation_enum()
+
+    preexisting = table_exists('video_usage_jobs')
+    if not preexisting:
+        op.create_table(
+            'video_usage_jobs',
+            sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+            sa.Column('job_key', sa.String(length=255), nullable=False),
+            sa.Column('origin_job_id', sa.String(length=255), nullable=True),
+            sa.Column('status', sa.String(length=16), nullable=False),
+            sa.Column('model', sa.String(length=255), nullable=False),
+            sa.Column('model_id', sa.Integer(), nullable=True),
+            sa.Column('model_instance_id', sa.Integer(), nullable=True),
+            sa.Column('model_route_id', sa.Integer(), nullable=True),
+            sa.Column('cluster_id', sa.Integer(), nullable=True),
+            sa.Column('provider_id', sa.Integer(), nullable=True),
+            sa.Column('provider_name', sa.String(length=255), nullable=True),
+            sa.Column('provider_type', sa.String(length=64), nullable=True),
+            sa.Column('user_id', sa.Integer(), nullable=True),
+            sa.Column('access_key', sa.String(length=255), nullable=True),
+            sa.Column('organization_id', sa.String(length=255), nullable=True),
+            sa.Column('request_id', sa.String(length=255), nullable=True),
+            sa.Column('request_path', sa.String(length=255), nullable=True),
+            sa.Column('tags', sa.JSON(), nullable=True),
+            sa.Column(
+                'requested_count', sa.Integer(), nullable=False, server_default='1'
+            ),
+            sa.Column('requested_duration_ms', sa.BigInteger(), nullable=True),
+            sa.Column('requested_width', sa.Integer(), nullable=True),
+            sa.Column('requested_height', sa.Integer(), nullable=True),
+            sa.Column('started_at', sa.BigInteger(), nullable=True),
+            sa.Column('created_at', sa.DateTime(), nullable=False),
+            sa.Column('updated_at', sa.DateTime(), nullable=False),
+            sa.Column('deleted_at', sa.DateTime(), nullable=True),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint('job_key', name='uq_video_usage_jobs_job_key'),
+        )
+    for index_name, columns in (
+        ('ix_video_usage_jobs_status_created_at', ['status', 'created_at']),
+    ):
+        if not preexisting or not _revoked_sessions_index_exists(
+            'video_usage_jobs', index_name
+        ):
+            with op.batch_alter_table('video_usage_jobs', schema=None) as batch_op:
+                batch_op.create_index(index_name, columns, unique=False)
+
+
+def _downgrade_video_usage_schema() -> None:
+    if table_exists('video_usage_jobs'):
+        op.drop_table('video_usage_jobs')
+
+    _downgrade_video_operation_enum()

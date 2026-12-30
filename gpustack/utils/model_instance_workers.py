@@ -28,6 +28,7 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadObservation,
     ModelInstancePreparation,
     ModelInstanceStateEnum,
+    ModelSpecBase,
     SGLangRoutingPlan,
     find_role,
     get_backend,
@@ -41,6 +42,7 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.utils.command import (
+    SGLangPDLaunch,
     find_bool_parameter,
     find_last_int_parameter,
     find_last_parameter,
@@ -1335,6 +1337,12 @@ def sglang_attention_tp_error(
     return None
 
 
+def bound_sglang_pd_launch(model: ModelSpecBase) -> Optional[SGLangPDLaunch]:
+    """Read the projected PD launch even when SQLAlchemy skipped private defaults."""
+    private = getattr(model, '__pydantic_private__', None) or {}
+    return private.get('_sglang_pd_launch')
+
+
 def validate_sglang_dpa_version(
     model: Model,
     *,
@@ -1360,9 +1368,7 @@ def validate_sglang_dpa_version(
     template_args = command_prefix
     if launch_args is not None:
         argv = launch_args
-    elif command_prefix is None and (
-        launch := getattr(model, "_sglang_pd_launch", None)
-    ):
+    elif command_prefix is None and (launch := bound_sglang_pd_launch(model)):
         # The selector can carry inferred widths and graph options. Validate
         # the role's actual flags in their original override order.
         argv = launch.argv

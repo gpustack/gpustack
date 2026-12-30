@@ -1113,13 +1113,13 @@ class ModelInstanceController:
                     and "state" in (event.changed_fields or {})
                     and model_instance.state != ModelInstanceStateEnum.RUNNING
                 )
-                any_lora_route_deleted = False
+                lora_routes_changed = False
                 if should_cleanup_lora_routes:
-                    any_lora_route_deleted = await cleanup_orphan_lora_routes(
+                    lora_routes_changed = await cleanup_orphan_lora_routes(
                         session, model
                     )
 
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     # Committed on its own: the status pass may dial routers
                     # and ends its read transaction before doing so.
                     await session.commit()
@@ -1129,7 +1129,7 @@ class ModelInstanceController:
                 if model is None:
                     return
                 await _notify_model_instance_endpoints(session, model, event)
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     await revoke_model_access_cache(session=session)
         except Exception as e:
             logger.error(
@@ -9822,29 +9822,34 @@ class ModelRouteTargetController:
     async def _update_orphan_route(
         self, session: AsyncSession, target: ModelRouteTarget, event: Event
     ) -> bool:
-        """
-        Update the orphan route if the target is deleted or has no associated model.
-        If the target model is not deleted, transfer model_route to a non model-created model.
-        """
-
-        if event.type != EventType.DELETED:
+        """Release an orphaned route and return whether to notify its parents."""
+        if event.type != EventType.DELETED or target.model_id is None:
             return True
-        if target.model_id is None:
-            return True
-        model = await Model.one_by_id(session, target.model_id)
-        if not model or model.deleted_at is not None:
-            return True
-        # If the model is not deleted, transfer the model route to a non model-created model route to avoid service disruption.
-        # The model route will be automatically deleted by the controller after the target is deleted.
-        orphan_route = await ModelRoute.one_by_id(session=session, id=target.route_id)
+        # Route writers lock the parent before editing its targets. Check the
+        # committed bindings under that lock, including targets not yet ready.
+        orphan_route = await ModelRoute.one_by_id(
+            session, target.route_id, for_update=True
+        )
         if (
             not orphan_route
             or orphan_route.deleted_at is not None
             or orphan_route.created_model_id is None
         ):
-            # The route is already deleted or not created by model, no need to transfer.
-            # returns true to trigger parent notification and state sync to update the route state if needed.
             return True
+        if await ModelRouteTarget.exist_by_fields(
+            session,
+            {
+                "route_id": orphan_route.id,
+                "model_id": orphan_route.created_model_id,
+                "deleted_at": None,
+            },
+        ):
+            return True
+
+        model = await Model.one_by_id(session, target.model_id)
+        if not model or model.deleted_at is not None:
+            return True
+        # A manual detachment must keep the route available to other deployments.
         try:
             route_service = ModelRouteService(session=session)
             await route_service.update(
@@ -9874,6 +9879,11 @@ class ModelRouteTargetController:
             )
             return
         async with async_session() as session:
+            # Lock before any snapshot reads so the binding check also sees
+            # concurrent target edits on databases using repeatable read.
+            should_notify_parents = await self._update_orphan_route(
+                session, target, event
+            )
             # Cover cascade create/delete that bypass ModelRouteService.
             # UPDATED is skipped — it cannot change the resolved target set.
             if event.type in (EventType.CREATED, EventType.DELETED):
@@ -9895,9 +9905,6 @@ class ModelRouteTargetController:
                             route_service.get_model_auth_info_by_name, name
                         )
 
-            should_notify_parents = await self._update_orphan_route(
-                session, target, event
-            )
             if should_notify_parents:
                 await self._notify_parents(session, target, event)
             await self._sync_state(session, target, event)

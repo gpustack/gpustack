@@ -1,12 +1,16 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from gpustack.api import exceptions
-from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER
+from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER, gateway_token_auth
+from gpustack.config.config import Config
+from gpustack.gateway import token_usage_plugin
+from gpustack.gateway.ext_auth import ext_auth_default_config
+from gpustack.server import metrics_collector
 from gpustack.routes import gateway_metrics
 from gpustack.routes.routes import api_router
 
@@ -43,7 +47,7 @@ def test_report_gateway_metrics_accepts_single_and_batch_payloads(
     config, monkeypatch, payload, expected_count
 ):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
 
     app = FastAPI()
     app.state.server_config = config
@@ -54,7 +58,7 @@ def test_report_gateway_metrics_accepts_single_and_batch_payloads(
     response = client.post(
         "/v2/usage/gateway-metrics",
         json=payload,
-        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_metrics_token()},
     )
 
     assert response.status_code == 200
@@ -69,7 +73,7 @@ def test_report_gateway_metrics_accepts_single_and_batch_payloads(
 
 def test_report_gateway_metrics_rejects_oversized_batch(config, monkeypatch):
     accumulate = AsyncMock()
-    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
 
     app = FastAPI()
     app.state.server_config = config
@@ -84,7 +88,7 @@ def test_report_gateway_metrics_rejects_oversized_batch(config, monkeypatch):
     response = client.post(
         "/v2/usage/gateway-metrics",
         json=oversized,
-        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_metrics_token()},
     )
 
     assert response.status_code == 422
@@ -131,7 +135,7 @@ def test_report_gateway_metrics_rejects_out_of_range_timestamp_in_batch(
     response = client.post(
         "/v2/usage/gateway-metrics",
         json=batch,
-        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_metrics_token()},
     )
 
     assert response.status_code == 422
@@ -153,7 +157,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
     third = mc.ModelUsageMetrics(model="qwen3-4b", input_token=30, output_token=9)
     # Fail normalization on the second item, after the first has already been
     # prepared: the shared buffers may not keep that partial work.
-    real_sanitize = mc._sanitize_image_units
+    real_sanitize = mc._sanitize_media_units
     sanitized = SimpleNamespace(count=0)
 
     def failing_sanitize(metric):
@@ -162,7 +166,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
             raise ValueError("normalization failed")
         real_sanitize(metric)
 
-    monkeypatch.setattr(mc, "_sanitize_image_units", failing_sanitize)
+    monkeypatch.setattr(mc, "_sanitize_media_units", failing_sanitize)
 
     with pytest.raises(ValueError, match="normalization failed"):
         await mc.accumulate_gateway_metrics([first, second, third])
@@ -217,3 +221,83 @@ async def test_accumulate_gateway_metrics_clones_each_report(monkeypatch):
         assert detail is not rollup
         assert detail.request_count == 1
         assert detail.attributes == {"app": f"client-{i}"}
+
+
+@pytest.fixture
+def client(config, monkeypatch):
+    monkeypatch.setattr(metrics_collector, "gateway_details_by_id", {})
+    monkeypatch.setattr(metrics_collector, "gateway_details_buffer", [])
+    app = FastAPI()
+    app.state.server_config = config
+    exceptions.register_handlers(app)
+    app.include_router(gateway_metrics.router, prefix="/v2/usage")
+    app.get("/gateway-auth", dependencies=[Depends(gateway_token_auth)])(
+        lambda: {"ok": True}
+    )
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.mark.parametrize("body", [None, {"model": "test", "total_token": 7}])
+@pytest.mark.parametrize(
+    "credential",
+    ["anonymous", "admin", "invalid", "non-ascii", "forwarded", "ext-auth"],
+)
+def test_user_requests_cannot_report_metrics(client, config, body, credential):
+    headers = {}
+    if credential == "admin":
+        headers["Authorization"] = "Bearer test-admin-key"
+    elif credential == "invalid":
+        headers[GATEWAY_AUTH_TOKEN_HEADER] = "invalid"
+    elif credential == "non-ascii":
+        headers[GATEWAY_AUTH_TOKEN_HEADER] = "\u00ff".encode("latin-1")
+    elif credential == "forwarded":
+        _, spec = token_usage_plugin(config)
+        headers.update(spec.defaultConfig["header_add"])
+    elif credential == "ext-auth":
+        spec = ext_auth_default_config(config, Mock())
+        headers.update(spec["authz"]["authorization_request"]["headers_to_add"])
+    response = client.post("/v2/usage/gateway-metrics", headers=headers, json=body)
+    assert response.status_code == 401
+    assert metrics_collector.gateway_details_buffer == []
+    assert metrics_collector.gateway_details_by_id == {}
+
+
+def test_report_credential_accepts_metrics_without_authorizing_forwarded_requests(
+    client, config
+):
+    _, spec = token_usage_plugin(config)
+    headers = spec.defaultConfig["report_header_add"]
+    report = {"model": "test", "model_route_id": 3, "total_token": 7, "completed": True}
+    response = client.post("/v2/usage/gateway-metrics", headers=headers, json=report)
+    assert response.status_code == 200
+    assert len(metrics_collector.gateway_details_buffer) == 1
+    assert metrics_collector.gateway_details_buffer[0].total_token == 7
+    assert client.post("/v2/usage/gateway-metrics", headers=headers).status_code == 422
+    assert client.get("/gateway-auth", headers=headers).status_code == 401
+    assert (
+        client.get(
+            "/gateway-auth",
+            headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+        ).status_code
+        == 200
+    )
+
+
+def test_report_credentials_are_separated_and_stable(config, tmp_path):
+    same_key = Config(
+        token="test",
+        jwt_secret_key=config.jwt_secret_key,
+        data_dir=str(tmp_path / "same"),
+    )
+    different_key = Config(
+        token="test",
+        jwt_secret_key="another-test-key",
+        data_dir=str(tmp_path / "different"),
+    )
+    token = config.get_derived_gateway_metrics_token()
+    assert len(token) == 64
+    assert token != config.get_derived_gateway_token()
+    assert token != config.get_derived_auth_cache_key()
+    assert token == same_key.get_derived_gateway_metrics_token()
+    assert token != different_key.get_derived_gateway_metrics_token()

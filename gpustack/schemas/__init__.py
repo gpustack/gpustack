@@ -110,6 +110,9 @@ from gpustack.schemas.model_usage_details import (
     ModelUsageDetails,
     ModelUsageDetailsArchive,
 )
+from gpustack.schemas.videos import (  # noqa: F401  table registration
+    VideoUsageJob,
+)
 from gpustack.schemas.metered_usage import (  # noqa: F401  table registration
     MeteredUsage,
     MeteredUsageArchive,
@@ -409,6 +412,7 @@ __all__ = [
     "ModelRouteTargetsPublic",
     "ModelUsageDetails",
     "ModelUsageDetailsArchive",
+    "VideoUsageJob",
     "Principal",
     "PrincipalMembership",
     "PrincipalPublic",

@@ -34,7 +34,6 @@ rack yet" is one click away from being fixed.
 import asyncio
 import json
 import logging
-import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -46,21 +45,16 @@ from gpustack.api.exceptions import BadRequestException
 from gpustack.api.tenant import (
     assert_cluster_visible,
     assert_cluster_writable,
-    bypass_tenant_filter,
-    cluster_scoped_system,
+    tenant_cache_scope,
     tenant_list_conditions,
 )
 from gpustack.schemas.clusters import Cluster, ClusterTopology
 from gpustack.schemas.workers import Worker
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus, event_field
-from gpustack.server.cache import register_cache_clear_hook
-from gpustack.server.cluster_load import (
-    prepare_worker_cache_read,
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     release_clean_read_transaction,
-    resolve_worker_statuses,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.topology.tree import (
     NODE_LAYER,
@@ -202,80 +196,19 @@ class TopologyViewPublic(BaseModel):
 _TOPOLOGY_VIEW_CACHE_TTL_SECONDS = 5.0
 _TOPOLOGY_VIEW_CACHE_MIN_WORKERS = 100
 _TOPOLOGY_VIEW_CACHE_MAX_ENTRIES = 64
-_TOPOLOGY_VIEW_CACHE: Dict[
-    Tuple[Any, ...],
-    Tuple[float, object, bytes],
-] = {}
-_TOPOLOGY_VIEW_LOCKS: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock] = {}
-_topology_cache_version = 0
-
-
-def _topology_view_lock(cache_key: Tuple[Any, ...]) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), cache_key)
-    lock = _TOPOLOGY_VIEW_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_TOPOLOGY_VIEW_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _TOPOLOGY_VIEW_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _TOPOLOGY_VIEW_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _TOPOLOGY_VIEW_LOCKS[loop_key] = lock
-    return lock
+_TOPOLOGY_VIEW_STORE: WorkerDerivedCache[Tuple[Any, ...], Tuple[object, Any]] = (
+    WorkerDerivedCache(
+        ttl=_TOPOLOGY_VIEW_CACHE_TTL_SECONDS,
+        max_entries=_TOPOLOGY_VIEW_CACHE_MAX_ENTRIES,
+        topics=("worker", "modelinstance", "cacheserviceinstance"),
+        cluster_id_matcher=lambda key, cid: key[0] == cid,
+    )
+)
+_TOPOLOGY_VIEW_CACHE = _TOPOLOGY_VIEW_STORE.entries
 
 
 def _invalidate_topology_view_cache(cluster_id: Optional[int] = None) -> None:
-    global _topology_cache_version
-    _topology_cache_version += 1
-    if cluster_id is None:
-        _TOPOLOGY_VIEW_CACHE.clear()
-        return
-    stale_keys = [key for key in _TOPOLOGY_VIEW_CACHE if key[0] == cluster_id]
-    for key in stale_keys:
-        _TOPOLOGY_VIEW_CACHE.pop(key, None)
-
-
-def _invalidate_topology_view_on_event(event: Any) -> None:
-    changed = getattr(event, "changed_fields", None)
-    if isinstance(changed, dict) and "cluster_id" in changed:
-        _invalidate_topology_view_cache(None)
-        return
-    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
-    _invalidate_topology_view_cache(cluster_id if isinstance(cluster_id, int) else None)
-
-
-for _topic in ("worker", "modelinstance", "cacheserviceinstance"):
-    register_post_commit_hook(_topic, _invalidate_topology_view_on_event)
-    event_bus.add_remote_event_listener(_topic, _invalidate_topology_view_on_event)
-register_cache_clear_hook(_invalidate_topology_view_cache)
-
-
-def _topology_tenant_scope(ctx: Any) -> Tuple[Any, ...]:
-    if ctx is None:
-        return (None,)
-    return (
-        bypass_tenant_filter(ctx),
-        cluster_scoped_system(ctx),
-        getattr(ctx, "scoped_cluster_id", None),
-        getattr(ctx, "scoped_cluster_owner_id", None),
-        getattr(ctx, "current_principal_id", None),
-    )
-
-
-def _store_topology_view_cache(
-    cache_key: Tuple[Any, ...],
-    cluster_updated_at: object,
-    payload: bytes,
-) -> None:
-    if (
-        cache_key not in _TOPOLOGY_VIEW_CACHE
-        and len(_TOPOLOGY_VIEW_CACHE) >= _TOPOLOGY_VIEW_CACHE_MAX_ENTRIES
-    ):
-        oldest_key = min(_TOPOLOGY_VIEW_CACHE, key=lambda k: _TOPOLOGY_VIEW_CACHE[k][0])
-        _TOPOLOGY_VIEW_CACHE.pop(oldest_key, None)
-    _TOPOLOGY_VIEW_CACHE[cache_key] = (time.monotonic(), cluster_updated_at, payload)
+    _TOPOLOGY_VIEW_STORE.invalidate(cluster_id)
 
 
 def _extract_topology_status_stub(raw_status: Any) -> Optional[SimpleNamespace]:
@@ -377,47 +310,32 @@ async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: i
     gather_refs_key = tuple(
         (layer, tuple(sorted(names))) for layer, names in sorted(gather_refs.items())
     )
-    cache_key = (id, _topology_tenant_scope(ctx), gather_refs_key)
-    now = time.monotonic()
-    cached = _TOPOLOGY_VIEW_CACHE.get(cache_key)
-    if (
-        cached is not None
-        and cached[1] == cluster_updated_at
-        and (now - cached[0]) < _TOPOLOGY_VIEW_CACHE_TTL_SECONDS
-    ):
-        return Response(content=cached[2], media_type="application/json")
+    cache_key = (id, tenant_cache_scope(ctx), gather_refs_key)
 
-    # Release any read transaction held from prior queries on all dialects
-    # before waiting on the singleflight lock so concurrent cold-cache bursts
-    # cannot exhaust the DB pool.
-    await release_clean_read_transaction(session)
-    async with _topology_view_lock(cache_key):
-        now = time.monotonic()
-        cached = _TOPOLOGY_VIEW_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and cached[1] == cluster_updated_at
-            and (now - cached[0]) < _TOPOLOGY_VIEW_CACHE_TTL_SECONDS
-        ):
-            return Response(content=cached[2], media_type="application/json")
-
-        topo_version = _topology_cache_version
-        worker_version = await prepare_worker_cache_read(session, allow_commit=True)
+    async def _load() -> Tuple[Tuple[object, Any], bool]:
         workers = await _cluster_workers(session, ctx, id)
         await release_clean_read_transaction(session)
         if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
             payload, capacity_complete = await _view_public_json(
                 cluster_topology, workers, gather_refs
             )
-            if (
-                capacity_complete
-                and worker_version is not None
-                and worker_cache_version() == worker_version
-                and _topology_cache_version == topo_version
-            ):
-                _store_topology_view_cache(cache_key, cluster_updated_at, payload)
-            return Response(content=payload, media_type="application/json")
-        return await _view_public(cluster_topology, workers, gather_refs)
+            return (cluster_updated_at, payload), capacity_complete
+        return (
+            cluster_updated_at,
+            await _view_public(cluster_topology, workers, gather_refs),
+        ), False
+
+    _, body = await _TOPOLOGY_VIEW_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+        validator=lambda entry: entry[0] == cluster_updated_at,
+    )
+    if isinstance(body, bytes):
+        return Response(content=body, media_type="application/json")
+    return body
 
 
 async def _gather_references(session, ctx, cluster_id: int) -> Dict[str, List[str]]:

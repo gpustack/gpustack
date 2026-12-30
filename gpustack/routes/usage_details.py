@@ -65,10 +65,12 @@ from sqlalchemy import (
     LargeBinary,
     Select,
     String,
+    and_,
     case,
     cast,
     func,
     literal,
+    or_,
     select,
     type_coerce,
 )
@@ -78,10 +80,12 @@ from gpustack.api.auth import is_server_token_principal
 from gpustack.api.exceptions import ForbiddenException
 from gpustack.api.tenant import TenantContext, bypass_tenant_filter
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.audio import audio_ms_to_seconds
 from gpustack.schemas.common import Pagination, UTCDateTime
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_ERROR,
     USAGE_STATUS_OK,
@@ -109,12 +113,12 @@ from gpustack.schemas.usage_details import (
     UsageDetailsTagOption,
 )
 from gpustack.schemas.users import User
+from gpustack.schemas.videos import video_ms_to_seconds
 from gpustack.server.db import async_session
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
 from gpustack.routes.usage import (
     _can_use_all_scope,
     _existing_entity_ids,
-    _get_first_row,
     _get_rows,
     _organization_info_by_id,
     _resolve_effective_scope,
@@ -141,6 +145,8 @@ from gpustack.utils.usage_details_export import (
     details_export_column_keys,
     details_export_row_from_record,
     duration_ms as _duration_ms,
+    has_legacy_video_signal as _has_legacy_video_signal,
+    media_fields_from_row as _media_fields_from_row,
     operation_from_label as _operation_from_label,
 )
 
@@ -188,9 +194,14 @@ _ROW_COLUMNS = (
     "prompt_token_count",
     "completion_token_count",
     "prompt_cached_token_count",
-    # Image generation is metered in images and pixels rather than tokens.
-    "image_count",
-    "image_pixel_count",
+    # Generic physical-unit media columns (disambiguated by ``operation``).
+    "media_count",
+    "media_pixels",
+    "output_duration_ms",
+    "input_duration_ms",
+    "input_characters",
+    "media_width",
+    "media_height",
 )
 
 
@@ -340,13 +351,22 @@ def _outcome_filters(params: Any, model: Any) -> List[Any]:
         conditions.append(
             code < 400 if params.status == USAGE_STATUS_SUCCESS else code >= 400
         )
-    if params.operation is not None:
+    if params.operation:
         # Compared as text, on both tables. The hot table's ``operation`` is a
         # string column and the archive's is the native enum (the two were
         # created by different revisions), so an enum-typed parameter matches
         # one table and is a type error on the other; the stored label is the
         # enum member's name on both.
-        conditions.append(cast(model.operation, String) == params.operation.name)
+        ops = (
+            list(params.operation)
+            if isinstance(params.operation, (list, tuple, set))
+            else [params.operation]
+        )
+        op_names = [op.name for op in ops]
+        if len(op_names) == 1:
+            conditions.append(cast(model.operation, String) == op_names[0])
+        elif op_names:
+            conditions.append(cast(model.operation, String).in_(op_names))
     if params.tag_key is not None:
         # One JSON key, compared as text: ``tags ->> 'k'`` on PostgreSQL /
         # openGauss and ``JSON_UNQUOTE(JSON_EXTRACT(tags, '$."k"'))`` on MySQL /
@@ -459,6 +479,105 @@ def _request_time(rows: Any):
     )
 
 
+def _table_summary_select(model: Any, conditions: Sequence[Any]) -> Select:
+    """Aggregate one detail table directly, grouped by ``operation``.
+
+    Aggregating hot and archive tables independently before ``UNION ALL``
+    avoids materializing the full 35+ column row projection across both tables
+    just to compute summary counts/sums, and avoids per-row operation
+    ``CASE`` checks because Python maps the at-most ~9 operation buckets.
+    """
+    status_expr = _status_code(model)
+    return (
+        select(
+            cast(model.operation, String).label("operation"),
+            func.count(model.id).label("requests"),
+            func.coalesce(
+                func.sum(case((status_expr != USAGE_STATUS_OK, 1), else_=0)), 0
+            ).label("failed_requests"),
+            func.coalesce(func.sum(model.prompt_token_count), 0).label("input_tokens"),
+            func.coalesce(func.sum(model.prompt_cached_token_count), 0).label(
+                "input_cached_tokens"
+            ),
+            func.coalesce(func.sum(model.completion_token_count), 0).label(
+                "output_tokens"
+            ),
+            func.coalesce(
+                func.sum(model.prompt_token_count + model.completion_token_count), 0
+            ).label("total_tokens"),
+            func.coalesce(func.sum(model.media_count), 0).label("media_count"),
+            func.coalesce(func.sum(model.media_pixels), 0).label("media_pixels"),
+            func.coalesce(func.sum(model.output_duration_ms), 0).label(
+                "output_duration_ms"
+            ),
+            func.coalesce(func.sum(model.input_duration_ms), 0).label(
+                "input_duration_ms"
+            ),
+            func.coalesce(func.sum(model.input_characters), 0).label(
+                "input_characters"
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                model.operation.is_(None),
+                                model.media_pixels == 0,
+                                or_(
+                                    and_(
+                                        model.output_duration_ms.is_not(None),
+                                        model.output_duration_ms > 0,
+                                    ),
+                                    and_(
+                                        model.media_width.is_not(None),
+                                        model.media_height.is_not(None),
+                                    ),
+                                ),
+                            ),
+                            model.media_count,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("legacy_video_count"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                status_expr == USAGE_STATUS_OK,
+                                model.media_count > 0,
+                                model.output_duration_ms.is_(None),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("unknown_output_duration_requests"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                status_expr == USAGE_STATUS_OK,
+                                model.input_duration_ms.is_(None),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("unknown_input_duration_requests"),
+        )
+        .where(*conditions)
+        .group_by(model.operation)
+    )
+
+
 def _build_statements(
     params: Any,
     user: User,
@@ -485,37 +604,19 @@ def _build_statements(
             return clauses + _date_conditions(params, model) + filters(model)
         return clauses + _date_conditions(params, model)
 
+    hot_conditions = conditions(ModelUsageDetails)
+    archive_conditions = conditions(ModelUsageDetailsArchive)
+
     # Both tables, always — see the module docstring for why the cutoff
     # cannot decide this.
-    base = _row_select(
-        ModelUsageDetails, False, conditions(ModelUsageDetails)
-    ).union_all(
-        _row_select(
-            ModelUsageDetailsArchive, True, conditions(ModelUsageDetailsArchive)
-        )
+    base = _row_select(ModelUsageDetails, False, hot_conditions).union_all(
+        _row_select(ModelUsageDetailsArchive, True, archive_conditions)
     )
     rows = base.subquery("usage_details_rows")
 
-    summary_statement = select(
-        func.count(rows.c.id).label("requests"),
-        func.coalesce(
-            func.sum(case((rows.c.status_code != USAGE_STATUS_OK, 1), else_=0)), 0
-        ).label("failed_requests"),
-        func.coalesce(func.sum(rows.c.prompt_token_count), 0).label("input_tokens"),
-        func.coalesce(func.sum(rows.c.prompt_cached_token_count), 0).label(
-            "input_cached_tokens"
-        ),
-        func.coalesce(func.sum(rows.c.completion_token_count), 0).label(
-            "output_tokens"
-        ),
-        func.coalesce(
-            func.sum(rows.c.prompt_token_count + rows.c.completion_token_count), 0
-        ).label("total_tokens"),
-        # The units an image request is metered in, summed like the tokens;
-        # named as the breakdown names them so the two read alike.
-        func.coalesce(func.sum(rows.c.image_count), 0).label("image_count"),
-        func.coalesce(func.sum(rows.c.image_pixel_count), 0).label("image_pixels"),
-    ).select_from(rows)
+    summary_statement = _table_summary_select(
+        ModelUsageDetails, hot_conditions
+    ).union_all(_table_summary_select(ModelUsageDetailsArchive, archive_conditions))
 
     # The request time is projected alongside the row's own columns so the
     # builder reads one value instead of re-deriving it per row.
@@ -557,18 +658,90 @@ def _build_details_query(
     )
 
 
-def _summary_from_row(row: Any) -> UsageDetailsSummary:
-    if row is None:
+def _summary_from_rows(rows: Sequence[Any]) -> UsageDetailsSummary:
+    if not rows:
         return UsageDetailsSummary()
+    requests = 0
+    failed_requests = 0
+    input_tokens = 0
+    input_cached_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    image_count = 0
+    image_pixels = 0
+    video_count = 0
+    video_duration_ms = 0
+    video_unknown_duration_requests = 0
+    audio_characters = 0
+    audio_duration_ms = 0
+    audio_unknown_duration_requests = 0
+
+    for row in rows:
+        requests += int(getattr(row, "requests", 0) or 0)
+        failed_requests += int(getattr(row, "failed_requests", 0) or 0)
+        input_tokens += int(getattr(row, "input_tokens", 0) or 0)
+        input_cached_tokens += int(getattr(row, "input_cached_tokens", 0) or 0)
+        output_tokens += int(getattr(row, "output_tokens", 0) or 0)
+        total_tokens += int(getattr(row, "total_tokens", 0) or 0)
+
+        op = _operation_from_label(getattr(row, "operation", None))
+        row_media_count = int(getattr(row, "media_count", 0) or 0)
+        row_media_pixels = int(getattr(row, "media_pixels", 0) or 0)
+        row_output_duration_ms = int(getattr(row, "output_duration_ms", 0) or 0)
+        row_input_duration_ms = int(getattr(row, "input_duration_ms", 0) or 0)
+        row_input_characters = int(getattr(row, "input_characters", 0) or 0)
+        row_unknown_output = int(
+            getattr(row, "unknown_output_duration_requests", 0) or 0
+        )
+        row_unknown_input = int(getattr(row, "unknown_input_duration_requests", 0) or 0)
+
+        if op == OperationEnum.IMAGE_GENERATION:
+            image_count += row_media_count
+            image_pixels += row_media_pixels
+        elif op == OperationEnum.VIDEO_GENERATION:
+            video_count += row_media_count
+            video_duration_ms += row_output_duration_ms
+            video_unknown_duration_requests += row_unknown_output
+        elif op == OperationEnum.AUDIO_SPEECH:
+            audio_characters += row_input_characters
+        elif op == OperationEnum.AUDIO_TRANSCRIPTION:
+            audio_duration_ms += row_input_duration_ms
+            audio_unknown_duration_requests += row_unknown_input
+        elif op is None:
+            image_pixels += row_media_pixels
+            video_duration_ms += row_output_duration_ms
+            audio_characters += row_input_characters
+            audio_duration_ms += row_input_duration_ms
+            raw_legacy_video_count = getattr(row, "legacy_video_count", None)
+            if raw_legacy_video_count is not None:
+                row_legacy_video_count = int(raw_legacy_video_count or 0)
+                video_count += row_legacy_video_count
+                image_count += max(row_media_count - row_legacy_video_count, 0)
+            elif _has_legacy_video_signal(
+                row_media_pixels,
+                row_output_duration_ms,
+                getattr(row, "media_width", None),
+                getattr(row, "media_height", None),
+            ):
+                video_count += row_media_count
+            else:
+                image_count += row_media_count
+
     return UsageDetailsSummary(
-        requests=int(getattr(row, "requests", 0) or 0),
-        failed_requests=int(getattr(row, "failed_requests", 0) or 0),
-        input_tokens=int(getattr(row, "input_tokens", 0) or 0),
-        input_cached_tokens=int(getattr(row, "input_cached_tokens", 0) or 0),
-        output_tokens=int(getattr(row, "output_tokens", 0) or 0),
-        total_tokens=int(getattr(row, "total_tokens", 0) or 0),
-        image_count=int(getattr(row, "image_count", 0) or 0),
-        image_pixels=int(getattr(row, "image_pixels", 0) or 0),
+        requests=requests,
+        failed_requests=failed_requests,
+        input_tokens=input_tokens,
+        input_cached_tokens=input_cached_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        image_count=image_count,
+        image_pixels=image_pixels,
+        video_count=video_count,
+        video_seconds=video_ms_to_seconds(video_duration_ms),
+        video_unknown_duration_requests=video_unknown_duration_requests,
+        audio_characters=audio_characters,
+        audio_seconds=audio_ms_to_seconds(audio_duration_ms),
+        audio_unknown_duration_requests=audio_unknown_duration_requests,
     )
 
 
@@ -585,10 +758,17 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
     duration_ms = _duration_ms(started_at, completed_at)
     prompt_tokens = int(row.prompt_token_count or 0)
     completion_tokens = int(row.completion_token_count or 0)
-    # An image request carries no token block: what it consumed is the
-    # images it produced and the pixels they cover.
-    image_count = int(row.image_count or 0)
-    image_pixels = int(row.image_pixel_count or 0)
+    operation = _operation_from_label(row.operation)
+    (
+        image_count,
+        image_pixels,
+        video_count,
+        video_seconds,
+        video_width,
+        video_height,
+        audio_characters,
+        audio_seconds,
+    ) = _media_fields_from_row(row, operation)
 
     def entity(entity_id: Any, **fields: Any) -> Optional[UsageDetailsEntity]:
         if entity_id is None:
@@ -606,7 +786,7 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
         completed=bool(row.completed),
         request_id=row.request_id,
         upstream_response_id=row.upstream_response_id,
-        operation=_operation_from_label(row.operation),
+        operation=operation,
         request_path=row.request_path,
         request_method=row.request_method,
         tags=dict(row.tags) if row.tags else {},
@@ -634,6 +814,12 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
         total_tokens=prompt_tokens + completion_tokens,
         image_count=image_count,
         image_pixels=image_pixels,
+        video_count=video_count,
+        video_seconds=video_seconds,
+        video_width=video_width,
+        video_height=video_height,
+        audio_characters=audio_characters,
+        audio_seconds=audio_seconds,
         ttft_ms=row.ttft_ms,
         archived=bool(row.archived),
     )
@@ -820,7 +1006,7 @@ async def get_usage_details(
 ):
     """One page of per-request rows over the filtered set."""
     query = _build_details_query(user, ctx, params)
-    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+    summary = _summary_from_rows(await _get_rows(session, query.summary_statement))
 
     total = summary.requests
     offset = (params.page - 1) * params.perPage
@@ -1114,7 +1300,7 @@ async def _export_plan(
 ) -> tuple:
     """The sized query behind an export; the door check is the list's own."""
     query = _build_details_query(user, ctx, request)
-    summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
+    summary = _summary_from_rows(await _get_rows(session, query.summary_statement))
     return query, summary
 
 

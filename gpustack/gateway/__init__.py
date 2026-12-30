@@ -1235,6 +1235,9 @@ def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
             },
+            'report_header_add': {
+                GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_metrics_token(),
+            },
             # Which request headers land on each usage-detail row as tags.
             # The operator's list when configured, else the client's user
             # agent — see ``attribution_headers``.

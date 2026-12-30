@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass
 import json
 import logging
-import time
 from typing import Any, List, Sequence, Set, Tuple, Optional, Dict
 
 import yaml
@@ -30,6 +29,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     bypass_tenant_filter,
     cluster_scoped_system,
+    tenant_cache_scope,
     tenant_list_conditions,
     validate_owner_principal,
 )
@@ -77,18 +77,11 @@ from gpustack.schemas.inference_backend_source import (
     compute_disappearing_backend_versions,
     normalize_backend_yaml,
 )
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus
-from gpustack.server.cache import (
-    is_distributed_cache_enabled,
-    register_cache_clear_hook,
-)
-from gpustack.server.cluster_load import (
-    prepare_worker_cache_read,
-    release_clean_read_transaction,
-    resolve_worker_statuses,
+from gpustack.server.cache import is_distributed_cache_enabled
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
@@ -479,26 +472,6 @@ _WORKER_GPU_INVENTORY_LARGE_FLEET_TTL_SECONDS = 30.0
 _WORKER_GPU_INVENTORY_HA_LARGE_FLEET_TTL_SECONDS = 10.0
 _WORKER_GPU_INVENTORY_LARGE_FLEET_THRESHOLD = 500
 _WORKER_GPU_INVENTORY_CACHE_THRESHOLD = 100
-_WORKER_GPU_INVENTORY_TTL_CACHE: Dict[
-    Tuple[Any, ...], Tuple[float, "_WorkerGPUInventory", float]
-] = {}
-_WORKER_GPU_INVENTORY_LOCKS: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock] = {}
-
-
-def _worker_gpu_inventory_lock(cache_key: Tuple[Any, ...]) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), cache_key)
-    lock = _WORKER_GPU_INVENTORY_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_WORKER_GPU_INVENTORY_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _WORKER_GPU_INVENTORY_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _WORKER_GPU_INVENTORY_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _WORKER_GPU_INVENTORY_LOCKS[loop_key] = lock
-    return lock
 
 
 @dataclass
@@ -506,21 +479,27 @@ class _WorkerGPUInventory:
     gpu_types: Optional[Set[str]]
     raw_gpu_types: Set[str]
     query_conditions: Set[Tuple[Optional[str], Optional[str]]]
+    worker_count: int = 0
+
+
+def _worker_gpu_inventory_ttl(inventory: _WorkerGPUInventory) -> float:
+    if inventory.worker_count >= _WORKER_GPU_INVENTORY_LARGE_FLEET_THRESHOLD:
+        return (
+            _WORKER_GPU_INVENTORY_HA_LARGE_FLEET_TTL_SECONDS
+            if is_distributed_cache_enabled()
+            else _WORKER_GPU_INVENTORY_LARGE_FLEET_TTL_SECONDS
+        )
+    return _WORKER_GPU_INVENTORY_CACHE_TTL_SECONDS
+
+
+_WORKER_GPU_INVENTORY_STORE: WorkerDerivedCache[
+    Tuple[Any, ...], _WorkerGPUInventory
+] = WorkerDerivedCache(ttl=_worker_gpu_inventory_ttl)
+_WORKER_GPU_INVENTORY_TTL_CACHE = _WORKER_GPU_INVENTORY_STORE.entries
 
 
 def invalidate_worker_gpu_inventory_cache() -> None:
-    _WORKER_GPU_INVENTORY_TTL_CACHE.clear()
-
-
-def _invalidate_worker_gpu_inventory_on_worker_event(_event: Any) -> None:
-    invalidate_worker_gpu_inventory_cache()
-
-
-register_post_commit_hook("worker", _invalidate_worker_gpu_inventory_on_worker_event)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_worker_gpu_inventory_on_worker_event
-)
-register_cache_clear_hook(invalidate_worker_gpu_inventory_cache)
+    _WORKER_GPU_INVENTORY_STORE.invalidate()
 
 
 def _decode_raw_status(raw_status: Any) -> Any:
@@ -596,6 +575,7 @@ def _parse_raw_worker_gpu_inventory(
         gpu_types=gpu_types if has_reported_inventory else None,
         raw_gpu_types=raw_gpu_types,
         query_conditions=query_conditions,
+        worker_count=len(rows),
     )
 
 
@@ -607,22 +587,8 @@ async def _load_worker_gpu_inventory(
 ) -> Optional[_WorkerGPUInventory]:
     if not session_dialect_name(session):
         return None
-    now = time.monotonic()
-    cached = _WORKER_GPU_INVENTORY_TTL_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) < cached[2]:
-        return cached[1]
 
-    # End any prior read transaction on all dialects before waiting on the
-    # singleflight lock so concurrent cold-cache bursts do not hold pooled DB
-    # connections while queued.
-    await release_clean_read_transaction(session)
-    async with _worker_gpu_inventory_lock(cache_key):
-        now = time.monotonic()
-        cached = _WORKER_GPU_INVENTORY_TTL_CACHE.get(cache_key)
-        if cached is not None and (now - cached[0]) < cached[2]:
-            return cached[1]
-
-        cache_version = await prepare_worker_cache_read(session, allow_commit=True)
+    async def _load() -> Tuple[_WorkerGPUInventory, bool]:
         stmt = select(Worker.id, Worker.updated_at, Worker.state)
         for field_name, field_value in worker_fields.items():
             col_attr = getattr(Worker, field_name)
@@ -640,26 +606,16 @@ async def _load_worker_gpu_inventory(
         rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
         if len(rows) > _WORKER_GPU_INVENTORY_CACHE_THRESHOLD:
             inventory = await asyncio.to_thread(_parse_raw_worker_gpu_inventory, rows)
-            if cache_version is not None and worker_cache_version() == cache_version:
-                large_ttl = (
-                    _WORKER_GPU_INVENTORY_HA_LARGE_FLEET_TTL_SECONDS
-                    if is_distributed_cache_enabled()
-                    else _WORKER_GPU_INVENTORY_LARGE_FLEET_TTL_SECONDS
-                )
-                ttl = (
-                    large_ttl
-                    if len(rows) >= _WORKER_GPU_INVENTORY_LARGE_FLEET_THRESHOLD
-                    else _WORKER_GPU_INVENTORY_CACHE_TTL_SECONDS
-                )
-                _WORKER_GPU_INVENTORY_TTL_CACHE[cache_key] = (
-                    time.monotonic(),
-                    inventory,
-                    ttl,
-                )
-        else:
-            inventory = _parse_raw_worker_gpu_inventory(rows)
-            _WORKER_GPU_INVENTORY_TTL_CACHE.pop(cache_key, None)
-        return inventory
+            return inventory, True
+        return _parse_raw_worker_gpu_inventory(rows), False
+
+    return await _WORKER_GPU_INVENTORY_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
 
 
 def merge_list_runners(  # noqa: C901
@@ -804,11 +760,7 @@ async def list_backend_configs(  # noqa: C901
         cache_scope = (
             "list",
             cluster_id if (cluster_id and cluster_id > 0) else None,
-            bypass_tenant_filter(ctx) if ctx is not None else None,
-            cluster_scoped_system(ctx) if ctx is not None else None,
-            getattr(ctx, "scoped_cluster_id", None) if ctx is not None else None,
-            getattr(ctx, "scoped_cluster_owner_id", None) if ctx is not None else None,
-            getattr(ctx, "current_principal_id", None) if ctx is not None else None,
+            tenant_cache_scope(ctx),
         )
         inventory = await _load_worker_gpu_inventory(
             session, worker_fields, worker_conditions, cache_scope

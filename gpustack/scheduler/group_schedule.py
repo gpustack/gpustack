@@ -184,6 +184,214 @@ async def end_read_transaction(
         await session.commit()
 
 
+_LAZY_PORT_PROBE_THRESHOLD = 64
+_LAZY_PORT_PROBE_RETRY_BATCHES = (32, 256)
+
+
+def _select_port_probe_batch(
+    chosen_workers: Sequence[Worker],
+    eligible_port_workers: Sequence[Worker],
+    probed_port_ids: set[int],
+    batch_size: int,
+) -> List[Worker]:
+    """Select unprobed chosen workers first, padded concurrently up to ``batch_size``
+    from ``eligible_port_workers`` to avoid serial single-worker timeout retries."""
+    targets: List[Worker] = []
+    seen: set[int] = set()
+    for worker in chosen_workers:
+        if (
+            worker.id is not None
+            and worker.id not in probed_port_ids
+            and worker.id not in seen
+        ):
+            seen.add(worker.id)
+            targets.append(worker)
+    for worker in eligible_port_workers:
+        if len(targets) >= batch_size:
+            break
+        if (
+            worker.id is not None
+            and worker.id not in probed_port_ids
+            and worker.id not in seen
+        ):
+            seen.add(worker.id)
+            targets.append(worker)
+    return targets
+
+
+async def _probe_unprobed_workers(
+    targets: Sequence[Worker],
+    probed_port_ids: set[int],
+    capacity: GroupCapacity,
+    *,
+    mark_all_observed: bool = False,
+) -> bool:
+    """Probe live port availability for any worker in ``targets`` not yet probed.
+
+    Returns True when at least one worker was newly probed.
+    """
+    unprobed = [w for w in targets if w.id is not None and w.id not in probed_port_ids]
+    if not unprobed:
+        if mark_all_observed:
+            capacity.apply_live_port_snapshots([], {}, mark_all_observed=True)
+        return False
+    live_snaps = await worker_port_snapshots(unprobed)
+    probed_ids = [w.id for w in unprobed if w.id is not None]
+    probed_port_ids.update(probed_ids)
+    capacity.apply_live_port_snapshots(
+        probed_ids, live_snaps, mark_all_observed=mark_all_observed
+    )
+    return True
+
+
+async def _commit_group_placement(
+    model: Model,
+    placement: GroupPlacement,
+    capacity: GroupCapacity,
+    group_instances: List[ModelInstance],
+    backend_families: Optional[Mapping[str, str]],
+) -> Tuple[Optional[Dict[int, object]], List[str]]:
+    already: List[object] = []
+    by_instance: Dict[int, object] = {}
+    for role, worker_ids in placement.assignments.items():
+        candidates = await capacity.commit(role, worker_ids, already)
+        if len(candidates) != len(worker_ids):
+            return None, [
+                "The group's placement could not be turned into GPU "
+                f"assignments for role '{role}': the search and the commit "
+                "disagreed about what fits. This is a bug in GPUStack, not a "
+                "change in the cluster; the server log names the member."
+            ]
+        rows = [i for i in group_instances if i.role == role and i.worker_id is None]
+        if len(rows) != len(candidates):
+            detail = (
+                "waiting for the rest to be created."
+                if len(rows) < len(candidates)
+                else "waiting for the surplus to be reclaimed."
+            )
+            return None, [
+                f"Role '{role}' has {len(rows)} unplaced members but the "
+                f"group was solved for {len(candidates)}; {detail}"
+            ]
+        for row, candidate in zip(rows, candidates):
+            by_instance[row.id] = candidate
+            already.append(
+                stand_in(
+                    candidate,
+                    role_effective_model(model, role),
+                    backend_family=get_backend_family(
+                        model, backend_families, find_role(model, role)
+                    ),
+                )
+            )
+    return by_instance, []
+
+
+async def _solve_and_verify_group_placement(
+    *,
+    model: Model,
+    view,
+    demands: Sequence[RoleDemand],
+    attendants: Sequence[RoleDemand],
+    capacity: GroupCapacity,
+    request: GatherRequest,
+    preference: Dict[int, int],
+    scorer,
+    group_instances: List[ModelInstance],
+    backend_families: Optional[Mapping[str, str]],
+    workers_by_id: Mapping[int, Worker],
+    eligible_port_workers: Sequence[Worker],
+    lazy_port_probe: bool,
+) -> Tuple[Optional[GroupPlacement], Optional[Dict[int, object]], List[str]]:
+    probed_port_ids: set[int] = set()
+    roles_by_instance_id = {row.id: row.role for row in group_instances}
+    max_attempts = len(_LAZY_PORT_PROBE_RETRY_BATCHES) + 3 if lazy_port_probe else 1
+    batch_idx = 0
+
+    async def _probe_next_batch(chosen: Sequence[Worker]) -> bool:
+        nonlocal batch_idx
+        if batch_idx < len(_LAZY_PORT_PROBE_RETRY_BATCHES):
+            batch_size = _LAZY_PORT_PROBE_RETRY_BATCHES[batch_idx]
+            batch_idx += 1
+            targets = _select_port_probe_batch(
+                chosen, eligible_port_workers, probed_port_ids, batch_size
+            )
+            return await _probe_unprobed_workers(
+                targets, probed_port_ids, capacity, mark_all_observed=False
+            )
+        return await _probe_unprobed_workers(
+            eligible_port_workers,
+            probed_port_ids,
+            capacity,
+            mark_all_observed=True,
+        )
+
+    for attempt in range(max_attempts):
+        placement = await solve_group_placement(
+            view.root,
+            demands,
+            capacity,
+            view.scopes(),
+            request,
+            attendants=attendants,
+            preference=preference,
+            score=scorer,
+            limit=envs.SCHEDULER_GROUP_CANDIDATE_LIMIT,
+        )
+        if not isinstance(placement, GroupPlacement):
+            reason = getattr(placement, "reason", "The group does not fit.")
+            notes = capacity.notes_for(getattr(placement, "role", None))
+            return None, None, [reason] + [f"\n{note}" for note in notes]
+
+        newly_probed = False
+        if lazy_port_probe:
+            chosen_ids = sorted(placement.machines())
+            chosen_workers = [
+                workers_by_id[wid] for wid in chosen_ids if wid in workers_by_id
+            ]
+            unprobed_chosen = [
+                w
+                for w in chosen_workers
+                if w.id is not None and w.id not in probed_port_ids
+            ]
+            if unprobed_chosen:
+                if batch_idx == 0:
+                    # First attempt probes only the chosen machines so healthy
+                    # fleets pay O(1) port RPCs.
+                    newly_probed = await _probe_unprobed_workers(
+                        unprobed_chosen, probed_port_ids, capacity
+                    )
+                else:
+                    newly_probed = await _probe_next_batch(unprobed_chosen)
+            if any(wid not in capacity._port_snapshots for wid in chosen_ids):
+                if batch_idx == 0:
+                    await _probe_next_batch(())
+                continue
+
+        by_instance, commit_messages = await _commit_group_placement(
+            model, placement, capacity, group_instances, backend_families
+        )
+        if by_instance is None:
+            return None, None, commit_messages
+
+        if model.disaggregation:
+            error = capacity.check_port_layout(
+                [
+                    (roles_by_instance_id[instance_id], candidate)
+                    for instance_id, candidate in by_instance.items()
+                ]
+            )
+            if error:
+                if lazy_port_probe and newly_probed and attempt + 1 < max_attempts:
+                    if batch_idx == 0:
+                        await _probe_next_batch(())
+                    continue
+                return None, None, [error]
+        return placement, by_instance, []
+
+    return None, None, ["No worker with available service ports could fit the group."]
+
+
 async def schedule_group(
     session: AsyncSession,
     config: Config,
@@ -268,9 +476,16 @@ async def schedule_group(
     resource_view = ResourceView(
         model_instances, cache_resource_reservations(cache_instances)
     )
+    eligible_port_workers = (
+        _eligible_port_probe_workers(model, in_cluster) if model.disaggregation else []
+    )
+    lazy_port_probe = (
+        bool(model.disaggregation)
+        and len(eligible_port_workers) > _LAZY_PORT_PROBE_THRESHOLD
+    )
     port_snapshots = (
-        await worker_port_snapshots(_eligible_port_probe_workers(model, in_cluster))
-        if model.disaggregation
+        await worker_port_snapshots(eligible_port_workers)
+        if model.disaggregation and not lazy_port_probe
         else None
     )
     capacity = GroupCapacity(
@@ -285,109 +500,36 @@ async def schedule_group(
         families_by_owner=families_by_owner,
         port_snapshots=port_snapshots,
     )
-    # One chain, walked from the host upward. Picking which chain to walk used
-    # to be a step here — the layer name was looked up to decide whether the
-    # search followed the network rungs or the accelerator ones — and it is
-    # gone with the second chain: there is one tree, so there is one search.
     request = gather_request(model)
-    placement = await solve_group_placement(
-        view.root,
-        demands,
-        capacity,
-        view.scopes(),
-        request,
-        # The router, checked but never assigned here: it is created a pass
-        # later by the dependency gate, from peer addresses that do not exist
-        # yet. Passing it in is what stops a group being admitted onto hardware
-        # with no room for the one member that answers requests. Conductor
-        # has already been placed and is accounted for by the resource view.
-        attendants=[
-            RoleDemand(**d)
-            for d in attendant_demands(model)
-            if d['role'] != RoleNameEnum.KV_CONDUCTOR
-        ],
-        # Rank, not decide: a worker the solver has already found roomier or
-        # less loaded wins whatever this says.
-        preference={worker_id: 0 for worker_id in warm},
-        score=group_scorer(
-            warm,
-            pair_weight=envs.SCHEDULER_GROUP_PAIR_LOCALITY_WEIGHT,
-            file_weight=envs.SCHEDULER_GROUP_FILE_LOCALITY_WEIGHT,
-        ),
-        limit=envs.SCHEDULER_GROUP_CANDIDATE_LIMIT,
+    attendants = [
+        RoleDemand(**d)
+        for d in attendant_demands(model)
+        if d['role'] != RoleNameEnum.KV_CONDUCTOR
+    ]
+    preference = {worker_id: 0 for worker_id in warm}
+    scorer = group_scorer(
+        warm,
+        pair_weight=envs.SCHEDULER_GROUP_PAIR_LOCALITY_WEIGHT,
+        file_weight=envs.SCHEDULER_GROUP_FILE_LOCALITY_WEIGHT,
     )
-    if not isinstance(placement, GroupPlacement):
-        # The count and the size, together. The solver speaks in placements
-        # ("needs 4, the cluster has room for 2") because that is the unit it
-        # reasons in; the selectors speak in GiB. A refusal with only the first
-        # leaves the reader unable to tell a group that is slightly too big
-        # from one that was never going to fit, which is the difference between
-        # freeing a card and choosing another model.
-        reason = getattr(placement, "reason", "The group does not fit.")
-        notes = capacity.notes_for(getattr(placement, "role", None))
-        return None, [reason] + [f"\n{note}" for note in notes]
-
-    # Step 6's second half. `already` accumulates across roles for the same
-    # reason the count does: the second role has to see what the first took, or
-    # both are offered the same cards.
-    already: List[object] = []
-    by_instance: Dict[int, object] = {}
-    for role, worker_ids in placement.assignments.items():
-        candidates = await capacity.commit(role, worker_ids, already)
-        if len(candidates) != len(worker_ids):
-            # Deliberately not blamed on the cluster. `GroupCapacity` snapshots
-            # the instance list when it is built, so both passes read the same
-            # picture and a concurrent change is invisible to either -- which
-            # means it cannot be what made them disagree. Reaching here is a
-            # defect in this module, and saying so is what sends the reader to
-            # the warning `commit` logs with the role, the worker and the two
-            # counts rather than to `kubectl get` on a healthy fleet.
-            return None, [
-                "The group's placement could not be turned into GPU "
-                f"assignments for role '{role}': the search and the commit "
-                "disagreed about what fits. This is a bug in GPUStack, not a "
-                "change in the cluster; the server log names the member."
-            ]
-        rows = [i for i in group_instances if i.role == role and i.worker_id is None]
-        if len(rows) != len(candidates):
-            # Either direction is a picture still settling, and neither may be
-            # placed from: too few rows and part of a role would be placed, too
-            # many and `zip` would silently drop the surplus — leaving rows
-            # PENDING with no candidate and no state message, re-solving the
-            # whole group every cycle with nothing to show for it. The
-            # controller closes both gaps (it creates what is missing and
-            # drains what is spare), so refusing costs a cycle and says why.
-            detail = (
-                "waiting for the rest to be created."
-                if len(rows) < len(candidates)
-                else "waiting for the surplus to be reclaimed."
-            )
-            return None, [
-                f"Role '{role}' has {len(rows)} unplaced members but the "
-                f"group was solved for {len(candidates)}; {detail}"
-            ]
-        for row, candidate in zip(rows, candidates):
-            by_instance[row.id] = candidate
-            already.append(
-                stand_in(
-                    candidate,
-                    role_effective_model(model, role),
-                    backend_family=get_backend_family(
-                        model, backend_families, find_role(model, role)
-                    ),
-                )
-            )
-
-    if port_snapshots is not None:
-        roles = {row.id: row.role for row in group_instances}
-        error = capacity.check_port_layout(
-            [
-                (roles[instance_id], candidate)
-                for instance_id, candidate in by_instance.items()
-            ]
-        )
-        if error:
-            return None, [error]
+    workers_by_id = {w.id: w for w in in_cluster if w.id is not None}
+    placement, by_instance, messages = await _solve_and_verify_group_placement(
+        model=model,
+        view=view,
+        demands=demands,
+        attendants=attendants,
+        capacity=capacity,
+        request=request,
+        preference=preference,
+        scorer=scorer,
+        group_instances=group_instances,
+        backend_families=backend_families,
+        workers_by_id=workers_by_id,
+        eligible_port_workers=eligible_port_workers,
+        lazy_port_probe=lazy_port_probe,
+    )
+    if placement is None or by_instance is None:
+        return None, messages
 
     logger.info(
         "Group %s placed in %s %r (%s)",

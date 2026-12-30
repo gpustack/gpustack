@@ -46,7 +46,8 @@ from gpustack.schemas.workers import (
     WorkerStatus,
 )
 from gpustack.server import cache as server_cache
-from gpustack.server import cluster_load, worker_request
+from gpustack.server import worker_request
+from gpustack.server.worker_derived_cache import bump_worker_cache_version
 from gpustack.server.pd import router_membership
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_selector import WorkerPathCheckError, WorkerSelector
@@ -159,7 +160,7 @@ async def test_light_worker_summary_cache_respects_wal_snapshot_and_invalidation
             async with factory() as s2:
                 s2.add(_make_worker(3))
                 await s2.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 SimpleNamespace(data=SimpleNamespace(cluster_id=1))
             )
             stale_view = await scheduler._load_light_worker_summaries(
@@ -176,7 +177,7 @@ async def test_light_worker_summary_cache_respects_wal_snapshot_and_invalidation
             assert sorted(w.id for w in fresh) == [1, 3]
             assert scheduler._LIGHT_WORKER_SUMMARY_CACHE
 
-        scheduler._invalidate_light_worker_summary_cache_on_commit(None)
+        scheduler._LIGHT_WORKER_SUMMARY_STORE.on_event(None)
         assert not scheduler._LIGHT_WORKER_SUMMARY_CACHE
     finally:
         await server_cache.cache.clear()
@@ -1148,7 +1149,7 @@ async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_
                 w = await s2.get(Worker, 1)
                 w.maintenance = Maintenance(enabled=True, message="draining")
                 await s2.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 SimpleNamespace(data=SimpleNamespace(cluster_id=1))
             )
 
@@ -1161,6 +1162,75 @@ async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_
             # WorkerService.get_by_id cache.
             cached = server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 1)
             assert cached is None
+    finally:
+        await server_cache.cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workers_by_ids_preserves_requested_order_with_partial_cache(
+    tmp_path,
+):
+    """Hydrated Workers stay in the caller's ID order when mixing cache hits and DB reads."""
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        await server_cache.cache.clear()
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            for wid in (1, 2, 3):
+                s.add(_make_worker(wid))
+            await s.commit()
+
+        async with factory() as s:
+            await scheduler._hydrate_workers_by_ids(s, [2])
+
+        assert (
+            server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 2) is not None
+        )
+        assert server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 1) is None
+        assert server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 3) is None
+
+        fetched_chunks = []
+        orig_all_by_ids = Worker.all_by_ids
+
+        async def _spy_all_by_ids(session, ids, *args, **kwargs):
+            fetched_chunks.append(list(ids))
+            return await orig_all_by_ids(session, ids, *args, **kwargs)
+
+        async with factory() as s:
+            light_workers = await scheduler._load_light_worker_summaries(s)
+            light_by_id = {w.id: w for w in light_workers}
+            with patch.object(Worker, "all_by_ids", side_effect=_spy_all_by_ids):
+                assert [
+                    w.id
+                    for w in await scheduler._hydrate_workers_by_ids(
+                        s, [1, 2, 3], light_by_id=light_by_id
+                    )
+                ] == [1, 2, 3]
+            assert fetched_chunks == [[1, 3]]
+            assert [
+                w.id
+                for w in await scheduler._hydrate_workers_by_ids(
+                    s, [3, 1, 2], light_by_id=light_by_id
+                )
+            ] == [3, 1, 2]
+
+        # Duplicate requested IDs must not make unknown IDs tie with later IDs.
+        unordered = [
+            SimpleNamespace(id=99),
+            SimpleNamespace(id=20),
+            SimpleNamespace(id=10),
+        ]
+        assert [
+            w.id for w in scheduler._order_workers_by_ids(unordered, [10, 10, 20])
+        ] == [10, 20, 99]
     finally:
         await server_cache.cache.clear()
         await engine.dispose()

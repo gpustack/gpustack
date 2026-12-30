@@ -181,6 +181,10 @@ gpustack start [OPTIONS]
 
 ## 配置文件 { #config-file }
 
+!!! warning "网关用量上报认证"
+
+    请同时升级服务端、`gpustack-token-usage` 1.7.0 模块和生成的配置。自定义 URL 也必须指向该版本。上报凭据仅放在 `report_header_add`，不要放入 `header_add` 或外部认证请求头。混用版本可能导致重试耗尽后丢失用量记录。回滚时暂停推理，禁止外部访问内部上报接口，并一起恢复服务端、模块和配置。无需迁移数据库。
+
 启动 GPUStack Server 或 Worker 时，可使用 YAML 格式的配置文件设置启动选项。以下为
 完整示例：
 

@@ -24,27 +24,36 @@ reactions from an operator.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
+from dataclasses import replace as dataclass_replace
 from enum import Enum
 import logging
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
     RoleEffectiveModel,
+    SourceEnum,
     _ROLE_OVERRIDE_FIELDS,
     find_role,
     get_backend_family,
+    member_worker_ids,
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
 from gpustack.scheduler.calculator import reuse_pretrained_configs
-from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
+from gpustack.policies.base import (
+    MemberResourceClaim,
+    ModelInstanceScheduleCandidate,
+    WorkerFilterChain,
+)
 from gpustack.policies.blocked_gpus import BlockedGPUs
 from gpustack.policies.event_recorder.recorder import quiet_selector_info_logs
 from gpustack.policies.lookup_table import reuse_lookup_tensors
@@ -71,10 +80,126 @@ from gpustack.utils.model_ports import (
     port_accelerator_counts,
 )
 from gpustack.utils.network import parse_port_range
-from gpustack.utils.model_instance_workers import validate_sglang_dpa_version
+from gpustack.utils.model_instance_workers import (
+    bound_sglang_pd_launch,
+    validate_sglang_dpa_version,
+)
 from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
+
+# Reuse static hardware-profile offers across identical idle workers only once
+# a fleet is large enough that repeated per-worker selector passes dominate.
+_IDLE_PROFILE_CACHE_MIN_WORKERS = 64
+
+
+def _occupied_worker_ids(
+    model_instances: Sequence[object], cache_instances: Sequence[object]
+) -> Set[int]:
+    occupied: Set[int] = set()
+    for instance in model_instances:
+        for wid in member_worker_ids(instance):
+            if wid is not None:
+                occupied.add(wid)
+    for instance in cache_instances:
+        wid = getattr(instance, "worker_id", None)
+        if wid is not None:
+            occupied.add(wid)
+    return occupied
+
+
+def _idle_worker_profile_key(
+    worker: Worker,
+    *,
+    include_cpu: bool,
+    include_gpu_labels: bool,
+) -> Optional[tuple]:
+    """Static hardware/config signature for an idle worker.
+
+    Two idle workers with the same signature produce identical single-worker
+    offer counts and relative GPU selections.
+    """
+    status = getattr(worker, "status", None)
+    if status is None:
+        return None
+    memory = getattr(status, "memory", None)
+    mem_key = (
+        getattr(memory, "total", None),
+        getattr(memory, "is_unified_memory", None),
+    )
+    cpu_key = (
+        getattr(getattr(status, "cpu", None), "total", None) if include_cpu else None
+    )
+    reserved = getattr(worker, "system_reserved", None)
+    reserved_key = (
+        (getattr(reserved, "ram", None), getattr(reserved, "vram", None))
+        if reserved is not None
+        else (None, None)
+    )
+    os_name = getattr(getattr(status, "os", None), "name", None)
+    arch = getattr(getattr(status, "kernel", None), "architecture", None)
+    devices = getattr(status, "gpu_devices", None) or ()
+    gpu_keys = []
+    for gpu in devices:
+        gpu_mem = getattr(gpu, "memory", None)
+        net = getattr(gpu, "network", None)
+        labels_key = None
+        if include_gpu_labels:
+            labels = get_gpu_labels(worker, gpu)
+            labels_key = tuple(sorted(labels.items())) if labels else ()
+        gpu_keys.append(
+            (
+                getattr(gpu, "index", None),
+                getattr(gpu, "device_index", None),
+                getattr(gpu, "device_chip_index", None),
+                getattr(gpu, "type", None),
+                getattr(gpu, "vendor", None),
+                getattr(gpu, "name", None),
+                getattr(gpu, "compute_capability", None),
+                getattr(gpu, "arch_family", None),
+                getattr(gpu, "runtime_version", None),
+                getattr(gpu_mem, "total", None) if gpu_mem else None,
+                getattr(gpu_mem, "is_unified_memory", None) if gpu_mem else None,
+                getattr(net, "status", None) if net else None,
+                bool(getattr(net, "inet", None)) if net else False,
+                is_gpu_in_maintenance(worker, gpu),
+                labels_key,
+            )
+        )
+    return (mem_key, cpu_key, reserved_key, os_name, arch, tuple(gpu_keys))
+
+
+def _rebind_idle_offer(template: OfferSlot, worker: Worker, limit: int) -> OfferSlot:
+    """Rebind an idle-worker template OfferSlot to another identically shaped worker."""
+    slots = min(template.slots, limit)
+    placements = []
+    for candidate in template.placements[:slots]:
+        eligible_by_worker = getattr(candidate, "eligible_gpu_indexes_by_worker", None)
+        remapped_eligible = None
+        if eligible_by_worker:
+            first_indexes = next(iter(eligible_by_worker.values()))
+            remapped_eligible = {worker.id: list(first_indexes)}
+        placements.append(
+            dataclass_replace(
+                candidate,
+                worker=worker,
+                gpu_indexes=(
+                    list(candidate.gpu_indexes)
+                    if candidate.gpu_indexes is not None
+                    else None
+                ),
+                eligible_gpu_indexes_by_worker=remapped_eligible,
+            )
+        )
+    return OfferSlot(
+        worker_id=worker.id,
+        slots=slots,
+        placements=placements,
+        unavailable=None,
+        notes=list(template.notes),
+        blocked_gpus=None,
+        claim=template.claim,
+    )
 
 
 def _reports_no_memory(worker: Worker) -> bool:
@@ -138,25 +263,25 @@ class GroupCapacity:
         # Cache bindings contribute ports; RAM/VRAM come from resource_view.
         self._cache_instances = list(cache_instances)
         self._model_instances = list(model_instances)
-        # None means the caller does not observe Worker ports (evaluation, or
-        # a deployment with no PD bands), and the persisted count against the
-        # configured range stands in. A mapping means it does: a Worker absent
-        # from it could not report, and is not placeable for a member that
-        # needs ports, exactly as on the single-instance path.
+        self._occupied_worker_ids = _occupied_worker_ids(
+            self._model_instances, self._cache_instances
+        )
+        self._reserved_ports_by_worker = port_budget.reserved_ports_by_worker(
+            self._model_instances, self._cache_instances
+        )
+        # None means the caller does not observe Worker ports eagerly (evaluation,
+        # no PD bands, or lazy large-fleet port probing). Probed workers are
+        # tracked individually via ``_probed_port_workers`` so live snapshots can
+        # be enforced incrementally without probing thousands of workers up front.
+        self._eager_ports_observed = port_snapshots is not None
         self._ports_observed = port_snapshots is not None
-        self._port_snapshots = {
-            worker_id: snapshot.model_copy(
-                update={
-                    "unavailable_ports": sorted(
-                        set(snapshot.unavailable_ports)
-                        | port_budget.reserved_ports_on(
-                            worker_id, self._model_instances, self._cache_instances
-                        )
-                    )
-                }
-            )
-            for worker_id, snapshot in (port_snapshots or {}).items()
-        }
+        self._probed_port_workers: Set[int] = set()
+        self._port_snapshots: Dict[int, WorkerPortAvailability] = {}
+        if port_snapshots is not None:
+            for worker_id, snapshot in port_snapshots.items():
+                self._port_snapshots[worker_id] = self._merge_reserved_ports(
+                    worker_id, snapshot
+                )
         self._resource_view = resource_view.with_model_instances(self._model_instances)
         # worker_id -> ports already spoken for there. Computed on first use
         # and kept, because a solve asks about the same workers once per role.
@@ -214,8 +339,49 @@ class GroupCapacity:
         # (projection_key, worker_id, placed_on_worker) -> (limit, OfferSlot).
         # Avoids re-running selectors for identical worker/role state across layers.
         self._worker_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
+        self._idle_profile_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
+        self._role_idle_profile_reusable: Dict[str, bool] = {}
         self._projection_keys: Dict[str, tuple] = {}
         self._incomplete_workers: Dict[str, Set[int]] = {}
+
+    def _merge_reserved_ports(
+        self, worker_id: int, snapshot: WorkerPortAvailability
+    ) -> WorkerPortAvailability:
+        reserved = self._reserved_ports_by_worker.get(worker_id)
+        if not reserved:
+            return snapshot
+        return snapshot.model_copy(
+            update={
+                "unavailable_ports": sorted(set(snapshot.unavailable_ports) | reserved)
+            }
+        )
+
+    def _ports_enforced_for(self, worker_id: int) -> bool:
+        return self._eager_ports_observed or worker_id in self._probed_port_workers
+
+    def apply_live_port_snapshots(
+        self,
+        probed_worker_ids: Sequence[int],
+        snapshots: Mapping[int, WorkerPortAvailability],
+        *,
+        mark_all_observed: bool = False,
+    ) -> None:
+        """Apply live worker port snapshots incrementally and enforce them on
+        subsequent solver passes for the probed workers (or all workers when
+        ``mark_all_observed=True``)."""
+        self._ports_observed = True
+        if mark_all_observed:
+            self._eager_ports_observed = True
+        probed_set = set(probed_worker_ids)
+        self._probed_port_workers.update(probed_set)
+        for worker_id, snapshot in snapshots.items():
+            self._port_snapshots[worker_id] = self._merge_reserved_ports(
+                worker_id, snapshot
+            )
+            self._probed_port_workers.add(worker_id)
+        for worker_id in probed_set:
+            if worker_id not in snapshots:
+                self._port_snapshots.pop(worker_id, None)
 
     def incomplete_workers(self, role: str) -> Set[int]:
         """Workers whose measured slot count for `role` is a lower bound."""
@@ -301,7 +467,9 @@ class GroupCapacity:
         self._committed_layout = self._committed_port_layout(already_placed)
 
         out: Dict[int, int] = {}
-        for worker_id in worker_ids:
+        for idx, worker_id in enumerate(worker_ids):
+            if idx and idx % 128 == 0:
+                await asyncio.sleep(0)
             self._spanning_port_demands.pop((role, worker_id), None)
             worker = eligible.get(worker_id)
             if worker is None:
@@ -909,10 +1077,9 @@ class GroupCapacity:
             self._remember_notes(role, [str(exc)])
             return False, 0, None
         demand = sum(count for count, _ in requests)
-        if (
-            self._ports_observed
-            and demand
-            and any(machine not in self._port_snapshots for machine in workers)
+        if demand and any(
+            self._ports_enforced_for(machine) and machine not in self._port_snapshots
+            for machine in workers
         ):
             self._remember_notes(role, [_port_unknown(workers)])
             return False, demand, None
@@ -980,10 +1147,9 @@ class GroupCapacity:
             return 0
         demand = sum(count for count, _ in requests)
         allowed = offer.slots
-        if (
-            self._ports_observed
-            and demand
-            and any(machine not in self._port_snapshots for machine in workers)
+        if demand and any(
+            self._ports_enforced_for(machine) and machine not in self._port_snapshots
+            for machine in workers
         ):
             self._remember_notes(role, [_port_unknown(workers)])
             return 0
@@ -1053,8 +1219,8 @@ class GroupCapacity:
 
     def _persisted_port_count(self, worker_id: int) -> int:
         if worker_id not in self._ports_taken:
-            self._ports_taken[worker_id] = port_budget.ports_taken_on(
-                worker_id, self._model_instances, self._cache_instances
+            self._ports_taken[worker_id] = len(
+                self._reserved_ports_by_worker.get(worker_id, ())
             )
         return self._ports_taken[worker_id]
 
@@ -1251,7 +1417,7 @@ class GroupCapacity:
             projected.backend_family,
             projected.whole_card_width,
             projected.sglang_local_tp_stages,
-            _canonical_value(getattr(model, "_sglang_pd_launch", None)),
+            _canonical_value(bound_sglang_pd_launch(model)),
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
@@ -1259,6 +1425,72 @@ class GroupCapacity:
         )
         self._projection_keys[role] = key
         return key
+
+    def _can_reuse_idle_profile(self, role: str, projected: _RoleProjection) -> bool:
+        cached = self._role_idle_profile_reusable.get(role)
+        if cached is not None:
+            return cached
+        model = projected.model
+        if getattr(model, "source", None) == SourceEnum.LOCAL_PATH or getattr(
+            model, "gpu_type_selector", None
+        ):
+            self._role_idle_profile_reusable[role] = False
+            return False
+        selector = getattr(model, "gpu_selector", None)
+        if selector and getattr(selector, "gpu_ids", None):
+            self._role_idle_profile_reusable[role] = False
+            return False
+        try:
+            probe_selector = self._selector(
+                projected.model,
+                (),
+                projected.cpu_only,
+                projected.ram_claim,
+                projected.cpu_millicores,
+                backend_family=projected.backend_family,
+                whole_card_width=projected.whole_card_width,
+                sglang_local_tp_stages=projected.sglang_local_tp_stages,
+            )
+            reusable = bool(
+                getattr(probe_selector, "supports_idle_profile_reuse", False)
+            )
+        except Exception:
+            reusable = False
+        self._role_idle_profile_reusable[role] = reusable
+        return reusable
+
+    def _lookup_idle_profile_offer(
+        self,
+        role: str,
+        proj_key: tuple,
+        projected: _RoleProjection,
+        worker: Worker,
+        limit: int,
+    ) -> Tuple[Optional[tuple], Optional[OfferSlot]]:
+        if (
+            len(self._workers) <= _IDLE_PROFILE_CACHE_MIN_WORKERS
+            or not isinstance(worker, Worker)
+            or worker.id in self._occupied_worker_ids
+            or self._resource_view.has_reservation(worker.id)
+            or not self._can_reuse_idle_profile(role, projected)
+        ):
+            return None, None
+        selector = getattr(projected.model, "gpu_selector", None)
+        include_gpu_labels = bool(selector and getattr(selector, "gpu_labels", None))
+        profile_key = _idle_worker_profile_key(
+            worker,
+            include_cpu=projected.cpu_only or projected.cpu_millicores is not None,
+            include_gpu_labels=include_gpu_labels,
+        )
+        if profile_key is None:
+            return None, None
+        full_key = (proj_key, profile_key)
+        entry = self._idle_profile_offer_cache.get(full_key)
+        if entry is not None:
+            cached_limit, template = entry
+            if template.slots >= limit or template.slots < cached_limit:
+                return full_key, _rebind_idle_offer(template, worker, limit)
+        return full_key, None
 
     async def _worker_offer(
         self,
@@ -1269,7 +1501,8 @@ class GroupCapacity:
         limit: int,
         worker_placed_key: tuple,
     ) -> OfferSlot:
-        cache_key = (self._projection_cache_key(role), worker.id, worker_placed_key)
+        proj_key = self._projection_cache_key(role)
+        cache_key = (proj_key, worker.id, worker_placed_key)
         entry = self._worker_offer_cache.get(cache_key)
         if entry is not None:
             cached_limit, cached_offer = entry
@@ -1296,9 +1529,30 @@ class GroupCapacity:
             if cached_offer.slots < cached_limit and cached_offer.unavailable is None:
                 return cached_offer
 
+        idle_profile_key = None
+        if not worker_placed_key:
+            idle_profile_key, rebound = self._lookup_idle_profile_offer(
+                role, proj_key, projected, worker, limit
+            )
+            if rebound is not None:
+                self._worker_offer_cache[cache_key] = (limit, rebound)
+                return rebound
+
         offer = await self._count_offer_slots(projected, [worker], instances, limit)
         if offer.unavailable is None or offer.slots == 0:
             self._worker_offer_cache[cache_key] = (limit, offer)
+        if (
+            idle_profile_key is not None
+            and offer.unavailable is None
+            and offer.blocked_gpus is None
+            and all(
+                isinstance(p, ModelInstanceScheduleCandidate)
+                and not p.subordinate_workers
+                and not p.gpu_addresses
+                for p in offer.placements
+            )
+        ):
+            self._idle_profile_offer_cache[idle_profile_key] = (limit, offer)
         return offer
 
     async def _count_offer_slots(
@@ -1398,7 +1652,7 @@ class GroupCapacity:
                 )
                 # A known command incompatibility is a measured refusal. The
                 # offer loop treats exceptions as unavailable Worker capacity.
-                if model._sglang_pd_launch is not None:
+                if bound_sglang_pd_launch(model) is not None:
                     validate_sglang_dpa_version(
                         model,
                         backend_family=family,

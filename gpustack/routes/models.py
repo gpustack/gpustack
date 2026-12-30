@@ -182,7 +182,6 @@ from gpustack.schemas.model_routes import (
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
 from gpustack.server.services import (
-    ModelRouteService,
     ModelInstanceService,
     ModelService,
     WorkerService,
@@ -210,9 +209,16 @@ from gpustack.server.scaling_scheduler import compute_desired_replicas
 from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.server.lora_adapters_discovery import list_adapters_for_base
 from gpustack.server.lora_model_routes import (
-    cleanup_orphan_lora_routes,
     create_lora_model_routes,
+    delete_deployment_route,
+    has_primary_route,
     is_lora_list_stale,
+    is_primary_route,
+    load_deployment_routes as _own_model_routes,
+    load_model_routes,
+    plan_lora_routes,
+    reconcile_lora_model_routes,
+    serves_other_targets,
 )
 from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.placement import roles_that_must_span
@@ -2573,16 +2579,20 @@ async def _persist_model_create(
         )
     if not model_in.enable_model_route:
         return model
-    await _create_model_route(session, model, grant_owning_org=org_scoped_default)
+    await _create_primary_route(session, model, grant_owning_org=org_scoped_default)
+    await create_lora_model_routes(
+        session,
+        model,
+        access_policy=model.access_policy,
+        generic_proxy=model.generic_proxy,
+    )
     return model
 
 
-async def _create_model_route(
+async def _create_primary_route(
     session: AsyncSession, model: Model, *, grant_owning_org: bool
 ) -> None:
-    """Create the deployment's primary route, its target and its LoRA child
-    routes. Never commits.
-    """
+    """Create the deployment's primary route and its target without committing."""
     model_route = ModelRoute(
         name=model.name,
         description=model.description,
@@ -2661,12 +2671,6 @@ async def _create_model_route(
                 principal_id=model.owner_principal_id,
             )
         )
-    await create_lora_model_routes(
-        session,
-        model,
-        access_policy=model.access_policy,
-        generic_proxy=model.generic_proxy,
-    )
 
 
 def _set_sglang_router_warning(
@@ -2797,97 +2801,21 @@ async def _models_to_export(
     return models
 
 
-async def _primary_routes_by_model_id(
-    session: AsyncSession,
-    models: List[Model],
-    routes: List[ModelRoute],
-) -> Dict[int, ModelRoute]:
-    """Map each model id in ``models`` to its live primary route among ``routes``.
-
-    LoRA child routes carry ``created_model_id`` too, and either the deployment
-    or its route may have been renamed since creation, so identity cannot rely
-    on ``route.name == model.name``. When a route has live targets pointing at
-    the creating model, a target with ``overridden_model_name`` unset identifies
-    the primary route (LoRA child targets set it to ``<base>:<lora>``). For
-    targetless rows, fall back to an exact name match or a name without ``:``.
-    When multiple primary routes exist, prefer the one still named after the
-    model, then the lowest id.
-    """
-    models_by_id = {model.id: model for model in models if model.id is not None}
-    if not models_by_id or not routes:
-        return {}
-    candidates = [
-        route
-        for route in routes
-        if route.deleted_at is None and route.created_model_id in models_by_id
-    ]
-    if not candidates:
-        return {}
-    route_ids = [route.id for route in candidates if route.id is not None]
-    targets_by_route_id: Dict[int, List[Tuple[Optional[int], Optional[str]]]] = {}
-    if route_ids:
-        result = await session.exec(
-            select(
-                ModelRouteTarget.route_id,
-                ModelRouteTarget.model_id,
-                ModelRouteTarget.overridden_model_name,
-            ).where(
-                ModelRouteTarget.route_id.in_(route_ids),
-                ModelRouteTarget.deleted_at.is_(None),
-            )
-        )
-        for route_id, model_id, overridden_model_name in result.all():
-            targets_by_route_id.setdefault(route_id, []).append(
-                (model_id, overridden_model_name)
-            )
-    primaries: Dict[int, ModelRoute] = {}
-    for route in sorted(
-        candidates,
-        key=lambda r: (
-            r.name != models_by_id[r.created_model_id].name,
-            r.id if r.id is not None else float("inf"),
-        ),
-    ):
-        model = models_by_id[route.created_model_id]
-        if model.id in primaries:
-            continue
-        own_targets = [
-            overridden
-            for target_model_id, overridden in targets_by_route_id.get(route.id, ())
-            if target_model_id == model.id
-        ]
-        if own_targets:
-            is_primary = any(overridden is None for overridden in own_targets)
-        else:
-            is_primary = route.name == model.name or ":" not in route.name
-        if is_primary:
-            primaries[model.id] = route
-    return primaries
-
-
-async def _primary_model_route(
-    session: AsyncSession, model: Model, own_routes: List[ModelRoute]
-) -> Optional[ModelRoute]:
-    """The deployment's live primary route among ``own_routes``, if any."""
-    return (await _primary_routes_by_model_id(session, [model], own_routes)).get(
-        model.id
-    )
-
-
 async def _route_backed_model_ids(
     session: AsyncSession, models: List[Model]
 ) -> Set[int]:
-    """Ids among ``models`` whose primary model route still exists."""
-    model_ids = [model.id for model in models if model.id is not None]
-    if not model_ids:
+    """Ids among the single-Org export whose primary route still exists."""
+    models_by_id = {model.id: model for model in models if model.id is not None}
+    if not models_by_id:
         return set()
-    result = await session.exec(
-        select(ModelRoute).where(
-            ModelRoute.created_model_id.in_(model_ids),
-            ModelRoute.deleted_at.is_(None),
-        )
+    routes = await load_model_routes(
+        session, list(models_by_id), models[0].owner_principal_id
     )
-    return set(await _primary_routes_by_model_id(session, models, list(result.all())))
+    return {
+        route.created_model_id
+        for route in routes
+        if is_primary_route(models_by_id[route.created_model_id], route)
+    }
 
 
 async def _cluster_names_by_id(
@@ -3010,34 +2938,6 @@ def _settle_replica_count(
     return _resolve_scheduled_replicas(model_in)
 
 
-async def _own_model_routes(session: AsyncSession, model: Model) -> List[ModelRoute]:
-    """The live routes this deployment created -- its primary route and its
-    LoRA children. The same test the export reads ``enable_model_route`` off,
-    so what a document says about routes and what an import settles agree."""
-    return list(
-        await ModelRoute.all_by_fields(
-            session, {"created_model_id": model.id, "deleted_at": None}
-        )
-    )
-
-
-async def _routes_serving_others(
-    session: AsyncSession, routes: List[ModelRoute], model_id: int
-) -> List[str]:
-    """Names of ``routes`` that also target a deployment other than this one."""
-    if not routes:
-        return []
-    targets = await ModelRouteTarget.all_by_fields(
-        session,
-        {"deleted_at": None},
-        extra_conditions=[
-            ModelRouteTarget.route_id.in_([route.id for route in routes])
-        ],
-    )
-    shared = {target.route_id for target in targets if target.model_id != model_id}
-    return sorted(route.name for route in routes if route.id in shared)
-
-
 async def _overwrite_blockers(
     session: AsyncSession,
     existing: Model,
@@ -3077,15 +2977,14 @@ async def _overwrite_blockers(
                 "shutting down; wait for them to stop before overwriting"
             )
 
-    primary = await _primary_model_route(session, existing, own_routes)
     if model_in.enable_model_route:
-        if primary is None:
+        if not has_primary_route(existing, own_routes):
             try:
                 await _assert_route_name_available(session, model_in, target_org_id)
             except AlreadyExistsException as e:
                 blockers.append(e.message)
         # Keeping the route still reaps the children the document drops.
-        doomed = _dropped_lora_routes(own_routes, existing, model_in, primary=primary)
+        doomed = [route for route, _ in plan_lora_routes(own_routes, model_in).removals]
         detach_before = "removing the adapter(s)"
     else:
         # Disabling it drops every route this deployment owns.
@@ -3093,10 +2992,19 @@ async def _overwrite_blockers(
 
     # Deleting these is safe only because this deployment is stopped; another
     # one attached to the same route need not be.
-    shared = await _routes_serving_others(session, doomed, existing.id)
-    if shared:
+    shared = [route for route in doomed if serves_other_targets(route)]
+    # Never disclose platform route names to a deployment's Org.
+    if any(route.owner_principal_id != target_org_id for route in shared):
         blockers.append(
-            f"model route(s) {', '.join(shared)} also target other "
+            f"a shared platform route still serves this deployment; "
+            f"detach it before {detach_before}"
+        )
+    local = sorted(
+        route.name for route in shared if route.owner_principal_id == target_org_id
+    )
+    if local:
+        blockers.append(
+            f"model route(s) {', '.join(local)} also target other "
             f"deployments; detach them before {detach_before}"
         )
     return blockers
@@ -3119,34 +3027,6 @@ def _pd_cluster_move_blocker(
     ):
         return None
     return "Preview the PD deployment before changing its cluster."
-
-
-def _dropped_lora_routes(
-    own_routes: List[ModelRoute],
-    existing: Model,
-    model_in: ModelCreate,
-    *,
-    primary: Optional[ModelRoute] = None,
-) -> List[ModelRoute]:
-    """The LoRA child routes :func:`cleanup_orphan_lora_routes` would reap once
-    this entry is written: those whose adapter the new ``lora_list`` drops.
-
-    ``lora_route_name_for`` is idempotent, so this reads the same before and
-    after LoRA names are normalized in place.
-    """
-    desired = {
-        lora_route_name_for(existing.name, entry.lora_name)
-        for entry in (model_in.lora_list or [])
-        if entry.lora_name
-    }
-    return [
-        route
-        for route in own_routes
-        if route is not primary
-        and (primary is None or primary.id is None or route.id != primary.id)
-        and ":" in route.name
-        and route.name not in desired
-    ]
 
 
 class _ClusterMaps(NamedTuple):
@@ -3390,12 +3270,9 @@ async def _plan_import(
             await _own_model_routes(session, existing) if existing is not None else []
         )
         if existing is not None:
-            has_primary_route = (
-                await _primary_model_route(session, existing, existing_routes)
-            ) is not None
             plan.current = deployment_entry(
                 existing,
-                has_primary_route,
+                has_primary_route(existing, existing_routes),
                 clusters.names_by_id.get(existing.cluster_id),
             )
 
@@ -3665,35 +3542,22 @@ async def _persist_model_update(
     await _settle_pd_revision_state(session, existing, saved, stopped=True)
 
     own = await _own_model_routes(session, existing)
-    primary = await _primary_model_route(session, existing, own)
     if not model_in.enable_model_route:
         # Safe because an overwrite only reaches a stopped deployment, so
         # nothing is being served through these.
         for route in own:
-            await ModelRouteService(session).delete(route, auto_commit=False)
+            await delete_deployment_route(session, route)
         return existing
-    if primary is None:
-        await _create_model_route(
+    if not has_primary_route(existing, own):
+        await _create_primary_route(
             session,
             existing,
             grant_owning_org=existing.access_policy
             == AccessPolicyEnum.ALLOWED_PRINCIPALS,
         )
-    else:
-        await create_lora_model_routes(
-            session,
-            existing,
-            access_policy=existing.access_policy,
-            generic_proxy=existing.generic_proxy,
-        )
-    # Either way the new lora_list decides which child routes survive: a
-    # rebuilt primary route can still have children left from the old one.
-    await cleanup_orphan_lora_routes(
-        session,
-        existing,
-        exclude_route_ids=(
-            {primary.id} if primary is not None and primary.id is not None else None
-        ),
+    # A rebuilt primary may still have children from the original deployment.
+    await reconcile_lora_model_routes(
+        session, existing, plan=plan_lora_routes(own, existing)
     )
     return existing
 
@@ -4550,6 +4414,20 @@ def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
     return backend_canonicalized_only
 
 
+def _preserve_lora_on_rename(model: Model, model_in: ModelUpdate) -> None:
+    """Carry omitted adapters through normalization under the new base name."""
+    if (
+        "name" in model_in.model_fields_set
+        and model_in.name != model.name
+        and "lora_list" not in model_in.model_fields_set
+        and model.lora_list
+    ):
+        model_in.lora_list = [
+            entry.model_copy(update={"lora_name": entry.lora_name.rsplit(":", 1)[-1]})
+            for entry in normalized_lora_list(model)
+        ]
+
+
 async def _apply_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -4572,6 +4450,7 @@ async def _apply_model_update(
     )
     _validate_categories_update(model_in, model)
     _validate_scaling_schedule_update(model_in, model)
+    _preserve_lora_on_rename(model, model_in)
 
     # Runtime settings belong to their backend. Validate a backend switch
     # against its replacement settings, while preserving fields explicitly
@@ -4656,6 +4535,7 @@ async def _apply_model_update(
     )
 
     model_in.model_fields_set.discard("pd_plan_commit")
+    previous_name, previous_loras = model.name, model.lora_list
     await ModelService(session).update(model, model_in, auto_commit=False)
     if backend_switched and model.meta:
         cleaned_meta = strip_backend_context_meta(model.meta)
@@ -4670,17 +4550,10 @@ async def _apply_model_update(
     # into the mixed one target validation forbids; checked here, the one
     # write that can change the declaration after creation.
     await assert_model_routes_accept_contract(session, model)
-    base_route = await ModelRoute.one_by_fields(
-        session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
-    )
-    if base_route:
-        await create_lora_model_routes(
-            session,
-            model,
-            access_policy=model.access_policy,
-            generic_proxy=model.generic_proxy,
-        )
-        await cleanup_orphan_lora_routes(session, model)
+    if previous_loras != model.lora_list or (
+        model.lora_list and previous_name != model.name
+    ):
+        await reconcile_lora_model_routes(session, model)
     return model
 
 

@@ -40,6 +40,7 @@ from gpustack.schemas.workers import (
     WorkerStatus,
 )
 from gpustack.server import cluster_load, recipes as recipe_service
+from gpustack.server.worker_derived_cache import bump_worker_cache_version
 from gpustack.topology.tree import TopologyLayerSpec, build_topology
 
 
@@ -339,7 +340,7 @@ async def test_cluster_topology_cache_isolates_tenants_and_respects_wal_snapshot
                 async with factory() as s2:
                     s2.add(_make_worker(3, owner_principal_id=10))
                     await s2.commit()
-                cluster_load._invalidate_cluster_load_on_worker_event(
+                bump_worker_cache_version(
                     SimpleNamespace(data=SimpleNamespace(cluster_id=1))
                 )
                 resp = await cluster_topology.get_cluster_topology(
@@ -395,7 +396,7 @@ async def test_inference_backend_inventory_excludes_deleted_and_respects_wal_sna
             async with factory() as s2:
                 s2.add(_make_worker(3, owner_principal_id=10, gpu_type="rocm"))
                 await s2.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 SimpleNamespace(data=SimpleNamespace(cluster_id=1))
             )
             inv2 = await inference_backend._load_worker_gpu_inventory(

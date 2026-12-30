@@ -9,7 +9,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.routes import gateway_metrics
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.server.metrics_collector import (
@@ -30,8 +30,8 @@ PLUGIN_IMAGE_REPORT = (
     '"input_cached_token":0,"request_count":1,"completed":true,'
     '"output_chunk_count":0,"request_content_bytes":0,'
     '"estimated_input_token":2,"started_at":1796788644760,'
-    '"completed_at":1796788644760,"status_code":200,"image_count":2,'
-    '"image_pixel_count":524288,"request_path":"/v1/images/generations",'
+    '"completed_at":1796788644760,"status_code":200,"media_count":2,'
+    '"media_pixels":524288,"request_path":"/v1/images/generations",'
     '"request_method":"POST","model_id":7,"model_route_id":3}'
 )
 
@@ -47,7 +47,7 @@ def clear_buffers():
 async def test_plugin_image_report_is_stored_as_image_generation():
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -63,10 +63,58 @@ async def test_plugin_image_report_is_stored_as_image_generation():
     (rollup,) = _rollups_from_details(list(gateway_details_buffer))
     for metric in (rollup, detail):
         assert metric.operation == OperationEnum.IMAGE_GENERATION
-        assert metric.image_count == 2
-        assert metric.image_pixel_count == 524288
+        assert metric.media_count == 2
+        assert metric.media_pixels == 524288
     # The operation is part of the rollup key, so it is a row of its own.
     assert f".{OperationEnum.IMAGE_GENERATION.value}." in _make_buffer_key(rollup)
+
+
+@pytest.mark.asyncio
+async def test_legacy_pinned_plugin_0_7_0_image_report_aliases_to_media_fields():
+    """Backward compatibility with gpustack-higress-plugins==0.7.0 sending
+    ``image_count`` and ``image_pixel_count`` instead of ``media_count`` /
+    ``media_pixels``."""
+    app = FastAPI()
+    app.include_router(gateway_metrics.router)
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
+
+    legacy_payload = (
+        '{"model":"flux","input_token":0,"output_token":0,"total_token":0,'
+        '"input_cached_token":0,"request_count":1,"completed":true,'
+        '"started_at":1796788644760,"completed_at":1796788644760,'
+        '"status_code":200,"image_count":4,"image_pixel_count":4194304,'
+        '"request_path":"/v1/images/generations","request_method":"POST",'
+        '"model_id":7,"model_route_id":3}'
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/gateway-metrics",
+            content=legacy_payload,
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 200
+    (detail,) = gateway_details_buffer
+    (rollup,) = _rollups_from_details(list(gateway_details_buffer))
+    for metric in (rollup, detail):
+        assert metric.operation == OperationEnum.IMAGE_GENERATION
+        assert metric.media_count == 4
+        assert metric.media_pixels == 4194304
+
+    # Generic fields take precedence when both legacy and generic names are present.
+    both = ModelUsageMetrics.model_validate(
+        {
+            "model": "flux",
+            "image_count": 1,
+            "image_pixel_count": 100,
+            "media_count": 3,
+            "media_pixels": 900,
+        }
+    )
+    assert both.media_count == 3
+    assert both.media_pixels == 900
 
 
 @pytest.mark.parametrize(
@@ -84,6 +132,8 @@ async def test_plugin_image_report_is_stored_as_image_generation():
         ("/v1/rerank", "POST", OperationEnum.RERANK),
         ("/v1/images/generations", "POST", OperationEnum.IMAGE_GENERATION),
         ("/v1/images/edits", "POST", OperationEnum.IMAGE_GENERATION),
+        ("/v1/videos/sync", "POST", OperationEnum.VIDEO_GENERATION),
+        ("/v1/videos", "POST", OperationEnum.VIDEO_GENERATION),
         ("/v1/audio/speech", "POST", OperationEnum.AUDIO_SPEECH),
         ("/v1/audio/transcriptions", "POST", OperationEnum.AUDIO_TRANSCRIPTION),
         ("/v1/images/generations/", "POST", OperationEnum.IMAGE_GENERATION),
@@ -115,3 +165,35 @@ async def test_reported_operation_is_not_overridden():
 
     (rollup,) = _rollups_from_details(list(gateway_details_buffer))
     assert rollup.operation == OperationEnum.EMBEDDING
+
+
+@pytest.mark.asyncio
+async def test_plugin_sync_video_report_is_stored_as_video_generation():
+    app = FastAPI()
+    app.include_router(gateway_metrics.router)
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
+
+    payload = (
+        '{"model":"minimax-h3","request_count":1,"completed":true,'
+        '"started_at":1796788644760,"completed_at":1796788652760,'
+        '"media_count":2,"output_duration_ms":10000,"media_width":768,'
+        '"media_height":1344,"request_path":"/v1/videos/sync",'
+        '"request_method":"POST","model_id":7,"model_route_id":21}'
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/gateway-metrics",
+            content=payload,
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 200
+    (detail,) = gateway_details_buffer
+    (rollup,) = _rollups_from_details(list(gateway_details_buffer))
+    assert rollup.operation == OperationEnum.VIDEO_GENERATION
+    assert rollup.media_count == 2
+    assert rollup.output_duration_ms == 10000
+    assert (detail.media_width, detail.media_height) == (768, 1344)
+    assert f".{OperationEnum.VIDEO_GENERATION.value}." in _make_buffer_key(rollup)
