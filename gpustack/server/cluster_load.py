@@ -51,6 +51,23 @@ def worker_cache_version() -> int:
     return _worker_cache_version
 
 
+async def release_clean_read_transaction(session: Any) -> bool:
+    """End an open clean read transaction on any dialect so its pooled DB
+    connection is returned before waiting on a singleflight lock or invoking a
+    helper that acquires its own session."""
+    if not isinstance(session, AsyncSession):
+        return False
+    if session.new or session.dirty or session.deleted:
+        return False
+    if not session.in_transaction():
+        return True
+    sync_session = getattr(session, "sync_session", session)
+    if not getattr(sync_session, "expire_on_commit", True) or not session.identity_map:
+        await session.commit()
+        return True
+    return False
+
+
 async def prepare_worker_cache_read(
     session: Any,
     *,
