@@ -3,9 +3,17 @@ import logging
 from typing import List, Optional
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 logger = logging.getLogger(__name__)
+
+_PATH_PROBE_CONCURRENCY = 8
+
+
+def _order_workers_ready_first(workers: List[Worker]) -> List[Worker]:
+    ready = [w for w in workers if getattr(w, "state", None) == WorkerStateEnum.READY]
+    other = [w for w in workers if getattr(w, "state", None) != WorkerStateEnum.READY]
+    return ready + other
 
 
 class WorkerPathCheckError(RuntimeError):
@@ -104,22 +112,39 @@ class WorkerSelector:
                 )
                 return worker, None
 
-        tasks = [asyncio.create_task(check_worker(worker)) for worker in workers]
-        failed_workers = []
+        ordered = _order_workers_ready_first(workers)
+        worker_iter = iter(ordered)
+        in_flight: set[asyncio.Task] = set()
+        failed_workers: List[str] = []
+
+        def _refill() -> None:
+            while len(in_flight) < _PATH_PROBE_CONCURRENCY:
+                nxt = next(worker_iter, None)
+                if nxt is None:
+                    break
+                in_flight.add(asyncio.create_task(check_worker(nxt)))
+
         try:
-            for completed_task in asyncio.as_completed(tasks):
-                worker, exists = await completed_task
-                if exists:
-                    logger.info(f"Found path {path} on worker {worker.id}")
-                    return worker
-                if exists is None:
-                    failed_workers.append(worker.name)
+            _refill()
+            while in_flight:
+                done, in_flight = await asyncio.wait(
+                    in_flight, return_when=asyncio.FIRST_COMPLETED
+                )
+                for completed_task in done:
+                    worker, exists = completed_task.result()
+                    if exists:
+                        logger.info(f"Found path {path} on worker {worker.id}")
+                        return worker
+                    if exists is None:
+                        failed_workers.append(worker.name)
+                _refill()
         finally:
             # Finish outstanding probes before the caller closes its HTTP client.
-            for task in tasks:
+            for task in in_flight:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
 
         if failed_workers:
             raise WorkerPathCheckError(

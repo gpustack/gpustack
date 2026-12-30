@@ -6,15 +6,16 @@ import json
 import logging
 import os
 import queue
+import time
 from types import SimpleNamespace
-from typing import Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
+from typing import Any, Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import Text, cast, literal_column, or_
+from sqlalchemy import Text, cast, or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
-from sqlalchemy.orm import defer, selectinload, undefer
+from sqlalchemy.orm import defer, load_only, selectinload, undefer
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
@@ -173,7 +174,9 @@ from gpustack.utils.model_instance_workers import (
     worker_supports_model_instance_workloads,
 )
 
-from gpustack.server.bus import Event, EventType
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import Event, EventType, event_bus
+from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.db import async_session
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
@@ -224,7 +227,7 @@ from gpustack.utils.sglang_cuda_graph import sglang_memory_parameters
 from gpustack.utils.version import version_in_range
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 logger = logging.getLogger(__name__)
 
@@ -295,17 +298,35 @@ class Scheduler:
         await self._enqueue_pending_instances()
 
         # Only creations and committed Router recovery handoffs use the fast path.
-        async for event in ModelInstance.subscribe(
-            source="scheduler",
-            event_types={EventType.CREATED, EventType.UPDATED},
-            replay_existing=False,
-            event_filter=_scheduler_instance_event,
-        ):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            # Single-instance path; the IntervalTrigger above is still the
-            # full-scan fallback for anything missed here.
-            await self._enqueue_event_instance(event.data)
+        eval_sem = asyncio.Semaphore(_EVENT_EVALUATION_CONCURRENCY)
+        eval_tasks: set[asyncio.Task] = set()
+
+        async def _run_event_eval(instance_data: Optional[ModelInstance]):
+            async with eval_sem:
+                await self._enqueue_event_instance(instance_data)
+
+        try:
+            async for event in ModelInstance.subscribe(
+                source="scheduler",
+                event_types={EventType.CREATED, EventType.UPDATED},
+                replay_existing=False,
+                event_filter=_scheduler_instance_event,
+            ):
+                if event.type == EventType.HEARTBEAT:
+                    continue
+                # Single-instance path; the IntervalTrigger above is still the
+                # full-scan fallback for anything missed here.
+                task = asyncio.create_task(_run_event_eval(event.data))
+                eval_tasks.add(task)
+                task.add_done_callback(eval_tasks.discard)
+            if eval_tasks:
+                await asyncio.gather(*list(eval_tasks), return_exceptions=True)
+        except BaseException:
+            for task in list(eval_tasks):
+                task.cancel()
+            if eval_tasks:
+                await asyncio.gather(*list(eval_tasks), return_exceptions=True)
+            raise
 
     async def _enqueue_pending_instances(self):
         """
@@ -428,15 +449,7 @@ class Scheduler:
                     _needs_remote_worker_evaluation(model)
                     and model.cluster_id is not None
                 ):
-                    workers = await Worker.all_by_fields(
-                        session,
-                        fields={"cluster_id": model.cluster_id},
-                        extra_conditions=[Worker.deleted_at.is_(None)],
-                        options=[defer(Worker.status)],
-                    )
-                    sorted_workers = await prioritize_workers_with_model_files(
-                        session, model, workers
-                    )
+                    sorted_workers = await _load_remote_eval_workers(session, model)
                 else:
                     sorted_workers = []
                 await end_read_transaction(session)
@@ -889,33 +902,17 @@ class Scheduler:
                     ):
                         return
                     group_path = False
-                    candidate, messages = await find_candidate(
+                    candidate, messages = await self._find_and_validate_candidate(
                         session,
-                        self._config,
                         model,
+                        model_instance,
                         workers,
                         model_instances,
-                        role=model_instance.role,
-                        exclude_instance_id=model_instance.id,
-                        managed_sglang=get_model_instance_workloads(model_instance)
-                        is not None,
-                        group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
-                        **extra_context,
+                        extra_context=extra_context,
+                        remaining_hydrate_ids=loaded.remaining_hydrate_ids,
+                        light_by_id=loaded.light_by_id,
                     )
-                    if candidate and (
-                        error := await _validate_placements(
-                            session,
-                            model,
-                            [model_instance],
-                            {model_instance.id: candidate},
-                            workers,
-                            families_by_owner.get(
-                                getattr(model, "owner_principal_id", None)
-                            ),
-                        )
-                    ):
-                        candidate, messages = None, [error]
                 except Exception as e:
                     if group_path:
                         # Group setup and solver failures are handled by the queue.
@@ -987,8 +984,63 @@ class Scheduler:
                     f"{model_instance.worker_name} gpu {candidate.gpu_indexes}"
                 )
 
+    async def _find_and_validate_candidate(
+        self,
+        session: AsyncSession,
+        model: Model,
+        model_instance: ModelInstance,
+        workers: List[Worker],
+        model_instances: List[ModelInstance],
+        *,
+        families_by_owner: ScopedBackendFamilies,
+        extra_context: Dict[str, Any],
+        remaining_hydrate_ids: Sequence[int] = (),
+        light_by_id: Optional[Mapping[int, Worker]] = None,
+    ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
+        async def _try_with(
+            fleet: List[Worker],
+        ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
+            cand, msgs = await find_candidate(
+                session,
+                self._config,
+                model,
+                fleet,
+                model_instances,
+                role=model_instance.role,
+                exclude_instance_id=model_instance.id,
+                managed_sglang=get_model_instance_workloads(model_instance) is not None,
+                group_id=getattr(model_instance, "group_id", None),
+                families_by_owner=families_by_owner,
+                **extra_context,
+            )
+            if cand and (
+                error := await _validate_placements(
+                    session,
+                    model,
+                    [model_instance],
+                    {model_instance.id: cand},
+                    fleet,
+                    families_by_owner.get(getattr(model, "owner_principal_id", None)),
+                )
+            ):
+                return None, [error]
+            return cand, msgs
+
+        candidate, messages = await _try_with(workers)
+        if remaining_hydrate_ids and (
+            candidate is None or getattr(candidate, "overcommit", False)
+        ):
+            extra_workers = await _hydrate_workers_by_ids(
+                session, remaining_hydrate_ids, light_by_id=light_by_id
+            )
+            await end_read_transaction(session)
+            workers.extend(extra_workers)
+            candidate, messages = await _try_with(workers)
+        return candidate, messages
+
 
 _WORKER_HYDRATE_CHUNK_SIZE = 200
+_UNSCOPED_CANDIDATE_SAMPLE_SIZE = 128
 _METADATA_FILTER_TYPES = (
     ClusterFilter,
     GPUMatchingFilter,
@@ -1005,10 +1057,14 @@ class _LoadedSchedulingWorkers:
     topology_workers: Optional[List[Worker]] = None
     state_message: str = ""
     prefilter_messages: List[str] = None
+    remaining_hydrate_ids: List[int] = None
+    light_by_id: Optional[Dict[int, Worker]] = None
 
     def __post_init__(self):
         if self.prefilter_messages is None:
             self.prefilter_messages = []
+        if self.remaining_hydrate_ids is None:
+            self.remaining_hydrate_ids = []
 
 
 def _needs_remote_worker_evaluation(model: Union[Model, ModelSpec]) -> bool:
@@ -1111,6 +1167,12 @@ def _extract_raw_topology_facts(raw_status: object) -> Optional[Dict[str, str]]:
     return facts if isinstance(facts, dict) else None
 
 
+def _extract_raw_topology_facts_batch(
+    rows: Sequence[Tuple[int, object]],
+) -> Dict[int, Optional[Dict[str, str]]]:
+    return {wid: _extract_raw_topology_facts(raw_status) for wid, raw_status in rows}
+
+
 async def _load_topology_workers(
     session: AsyncSession,
     light_workers: Sequence[Worker],
@@ -1120,27 +1182,63 @@ async def _load_topology_workers(
 ) -> List[Worker]:
     """Build a cluster-wide worker list for topology resolution without
     hydrating full ``WorkerStatus`` on non-candidate workers."""
-    missing_ids = sorted(
-        {
-            w.id
-            for w in light_workers
-            if getattr(w, "id", None) is not None and w.id not in hydrated_by_id
-        }
+    from gpustack.server.cache import (
+        fast_memory_cache_dict_and_affixes,
+        get_cache_by_key_sync,
     )
+    from gpustack.server.cluster_load import (
+        raw_worker_status_text_column,
+        session_dialect_name,
+    )
+    from gpustack.server.services import WorkerService
+
     facts_by_id: Dict[int, Optional[Dict[str, str]]] = {}
+    missing_ids: List[int] = []
+    has_real_session = session_dialect_name(session) is not None
+    fast_dict, key_prefix, key_suffix = (
+        fast_memory_cache_dict_and_affixes(WorkerService.get_by_id)
+        if has_real_session
+        else (None, "", "")
+    )
+    for worker in light_workers:
+        wid = getattr(worker, "id", None)
+        if wid is None or wid in hydrated_by_id:
+            continue
+        cached = (
+            (
+                fast_dict.get(f"{key_prefix}{wid}{key_suffix}")
+                if fast_dict is not None
+                else get_cache_by_key_sync(WorkerService.get_by_id, wid)
+            )
+            if has_real_session
+            else None
+        )
+        if _cached_worker_matches_light(cached, worker):
+            facts = getattr(cached.status, "topology_facts", None)
+            facts_by_id[wid] = facts if isinstance(facts, dict) else None
+        else:
+            missing_ids.append(wid)
+    missing_ids = sorted(set(missing_ids))
+
     if missing_ids and callable(getattr(session, "exec", None)):
         try:
             for start in range(0, len(missing_ids), _WORKER_HYDRATE_CHUNK_SIZE):
                 chunk = missing_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
                 res = await session.exec(
-                    select(Worker.id, literal_column("workers.status"))
+                    select(Worker.id, raw_worker_status_text_column())
                     .where(Worker.id.in_(chunk))
                     .execution_options(autoflush=False)
                 )
                 rows = res.all() if res is not None else []
-                if isinstance(rows, list):
-                    for wid, raw_status in rows:
-                        facts_by_id[wid] = _extract_raw_topology_facts(raw_status)
+                if isinstance(rows, list) and rows:
+                    if len(rows) > 100:
+                        facts_by_id.update(
+                            await asyncio.to_thread(
+                                _extract_raw_topology_facts_batch, rows
+                            )
+                        )
+                    else:
+                        facts_by_id.update(_extract_raw_topology_facts_batch(rows))
                 if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
                     await asyncio.sleep(0)
         except Exception as e:
@@ -1201,19 +1299,497 @@ async def _prefilter_metadata_messages(
     return [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
 
 
+def _utc_timestamp(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _cached_worker_matches_light(cached: Any, light: Worker) -> bool:
+    if cached is None:
+        return False
+    cd = getattr(cached, "__dict__", None)
+    if cd is not None and "_eval_cache_immutable" in cd:
+        if cd.get("status") is None or cd.get("deleted_at") is not None:
+            return False
+        cached_updated = cd.get("updated_at")
+        cached_state = cd.get("state")
+        cached_labels = cd.get("labels")
+        cached_unreachable = cd.get("unreachable", False)
+        cached_maintenance = cd.get("maintenance")
+        cached_version = cd.get("worker_version")
+    else:
+        if (
+            getattr(cached, "status", None) is None
+            or getattr(cached, "deleted_at", None) is not None
+        ):
+            return False
+        cached_updated = getattr(cached, "updated_at", None)
+        cached_state = getattr(cached, "state", None)
+        cached_labels = getattr(cached, "labels", None)
+        cached_unreachable = getattr(cached, "unreachable", False)
+        cached_maintenance = getattr(cached, "maintenance", None)
+        cached_version = getattr(cached, "worker_version", None)
+
+    light_ts = _utc_timestamp(getattr(light, "updated_at", None))
+    cached_ts = _utc_timestamp(cached_updated)
+    if light_ts is None or cached_ts is None or cached_ts < light_ts:
+        return False
+    return (
+        cached_state == getattr(light, "state", None)
+        and cached_labels == getattr(light, "labels", None)
+        and bool(cached_unreachable) == bool(getattr(light, "unreachable", False))
+        and cached_maintenance == getattr(light, "maintenance", None)
+        and cached_version == getattr(light, "worker_version", None)
+    )
+
+
+async def _hydrate_deferred_status_chunks(
+    session: AsyncSession,
+    snapshot_by_id: Mapping[int, Tuple[datetime, Any]],
+    ttl: int,
+    workers: List[Worker],
+) -> List[int]:
+    """Load worker rows without ``status`` JSON and re-attach verified snapshots."""
+    from gpustack.server.cache import set_cache_by_key_sync
+    from gpustack.server.cluster_load import _cached_ts_not_older
+    from gpustack.server.services import WorkerService, get_worker_commit_gen
+    from gpustack.server.worker_status_buffer import _detach_worker_for_cache
+
+    fallback_ids: List[int] = []
+    deferred_ids = list(snapshot_by_id.keys())
+    for start in range(0, len(deferred_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+        chunk = deferred_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+        commit_gens_before = {wid: get_worker_commit_gen(wid) for wid in chunk}
+        batch = await Worker.all_by_ids(session, chunk, options=[defer(Worker.status)])
+        for worker in batch:
+            wid = getattr(worker, "id", None)
+            snap = snapshot_by_id.get(wid) if wid is not None else None
+            if snap is None or not _cached_ts_not_older(snap[0], worker.updated_at):
+                if wid is not None:
+                    fallback_ids.append(wid)
+                continue
+            set_committed_value(worker, "status", snap[1])
+            cached = None
+            if get_worker_commit_gen(wid) == commit_gens_before.get(wid, 0):
+                cached = _detach_worker_for_cache(session, worker)
+                if cached is not None:
+                    set_cache_by_key_sync(
+                        WorkerService.get_by_id, wid, value=cached, ttl=ttl
+                    )
+            workers.append(cached if cached is not None else worker)
+        if start + _WORKER_HYDRATE_CHUNK_SIZE < len(deferred_ids):
+            await asyncio.sleep(0)
+    return fallback_ids
+
+
 async def _hydrate_workers_by_ids(
-    session: AsyncSession, worker_ids: Sequence[int]
+    session: AsyncSession,
+    worker_ids: Sequence[int],
+    light_by_id: Optional[Mapping[int, Worker]] = None,
 ) -> List[Worker]:
+    from gpustack.server.cache import (
+        fast_memory_cache_dict_and_affixes,
+        get_cache_by_key_sync,
+        is_distributed_cache_enabled,
+        set_cache_by_key_sync,
+    )
+    from gpustack.server.cluster_load import (
+        get_worker_status_snapshot,
+        record_worker_status_snapshot,
+        session_dialect_name,
+    )
+    from gpustack.server.services import WorkerService, get_worker_commit_gen
+    from gpustack.server.worker_status_buffer import (
+        _HA_STATUS_CACHE_TTL_SECONDS,
+        _SINGLE_NODE_STATUS_CACHE_TTL_SECONDS,
+        _detach_worker_for_cache,
+    )
+
     workers: List[Worker] = []
-    for start in range(0, len(worker_ids), _WORKER_HYDRATE_CHUNK_SIZE):
-        chunk = worker_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+    missing_ids: List[int] = []
+    snapshot_by_id: Dict[int, Tuple[datetime, Any]] = {}
+    has_real_session = session_dialect_name(session) is not None
+    if light_by_id and has_real_session:
+        fast_dict, key_prefix, key_suffix = fast_memory_cache_dict_and_affixes(
+            WorkerService.get_by_id
+        )
+        for wid in worker_ids:
+            light = light_by_id.get(wid)
+            if light is None:
+                missing_ids.append(wid)
+                continue
+            cached = (
+                fast_dict.get(f"{key_prefix}{wid}{key_suffix}")
+                if fast_dict is not None
+                else get_cache_by_key_sync(WorkerService.get_by_id, wid)
+            )
+            if _cached_worker_matches_light(cached, light):
+                workers.append(cached)
+                continue
+            snap = get_worker_status_snapshot(
+                wid, getattr(light, "updated_at", None), require_model=True
+            )
+            if snap is not None:
+                snapshot_by_id[wid] = snap
+            else:
+                missing_ids.append(wid)
+    else:
+        missing_ids = list(worker_ids)
+
+    ttl = (
+        _HA_STATUS_CACHE_TTL_SECONDS
+        if is_distributed_cache_enabled()
+        else _SINGLE_NODE_STATUS_CACHE_TTL_SECONDS
+    )
+    if snapshot_by_id:
+        missing_ids.extend(
+            await _hydrate_deferred_status_chunks(session, snapshot_by_id, ttl, workers)
+        )
+
+    for start in range(0, len(missing_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+        chunk = missing_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+        commit_gens_before = {wid: get_worker_commit_gen(wid) for wid in chunk}
         batch = await Worker.all_by_ids(
             session, chunk, options=[undefer(Worker.status)]
         )
-        workers.extend(batch)
-        if start + _WORKER_HYDRATE_CHUNK_SIZE < len(worker_ids):
+        for worker in batch:
+            wid = getattr(worker, "id", None)
+            cached = None
+            if (
+                has_real_session
+                and wid is not None
+                and get_worker_commit_gen(wid) == commit_gens_before.get(wid, 0)
+            ):
+                cached = _detach_worker_for_cache(session, worker)
+                if cached is not None:
+                    set_cache_by_key_sync(
+                        WorkerService.get_by_id, wid, value=cached, ttl=ttl
+                    )
+                    record_worker_status_snapshot(wid, cached.updated_at, cached.status)
+            workers.append(cached if cached is not None else worker)
+        if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
             await asyncio.sleep(0)
     return workers
+
+
+def _pre_rank_unscoped_worker_ids(
+    model: Union[Model, ModelSpec],
+    eligible_ids: Sequence[int],
+    model_instances: Sequence[ModelInstance],
+    sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
+) -> Tuple[List[int], List[int]]:
+    """Split large unscoped candidate IDs into a priority sample and remainder
+    using only lightweight placement counts, avoiding full ``Worker.status``
+    hydration for the rest of the fleet unless the top sample fails."""
+    model_id = getattr(model, "id", None)
+    current_counts: Dict[int, int] = {}
+    total_counts: Dict[int, int] = {}
+    for mi in model_instances:
+        for wid in member_worker_ids(mi):
+            total_counts[wid] = total_counts.get(wid, 0) + 1
+            if model_id is not None and mi.model_id == model_id:
+                current_counts[wid] = current_counts.get(wid, 0) + 1
+
+    strategy = getattr(model, "placement_strategy", None)
+    is_binpack = getattr(strategy, "value", strategy) == "binpack"
+
+    def _key(wid: int) -> Tuple[int, int, int]:
+        cur = current_counts.get(wid, 0)
+        tot = total_counts.get(wid, 0)
+        if is_binpack:
+            return (0 if tot > 0 else 1, -tot, wid)
+        return (cur, tot, wid)
+
+    ordered = sorted(eligible_ids, key=_key)
+    return ordered[:sample_size], ordered[sample_size:]
+
+
+def _can_presample_scheduling_workers(
+    model: Union[Model, ModelSpec],
+    model_instance: ModelInstance,
+    eligible_ids: Sequence[int],
+    revision_id: Optional[int],
+) -> bool:
+    return (
+        revision_id is None
+        and len(eligible_ids) > _UNSCOPED_CANDIDATE_SAMPLE_SIZE
+        and not model.gpu_selector
+        and not model.worker_selector
+        and not getattr(model, "roles", None)
+        and getattr(model_instance, "role", None) is None
+        and not getattr(model, "gather", None)
+    )
+
+
+_EVENT_EVALUATION_CONCURRENCY = 8
+_REMOTE_EVAL_WORKER_HYDRATE_LIMIT = 64
+_LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS = 1.5
+_LIGHT_WORKER_SUMMARY_CACHE: Dict[
+    Tuple[int, Optional[int]], Tuple[float, List[Any]]
+] = {}
+
+
+def clear_light_worker_summary_cache() -> None:
+    """Clear the short-lived scheduler worker metadata snapshot cache."""
+    _LIGHT_WORKER_SUMMARY_CACHE.clear()
+
+
+def _invalidate_light_worker_summary_cache_on_commit(_event: Any) -> None:
+    _LIGHT_WORKER_SUMMARY_CACHE.clear()
+
+
+register_post_commit_hook("worker", _invalidate_light_worker_summary_cache_on_commit)
+event_bus.add_remote_event_listener(
+    "worker", _invalidate_light_worker_summary_cache_on_commit
+)
+register_cache_clear_hook(clear_light_worker_summary_cache)
+
+
+def _light_worker_summary_cache_key(
+    session: AsyncSession,
+    fields: Optional[Dict[str, Any]],
+    extra_conditions: Optional[Sequence[Any]],
+) -> Optional[Tuple[int, Optional[int]]]:
+    """Return a cache key for standard active-worker scans, or None otherwise."""
+    bind = getattr(session, "bind", None)
+    if bind is None:
+        return None
+    fdict = fields or {}
+    if set(fdict.keys()) - {"cluster_id", "deleted_at"}:
+        return None
+    if "deleted_at" in fdict and fdict["deleted_at"] is not None:
+        return None
+    conds = list(extra_conditions or ())
+    if "deleted_at" in fdict:
+        if conds:
+            return None
+    else:
+        if len(conds) != 1 or str(conds[0]) != "workers.deleted_at IS NULL":
+            return None
+    return (id(bind), fdict.get("cluster_id"))
+
+
+_REMOTE_EVAL_WORKER_OPTIONS = [
+    load_only(
+        Worker.id,
+        Worker.name,
+        Worker.cluster_id,
+        Worker.state,
+        Worker.ip,
+        Worker.advertise_address,
+        Worker.port,
+        Worker.proxy_mode,
+        Worker.proxy_address,
+        Worker.token,
+        Worker.unreachable,
+        Worker.maintenance,
+        Worker.labels,
+        Worker.deleted_at,
+    )
+]
+
+
+async def _load_remote_eval_workers(
+    session: AsyncSession, model: Model
+) -> List[Worker]:
+    """Load candidate workers for remote metadata probing without hydrating
+    ``Worker.status`` or the entire fleet on large clusters."""
+    from gpustack.server.cluster_load import session_dialect_name
+
+    if model.cluster_id is None:
+        return []
+    worker_fields = {"cluster_id": model.cluster_id}
+    if not session_dialect_name(session):
+        workers = await Worker.all_by_fields(
+            session,
+            fields=worker_fields,
+            extra_conditions=[Worker.deleted_at.is_(None)],
+            options=_REMOTE_EVAL_WORKER_OPTIONS,
+        )
+        return await prioritize_workers_with_model_files(session, model, workers)
+
+    light_workers = await _load_light_worker_summaries(
+        session,
+        fields=worker_fields,
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    if not light_workers:
+        return []
+
+    selector = getattr(model, "worker_selector", None) or {}
+    if selector:
+        matched = [
+            w
+            for w in light_workers
+            if (labels := getattr(w, "labels", None))
+            and all(labels.get(k) == v for k, v in selector.items())
+        ]
+        if matched:
+            light_workers = matched
+
+    ready_file_worker_ids: Set[int] = set()
+    source_index = getattr(model, "model_source_index", None)
+    if source_index:
+        model_files = await ModelFileService(session).get_by_source_index(source_index)
+        ready_file_worker_ids = {
+            mf.worker_id
+            for mf in (model_files or ())
+            if mf.state == ModelFileStateEnum.READY
+        }
+
+    def _eval_rank(w: Any) -> Tuple[int, int, int]:
+        has_file = 0 if w.id in ready_file_worker_ids else 1
+        is_ready = 0 if getattr(w, "state", None) == WorkerStateEnum.READY else 1
+        return (has_file, is_ready, w.id or 0)
+
+    ordered = sorted(light_workers, key=_eval_rank)
+    is_local_path = getattr(model, "source", None) == SourceEnum.LOCAL_PATH
+    if is_local_path:
+        # Local paths may reside on any worker in the fleet; keep every worker
+        # in rank order while loading only connection fields (no Worker.status).
+        ordered_ids = [w.id for w in ordered if getattr(w, "id", None) is not None]
+        by_id: Dict[int, Worker] = {}
+        for start in range(0, len(ordered_ids), _WORKER_HYDRATE_CHUNK_SIZE):
+            chunk = ordered_ids[start : start + _WORKER_HYDRATE_CHUNK_SIZE]
+            batch = await Worker.all_by_ids(
+                session, chunk, options=_REMOTE_EVAL_WORKER_OPTIONS
+            )
+            for worker in batch:
+                if worker.id is not None:
+                    by_id[worker.id] = worker
+            if start + _WORKER_HYDRATE_CHUNK_SIZE < len(ordered_ids):
+                await asyncio.sleep(0)
+        return [by_id[wid] for wid in ordered_ids if wid in by_id]
+
+    if len(ordered) > _REMOTE_EVAL_WORKER_HYDRATE_LIMIT:
+        # Always include every READY-file worker plus enough READY fallbacks.
+        file_workers = [w for w in ordered if w.id in ready_file_worker_ids]
+        rest = [w for w in ordered if w.id not in ready_file_worker_ids][
+            : max(0, _REMOTE_EVAL_WORKER_HYDRATE_LIMIT - len(file_workers))
+        ]
+        selected = file_workers + rest
+    else:
+        selected = ordered
+
+    light_by_id = {w.id: w for w in selected if getattr(w, "id", None) is not None}
+    return await _hydrate_workers_by_ids(
+        session,
+        list(light_by_id.keys()),
+        light_by_id=light_by_id,
+    )
+
+
+def _build_light_worker_summaries(rows) -> List[Any]:
+    from gpustack.server.cluster_load import (
+        parse_raw_labels,
+        parse_raw_maintenance,
+    )
+
+    return [
+        SimpleNamespace(
+            id=row[0],
+            name=row[1],
+            cluster_id=row[2],
+            state=row[3],
+            labels=parse_raw_labels(row[4]),
+            unreachable=row[5],
+            maintenance=parse_raw_maintenance(row[6]),
+            worker_version=row[7],
+            updated_at=row[8],
+            deleted_at=row[9],
+            system_principal_id=row[10],
+            owner_principal_id=row[11],
+            provider=row[12],
+        )
+        for row in rows
+    ]
+
+
+async def _load_light_worker_summaries(
+    session: AsyncSession,
+    *,
+    fields: Optional[Dict[str, Any]] = None,
+    extra_conditions: Optional[Sequence[Any]] = None,
+) -> List[Any]:
+    """Query lightweight worker metadata rows without ORM hydration or heavy
+    JSON/Pydantic column decoding, falling back to ``Worker.all_by_fields`` for
+    mocked sessions."""
+    from gpustack.server.cluster_load import (
+        prepare_worker_cache_read,
+        raw_worker_labels_text_column,
+        raw_worker_maintenance_text_column,
+        session_dialect_name,
+        worker_cache_version,
+    )
+
+    if session_dialect_name(session) is None:
+        return await Worker.all_by_fields(
+            session,
+            fields=fields or {},
+            extra_conditions=list(extra_conditions or []),
+            options=[defer(Worker.status)],
+        )
+
+    cache_key = _light_worker_summary_cache_key(session, fields, extra_conditions)
+    if cache_key is not None:
+        cached = _LIGHT_WORKER_SUMMARY_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and (time.monotonic() - cached[0]) < _LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS
+        ):
+            return list(cached[1])
+
+    cache_version = (
+        await prepare_worker_cache_read(session, allow_commit=False)
+        if cache_key is not None
+        else None
+    )
+    stmt = select(
+        Worker.id,
+        Worker.name,
+        Worker.cluster_id,
+        Worker.state,
+        raw_worker_labels_text_column(),
+        Worker.unreachable,
+        raw_worker_maintenance_text_column(),
+        Worker.worker_version,
+        Worker.updated_at,
+        Worker.deleted_at,
+        Worker.system_principal_id,
+        Worker.owner_principal_id,
+        Worker.provider,
+    )
+    for key, value in (fields or {}).items():
+        col_attr = getattr(Worker, key)
+        stmt = stmt.where(col_attr.is_(None) if value is None else col_attr == value)
+    for cond in extra_conditions or ():
+        stmt = stmt.where(cond)
+
+    conn = await session.connection()
+    rows = (await conn.execute(stmt)).fetchall()
+    if len(rows) > 100:
+        summaries = await asyncio.to_thread(_build_light_worker_summaries, rows)
+    else:
+        summaries = _build_light_worker_summaries(rows)
+    if (
+        cache_key is not None
+        and cache_version is not None
+        and worker_cache_version() == cache_version
+    ):
+        if len(_LIGHT_WORKER_SUMMARY_CACHE) >= 32:
+            _LIGHT_WORKER_SUMMARY_CACHE.clear()
+        _LIGHT_WORKER_SUMMARY_CACHE[cache_key] = (time.monotonic(), summaries)
+    return list(summaries)
 
 
 async def _load_scheduling_workers(
@@ -1224,23 +1800,25 @@ async def _load_scheduling_workers(
     *,
     revision_id: Optional[int] = None,
 ) -> _LoadedSchedulingWorkers:
-    """Two-phase worker loader for scheduling: query cluster metadata with
-    ``Worker.status`` deferred, then hydrate full ``Worker.status`` only for
+    """Two-phase worker loader for scheduling: query cluster metadata via a
+    lightweight column projection, then hydrate full ``Worker.status`` only for
     READY selector-matching candidates (and existing cohort workers) in bounded
     chunks that yield between batches."""
     cluster_id = getattr(model, "cluster_id", None)
-    worker_fields = {"cluster_id": cluster_id} if cluster_id is not None else {}
-    light_workers = await Worker.all_by_fields(
+    worker_fields: Dict[str, Any] = {"deleted_at": None}
+    if cluster_id is not None:
+        worker_fields["cluster_id"] = cluster_id
+    light_workers = await _load_light_worker_summaries(
         session,
         fields=worker_fields,
-        extra_conditions=[Worker.deleted_at.is_(None)],
-        options=[defer(Worker.status)],
+        extra_conditions=[],
     )
     if not light_workers:
         return _LoadedSchedulingWorkers(
             workers=[], retry_workers=[], state_message="No available workers"
         )
 
+    light_by_id = {w.id: w for w in light_workers if getattr(w, "id", None) is not None}
     eligible_ids, hydrate_ids = _select_scheduling_worker_ids(
         light_workers, model, model_instance, model_instances
     )
@@ -1254,7 +1832,9 @@ async def _load_scheduling_workers(
             else []
         )
         retry_workers = (
-            await _hydrate_workers_by_ids(session, retry_ids) if retry_ids else []
+            await _hydrate_workers_by_ids(session, retry_ids, light_by_id=light_by_id)
+            if retry_ids
+            else []
         )
         return _LoadedSchedulingWorkers(
             workers=[],
@@ -1262,7 +1842,23 @@ async def _load_scheduling_workers(
             prefilter_messages=messages,
         )
 
-    workers = await _hydrate_workers_by_ids(session, hydrate_ids)
+    remaining_hydrate_ids: List[int] = []
+    initial_hydrate_ids = hydrate_ids
+    if _can_presample_scheduling_workers(
+        model, model_instance, eligible_ids, revision_id
+    ):
+        sampled_ids, overflow_ids = _pre_rank_unscoped_worker_ids(
+            model, eligible_ids, model_instances
+        )
+        eligible_set = set(eligible_ids)
+        cohort_extra_ids = [wid for wid in hydrate_ids if wid not in eligible_set]
+        initial_hydrate_ids = list(dict.fromkeys([*sampled_ids, *cohort_extra_ids]))
+        initial_set = set(initial_hydrate_ids)
+        remaining_hydrate_ids = [wid for wid in overflow_ids if wid not in initial_set]
+
+    workers = await _hydrate_workers_by_ids(
+        session, initial_hydrate_ids, light_by_id=light_by_id
+    )
 
     if revision_id is not None:
         workers = [
@@ -1305,6 +1901,8 @@ async def _load_scheduling_workers(
         retry_workers=workers,
         metadata_workers=metadata_workers,
         topology_workers=topology_workers,
+        remaining_hydrate_ids=remaining_hydrate_ids,
+        light_by_id=light_by_id if remaining_hydrate_ids else None,
     )
 
 
@@ -3356,6 +3954,109 @@ def _filter_candidates_by_gpu_memory_bands(
     return kept, []
 
 
+def _sample_unscoped_workers(
+    model: Union[Model, ModelSpec],
+    workers: List[Worker],
+    model_instances: Sequence[ModelInstance],
+    sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
+) -> List[Worker]:
+    """Pre-rank workers cheaply according to placement strategy and return the
+    top ``sample_size`` candidates for fast-path selection on large fleets."""
+    model_id = getattr(model, "id", None)
+    current_counts: Dict[int, int] = {}
+    total_counts: Dict[int, int] = {}
+    for mi in model_instances:
+        for wid in member_worker_ids(mi):
+            total_counts[wid] = total_counts.get(wid, 0) + 1
+            if model_id is not None and mi.model_id == model_id:
+                current_counts[wid] = current_counts.get(wid, 0) + 1
+
+    strategy = getattr(model, "placement_strategy", None)
+    is_binpack = getattr(strategy, "value", strategy) == "binpack"
+
+    def _rank_key(worker: Worker) -> Tuple[int, int, int, int]:
+        wid = getattr(worker, "id", 0) or 0
+        gpus = len(getattr(getattr(worker, "status", None), "gpu_devices", None) or ())
+        cur = current_counts.get(wid, 0)
+        tot = total_counts.get(wid, 0)
+        if is_binpack:
+            return (0 if tot > 0 else 1, -tot, -gpus, wid)
+        return (cur, tot, -gpus, wid)
+
+    return sorted(workers, key=_rank_key)[:sample_size]
+
+
+async def _select_candidates_for_fleet(
+    candidates_selector: ScheduleCandidatesSelector,
+    model: Union[Model, ModelSpec],
+    workers: List[Worker],
+    model_instances: Sequence[ModelInstance],
+    managed_sglang: bool,
+    messages: List[str],
+    *,
+    allow_overcommit: bool,
+    placed_bands: Sequence[Tuple[int, int]],
+    all_workers: Sequence[Worker],
+    role: Optional[str],
+    topology: Any,
+) -> Optional[List[ModelInstanceScheduleCandidate]]:
+    use_unscoped_sample = (
+        len(workers) > _UNSCOPED_CANDIDATE_SAMPLE_SIZE
+        and not model.gpu_selector
+        and not model.worker_selector
+        and role is None
+        and topology is None
+        and not placed_bands
+    )
+    if not use_unscoped_sample:
+        return await _select_candidates(
+            candidates_selector,
+            workers,
+            managed_sglang,
+            messages,
+            allow_overcommit=allow_overcommit,
+            placed_bands=placed_bands,
+            all_workers=all_workers,
+            role=role,
+        )
+
+    sampled_workers = _sample_unscoped_workers(model, workers, model_instances)
+    sample_messages: List[str] = []
+    candidates = await _select_candidates(
+        candidates_selector,
+        sampled_workers,
+        managed_sglang,
+        sample_messages,
+        allow_overcommit=allow_overcommit,
+        placed_bands=placed_bands,
+        all_workers=all_workers,
+        role=role,
+    )
+    if candidates is None or (
+        candidates and any(not getattr(c, "overcommit", False) for c in candidates)
+    ):
+        messages.extend(sample_messages)
+        return candidates
+
+    # Top sample yielded no non-overcommit fit; reset selector diagnostics and
+    # fall back to the full cluster so non-overcommit or multi-worker placements
+    # outside the sample still succeed.
+    if hasattr(candidates_selector, "_messages"):
+        candidates_selector._messages = []
+    if hasattr(candidates_selector, "_event_messages"):
+        candidates_selector._event_messages = []
+    return await _select_candidates(
+        candidates_selector,
+        workers,
+        managed_sglang,
+        messages,
+        allow_overcommit=allow_overcommit,
+        placed_bands=placed_bands,
+        all_workers=all_workers,
+        role=role,
+    )
+
+
 async def _select_candidates(
     candidates_selector: ScheduleCandidatesSelector,
     workers: List[Worker],
@@ -3636,15 +4337,18 @@ async def find_candidate(
     # the deployment's original parameters.
     model = launch_model
     validation = EngineValidation.for_model(model, config=config)
-    candidates = await _select_candidates(
+    candidates = await _select_candidates_for_fleet(
         candidates_selector,
+        model,
         workers,
+        model_instances,
         managed_sglang,
         messages,
         allow_overcommit=validation.mode == "strict",
         placed_bands=placed_gpu_memory_bands,
         all_workers=all_workers,
         role=role,
+        topology=topology,
     )
     if candidates is None:
         return None, messages

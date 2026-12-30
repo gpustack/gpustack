@@ -14,6 +14,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -2084,6 +2085,73 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
         ext.ram_ratio = None
 
 
+def _extract_frameworks_from_raw_statuses(raw_statuses: Sequence[Any]) -> Set[str]:
+    frameworks: Set[str] = set()
+    for raw_status in raw_statuses:
+        if raw_status is None:
+            continue
+        if isinstance(raw_status, (str, bytes, bytearray)):
+            try:
+                raw_status = json.loads(raw_status)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(raw_status, dict):
+            devices = raw_status.get("gpu_devices") or []
+        else:
+            devices = getattr(raw_status, "gpu_devices", None) or []
+        if not isinstance(devices, list):
+            continue
+        for device in devices:
+            dev_type = (
+                device.get("type")
+                if isinstance(device, dict)
+                else getattr(device, "type", None)
+            )
+            if dev_type:
+                frameworks.add(dev_type)
+    return frameworks
+
+
+async def _cluster_accelerator_frameworks(
+    session: AsyncSession, cluster_id: Optional[int]
+) -> Set[str]:
+    from gpustack.server.cluster_load import (
+        resolve_worker_statuses,
+        session_dialect_name,
+    )
+
+    if session_dialect_name(session) is not None:
+        res = await session.exec(
+            select(Worker.id, Worker.updated_at)
+            .where(Worker.cluster_id == cluster_id, Worker.deleted_at.is_(None))
+            .execution_options(autoflush=False)
+        )
+        light_rows = res.all() if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(session, light_rows)
+        raw_statuses = [statuses_by_id.get(row[0]) for row in light_rows]
+        if len(raw_statuses) > 100:
+            return await asyncio.to_thread(
+                _extract_frameworks_from_raw_statuses, raw_statuses
+            )
+        return _extract_frameworks_from_raw_statuses(raw_statuses)
+
+    workers = await Worker.all_by_fields(
+        session,
+        fields={"cluster_id": cluster_id},
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    return {
+        device.type
+        for worker in workers
+        for device in (
+            worker.status.gpu_devices
+            if worker.status and worker.status.gpu_devices
+            else []
+        )
+        if device.type
+    }
+
+
 async def _validate_one_cache_declaration(
     session: AsyncSession,
     declaration: _CacheDeclaration,
@@ -2151,21 +2219,9 @@ async def _validate_one_cache_declaration(
     # pass the framework-less check above and then degrade on every
     # instance. Pre-check against the cluster's actual accelerators;
     # accelerator-less clusters are left to scheduling.
-    workers = await Worker.all_by_fields(
-        session,
-        fields={"cluster_id": cache_service.cluster_id},
-        extra_conditions=[Worker.deleted_at.is_(None)],
+    frameworks = await _cluster_accelerator_frameworks(
+        session, cache_service.cluster_id
     )
-    frameworks = {
-        device.type
-        for worker in workers
-        for device in (
-            worker.status.gpu_devices
-            if worker.status and worker.status.gpu_devices
-            else []
-        )
-        if device.type
-    }
     if frameworks and not any(
         provider.integration_for(backend, framework) for framework in frameworks
     ):
