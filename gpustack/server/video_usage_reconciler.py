@@ -24,6 +24,7 @@ from gpustack.schemas.model_usage import OperationEnum, USAGE_QUANTITY_MAX
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.videos import (
     VIDEO_JOB_STATUS_CANCELLED,
+    VIDEO_JOB_STATUS_DELIVERED,
     VIDEO_JOB_STATUS_EXPIRED,
     VIDEO_JOB_STATUS_FAILED,
     VIDEO_JOB_STATUS_PENDING,
@@ -37,6 +38,7 @@ from gpustack.server.metrics_collector import (
     _MAX_UNIX_MILLI,
     ModelUsageMetrics,
     reconcile_video_job_completion,
+    reconcile_video_job_delivered_fallback,
     reconcile_video_job_expiry,
     reconcile_video_job_termination,
 )
@@ -569,6 +571,24 @@ class VideoUsageReconciler:
 
         return await self._run_shielded_settlement(_do_expire())
 
+    async def _settle_delivered_fallback(
+        self,
+        job_key: str,
+        reason: str,
+        completed_at_ms: Optional[int] = None,
+    ) -> bool:
+        self._missing_state.pop(job_key, None)
+
+        async def _do_settle() -> bool:
+            resolved = await reconcile_video_job_delivered_fallback(
+                job_key,
+                reason=reason,
+                completed_at_ms=completed_at_ms,
+            )
+            return resolved is not None
+
+        return await self._run_shielded_settlement(_do_settle())
+
     async def _run_instance_loop(self) -> None:
         while True:
             await asyncio.sleep(self._interval_seconds)
@@ -889,8 +909,13 @@ class VideoUsageReconciler:
         backed_off_ids = self._prune_and_get_backed_off(self._instance_backoff_until)
 
         base_filters = (
-            VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
-            VideoUsageJob.created_at <= grace_cutoff,
+            VideoUsageJob.status.in_(
+                (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
+            ),
+            or_(
+                VideoUsageJob.status == VIDEO_JOB_STATUS_DELIVERED,
+                VideoUsageJob.created_at <= grace_cutoff,
+            ),
             VideoUsageJob.model_instance_id.is_not(None),
             VideoUsageJob.origin_job_id.is_not(None),
             VideoUsageJob.origin_job_id != "",
@@ -992,8 +1017,13 @@ class VideoUsageReconciler:
         backed_off_ids = self._prune_and_get_backed_off(self._provider_backoff_until)
 
         base_filters = (
-            VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
-            VideoUsageJob.created_at <= grace_cutoff,
+            VideoUsageJob.status.in_(
+                (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
+            ),
+            or_(
+                VideoUsageJob.status == VIDEO_JOB_STATUS_DELIVERED,
+                VideoUsageJob.created_at <= grace_cutoff,
+            ),
             VideoUsageJob.model_instance_id.is_(None),
             VideoUsageJob.provider_id.is_not(None),
             VideoUsageJob.origin_job_id.is_not(None),
@@ -1036,6 +1066,23 @@ class VideoUsageReconciler:
                 .limit(self._batch_limit)
             )
             expired_unpollable = list(expired_result.scalars().all())
+            delivered_unpollable_result = await session.exec(
+                select(VideoUsageJob)
+                .where(
+                    VideoUsageJob.status == VIDEO_JOB_STATUS_DELIVERED,
+                    or_(
+                        VideoUsageJob.origin_job_id.is_(None),
+                        VideoUsageJob.origin_job_id == "",
+                        and_(
+                            VideoUsageJob.model_instance_id.is_(None),
+                            VideoUsageJob.provider_id.is_(None),
+                        ),
+                    ),
+                )
+                .order_by(VideoUsageJob.created_at.asc())
+                .limit(self._batch_limit)
+            )
+            delivered_unpollable = list(delivered_unpollable_result.scalars().all())
             distinct_provider_ids = {
                 job.provider_id
                 for job in (pending_jobs + recent_expired_jobs)
@@ -1103,6 +1150,9 @@ class VideoUsageReconciler:
                 loop_name="provider-expired",
             )
 
+        transitioned += await self._settle_delivered_jobs(
+            delivered_unpollable, reason="delivered_unpollable"
+        )
         return transitioned + await self._expire_jobs(
             expired_unpollable, reason="aged_unpollable"
         )
@@ -1131,12 +1181,71 @@ class VideoUsageReconciler:
                 )
         return transitioned
 
+    async def _settle_delivered_jobs(
+        self, jobs: Sequence[VideoUsageJob], reason: str = "delivered_unpollable"
+    ) -> int:
+        transitioned = 0
+        for job in jobs:
+            try:
+                if await self._settle_delivered_fallback(job.job_key, reason=reason):
+                    transitioned += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Failed to settle delivered video job_key=%s", job.job_key
+                )
+        return transitioned
+
     def _is_job_past_expiry(self, job: VideoUsageJob, now: datetime) -> bool:
+        # For ``delivered`` rows (including previously expired rows that were
+        # downloaded later), measure age from when the row became delivered so
+        # a single transient poll failure does not immediately lock in a
+        # requested-parameter fallback.
+        reference_time = (
+            job.updated_at or job.created_at
+            if job.status == VIDEO_JOB_STATUS_DELIVERED
+            else job.created_at
+        )
         return (
-            job.created_at is not None
-            and (_as_utc(now) - _as_utc(job.created_at)).total_seconds()
+            reference_time is not None
+            and (_as_utc(now) - _as_utc(reference_time)).total_seconds()
             >= self._expiry_seconds
         )
+
+    async def _finalize_poll_outcome(
+        self, job: VideoUsageJob, outcome: str, is_expired: bool
+    ) -> bool:
+        is_delivered = job.status == VIDEO_JOB_STATUS_DELIVERED
+        if outcome == "skipped":
+            return False
+        if outcome == "transitioned":
+            self._clear_missing_state(job.job_key)
+            return True
+        if outcome == "gone":
+            if self._record_missing_and_should_expire(job.job_key, is_expired):
+                if is_delivered:
+                    return await self._settle_delivered_fallback(
+                        job.job_key, reason="delivered_not_found"
+                    )
+                return await self._expire_job(job.job_key, reason="not_found_confirmed")
+            return False
+        self._clear_missing_state(job.job_key)
+        if outcome == "unsupported":
+            if is_delivered:
+                return await self._settle_delivered_fallback(
+                    job.job_key, reason="delivered_unsupported"
+                )
+            if is_expired:
+                return await self._expire_job(job.job_key, reason="aged_unsupported")
+            return False
+        if outcome == "pending" and is_expired:
+            if is_delivered:
+                return await self._settle_delivered_fallback(
+                    job.job_key, reason="delivered_aged"
+                )
+            return await self._expire_job(job.job_key, reason="aged_pending")
+        return False
 
     async def _reconcile_instance_job(
         self,
@@ -1153,19 +1262,7 @@ class VideoUsageReconciler:
             resolved_targets=resolved_targets,
             instance_semaphores=instance_semaphores,
         )
-        if outcome == "skipped":
-            return False
-        if outcome == "transitioned":
-            self._clear_missing_state(job.job_key)
-            return True
-        if outcome == "gone":
-            if self._record_missing_and_should_expire(job.job_key, is_expired):
-                return await self._expire_job(job.job_key, reason="not_found_confirmed")
-            return False
-        self._clear_missing_state(job.job_key)
-        if outcome == "pending" and is_expired:
-            return await self._expire_job(job.job_key, reason="aged_pending")
-        return False
+        return await self._finalize_poll_outcome(job, outcome, is_expired)
 
     async def _reconcile_provider_job(
         self,
@@ -1180,20 +1277,7 @@ class VideoUsageReconciler:
             resolved_providers=resolved_providers,
             provider_semaphores=provider_semaphores,
         )
-        if outcome == "skipped":
-            return False
-        if outcome == "transitioned":
-            self._clear_missing_state(job.job_key)
-            return True
-        if outcome == "gone":
-            if self._record_missing_and_should_expire(job.job_key, is_expired):
-                return await self._expire_job(job.job_key, reason="not_found_confirmed")
-            return False
-        self._clear_missing_state(job.job_key)
-        if outcome in ("pending", "unsupported") and is_expired:
-            reason = "aged_unsupported" if outcome == "unsupported" else "aged_pending"
-            return await self._expire_job(job.job_key, reason=reason)
-        return False
+        return await self._finalize_poll_outcome(job, outcome, is_expired)
 
     def _record_recent_expired_poll(self, job_key: str) -> None:
         if len(self._recent_expired_last_polled_at) >= _MAX_IN_MEMORY_TRACKED_JOBS:
@@ -1290,6 +1374,24 @@ class VideoUsageReconciler:
             )
             return "transitioned" if resolved is not None else "pending"
         if completion_only:
+            return "pending"
+        if job.status == VIDEO_JOB_STATUS_DELIVERED:
+            if norm_status in ("expired", "cancelled", "canceled"):
+                settled = await self._settle_delivered_fallback(
+                    job.job_key,
+                    reason=f"delivered_upstream_{norm_status}",
+                    completed_at_ms=completed_at_ms,
+                )
+                return "transitioned" if settled else "pending"
+            if norm_status in ("failed", "error"):
+                # Trust explicit upstream failure over /content 2xx evidence
+                # (guards against non-standard backends returning a 200 error body).
+                resolved = await self._run_shielded_settlement(
+                    reconcile_video_job_termination(
+                        job.job_key, VIDEO_JOB_STATUS_FAILED, completed_at_ms
+                    )
+                )
+                return "transitioned" if resolved is not None else "pending"
             return "pending"
         if norm_status == "expired":
             transitioned = await self._expire_job(
@@ -1419,7 +1521,9 @@ class VideoUsageReconciler:
                 "Skipping video job poll with unsafe origin_job_id job_key=%s",
                 job.job_key,
             )
-            return "pending"
+            return (
+                "unsupported" if job.status == VIDEO_JOB_STATUS_DELIVERED else "pending"
+            )
 
         instance_id = job.model_instance_id
         if instance_id is None:
@@ -1601,7 +1705,9 @@ class VideoUsageReconciler:
                 "Skipping provider video job poll with unsafe origin_job_id job_key=%s",
                 job.job_key,
             )
-            return "pending"
+            return (
+                "unsupported" if job.status == VIDEO_JOB_STATUS_DELIVERED else "pending"
+            )
 
         provider_id = job.provider_id
         if provider_id is None:
