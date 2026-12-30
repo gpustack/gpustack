@@ -371,7 +371,9 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
             "Format: redis://host[:port][/db]. No credentials "
             "(they would be materialized in the gateway CR) and no "
             "TLS (rediss://): the LB plugin's redis client has no "
-            "TLS knob."
+            "TLS knob. A bare Kubernetes Service name resolves in the "
+            "gateway namespace; use a fully qualified DNS name when "
+            "Redis is elsewhere."
         ),
         default=get_gpustack_env("REDIS_URL"),
     )

@@ -193,6 +193,39 @@ def _qualify_dns_host(host: Optional[str], namespace: Optional[str]) -> Optional
     return f"{host}.{namespace}.svc"
 
 
+def warn_bare_redis_host_namespace(
+    redis_url: str,
+    *,
+    gateway_namespace: Optional[str],
+    server_namespace: Optional[str],
+) -> None:
+    """Warn when a bare Redis host resolves outside the server namespace.
+
+    Envoy resolves a bare Kubernetes Service name in the gateway namespace,
+    which is the default for Redis deployed alongside Higress. A host in
+    another namespace must be fully qualified; log the mismatch so a Redis
+    deployed elsewhere is not left silently unreachable.
+    """
+    if not gateway_namespace or not server_namespace:
+        return
+    if gateway_namespace == server_namespace:
+        return
+    parsed = _parse_redis_url(redis_url)
+    if parsed is None:
+        return
+    host = parsed[0].hostname
+    if not host or "." in host or is_ipaddress(host):
+        return
+    logger.warning(
+        "redis_url uses bare host %r, which resolves to %s in the gateway "
+        "namespace; the server namespace is %r. Use a fully qualified DNS "
+        "name when Redis is not deployed with the gateway.",
+        host,
+        _qualify_dns_host(host, gateway_namespace),
+        server_namespace,
+    )
+
+
 def _parse_redis_url(redis_url: str) -> Optional[Tuple[Any, int]]:
     """One parse and one validation pass over ``--redis-url``, shared by
     the registry and the plugin-config builders so the two can never

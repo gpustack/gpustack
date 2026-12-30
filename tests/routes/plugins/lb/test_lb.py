@@ -2328,6 +2328,132 @@ class TestRedisFromUrl:
         assert redis_registry_from_url("not-a-url") is None
 
 
+class TestRedisBareHostWarning:
+    @staticmethod
+    def _cfg(redis_url, *, gateway_namespace="higress-system", namespace="gpustack"):
+        return type(
+            "Cfg",
+            (),
+            {
+                "redis_url": redis_url,
+                "gateway_namespace": gateway_namespace,
+                "namespace": namespace,
+            },
+        )()
+
+    @pytest.mark.parametrize(
+        "redis_url,gateway_namespace,server_namespace,expect_warning",
+        [
+            ("redis://gpustack-redis:6379/0", "higress-system", "gpustack", True),
+            ("redis://gpustack-redis:6379/0", "gpustack", "gpustack", False),
+            (
+                "redis://gpustack-redis.gpustack.svc.cluster.local:6379/0",
+                "higress-system",
+                "gpustack",
+                False,
+            ),
+            ("redis://10.0.0.1:6379/0", "higress-system", "gpustack", False),
+            ("redis://[2001:db8::1]:6379/0", "higress-system", "gpustack", False),
+        ],
+    )
+    def test_warns_only_for_bare_dns_host_outside_server_namespace(
+        self,
+        caplog,
+        redis_url,
+        gateway_namespace,
+        server_namespace,
+        expect_warning,
+    ):
+        from gpustack.gateway import _redis_registry_from_config
+
+        cfg = self._cfg(
+            redis_url,
+            gateway_namespace=gateway_namespace,
+            namespace=server_namespace,
+        )
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.gateway"
+        ):
+            registry = _redis_registry_from_config(cfg, gateway_namespace)
+
+        assert registry is not None
+        warnings = [
+            record
+            for record in caplog.records
+            if "redis_url uses bare host" in record.getMessage()
+        ]
+        if expect_warning:
+            assert len(warnings) == 1
+            assert "redis_url uses bare host 'gpustack-redis'" in caplog.text
+            assert "gpustack-redis.higress-system.svc" in caplog.text
+            assert "server namespace is 'gpustack'" in caplog.text
+            assert registry.domain == "gpustack-redis.higress-system.svc"
+        else:
+            assert warnings == []
+
+    @pytest.mark.parametrize(
+        "gateway_namespace,server_namespace",
+        [(None, "gpustack"), ("higress-system", None), ("", "gpustack")],
+    )
+    def test_no_warning_without_both_namespaces(
+        self, caplog, gateway_namespace, server_namespace
+    ):
+        from gpustack.routes.plugins.lb.gateway import warn_bare_redis_host_namespace
+
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.gateway"
+        ):
+            warn_bare_redis_host_namespace(
+                "redis://gpustack-redis:6379/0",
+                gateway_namespace=gateway_namespace,
+                server_namespace=server_namespace,
+            )
+
+        assert "redis_url uses bare host" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "redis_url",
+        [
+            None,
+            "",
+            "rediss://gpustack-redis:6379/0",
+            "redis://user:secret@gpustack-redis:6379/0",
+            "redis://gpustack-redis:notaport/0",
+        ],
+    )
+    def test_unusable_url_yields_no_registry_or_bare_host_warning(
+        self, caplog, redis_url
+    ):
+        from gpustack.gateway import _redis_registry_from_config
+
+        cfg = self._cfg(redis_url)
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.gateway"
+        ):
+            registry = _redis_registry_from_config(cfg, "higress-system")
+
+        assert registry is None
+        assert "redis_url uses bare host" not in caplog.text
+
+    def test_valid_url_builds_the_registry_once(self, monkeypatch):
+        import gpustack.routes.plugins.lb.gateway as lb_gateway
+        from gpustack.gateway import _redis_registry_from_config
+
+        real_build = lb_gateway._redis_registry_from_parsed
+        namespaces = []
+
+        def counting_build(parsed, url_port, namespace):
+            namespaces.append(namespace)
+            return real_build(parsed, url_port, namespace)
+
+        monkeypatch.setattr(lb_gateway, "_redis_registry_from_parsed", counting_build)
+        cfg = self._cfg("redis://gpustack-redis:6379/0")
+        registry = _redis_registry_from_config(cfg, "higress-system")
+
+        assert registry.domain == "gpustack-redis.higress-system.svc"
+        assert namespaces == ["higress-system"]
+
+
 class TestRedisOnBothCRs:
     def _entries(self, monkeypatch, redis_url):
         import gpustack.routes.plugins.lb.gateway as lb_gateway
