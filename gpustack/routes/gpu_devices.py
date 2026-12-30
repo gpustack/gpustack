@@ -3,7 +3,6 @@ import heapq
 import json
 import logging
 import math
-import time
 from types import SimpleNamespace
 from typing import (
     Annotated,
@@ -34,8 +33,7 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_org_owned_writable,
     assert_resource_visible,
-    bypass_tenant_filter,
-    cluster_scoped_system,
+    tenant_cache_scope,
     tenant_list_conditions,
     tenant_stream_filter,
 )
@@ -56,17 +54,17 @@ from gpustack.schemas.gpu_devices import (
 from gpustack.schemas.models import ModelInstance
 from gpustack.schemas.principals import OrgRole
 from gpustack.schemas.workers import GPUDeviceConfig, GPUDeviceStatus, Worker
-from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import Event, EventType, event_bus, event_field
-from gpustack.server.cache import locked_cached, register_cache_clear_hook
+from gpustack.server.cache import locked_cached
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.cluster_load import (
-    prepare_worker_cache_read,
-    release_clean_read_transaction,
     resolve_worker_statuses,
-    session_dialect_name,
-    worker_cache_version,
     worker_status_snapshot_cache_size,
+)
+from gpustack.server.worker_derived_cache import (
+    SingleflightLockPool,
+    WorkerDerivedCache,
+    session_dialect_name,
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -445,34 +443,16 @@ _GPU_DEVICES_OFFLOAD_MIN_ENTRIES = 2000
 _GPU_DEVICES_TOPK_MAX_END = 500
 _GPU_DEVICES_VIEW_CACHE_MAX_SIZE = 32
 _EMPTY_GPU_LABELS: Dict[str, str] = {}
-_GPU_DEVICES_LIST_TTL_CACHE: Dict[
+_GPU_DEVICES_LIST_STORE: WorkerDerivedCache[
     Tuple[Any, ...],
-    Tuple[float, List[dict], Dict[Tuple[Any, ...], Tuple[List[dict], int, int]]],
-] = {}
-_GPU_LABEL_OPTIONS_TTL_CACHE: Dict[
-    Tuple[Any, ...], Tuple[float, List[GPUDeviceLabelOption]]
-] = {}
-_GPU_DEVICES_LIST_LOCKS: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock] = {}
-_GPU_DEVICES_VIEW_LOCKS: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock] = {}
-_GPU_LABEL_OPTIONS_LOCKS: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock] = {}
-
-
-def _get_or_create_lock(
-    locks: Dict[Tuple[int, Tuple[Any, ...]], asyncio.Lock],
-    key: Tuple[Any, ...],
-    max_entries: int,
-) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), key)
-    lock = locks.get(loop_key)
-    if lock is None:
-        if len(locks) >= max_entries:
-            for stale_key in [
-                k for k, existing in locks.items() if not existing.locked()
-            ]:
-                locks.pop(stale_key, None)
-        lock = asyncio.Lock()
-        locks[loop_key] = lock
-    return lock
+    Tuple[List[dict], Optional[Dict[Tuple[Any, ...], Tuple[List[dict], int, int]]]],
+] = WorkerDerivedCache(ttl=_GPU_DEVICES_LIST_CACHE_TTL_SECONDS)
+_GPU_LABEL_OPTIONS_STORE: WorkerDerivedCache[
+    Tuple[Any, ...], List[GPUDeviceLabelOption]
+] = WorkerDerivedCache(ttl=_GPU_DEVICES_LIST_CACHE_TTL_SECONDS)
+_GPU_DEVICES_LIST_TTL_CACHE = _GPU_DEVICES_LIST_STORE.entries
+_GPU_LABEL_OPTIONS_TTL_CACHE = _GPU_LABEL_OPTIONS_STORE.entries
+_GPU_DEVICES_VIEW_LOCKS = SingleflightLockPool(max_locks=128)
 
 
 def _gpu_devices_view_key(
@@ -497,17 +477,8 @@ def _gpu_devices_view_key(
 
 
 def invalidate_gpu_devices_list_cache() -> None:
-    _GPU_DEVICES_LIST_TTL_CACHE.clear()
-    _GPU_LABEL_OPTIONS_TTL_CACHE.clear()
-
-
-def _invalidate_gpu_devices_on_worker_event(_event: Any) -> None:
-    invalidate_gpu_devices_list_cache()
-
-
-register_post_commit_hook("worker", _invalidate_gpu_devices_on_worker_event)
-event_bus.add_remote_event_listener("worker", _invalidate_gpu_devices_on_worker_event)
-register_cache_clear_hook(invalidate_gpu_devices_list_cache)
+    _GPU_DEVICES_LIST_STORE.invalidate()
+    _GPU_LABEL_OPTIONS_STORE.invalidate()
 
 
 def _is_large_cached_worker_fleet() -> bool:
@@ -524,16 +495,7 @@ def _is_large_cached_worker_fleet() -> bool:
 def _gpu_devices_cache_key(
     ctx: TenantContext, cluster_id: Optional[int]
 ) -> Tuple[Any, ...]:
-    if ctx is None:
-        return (cluster_id,)
-    return (
-        cluster_id,
-        cluster_scoped_system(ctx),
-        getattr(ctx, "scoped_cluster_id", None),
-        getattr(ctx, "scoped_cluster_owner_id", None),
-        bypass_tenant_filter(ctx),
-        getattr(ctx, "current_principal_id", None),
-    )
+    return (cluster_id, tenant_cache_scope(ctx))
 
 
 def _gpu_field(gpu: Any, field: str) -> Any:
@@ -780,22 +742,13 @@ async def _load_gpu_entries_for_scope(
     List[dict],
     Optional[Dict[Tuple[Any, ...], Tuple[List[dict], int, int]]],
 ]:
-    now = time.monotonic()
-    cached = _GPU_DEVICES_LIST_TTL_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS:
-        return cached[1], cached[2]
-
-    await release_clean_read_transaction(session)
-    async with _get_or_create_lock(_GPU_DEVICES_LIST_LOCKS, cache_key, 64):
-        now = time.monotonic()
-        cached = _GPU_DEVICES_LIST_TTL_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS
-        ):
-            return cached[1], cached[2]
-
-        cache_version = await prepare_worker_cache_read(session, allow_commit=True)
+    async def _load() -> Tuple[
+        Tuple[
+            List[dict],
+            Optional[Dict[Tuple[Any, ...], Tuple[List[dict], int, int]]],
+        ],
+        bool,
+    ]:
         stmt = select(
             Worker.id,
             Worker.updated_at,
@@ -833,17 +786,16 @@ async def _load_gpu_entries_for_scope(
         ]
         if len(rows) > _GPU_DEVICES_LIST_CACHE_THRESHOLD:
             entries = await asyncio.to_thread(_extract_raw_gpu_entries, rows)
-            views: Optional[Dict[Tuple[Any, ...], Tuple[List[dict], int, int]]] = None
-            if cache_version is not None and worker_cache_version() == cache_version:
-                views = {}
-                _GPU_DEVICES_LIST_TTL_CACHE[cache_key] = (
-                    time.monotonic(),
-                    entries,
-                    views,
-                )
-            return entries, views
-        _GPU_DEVICES_LIST_TTL_CACHE.pop(cache_key, None)
-        return _extract_raw_gpu_entries(rows), None
+            return (entries, {}), True
+        return (_extract_raw_gpu_entries(rows), None), False
+
+    return await _GPU_DEVICES_LIST_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
 
 
 async def _load_gpu_page_from_workers(
@@ -883,9 +835,7 @@ async def _load_gpu_page_from_workers(
         if view_hit is not None:
             page_entries, total, page = view_hit
         else:
-            async with _get_or_create_lock(
-                _GPU_DEVICES_VIEW_LOCKS, (cache_key, view_key), 128
-            ):
+            async with _GPU_DEVICES_VIEW_LOCKS.get((cache_key, view_key)):
                 view_hit = views.get(view_key) if views is not None else None
                 if view_hit is not None:
                     page_entries, total, page = view_hit
@@ -1065,25 +1015,8 @@ async def get_gpu_label_options(
     """Return existing GPU label keys and values for filter dropdowns."""
     cache_key = _gpu_devices_cache_key(ctx, cluster_id)
     if session_dialect_name(session):
-        now = time.monotonic()
-        cached = _GPU_LABEL_OPTIONS_TTL_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS
-        ):
-            return cached[1]
 
-        await release_clean_read_transaction(session)
-        async with _get_or_create_lock(_GPU_LABEL_OPTIONS_LOCKS, cache_key, 64):
-            now = time.monotonic()
-            cached = _GPU_LABEL_OPTIONS_TTL_CACHE.get(cache_key)
-            if (
-                cached is not None
-                and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS
-            ):
-                return cached[1]
-
-            cache_version = await prepare_worker_cache_read(session, allow_commit=True)
+        async def _load() -> Tuple[List[GPUDeviceLabelOption], bool]:
             statement = select(
                 Worker.id, Worker.updated_at, Worker.gpu_device_configs
             ).where(
@@ -1105,18 +1038,19 @@ async def get_gpu_label_options(
                 GPUDeviceLabelOption(key=key, values=sorted(values))
                 for key, values in sorted(values_by_key.items())
             ]
-            if (
-                cache_version is not None
-                and worker_cache_version() == cache_version
-                and (
-                    len(light_rows) > _GPU_DEVICES_LIST_CACHE_THRESHOLD
-                    or _is_large_cached_worker_fleet()
-                )
-            ):
-                _GPU_LABEL_OPTIONS_TTL_CACHE[cache_key] = (time.monotonic(), result)
-            else:
-                _GPU_LABEL_OPTIONS_TTL_CACHE.pop(cache_key, None)
-            return result
+            should_cache = (
+                len(light_rows) > _GPU_DEVICES_LIST_CACHE_THRESHOLD
+                or _is_large_cached_worker_fleet()
+            )
+            return result, should_cache
+
+        return await _GPU_LABEL_OPTIONS_STORE.get_or_load(
+            session,
+            cache_key,
+            _load,
+            allow_commit=True,
+            singleflight=True,
+        )
 
     statement = select(Worker).where(
         Worker.deleted_at.is_(None), *tenant_list_conditions(ctx, Worker)
