@@ -1614,13 +1614,19 @@ def _add_claim_allocation(
     wid: Optional[int],
     claim: Any,
     allocated_vram: Dict[int, int],
+    allocated_gpu_vram: Dict[Tuple[int, Any], int],
     allocated_ram: Dict[int, int],
 ) -> None:
     if wid is None or claim is None:
         return
     vram = getattr(claim, "vram", None)
     if isinstance(vram, Mapping):
-        vram_sum = sum(v for v in vram.values() if v)
+        vram_sum = 0
+        for gpu_idx, amount in vram.items():
+            if amount:
+                vram_sum += amount
+                key = (wid, gpu_idx)
+                allocated_gpu_vram[key] = allocated_gpu_vram.get(key, 0) + amount
         if vram_sum:
             allocated_vram[wid] = allocated_vram.get(wid, 0) + vram_sum
     ram = getattr(claim, "ram", None)
@@ -1631,11 +1637,18 @@ def _add_claim_allocation(
 def _worker_placement_stats(
     model: Union[Model, ModelSpec],
     model_instances: Sequence[ModelInstance],
-) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int], Dict[int, int]]:
+) -> Tuple[
+    Dict[int, int],
+    Dict[int, int],
+    Dict[int, int],
+    Dict[int, int],
+    Dict[int, int],
+]:
     model_id = getattr(model, "id", None)
     current_counts: Dict[int, int] = {}
     total_counts: Dict[int, int] = {}
     allocated_vram: Dict[int, int] = {}
+    allocated_gpu_vram: Dict[Tuple[int, Any], int] = {}
     allocated_ram: Dict[int, int] = {}
     for mi in model_instances:
         for wid in member_worker_ids(mi):
@@ -1646,6 +1659,7 @@ def _worker_placement_stats(
             getattr(mi, "worker_id", None),
             getattr(mi, "computed_resource_claim", None),
             allocated_vram,
+            allocated_gpu_vram,
             allocated_ram,
         )
         dist = getattr(mi, "distributed_servers", None)
@@ -1654,9 +1668,14 @@ def _worker_placement_stats(
                 getattr(sw, "worker_id", None),
                 getattr(sw, "computed_resource_claim", None),
                 allocated_vram,
+                allocated_gpu_vram,
                 allocated_ram,
             )
-    return current_counts, total_counts, allocated_vram, allocated_ram
+    max_gpu_vram: Dict[int, int] = {}
+    for (wid, _gpu_idx), amount in allocated_gpu_vram.items():
+        if amount > max_gpu_vram.get(wid, 0):
+            max_gpu_vram[wid] = amount
+    return current_counts, total_counts, max_gpu_vram, allocated_vram, allocated_ram
 
 
 def _rank_unscoped_items(
@@ -1670,40 +1689,47 @@ def _rank_unscoped_items(
     ready_file_worker_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[Any], List[Any]]:
     """Split unscoped worker candidates into a priority sample (capped at
-    ``sample_size``) and remainder using READY model file locality, allocated
-    VRAM/RAM, and placement counts."""
-    current_counts, total_counts, allocated_vram, allocated_ram = (
-        _worker_placement_stats(model, model_instances)
-    )
+    ``sample_size``) and remainder using READY model file locality (at most
+    half the sample budget so placement strategy always retains priority),
+    per-GPU and total allocated VRAM/RAM, and placement counts."""
+    (
+        current_counts,
+        total_counts,
+        max_gpu_vram,
+        allocated_vram,
+        allocated_ram,
+    ) = _worker_placement_stats(model, model_instances)
     strategy = getattr(model, "placement_strategy", None)
     is_binpack = getattr(strategy, "value", strategy) == "binpack"
 
-    def _sort_key(item: Any) -> Tuple[int, int, int, int, int, int]:
+    def _sort_key(item: Any) -> Tuple[int, ...]:
         wid = key_worker_id(item)
         gpus = key_gpu_count(item) if key_gpu_count is not None else 0
         cur = current_counts.get(wid, 0)
         tot = total_counts.get(wid, 0)
+        max_gpu = max_gpu_vram.get(wid, 0)
         vram = allocated_vram.get(wid, 0)
         ram = allocated_ram.get(wid, 0)
         if is_binpack:
-            busy = 0 if (vram > 0 or ram > 0 or tot > 0) else 1
-            return (busy, -vram, -ram, -tot, -gpus, wid)
+            busy = 0 if (max_gpu > 0 or vram > 0 or ram > 0 or tot > 0) else 1
+            return (busy, -max_gpu, -vram, -ram, -tot, -gpus, wid)
         return (cur, tot, vram, ram, -gpus, wid)
 
     ready_set = set(ready_file_worker_ids or ())
     if ready_set:
+        ready_cap = max(1, sample_size // 2) if sample_size > 0 else 0
         ready_items = sorted(
             (item for item in items if key_worker_id(item) in ready_set),
             key=_sort_key,
         )
-        other_items = sorted(
-            (item for item in items if key_worker_id(item) not in ready_set),
+        selected_ready = ready_items[:ready_cap]
+        selected_ids = {key_worker_id(item) for item in selected_ready}
+        remaining = sorted(
+            (item for item in items if key_worker_id(item) not in selected_ids),
             key=_sort_key,
         )
-        selected_ready = ready_items[:sample_size]
-        overflow_ready = ready_items[sample_size:]
         fill = max(0, sample_size - len(selected_ready))
-        return selected_ready + other_items[:fill], overflow_ready + other_items[fill:]
+        return selected_ready + remaining[:fill], remaining[fill:]
 
     ordered = sorted(items, key=_sort_key)
     return ordered[:sample_size], ordered[sample_size:]

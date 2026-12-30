@@ -295,6 +295,32 @@ async def test_presample_ranking_and_full_fleet_fallback():
     )
     assert [w.id for w in sampled_weighted[:2]] == [5, 2]
 
+    # Mixed-spec BINPACK ranks by highest per-GPU allocated VRAM rather than
+    # total worker VRAM: 1x60 GiB single-GPU worker outranks 150x(8x10 GiB).
+    mixed_ids = list(range(1, 152))
+    mixed_instances = [
+        SimpleNamespace(
+            model_id=10,
+            worker_id=wid,
+            computed_resource_claim=ComputedResourceClaim(
+                vram={g: 10 * 1024**3 for g in range(8)}
+            ),
+            distributed_servers=None,
+        )
+        for wid in range(1, 151)
+    ] + [
+        SimpleNamespace(
+            model_id=11,
+            worker_id=151,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 60 * 1024**3}),
+            distributed_servers=None,
+        )
+    ]
+    mixed_top, _ = scheduler._pre_rank_unscoped_worker_ids(
+        model_binpack, mixed_ids, mixed_instances, sample_size=128
+    )
+    assert mixed_top[0] == 151
+
     # Verify _find_and_validate_candidate hydrates remaining_hydrate_ids on None/overcommit.
     sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
     sched._config = MagicMock()
@@ -882,22 +908,80 @@ async def test_unscoped_sampling_always_includes_ready_main_and_draft_file_worke
     assert len(sampled_workers) == 128
     assert 300 in sampled_worker_ids and 400 in sampled_worker_ids
 
-    # When more than sample_size workers have READY files, cap the initial sample
-    # at sample_size and keep the remaining READY workers at the front of overflow.
-    many_ready = set(range(101, 401))
-    capped_ids, capped_overflow = scheduler._pre_rank_unscoped_worker_ids(
-        model, ids, [], sample_size=128, ready_file_worker_ids=many_ready
+    # When many workers have READY files, cap warm workers at half of sample_size
+    # so placement strategy (SPREAD / BINPACK) retains priority over locality.
+    # Scenario 1: SPREAD with 200 occupied READY workers scaling to 201 across 500
+    # must include idle worker 201 in the sample.
+    ready_200 = set(range(1, 201))
+    spread_200_instances = [
+        SimpleNamespace(
+            model_id=1,
+            worker_id=wid,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 10 * 1024**3}),
+            distributed_servers=None,
+        )
+        for wid in range(1, 201)
+    ]
+    spread_sampled_ids, spread_overflow = scheduler._pre_rank_unscoped_worker_ids(
+        model,
+        ids,
+        spread_200_instances,
+        sample_size=128,
+        ready_file_worker_ids=ready_200,
     )
-    assert len(capped_ids) == 128
-    assert set(capped_ids).issubset(many_ready)
-    assert len(capped_overflow) == 500 - 128
-    assert set(capped_overflow[: 300 - 128]).issubset(many_ready)
+    assert len(spread_sampled_ids) == 128
+    assert len(spread_overflow) == 500 - 128
+    assert len([wid for wid in spread_sampled_ids if wid in ready_200]) == 64
+    assert 201 in spread_sampled_ids
 
-    capped_workers = scheduler._sample_unscoped_workers(
-        model, workers, [], sample_size=128, ready_file_worker_ids=many_ready
+    spread_sampled_workers = scheduler._sample_unscoped_workers(
+        model,
+        workers,
+        spread_200_instances,
+        sample_size=128,
+        ready_file_worker_ids=ready_200,
     )
-    assert len(capped_workers) == 128
-    assert {w.id for w in capped_workers}.issubset(many_ready)
+    assert len(spread_sampled_workers) == 128
+    assert 201 in {w.id for w in spread_sampled_workers}
+
+    # Scenario 2: BINPACK with 200 idle READY workers and 100 busy non-READY
+    # workers must include the busiest worker (301) in the sample.
+    binpack_model = SimpleNamespace(
+        id=2,
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+        model_source_index="hf:org/main",
+    )
+    binpack_busy_instances = [
+        SimpleNamespace(
+            model_id=9,
+            worker_id=wid,
+            computed_resource_claim=ComputedResourceClaim(
+                vram={0: (500 - wid) * 1024**3}
+            ),
+            distributed_servers=None,
+        )
+        for wid in range(301, 401)
+    ]
+    bp_sampled_ids, _ = scheduler._pre_rank_unscoped_worker_ids(
+        binpack_model,
+        ids,
+        binpack_busy_instances,
+        sample_size=128,
+        ready_file_worker_ids=ready_200,
+    )
+    assert len(bp_sampled_ids) == 128
+    assert len([wid for wid in bp_sampled_ids if wid in ready_200]) == 64
+    assert 301 in bp_sampled_ids
+
+    bp_sampled_workers = scheduler._sample_unscoped_workers(
+        binpack_model,
+        workers,
+        binpack_busy_instances,
+        sample_size=128,
+        ready_file_worker_ids=ready_200,
+    )
+    assert len(bp_sampled_workers) == 128
+    assert 301 in {w.id for w in bp_sampled_workers}
 
 
 @pytest.mark.asyncio
