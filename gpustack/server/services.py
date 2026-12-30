@@ -1161,22 +1161,15 @@ async def collect_route_cache_names(
 ) -> Set[str]:
     """Names to invalidate when a route's resolution may change.
 
-    Callers in routes/openai.py and gateway/auth callbacks key the
-    @locked_cached entries by whatever string they receive — that is
-    the raw route_name for the platform Org and the
-    ``<owner-name>/<route-name>`` effective name for any other Org.
-    Both must be cleared.
+    Caches are keyed by the request string. The resolver accepts an explicit
+    Org prefix even for a platform route advertised under its raw name.
     """
     names = {route_name}
     route = await ModelRoute.one_by_id(session, route_id)
     if route:
         owner = await Principal.one_by_id(session, route.owner_principal_id)
-        if owner:
-            names.add(
-                effective_route_name(
-                    route_name, owner.name, owner.id == platform_principal_id()
-                )
-            )
+        if owner and owner.name:
+            names.add(f"{owner.name}/{route_name}")
     return names
 
 
@@ -1379,6 +1372,11 @@ class ModelRouteService:
                 names |= await collect_route_cache_names(
                     self.session, model_route.id, old_name
                 )
+        await self._evict_route_lookups(model_route.id, names, defer=defer)
+
+    async def _evict_route_lookups(
+        self, route_id: int, names: Set[str], *, defer: bool
+    ) -> None:
         lookups = [
             (method, name)
             for name in names
@@ -1388,7 +1386,7 @@ class ModelRouteService:
                 ModelRouteService.get_by_name,
             )
         ]
-        lookups.append((ModelRouteService.get_live_target_model_ids, model_route.id))
+        lookups.append((ModelRouteService.get_live_target_model_ids, route_id))
         if defer:
             self._defer_route_evictions(lookups)
             return
@@ -1416,11 +1414,7 @@ class ModelRouteService:
             self.session, model_route.id, model_route.name
         )
         result = await model_route.delete(self.session, auto_commit=auto_commit)
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        await self._evict_route_lookups(model_route.id, names, defer=not auto_commit)
         return result
 
 

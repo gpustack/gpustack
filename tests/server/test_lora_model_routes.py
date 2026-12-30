@@ -451,28 +451,42 @@ async def test_cleanup_keeps_an_adapter_route_serving_other_targets(session, sta
 
 
 @pytest.mark.asyncio
-async def test_renamed_lora_evicts_lookups_cached_during_the_write(session):
-    model = await _deploy_with_lora(session, ORG_A_ID)
+@pytest.mark.parametrize(
+    "owner_id, prefix", [(ORG_A_ID, "org-a/"), (PLATFORM_ID, "default/")]
+)
+@pytest.mark.parametrize("remove", [False, True])
+async def test_lora_evicts_lookups_cached_during_the_write(
+    session, owner_id, prefix, remove
+):
+    model = await _deploy_with_lora(session, owner_id)
     target = await ModelRouteTarget.one_by_field(session, "model_id", model.id)
     target.state = TargetStateEnum.ACTIVE
-    model.name = "new"
     new_name = "new:adapter1"
-    model.lora_list = [LoraListEntry(lora_name=new_name, lora_repo_name="org/adapter1")]
+    names = [LORA_ROUTE_NAME]
+    if remove:
+        model.lora_list = []
+    else:
+        model.name = "new"
+        model.lora_list = [
+            LoraListEntry(lora_name=new_name, lora_repo_name="org/adapter1")
+        ]
+        names.append(new_name)
     assert await cleanup_orphan_lora_routes(session, model)
     # Releasing a savepoint leaves the outer write invisible to other sessions.
     async with session.begin_nested():
         await session.exec(select(ModelRoute.id))
-    # Readers can still see the old committed state until the rename commits.
+    # Readers can still see the old committed state until the outer write commits.
     lookups = [
-        (method, prefix + name)
+        (method, address + name)
         for method in (
             ModelRouteService.resolve_route_targets,
             ModelRouteService.get_model_auth_info_by_name,
             ModelRouteService.get_by_name,
         )
-        for prefix in ("", "org-a/")
-        for name in (LORA_ROUTE_NAME, new_name)
+        for address in ("", prefix)
+        for name in names
     ]
+    lookups.append((ModelRouteService.get_live_target_model_ids, target.route_id))
     for method, name in lookups:
         assert set_cache_by_key_sync(method, name, value="stale")
         assert get_cache_by_key_sync(method, name) == "stale"
@@ -480,12 +494,15 @@ async def test_renamed_lora_evicts_lookups_cached_during_the_write(session):
 
     for method, name in lookups:
         assert get_cache_by_key_sync(method, name) is None
+    if remove:
+        assert await ModelRoute.one_by_field(session, "name", LORA_ROUTE_NAME) is None
+        return
     child = await ModelRoute.one_by_field(session, "name", new_name)
     assert child.description == "LoRA adapter 'new:adapter1' for base model new"
     service = ModelRouteService(session)
     try:
-        assert await service.resolve_route_targets(f"org-a/{LORA_ROUTE_NAME}") == []
-        (resolved,) = await service.resolve_route_targets(f"org-a/{new_name}")
+        assert await service.resolve_route_targets(prefix + LORA_ROUTE_NAME) == []
+        (resolved,) = await service.resolve_route_targets(prefix + new_name)
         assert resolved.model_id == model.id
         assert resolved.overridden_model_name == new_name
     finally:
