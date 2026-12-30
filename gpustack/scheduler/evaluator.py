@@ -213,6 +213,18 @@ from gpustack.utils.profiling import time_decorator
 _EVAL_USER_SUPPLIED_BACKEND_PARAMS: ContextVar[Optional[bool]] = ContextVar(
     "_eval_user_supplied_backend_params", default=None
 )
+_EVAL_EXTERNAL_METADATA_FAILED: ContextVar[Optional[List[bool]]] = ContextVar(
+    "_eval_external_metadata_failed", default=None
+)
+
+
+def _mark_external_metadata_failed(model: Optional[ModelSpecBase] = None) -> None:
+    if model is not None and model.source != SourceEnum.LOCAL_PATH:
+        return
+    flag = _EVAL_EXTERNAL_METADATA_FAILED.get()
+    if flag is not None:
+        flag[0] = True
+
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +268,64 @@ LMCACHE_HYBRID_SERVICE_NOTE = (
 name: what the reader types or picks out of a form is a literal."""
 
 
+async def _load_evaluation_workers(
+    session: AsyncSession,
+    fields: Dict[str, Any],
+    extra_conditions: List[Any],
+    worker_conditions: Optional[List[Any]],
+    visible_clusters: Optional[SelectOfScalar[int]],
+) -> List[Worker]:
+    """Load non-terminal workers for evaluation via lightweight summaries and
+    cache/snapshot-backed hydration, returning a deterministic ID-sorted list."""
+    from gpustack.server.cluster_load import session_dialect_name
+
+    if not session_dialect_name(session):
+        return await Worker.all_by_fields(
+            session, fields=fields, extra_conditions=extra_conditions
+        )
+
+    if not worker_conditions:
+        excluded_states = (
+            WorkerStateEnum.PROVISIONING,
+            WorkerStateEnum.DELETING,
+            WorkerStateEnum.ERROR,
+        )
+        raw_light = await scheduler._load_light_worker_summaries(
+            session,
+            fields=fields,
+            extra_conditions=[],
+        )
+        visible_cluster_ids = (
+            set((await session.exec(visible_clusters)).all())
+            if visible_clusters is not None
+            else None
+        )
+        light_workers = [
+            w
+            for w in raw_light
+            if getattr(w, "state", None) not in excluded_states
+            and (
+                visible_cluster_ids is None
+                or getattr(w, "cluster_id", None) in visible_cluster_ids
+            )
+        ]
+    else:
+        light_workers = await scheduler._load_light_worker_summaries(
+            session,
+            fields=fields,
+            extra_conditions=extra_conditions,
+        )
+
+    light_by_id = {w.id: w for w in light_workers if getattr(w, "id", None) is not None}
+    workers = await scheduler._hydrate_workers_by_ids(
+        session, list(light_by_id.keys()), light_by_id=light_by_id
+    )
+    # Deterministic worker order keeps evaluate_cache keys stable across
+    # cache/snapshot/DB hydration splits and PostgreSQL MVCC tuple updates.
+    workers.sort(key=lambda w: w.id if getattr(w, "id", None) is not None else -1)
+    return workers
+
+
 @time_decorator
 async def evaluate_models(
     config: Config,
@@ -294,13 +364,17 @@ async def evaluate_models(
         extra_conditions.append(Worker.cluster_id.in_(visible_clusters))
         # A shared cluster's other reservations still consume capacity.
         instance_conditions.append(ModelInstance.cluster_id.in_(visible_clusters))
-    workers = await Worker.all_by_fields(
-        session, fields=fields, extra_conditions=extra_conditions
+    workers = await _load_evaluation_workers(
+        session,
+        fields,
+        extra_conditions,
+        worker_conditions,
+        visible_clusters,
     )
-    private_worker_ids = frozenset(
-        worker.id
-        for worker in workers
-        if worker_visible is not None and not worker_visible(worker)
+    private_worker_ids = (
+        frozenset(worker.id for worker in workers if not worker_visible(worker))
+        if worker_visible is not None
+        else frozenset()
     )
 
     model_instances = await ModelInstance.all_by_fields(
@@ -357,6 +431,20 @@ def _has_router(model: ModelSpec) -> bool:
     return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
 
 
+def _has_uncacheable_external_failure(
+    result: ModelEvaluationResult,
+    path_checks: Mapping[Any, Optional[bool]],
+    external_metadata_failed: bool,
+) -> bool:
+    """Return True when an evaluation failed due to external state outside the
+    cache key (missing/unreadable LOCAL_PATH or Hugging Face auth denial)."""
+    if result.compatible:
+        return False
+    if external_metadata_failed:
+        return True
+    return any(exists is not True for exists in path_checks.values())
+
+
 def _has_user_supplied_backend_parameters(model: ModelSpecBase) -> bool:
     if model.backend_parameters is not None:
         return True
@@ -365,6 +453,66 @@ def _has_user_supplied_backend_parameters(model: ModelSpecBase) -> bool:
         for role in (model.roles or [])
         if not role_takes_no_accelerator(model, role.name)
     )
+
+
+_WORKER_EVAL_KEY_EXCLUDE_WITH_ROUTER = {
+    "status": {
+        "cpu": {"utilization_rate"},
+        "swap": True,
+        "filesystem": True,
+        "os": True,
+        # Name and architecture decide which image platforms a Worker can run.
+        "kernel": {"release", "version"},
+        "uptime": True,
+        "memory": {"utilization_rate", "used"},
+        "gpu_devices": {
+            "__all__": {
+                "temperature": True,
+                "power_used": True,
+                "core": {"utilization_rate"},
+                "memory": {"utilization_rate", "used"},
+            },
+        },
+    },
+    "heartbeat_time": True,
+    "created_at": True,
+    "updated_at": True,
+}
+_WORKER_EVAL_KEY_EXCLUDE_NO_ROUTER = {
+    **_WORKER_EVAL_KEY_EXCLUDE_WITH_ROUTER,
+    "status": {
+        **_WORKER_EVAL_KEY_EXCLUDE_WITH_ROUTER["status"],
+        "cpu": True,
+    },
+}
+
+
+def _worker_eval_digest(worker: Worker, has_router: bool) -> str:
+    """Hash the non-volatile evaluation-relevant fields of a Worker.
+
+    Detached immutable cache copies (tagged by ``_detach_worker_for_cache``)
+    memoize their digest on ``__dict__`` so repeated evaluations across large
+    fleets avoid re-dumping thousands of Worker Pydantic models.
+    """
+    is_immutable = bool(worker.__dict__.get("_eval_cache_immutable", False))
+    cache_attr = "_eval_key_digest_router" if has_router else "_eval_key_digest"
+    if is_immutable:
+        cached = worker.__dict__.get(cache_attr)
+        if cached is not None:
+            return cached
+
+    exclude = (
+        _WORKER_EVAL_KEY_EXCLUDE_WITH_ROUTER
+        if has_router
+        else _WORKER_EVAL_KEY_EXCLUDE_NO_ROUTER
+    )
+    dumped_json = json.dumps(
+        worker.model_dump(mode="json", exclude=exclude), sort_keys=True
+    )
+    digest = hashlib.md5(dumped_json.encode()).hexdigest()
+    if is_immutable:
+        worker.__dict__[cache_attr] = digest
+    return digest
 
 
 def make_hashable_key(
@@ -392,35 +540,7 @@ def make_hashable_key(
                 for role in model.roles or []
                 if not role_takes_no_accelerator(model, role.name)
             },
-            "workers": [
-                w.model_dump(
-                    mode="json",
-                    exclude={
-                        "status": {
-                            "cpu": {"utilization_rate"} if has_router else True,
-                            "swap": True,
-                            "filesystem": True,
-                            "os": True,
-                            # Name and architecture decide which image
-                            # platforms a Worker can run.
-                            "kernel": {"release", "version"},
-                            "uptime": True,
-                            "memory": {"utilization_rate", "used"},
-                            "gpu_devices": {
-                                "__all__": {
-                                    "temperature": True,
-                                    "core": {"utilization_rate"},
-                                    "memory": {"utilization_rate", "used"},
-                                },
-                            },
-                        },
-                        "heartbeat_time": True,
-                        "created_at": True,
-                        "updated_at": True,
-                    },
-                )
-                for w in workers
-            ],
+            "workers": [_worker_eval_digest(w, has_router) for w in workers],
         },
         sort_keys=True,
     )
@@ -525,14 +645,34 @@ def cache_service_verdict_key(service: Optional[CacheService]) -> Optional[str]:
     )
 
 
+def _active_allocation_worker_ids(
+    model_instances: List[ModelInstance], workers_by_id: Mapping[int, Worker]
+) -> Set[int]:
+    active_ids: Set[int] = set()
+    for mi in model_instances:
+        if mi.worker_id in workers_by_id:
+            active_ids.add(mi.worker_id)
+        dist = getattr(mi, "distributed_servers", None)
+        for sw in getattr(dist, "subordinate_workers", None) or []:
+            if sw.worker_id in workers_by_id:
+                active_ids.add(sw.worker_id)
+    return active_ids
+
+
 def _model_allocations_key(
     workers: List[Worker], model_instances: List[ModelInstance], *, include_cpu: bool
 ) -> Dict[int, Dict[str, Any]]:
-    worker_ids = [w.id for w in workers]
-    allocated = compute_workers_allocated(model_instances, worker_ids)
-    vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in worker_ids}
+    if not model_instances or not workers:
+        return {}
+    workers_by_id = {w.id: w for w in workers}
+    active_ids = _active_allocation_worker_ids(model_instances, workers_by_id)
+    if not active_ids:
+        return {}
+
+    allocated = compute_workers_allocated(model_instances, active_ids)
+    vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in active_ids}
     # Refusal messages name the instances that hold VRAM.
-    holders_by_worker: Dict[int, Dict[str, List[Any]]] = {wid: {} for wid in worker_ids}
+    holders_by_worker: Dict[int, Dict[str, List[Any]]] = {wid: {} for wid in active_ids}
 
     def _record_vram(
         mi: ModelInstance, wid: Optional[int], gpu_type: Optional[str], claim: Any
@@ -566,18 +706,23 @@ def _model_allocations_key(
             )
 
     key: Dict[int, Dict[str, Any]] = {}
-    for worker in workers:
-        claim = allocated[worker.id]
-        fields: Dict[str, Any] = {"ram": claim.ram}
-        if vram_by_worker[worker.id]:
-            fields["vram"] = vram_by_worker[worker.id]
-            fields["vram_holders"] = holders_by_worker[worker.id]
-        memory = getattr(getattr(worker, "status", None), "memory", None)
-        if getattr(memory, "is_unified_memory", False):
-            fields["unified_vram"] = sum(claim.vram.values())
-        if include_cpu:
+    for wid in active_ids:
+        worker = workers_by_id[wid]
+        claim = allocated[wid]
+        worker_vram = vram_by_worker[wid]
+        fields: Dict[str, Any] = {}
+        if claim.ram:
+            fields["ram"] = claim.ram
+        if worker_vram:
+            fields["vram"] = worker_vram
+            fields["vram_holders"] = holders_by_worker[wid]
+            memory = getattr(getattr(worker, "status", None), "memory", None)
+            if getattr(memory, "is_unified_memory", False):
+                fields["unified_vram"] = sum(claim.vram.values())
+        if include_cpu and claim.cpu_millicores:
             fields["cpu_millicores"] = claim.cpu_millicores
-        key[worker.id] = fields
+        if fields:
+            key[wid] = fields
     return key
 
 
@@ -615,19 +760,18 @@ async def evaluate_model_with_cache(
         resource_view = ResourceView(
             model_instances, cache_resource_reservations(cache_instances)
         )
-        # Live Worker filesystem checks and port probes are outside the cache key.
+        # Live Worker port probes and retiring reservations are outside the cache key.
         cacheable = not include_placement and not retiring_by_worker
-        cache_key = make_hashable_key(
-            model,
-            workers,
-            extra={
+        cache_key: Optional[str] = None
+        if cacheable:
+            key_extra = {
                 "cache_services": {
                     service_id: cache_service_verdict_key(service)
                     for service_id, service in cache_services.items()
                 },
                 "cache_provider_revision": (
                     await cache_provider_catalog_revision()
-                    if cacheable and any(cache_services.values())
+                    if any(cache_services.values())
                     else None
                 ),
                 "reservations": resource_view.reservation_key(),
@@ -655,17 +799,32 @@ async def evaluate_model_with_cache(
                 "model_allocations": _model_allocations_key(
                     workers, model_instances, include_cpu=_has_router(model)
                 ),
-            },
-            backend_families=backend_families,
-        )
-        if cacheable and cache_key in evaluate_cache:
-            logger.trace(
-                f"Evaluation cache hit for model: {model.name or model.readable_source}"
-            )
-            return evaluate_cache[cache_key]
+            }
+            if len(workers) > 100:
+                cache_key = await asyncio.to_thread(
+                    make_hashable_key,
+                    model,
+                    workers,
+                    key_extra,
+                    backend_families=backend_families,
+                )
+            else:
+                cache_key = make_hashable_key(
+                    model,
+                    workers,
+                    key_extra,
+                    backend_families=backend_families,
+                )
+            if cache_key in evaluate_cache:
+                logger.trace(
+                    f"Evaluation cache hit for model: {model.name or model.readable_source}"
+                )
+                return evaluate_cache[cache_key]
 
         async with evaluate_model_limiter:
-            with reuse_path_checks():
+            path_checks: Dict[Any, Optional[bool]] = {}
+            external_metadata_failed = [False]
+            with reuse_path_checks(path_checks):
                 user_supplied = _has_user_supplied_backend_parameters(model)
                 prepared = model.model_copy(deep=True)
                 try:
@@ -681,6 +840,9 @@ async def evaluate_model_with_cache(
                         compatibility_messages=[redact_text(str(exc), secrets)],
                     )
                 token = _EVAL_USER_SUPPLIED_BACKEND_PARAMS.set(user_supplied)
+                external_failure_token = _EVAL_EXTERNAL_METADATA_FAILED.set(
+                    external_metadata_failed
+                )
                 try:
                     result = await evaluate_model(
                         config,
@@ -704,6 +866,7 @@ async def evaluate_model_with_cache(
                         retiring_by_worker=retiring_by_worker,
                     )
                 finally:
+                    _EVAL_EXTERNAL_METADATA_FAILED.reset(external_failure_token)
                     _EVAL_USER_SUPPLIED_BACKEND_PARAMS.reset(token)
             secrets = _evaluation_secrets(config, model, prepared)
             for messages in (
@@ -717,7 +880,9 @@ async def evaluate_model_with_cache(
                     ]
             if result.error_message:
                 result.error_message = redact_text(result.error_message, secrets)
-            if cacheable:
+            if cacheable and not _has_uncacheable_external_failure(
+                result, path_checks, external_metadata_failed[0]
+            ):
                 evaluate_cache[cache_key] = result
     except Exception as e:
         secrets = _evaluation_secrets(config, model, prepared)
@@ -1897,19 +2062,34 @@ async def _schedulable_environment_workers(
         return filtered
 
     allowed_by_worker: Dict[int, Dict[tuple, GPUDeviceStatus]] = {}
+    id_to_idx: Dict[int, int] = {}
+    can_batch = True
+    for idx, worker in enumerate(workers):
+        wid = getattr(worker, "id", None)
+        if wid is None or wid in id_to_idx:
+            can_batch = False
+            break
+        id_to_idx[wid] = idx
+
     for role in gpu_roles:
         role_selector = (
             role.gpu_selector if role.gpu_selector is not None else model.gpu_selector
         )
         effective = model.model_copy(update={"gpu_selector": role_selector})
         role_filter = GPUSchedulabilityFilter(effective)
-        for idx, worker in enumerate(workers):
-            role_workers, _ = await role_filter.filter([worker])
-            if not role_workers:
-                continue
-            devices = (
-                role_workers[0].status and role_workers[0].status.gpu_devices
-            ) or []
+        if can_batch:
+            role_workers, _ = await role_filter.filter(workers)
+            role_pairs = [
+                (id_to_idx[role_worker.id], role_worker) for role_worker in role_workers
+            ]
+        else:
+            role_pairs = []
+            for idx, worker in enumerate(workers):
+                role_workers, _ = await role_filter.filter([worker])
+                if role_workers:
+                    role_pairs.append((idx, role_workers[0]))
+        for idx, role_worker in role_pairs:
+            devices = (role_worker.status and role_worker.status.gpu_devices) or []
             slot_map = allowed_by_worker.setdefault(idx, {})
             for gpu in devices:
                 gpu_type = getattr(gpu, "type", None)
@@ -1986,7 +2166,9 @@ async def evaluate_environment(
         for role in roles
         if role is None or not role_takes_no_accelerator(model, role.name)
     }
-    effective_workers = await _schedulable_environment_workers(model, workers)
+    effective_workers: Optional[List[Worker]] = None
+    if BackendEnum.ASCEND_MINDIE in families or BackendEnum.SGLANG in families:
+        effective_workers = await _schedulable_environment_workers(model, workers)
 
     if BackendEnum.ASCEND_MINDIE in families and not any_gpu_match(
         effective_workers, lambda gpu: gpu.vendor == ManufacturerEnum.ASCEND.value
@@ -2508,6 +2690,27 @@ async def _scope_workers_to_model_cluster(
     return filtered_workers
 
 
+async def _check_remote_repo_auth(config: Config, model: ModelSpec) -> None:
+    repo_id = (
+        model.model_scope_model_id
+        if model.source == SourceEnum.MODEL_SCOPE
+        else model.huggingface_repo_id
+    )
+    if is_repo_cached(repo_id, model.source):
+        return
+    try:
+        await run_in_thread(
+            auth_check,
+            timeout=15,
+            model=model,
+            huggingface_token=config.huggingface_token,
+        )
+    except Exception:
+        if model.source == SourceEnum.HUGGING_FACE:
+            _mark_external_metadata_failed()
+        raise
+
+
 async def evaluate_model_metadata(
     config: Config,
     model: ModelSpec,
@@ -2539,6 +2742,7 @@ async def evaluate_model_metadata(
                             )
                         else:
                             # Path not found on any worker
+                            _mark_external_metadata_failed()
                             return False, [
                                 "The model file path you specified does not exist."
                                 "Please ensure the model file is accessible from at least one node."
@@ -2557,16 +2761,7 @@ async def evaluate_model_metadata(
             SourceEnum.HUGGING_FACE,
             SourceEnum.MODEL_SCOPE,
         ]:
-            repo_id = model.huggingface_repo_id
-            if model.source == SourceEnum.MODEL_SCOPE:
-                repo_id = model.model_scope_model_id
-            if not is_repo_cached(repo_id, model.source):
-                await run_in_thread(
-                    auth_check,
-                    timeout=15,
-                    model=model,
-                    huggingface_token=config.huggingface_token,
-                )
+            await _check_remote_repo_auth(config, model)
 
         if is_gguf_model(model):
             await scheduler.evaluate_gguf_model(
@@ -2601,6 +2796,7 @@ async def evaluate_model_metadata(
             # Unavailable checks must not become cached compatibility results.
             raise unavailable from None
 
+        _mark_external_metadata_failed(model)
         return False, [str(e)]
 
     return True, warnings
@@ -2632,6 +2828,25 @@ async def evaluate_model_input(
     return True, warnings
 
 
+def _catalog_candidate_gpus(
+    model: ModelSpecBase, workers: List[Worker]
+) -> List[GPUDeviceStatus]:
+    """Deduplicate candidate GPUs by catalog profile signature so large fleets
+    avoid scanning thousands of identical devices."""
+    seen: Set[Tuple[str, Optional[str], Optional[str]]] = set()
+    unique: List[GPUDeviceStatus] = []
+    for gpu in candidate_gpus(model, workers):
+        sig = (
+            (getattr(gpu, "vendor", None) or "").strip().lower(),
+            getattr(gpu, "compute_capability", None),
+            getattr(gpu, "arch_family", None),
+        )
+        if sig not in seen:
+            seen.add(sig)
+            unique.append(gpu)
+    return unique
+
+
 async def set_default_spec(
     session: AsyncSession,
     model: ModelSpec,
@@ -2652,7 +2867,7 @@ async def set_default_spec(
     model_spec_in_catalog = await get_catalog_spec_by_source_key(
         session,
         model.model_source_key,
-        gpus=candidate_gpus(model, selected_workers),
+        gpus=_catalog_candidate_gpus(model, selected_workers),
         backend=model.backend,
     )
 
@@ -2912,28 +3127,30 @@ async def _simulate_replica_candidates(
         return candidates
 
     family = get_backend_family(model, backend_families)
-    min_gpu_total, uniform_gpu_spec = _cluster_gpu_floor_info(cluster_workers)
-    first_gpu_info = _candidate_single_gpu_info(first_candidate)
-    if not require_all and _is_single_gpu_cluster_floor(
-        first_gpu_info, min_gpu_total, uniform_gpu_spec, family
-    ):
-        # Single-GPU placement already landed on the cluster floor, so
-        # additional single-GPU replicas cannot tighten per-GPU KV headroom.
-        # Multi-GPU placements still simulate unless the cluster is strictly
-        # idle and homogeneous with full-node consumption below.
-        return candidates
+    min_gpu_total: Optional[int] = None
+    uniform_gpu_spec = False
+    first_gpu_info = None
+    if not require_all:
+        min_gpu_total, uniform_gpu_spec = _cluster_gpu_floor_info(cluster_workers)
+        first_gpu_info = _candidate_single_gpu_info(first_candidate)
+        if _is_single_gpu_cluster_floor(
+            first_gpu_info, min_gpu_total, uniform_gpu_spec, family
+        ):
+            # Single-GPU placement already landed on the cluster floor, so
+            # additional single-GPU replicas cannot tighten per-GPU KV headroom.
+            # Multi-GPU placements still simulate unless the cluster is strictly
+            # idle and homogeneous with full-node consumption below.
+            return candidates
 
-    if (
-        not require_all
-        and not getattr(getattr(model, "gpu_selector", None), "gpu_ids", None)
-        and _is_idle_homogeneous_full_node_cluster(
+        if not getattr(
+            getattr(model, "gpu_selector", None), "gpu_ids", None
+        ) and _is_idle_homogeneous_full_node_cluster(
             cluster_workers,
             cluster_model_instances,
             first_candidate,
             resource_view=resource_view,
-        )
-    ):
-        return candidates
+        ):
+            return candidates
 
     # PlacementScorer skips instance counting when model.id is None (which is
     # always true for unsaved ModelSpec evaluations), causing SPREAD to tie all
