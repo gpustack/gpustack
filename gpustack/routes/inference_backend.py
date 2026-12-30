@@ -1448,6 +1448,8 @@ async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
         try:
             return await InferenceBackend.create(session, new_row, auto_commit=False)
         except IntegrityError as e:
+            # The bound parameters can hold environment values.
+            e.hide_parameters = True
             last_error = e
             # The rollback expires every instance in the session, so the
             # winner is re-read fresh instead of reusing expired state.
@@ -1613,9 +1615,8 @@ async def delete_inference_backend(session: SessionDep, ctx: TenantContextDep, i
     try:
         await backend.delete(session)
     except Exception as e:
-        raise InternalServerErrorException(
-            message=f"Failed to delete inference backend: {e}"
-        )
+        _log_route_failure("delete inference backend", e)
+        raise InternalServerErrorException(message="Failed to delete inference backend")
 
 
 @router.post("/from-yaml", response_model=InferenceBackend)

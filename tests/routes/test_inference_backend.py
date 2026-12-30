@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from gpustack.api.exceptions import (
     BadRequestException,
@@ -2171,6 +2171,46 @@ async def test_database_error_is_not_returned(monkeypatch, caplog, from_put, fro
     action = 'update' if from_put else 'create'
     suffix = ' from YAML' if from_yaml else ''
     assert error.value.message == f'Failed to {action} inference backend{suffix}'
+    assert 'driver' in caplog.text
+    assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delete_error_is_not_returned(monkeypatch, caplog):
+    failure = AsyncMock(
+        side_effect=DBAPIError(
+            'DELETE FROM inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    backend = InferenceBackend(id=1, backend_name='my-custom')
+    monkeypatch.setattr(InferenceBackend, 'one_by_id', AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, 'delete', failure)
+    monkeypatch.setattr(
+        ib_route, 'check_backend_in_use', AsyncMock(return_value=(False, []))
+    )
+
+    with pytest.raises(InternalServerErrorException) as error:
+        await ib_route.delete_inference_backend(None, _all_mode_admin_ctx(), 1)
+
+    assert error.value.message == 'Failed to delete inference backend'
+    assert 'driver' in caplog.text
+    assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_org_seed_does_not_log_parameters(monkeypatch, caplog):
+    failure = AsyncMock(
+        side_effect=IntegrityError(
+            'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'create', failure)
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    row = InferenceBackend(backend_name='vllm', owner_principal_id=7)
+
+    with pytest.raises(InternalServerErrorException):
+        await ib_route._seed_org_row(AsyncMock(), row)
+
     assert 'driver' in caplog.text
     assert 'QAMARKER' not in caplog.text
 
