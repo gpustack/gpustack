@@ -517,14 +517,21 @@ class HelmCluster:
         exists = self.kubectl(["get", "namespace", namespace], timeout=60, check=False)
         if exists.returncode != 0:
             return
+        # A shell pipeline, not a kubectl subcommand: run it through the
+        # executor with the same KUBECONFIG the kubectl/helm helpers use.
         script = (
             "kubectl get namespace " + shlex.quote(namespace) + " -o json "
             "| python3 -c \"import json,sys; d=json.load(sys.stdin); "
             "d['spec']['finalizers']=[]; json.dump(d,sys.stdout)\" "
             "| kubectl replace --raw "
-            "/api/v1/namespaces/" + namespace + "/finalize -f -"
+            "/api/v1/namespaces/" + shlex.quote(namespace) + "/finalize -f -"
         )
-        self.kubectl(["bash", "-c", script], timeout=120, check=False)
+        self.executor.run(
+            ["env", f"KUBECONFIG={KUBECONFIG}", "bash", "-c", script],
+            timeout=120,
+            check=False,
+            sudo=self.ops_sudo,
+        )
 
     def rollout(self, resource: str, timeout: Optional[int] = None) -> None:
         """Wait for a workload's rollout to complete."""

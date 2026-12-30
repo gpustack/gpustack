@@ -724,6 +724,20 @@ def bpoints_summary(bpoints: Sequence[dict], benchmark=None) -> Optional[dict]:
     """
     if not bpoints:
         return None
+    # A retested point appears twice: run_point writes the record before
+    # the retest decides, and the executor appends the corrected record
+    # afterwards. The later line carries the final verdict — judge each
+    # label once, at its first position, with the content of its last
+    # line, so a duplicated label never sits adjacent to itself in the
+    # consecutive-points series or double-count in the summaries.
+    by_label: Dict[str, dict] = {}
+    order: List[str] = []
+    for point in bpoints:
+        label = point.get("label")
+        if label not in by_label:
+            order.append(label)
+        by_label[label] = point
+    bpoints = [by_label[label] for label in order]
     hard_gate = bool(benchmark and benchmark.hard_gate)
     slo = dict(getattr(benchmark, "slo", None) or {})
     baseline = {point.get("label"): point for point in bpoints}.get("B0")

@@ -115,7 +115,8 @@ def verify_model_streaming(gpustack_client: GPUStackClient, model_name: str) -> 
             content_chunks = [
                 chunk
                 for chunk in chunks
-                if chunk.get("choices") and chunk["choices"][0]["delta"].get("content")
+                if chunk.get("choices")
+                and chunk["choices"][0].get("delta", {}).get("content")
             ]
             assert (
                 len(content_chunks) > 1

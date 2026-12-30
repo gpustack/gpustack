@@ -53,7 +53,7 @@ def test_injection_puts_the_candidate_url_and_waits_for_the_hash():
         client, json.dumps(entries), catalog_sha256(entries), timeout=5
     )
 
-    call = client.put_ota_source.call_args
+    call = client.put_ota_source.call_args_list[0]
     assert call.args[0] == RUNNER_KIND
     sent = call.args[1]
     assert sent["custom"]["source_type"] == "url"
@@ -67,6 +67,17 @@ def test_injection_puts_the_candidate_url_and_waits_for_the_hash():
     assert evidence["delivery"] == "custom-runner-source"
     assert evidence["server_sha256"] == evidence["expected_sha256"]
     assert evidence["entry_count"] == 1
+
+    # The previous source configuration is restored once the run is done,
+    # so the server is not left pointing at the now-dead loopback URL.
+    restore = client.put_ota_source.call_args_list[-1]
+    assert restore.args[0] == RUNNER_KIND
+    restored = restore.args[1]
+    assert restored["custom"]["source_type"] == "url"
+    assert restored["custom"]["url"] is None
+    assert restored["custom"]["content"] == json.dumps(entries)
+    assert "updated_at" not in restored["custom"]
+    assert "content_hash" not in restored["custom"]
 
 
 def test_hash_mismatch_raises_instead_of_proceeding():

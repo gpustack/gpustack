@@ -109,9 +109,12 @@ class SSHExecutor:
             result = self._run_streaming(cmd, timeout, input, on_line)
 
         if check and result.returncode != 0:
+            # Streaming mode merges stderr into stdout and reports an
+            # empty stderr; fall back to stdout so the error still carries
+            # the failure evidence.
+            detail = result.stderr.strip() or result.stdout.strip()
             raise ExecutorError(
-                f"Command failed with exit code {result.returncode}: "
-                f"{result.stderr.strip()}"
+                f"Command failed with exit code {result.returncode}: " f"{detail}"
             )
 
         return result
@@ -189,11 +192,16 @@ class SSHExecutor:
         finally:
             if timed_out:
                 process.kill()
+                # Reap the killed process and drop the pipe so neither
+                # lingers until GC.
+                process.wait()
+                process.stdout.close()
         if timed_out:
             raise subprocess.TimeoutExpired(cmd, timeout)
 
         emit_pending()
         process.wait()
+        process.stdout.close()
         # Re-join with newlines: framing removed the \n/\r separators, and
         # without a separator the reconstructed stdout is one unreadable
         # blob that defeats failure evidence

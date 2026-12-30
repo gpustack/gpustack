@@ -152,8 +152,15 @@ def drive_attributed_usage(
     key_client = GPUStackClient(
         base_url=admin_client.base_url, api_key=api_key["value"]
     )
-    with key_client:
-        sent = send_billable_requests(key_client, model_name, requests)
+    try:
+        with key_client:
+            sent = send_billable_requests(key_client, model_name, requests)
+    except BaseException:
+        # The success path hands the key to the caller, which deletes it
+        # after its assertions; a failure before that handoff must not
+        # leave an orphaned key row on the server.
+        admin_client.delete_api_key(api_key["id"])
+        raise
     return api_key, sent
 
 

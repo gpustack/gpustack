@@ -204,6 +204,10 @@ def resolve_runner(runners: List, target: EngineTarget) -> dict:
     matches = []
     for item in runners:
         runner = _runner_dict(item)
+        # A catalog may keep a deprecated entry beside its replacement; a
+        # release never validates against an image the team has retired.
+        if runner.get("deprecated"):
+            continue
         runner["backend_variant"] = runner.get("backend_variant") or ""
         if all(runner.get(key) == value for key, value in expected.items()):
             matches.append(runner)

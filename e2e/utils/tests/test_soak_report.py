@@ -1464,6 +1464,25 @@ def test_retest_pair_counts_as_confirmation():
     assert summary["bpoints"]["hard_confirmed"] == ["B1+B1r"]
 
 
+def test_corrected_duplicate_label_is_judged_once():
+    # The executor appends the corrected record of a retested point after
+    # the original line. A clean retest must leave the run soft: the
+    # duplicated label may neither confirm itself as two consecutive
+    # breaching points nor count twice.
+    summary, criteria = _judged(
+        [
+            _bpoint("B0"),
+            _bpoint("B1", throughput=50.0),
+            _bpoint("B1r", throughput=100.0, retest_of="B1"),
+            _bpoint("B1", throughput=50.0),
+        ],
+        hard_gate=True,
+    )
+
+    assert summary["bpoints"]["hard_confirmed"] == []
+    assert summary["bpoints"]["valid_points"] == 3  # B0, B1, B1r — B1 once
+
+
 def test_colocated_points_never_fail_a_run():
     summary, criteria = _judged(
         [

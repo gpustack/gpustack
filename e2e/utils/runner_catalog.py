@@ -16,6 +16,7 @@ container runs with ``--network host`` and shares that loopback.
 
 import http.server
 import json
+import logging
 import os
 import threading
 import time
@@ -25,6 +26,8 @@ from e2e.utils.catalog_plan import (
     RUNNER_KIND,
     catalog_sha256,
 )
+
+logger = logging.getLogger(__name__)
 
 # The PUT replaces the whole source configuration; the official refresh
 # cadence is parked at 0 so no background refresh can swap the document
@@ -125,7 +128,19 @@ def inject_runner_catalog(
             failed); the caller must stop before model deployment.
     """
     url, stop_serving = _serve_candidate(content)
+    previous = None
     try:
+        try:
+            snapshot = client.get_ota_source(RUNNER_KIND)
+        except Exception as exc:
+            snapshot = None
+            logger.warning(
+                f"Could not read the current {RUNNER_KIND} source; "
+                f"it will not be restored after the injection: {exc}"
+            )
+        # A snapshot that is not the expected state dict carries nothing
+        # restorable.
+        previous = snapshot if isinstance(snapshot, dict) else None
         body = {
             "remote_enabled": True,
             "custom": {"source_type": "url", "url": url},
@@ -170,4 +185,40 @@ def inject_runner_catalog(
                 )
             time.sleep(min(interval, max(deadline - time.monotonic(), 0.001)))
     finally:
+        # The restore must never mask the reason the injection ended —
+        # any failure to rebuild or resend the previous configuration is
+        # a warning, not the error the caller sees.
+        try:
+            if previous is not None:
+                # The loopback server is about to stop; leave the server
+                # pointing at its previous source instead of a dead URL.
+                # The upsert endpoint refuses extra keys, so rebuild the
+                # minimal body from the state GET returned.
+                custom = previous.get("custom") or None
+                restore = {
+                    "remote_enabled": bool(previous.get("remote_enabled", True)),
+                    "custom": (
+                        None
+                        if custom is None
+                        else {
+                            "source_type": custom.get("source_type") or "file",
+                            "url": custom.get("url"),
+                            "content": custom.get("content"),
+                            "auto_update_hours": int(
+                                custom.get("auto_update_hours") or 0
+                            ),
+                        }
+                    ),
+                    "official": {
+                        "auto_update_hours": int(
+                            (previous.get("official") or {}).get("auto_update_hours")
+                            or 0
+                        )
+                    },
+                }
+                client.put_ota_source(
+                    RUNNER_KIND, restore, timeout=INJECTION_PUT_TIMEOUT
+                )
+        except Exception as exc:
+            logger.warning(f"Could not restore the {RUNNER_KIND} source: {exc}")
         stop_serving()

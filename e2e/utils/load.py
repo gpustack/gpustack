@@ -628,6 +628,7 @@ class LoadDriver:
         self._context_tokens = context_tokens
         self._route_cap = route_cap
         self._short_client: Optional[httpx.Client] = None
+        self._short_client_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
         self._ticker_thread: Optional[threading.Thread] = None
@@ -676,6 +677,11 @@ class LoadDriver:
         deadline = time.monotonic() + timeout
         for thread in self._threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        # Workers share the anomaly client; close it once here, after the
+        # joins, so no straggler request flies on a client another worker
+        # already closed. A thread that outlives ``timeout`` recreates the
+        # client behind the lock instead of crashing on a closed one.
+        self._close_short_client()
         with self._gate:
             self._close_segment()
 
@@ -814,7 +820,6 @@ class LoadDriver:
                     time.sleep(min(2.0, 0.2 * consecutive))
         finally:
             client.close()
-            self._close_short_client()
 
     def _send(
         self, client: httpx.Client, rng: random.Random, worker: int
@@ -1008,16 +1013,18 @@ class LoadDriver:
         )
 
     def _short_timeout_client(self) -> httpx.Client:
-        if self._short_client is None:
-            self._short_client = make_http_client(
-                self.base_url, self._api_key, ANOMALY_READ_TIMEOUT
-            )
-        return self._short_client
+        with self._short_client_lock:
+            if self._short_client is None:
+                self._short_client = make_http_client(
+                    self.base_url, self._api_key, ANOMALY_READ_TIMEOUT
+                )
+            return self._short_client
 
     def _close_short_client(self) -> None:
-        if self._short_client is not None:
-            self._short_client.close()
-            self._short_client = None
+        with self._short_client_lock:
+            if self._short_client is not None:
+                self._short_client.close()
+                self._short_client = None
 
     def _body(
         self,

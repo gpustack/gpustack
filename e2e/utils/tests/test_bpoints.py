@@ -235,6 +235,20 @@ def test_stopped_benchmark_is_recorded_not_valid(tmp_path):
     assert driver.resumed == 1
 
 
+def test_completed_benchmark_without_result_rows_is_invalid_not_a_crash(tmp_path):
+    # The no_results case exists for exactly this shape; judging it must
+    # produce the invalid record instead of dereferencing an absent row.
+    client = _ScriptedClient(states=["completed"], results=[[]])
+    executor = _executor(tmp_path, client)
+    driver = _FakeDriver()
+
+    record = executor.run_point("B1", drivers=[driver])
+
+    assert record["valid"] is False
+    assert record["invalid_reason"] == "no_results"
+    assert record["result_rows"] == 0
+
+
 def test_timeout_stops_the_benchmark_and_waits_for_terminal(tmp_path, monkeypatch):
     monkeypatch.setattr("e2e.utils.bpoints.POLL_MARGIN", 0.2)
     client = _ScriptedClient(states=["running"], results=[[dict(_metrics())]])

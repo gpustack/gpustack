@@ -11,6 +11,15 @@ from .client import GPUStackClient, GPUStackClientError
 logger = logging.getLogger(__name__)
 
 
+class WaitTargetFailedError(Exception):
+    """The waited-for resource reached a terminal failure state.
+
+    Wait loops re-raise their own deliberate failure through this type;
+    transient client and transport errors they hit while polling are
+    logged and retried instead of being classified by message text.
+    """
+
+
 class WaitTimeoutError(Exception):
     """Wait timeout error."""
 
@@ -81,7 +90,7 @@ def wait_for_model_ready(
 
     Raises:
         WaitTimeoutError: Timeout waiting for model
-        Exception: Model deployment failed
+        WaitTargetFailedError: Model deployment failed
     """
     start_time = time.time()
     last_state = None
@@ -113,17 +122,29 @@ def wait_for_model_ready(
                 else:
                     error_since.pop(instance.get("id"), None)
             if error_since and time.time() - min(error_since.values()) > 180:
+                listed_ids = {item.get("id") for item in instances.get("items", [])}
+                # An errored instance the server already deleted or
+                # restarted keeps a stale timestamp forever; drop it so
+                # the early-fail below only fires on one still present.
+                for stale_id in [sid for sid in error_since if sid not in listed_ids]:
+                    error_since.pop(stale_id, None)
                 stuck = next(
-                    item
-                    for item in instances.get("items", [])
-                    if item.get("id") in error_since
+                    (
+                        item
+                        for item in instances.get("items", [])
+                        if item.get("id") in error_since
+                    ),
+                    None,
                 )
-                error_msg = stuck.get("state_message", "Unknown error")
-                raise Exception(f"Model instance {stuck.get('id')} failed: {error_msg}")
+                if stuck is not None:
+                    error_msg = stuck.get("state_message", "Unknown error")
+                    raise WaitTargetFailedError(
+                        f"Model instance {stuck.get('id')} failed: {error_msg}"
+                    )
 
+        except WaitTargetFailedError:
+            raise
         except Exception as e:
-            if "failed" in str(e).lower() or "error" in str(e).lower():
-                raise
             logger.debug(f"Error checking model {model_id}: {e}")
 
         time.sleep(interval)
@@ -193,7 +214,7 @@ def wait_for_model_instance_ready(
 
     Raises:
         WaitTimeoutError: Timeout waiting for instance
-        Exception: Instance startup failed
+        WaitTargetFailedError: Instance startup failed
     """
     start_time = time.time()
     last_state = None
@@ -217,11 +238,13 @@ def wait_for_model_instance_ready(
 
             if state == "error":
                 error_msg = instance.get("state_message", "Unknown error")
-                raise Exception(f"Model instance {instance_id} failed: {error_msg}")
+                raise WaitTargetFailedError(
+                    f"Model instance {instance_id} failed: {error_msg}"
+                )
 
+        except WaitTargetFailedError:
+            raise
         except Exception as e:
-            if "failed" in str(e).lower() or "error" in str(e).lower():
-                raise
             logger.debug(f"Error checking instance {instance_id}: {e}")
 
         time.sleep(interval)
@@ -251,7 +274,7 @@ def wait_for_worker_ready(
 
     Raises:
         WaitTimeoutError: Timeout waiting for worker
-        Exception: Worker startup failed
+        WaitTargetFailedError: Worker startup failed
     """
     start_time = time.time()
     last_state = None
@@ -271,11 +294,11 @@ def wait_for_worker_ready(
 
             if state == "error":
                 error_msg = worker.get("state_message", "Unknown error")
-                raise Exception(f"Worker {worker_id} failed: {error_msg}")
+                raise WaitTargetFailedError(f"Worker {worker_id} failed: {error_msg}")
 
+        except WaitTargetFailedError:
+            raise
         except Exception as e:
-            if "failed" in str(e).lower() or "error" in str(e).lower():
-                raise
             logger.debug(f"Error checking worker {worker_id}: {e}")
 
         time.sleep(interval)

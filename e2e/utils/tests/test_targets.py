@@ -92,6 +92,25 @@ def test_resolve_runner_matches_the_full_coordinate():
     assert resolved["dependencies"]["vllm"] == "0.32.0+cu129"
 
 
+def test_resolve_runner_skips_deprecated_entries():
+    # A catalog keeps a deprecated entry beside its replacement; a release
+    # validates against the live image, never the retired one.
+    target = engine_target(_config())
+    deprecated = _runner(deprecated=True, docker_image="gpustack/runner:retired")
+    replacement = _runner()
+
+    resolved = resolve_runner([deprecated, replacement], target)
+
+    assert resolved["docker_image"] == replacement["docker_image"]
+
+
+def test_resolve_runner_finds_nothing_when_every_match_is_deprecated():
+    target = engine_target(_config())
+
+    with pytest.raises(NoRunnerError, match="No runner"):
+        resolve_runner([_runner(deprecated=True)], target)
+
+
 def test_resolve_runner_rejects_missing_or_ambiguous_coordinates():
     target = engine_target(_config())
 

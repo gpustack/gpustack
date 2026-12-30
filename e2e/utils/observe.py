@@ -55,6 +55,14 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts).isoformat(timespec="seconds")
 
 
+def _to_float_or_none(text: str) -> Optional[float]:
+    """Parse a sampler number; unparseable markers ([N/A], [ERR!]) are None."""
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
 def to_mib(text: str) -> Optional[float]:
     """Parse a docker/nvidia-smi memory amount such as ``1.2GiB`` or
     ``396`` (a plain number is MiB) into MiB."""
@@ -820,11 +828,15 @@ class InstanceObserver(threading.Thread):
         for line in sections.get("gpu", []):
             fields = [f.strip() for f in line.split(",")]
             if len(fields) == 5:
+                # nvidia-smi answers [N/A] or [ERR!] for temperature and
+                # power exactly when a GPU is in a bad state — the window
+                # this sampler exists for. Record None instead of losing
+                # the whole host row to a ValueError.
                 row["gpus"][fields[0]] = {
                     "memory_used_mib": to_mib(fields[1]),
-                    "utilization_pct": float(fields[2]),
-                    "temperature_c": float(fields[3]),
-                    "power_w": float(fields[4]),
+                    "utilization_pct": _to_float_or_none(fields[2]),
+                    "temperature_c": _to_float_or_none(fields[3]),
+                    "power_w": _to_float_or_none(fields[4]),
                 }
         # free -m: total used free shared buff/cache available
         mem = (sections.get("mem") or [""])[0].split()

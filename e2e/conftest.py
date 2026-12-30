@@ -1523,7 +1523,15 @@ def save_logs_on_failure(
     """Attach model instance logs to Allure on test failure."""
     yield
 
-    if e2e_config.test.save_logs_on_failure and request.node.rep_call.failed:
+    # A test skipped at collection or setup never enters the call phase,
+    # so rep_call is absent; without the default the teardown would raise
+    # and mask the skip itself.
+    rep_call = getattr(request.node, "rep_call", None)
+    if (
+        e2e_config.test.save_logs_on_failure
+        and rep_call is not None
+        and rep_call.failed
+    ):
         try:
             instances = gpustack_client.list_model_instances()
             content = []

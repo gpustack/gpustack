@@ -141,9 +141,11 @@ jobs:
     needs: plan
     strategy:
       fail-fast: false
-      # The per-runner-label concurrency group keeps one running and one
-      # pending job; a newer pending leg cancels the older pending one, so
-      # same-run legs on one machine must start strictly in turn.
+      # max-parallel is matrix-wide: it also serializes legs pinned to
+      # different machines. That is deliberate — without it, three or more
+      # same-run legs on one machine would fill the per-label concurrency
+      # group's pending queue (depth one), and a newer pending leg would
+      # cancel an older pending one instead of waiting for it.
       max-parallel: 1
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner_label }}
@@ -228,7 +230,11 @@ jobs:
           if [ -n "${{ matrix.route_compute_capability }}" ] && [ "${{ matrix.accelerator }}" = "cuda" ]; then
             TARGET_CC=(--target-compute-capability "${{ matrix.route_compute_capability }}")
           fi
-          SELECTION="${{ inputs.selection }}"
+          TARGET_VARIANT=()
+          if [ -n "$INPUT_ACCELERATOR_VARIANT" ]; then
+            TARGET_VARIANT=(--target-accelerator-variant "$INPUT_ACCELERATOR_VARIANT")
+          fi
+          SELECTION="$INPUT_SELECTION"
           if [ -z "$SELECTION" ]; then SELECTION="runner_release and ${{ matrix.engine }}"; fi
           uv run --no-sync pytest -c e2e/pytest.ini e2e/tests \
             --release-validation --test-mode deploy \
@@ -240,9 +246,15 @@ jobs:
             --target-accelerator-version ${{ matrix.accelerator_version }} \
             --target-platform ${{ matrix.platform }} \
             --gpustack-image "$GPUSTACK_IMAGE" \
-            "${TARGET_CC[@]}" "${CATALOG_ARGS[@]}" \
+            "${TARGET_VARIANT[@]}" "${TARGET_CC[@]}" "${CATALOG_ARGS[@]}" \
             --alluredir "$RUNNER_TEMP/allure-results" \
             -m "$SELECTION"
+        env:
+          # Free-text dispatch inputs reach the shell through the
+          # environment only; direct interpolation would let a crafted
+          # value break out of the quoting.
+          INPUT_ACCELERATOR_VARIANT: ${{ matrix.accelerator_variant || '' }}
+          INPUT_SELECTION: ${{ inputs.selection || '' }}
       - name: Render the verdict summary
         if: always()
         run: |

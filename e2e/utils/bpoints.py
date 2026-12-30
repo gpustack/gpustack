@@ -137,7 +137,12 @@ class BPointExecutor:
         self.pin_instance()
         client = make_http_client(base_url, api_key, read_timeout=300.0)
         # A seeded shape: the seed pins the benchmark dataset, and the
-        # prompt built from it warms the prefix those requests share.
+        # prompt built from it warms the prefix those requests share. With
+        # no configured seed the server would only invent one at B0
+        # creation — after the warmup — so pin one here; every point and
+        # the warmup then draw the same dataset.
+        if self._seed is None:
+            self._seed = 20261211
         rng = _warmup_rng(self._seed)
         sent, failed = 0, 0
         try:
@@ -346,6 +351,9 @@ class BPointExecutor:
         rows = self.client.get_benchmark_results(benchmark["id"]) or []
         record["result_rows"] = len(rows)
         row = _primary_row(rows)
+        if row is None:
+            record["invalid_reason"] = "no_results"
+            return
         record["metrics"] = {
             key: row.get(key)
             for key in (
@@ -358,9 +366,7 @@ class BPointExecutor:
             )
         }
         metrics = record["metrics"]
-        if row is None:
-            record["invalid_reason"] = "no_results"
-        elif not _finite_positive(
+        if not _finite_positive(
             metrics.get("tokens_per_second_mean"),
             metrics.get("time_to_first_token_p95"),
             metrics.get("inter_token_latency_p95"),
