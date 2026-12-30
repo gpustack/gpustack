@@ -872,6 +872,57 @@ async def _fit_in_domain(
     return first
 
 
+_ATTENDANT_PROBE_CHUNK = 32
+
+
+async def _fit_attendant_in_workers(
+    capacity: CapacityFn,
+    attendant: RoleDemand,
+    where: Sequence[int],
+    domain_worker_ids: Sequence[int],
+    placed: Sequence[object],
+    preference: Optional[Dict[int, int]],
+    *,
+    scoped_to_domain: bool,
+) -> Tuple[Optional[List[Tuple[int, int]]], Dict[int, int]]:
+    """Find a feasible attendant share, probing cluster-wide pools in chunks so
+    large fleets stop once enough slots are confirmed instead of scanning every
+    worker on every candidate domain."""
+    if scoped_to_domain or len(where) <= _ATTENDANT_PROBE_CHUNK:
+        slots = await capacity(attendant.role, where, placed)
+        return _share_out(slots, attendant.replicas, placed, preference), slots
+
+    # Check preferred (warm) workers and non-domain workers first (matching
+    # `_share_out`'s preference for hosts with fewer already-placed members),
+    # then domain workers, scanning in small chunks until enough slots fit.
+    domain_set = set(domain_worker_ids)
+    prioritized: List[int] = []
+    seen: Set[int] = set()
+    if preference:
+        for wid in where:
+            if wid in preference and wid not in seen:
+                seen.add(wid)
+                prioritized.append(wid)
+    for wid in where:
+        if wid not in domain_set and wid not in seen:
+            seen.add(wid)
+            prioritized.append(wid)
+    for wid in where:
+        if wid not in seen:
+            seen.add(wid)
+            prioritized.append(wid)
+
+    accumulated: Dict[int, int] = {}
+    for start in range(0, len(prioritized), _ATTENDANT_PROBE_CHUNK):
+        chunk = prioritized[start : start + _ATTENDANT_PROBE_CHUNK]
+        chunk_slots = await capacity(attendant.role, chunk, placed)
+        accumulated.update(chunk_slots)
+        share = _share_out(accumulated, attendant.replicas, placed, preference)
+        if share is not None:
+            return share, accumulated
+    return None, accumulated
+
+
 async def _fit_roles_in_domain(
     domain: TopologyNode,
     layer: str,
@@ -953,8 +1004,15 @@ async def _fit_roles_in_domain(
             if scoped_to_domain
             else list(attendant_worker_ids or cluster_worker_ids)
         )
-        slots = await capacity(attendant.role, where, placed)
-        share = _share_out(slots, attendant.replicas, placed, preference)
+        share, slots = await _fit_attendant_in_workers(
+            capacity,
+            attendant,
+            where,
+            worker_ids,
+            placed,
+            preference,
+            scoped_to_domain=scoped_to_domain,
+        )
         if share is None:
             unmeasured = len([w for w in where if w not in slots])
             scope = (

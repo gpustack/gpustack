@@ -260,11 +260,13 @@ async def filter_candidates(
         if session is not None
         else []
     )
+    reserved_by_worker = reserved_ports_by_worker(model_instances, caches)
     for worker_id, snapshot in snapshots.items():
-        snapshot.unavailable_ports = sorted(
-            set(snapshot.unavailable_ports)
-            | reserved_ports_on(worker_id, model_instances, caches)
-        )
+        reserved = reserved_by_worker.get(worker_id)
+        if reserved:
+            snapshot.unavailable_ports = sorted(
+                set(snapshot.unavailable_ports) | reserved
+            )
     accepted = []
     for candidate, members, requests in plans:
         if requests is None:
@@ -293,6 +295,48 @@ async def filter_candidates(
                 "with the required common contiguous bands."
             )
     return accepted, messages
+
+
+def reserved_ports_by_worker(
+    model_instances: Iterable[object],
+    cache_instances: Iterable[object] = (),
+) -> Dict[int, Set[int]]:
+    """Index persisted model and cache ports by worker ID in a single O(I) pass."""
+    by_worker: Dict[int, Set[int]] = {}
+    for instance in model_instances:
+        member_ids = member_worker_ids(instance)
+        if not member_ids:
+            continue
+        shared: Set[int] = set(getattr(instance, "ports", None) or ())
+        if serving_port := getattr(instance, "port", None):
+            shared.add(serving_port)
+        for band in (getattr(instance, "named_ports", None) or {}).values():
+            base = getattr(band, "base", None)
+            if base is None:
+                continue
+            shared.update(range(base, base + max(getattr(band, "count", 1) or 1, 1)))
+        for wid in member_ids:
+            if wid is not None:
+                by_worker.setdefault(wid, set()).update(shared)
+        distributed = getattr(instance, "distributed_servers", None)
+        for subordinate in getattr(distributed, "subordinate_workers", None) or ():
+            sub_wid = getattr(subordinate, "worker_id", None)
+            if sub_wid is not None and (
+                sub_ports := getattr(subordinate, "ports", None)
+            ):
+                by_worker.setdefault(sub_wid, set()).update(sub_ports)
+
+    for instance in cache_instances:
+        wid = getattr(instance, "worker_id", None)
+        if wid is None:
+            continue
+        ports = by_worker.setdefault(wid, set())
+        ports.update((getattr(instance, "ports", None) or {}).values())
+        port = getattr(instance, "port", None)
+        if port is not None:
+            ports.add(port)
+
+    return by_worker
 
 
 def ports_taken_on(
