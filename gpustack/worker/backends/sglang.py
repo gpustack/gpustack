@@ -1225,7 +1225,11 @@ def get_auto_parallelism_arguments(
         if has_sglang_diffusion_parallelism(launch_args or (), backend_parameters):
             return []
         gpu_count = len(model_instance.gpu_indexes or [])
-        return ["--tp-size", str(gpu_count)] if gpu_count > 1 else []
+        # A diffusion launch takes its device count from ``--num-gpus``; the
+        # engine raises ``num_gpus`` to the parallel width only for text
+        # models, so a command carrying ``--tp-size`` alone fails to start
+        # (sgl-project/sglang#18863). ``--tp-size`` is left to the command.
+        return ["--num-gpus", str(gpu_count)] if gpu_count > 1 else []
 
     arguments = []
 
