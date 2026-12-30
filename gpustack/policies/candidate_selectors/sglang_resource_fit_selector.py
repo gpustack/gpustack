@@ -2051,7 +2051,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 )
                 if ordered:
                     yield ordered, minimum, fraction, target, True
-                if lead > 1:
+                if lead > 1 or not ordered:
                     yield ranked[:lead], minimum, fraction, target, False
 
     def auto_select_multi_worker_multi_gpu_candidates(
