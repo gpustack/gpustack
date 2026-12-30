@@ -92,6 +92,7 @@ from gpustack.server.cluster_load import (
     session_dialect_name,
     worker_cache_version,
 )
+from gpustack.utils.gpu_config import get_gpu_device_config
 from gpustack.utils.inference_backend import version_config_supports_framework
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
@@ -1694,9 +1695,22 @@ def _gpu_dedup_key(gpu: GPUDeviceStatus) -> Tuple[Any, ...]:
         gpu.type or "",
         gpu.arch_family or "",
         normalize_gpu_name(gpu.name),
-        getattr(gpu, "compute_capability", None),
+        str(getattr(gpu, "compute_capability", None) or ""),
         (gpu.memory.total or 0) if gpu.memory else 0,
     )
+
+
+def _gpu_scheduling_sig(
+    worker: Worker, gpu: GPUDeviceStatus, dedup_key: Tuple[Any, ...]
+) -> Tuple[Any, ...]:
+    configs = getattr(worker, "gpu_device_configs", None)
+    cfg = get_gpu_device_config(configs, gpu) if configs else None
+    gpu_maint = bool(cfg and cfg.maintenance and cfg.maintenance.enabled)
+    net = getattr(gpu, "network", None)
+    net_up = bool(
+        net and getattr(net, "status", None) == "up" and getattr(net, "inet", None)
+    )
+    return (*dedup_key, gpu_maint, net_up)
 
 
 def _raw_gpu_field(raw_gpu: Any, field_name: str) -> Any:
@@ -1723,7 +1737,7 @@ def _raw_gpu_summary_and_dedup(
         _raw_gpu_field(raw_gpu, "type") or "",
         arch_family,
         name,
-        _raw_gpu_field(raw_gpu, "compute_capability"),
+        str(_raw_gpu_field(raw_gpu, "compute_capability") or ""),
         mem_total,
     )
     return sig, dedup
@@ -1887,6 +1901,9 @@ async def load_cluster_hardware_summary(
     if cached is not None:
         return cached
 
+    # Release any prior read transaction before waiting on the singleflight lock
+    # so concurrent cold-cache bursts do not exhaust the DB connection pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _recipe_summary_lock(cluster_id):
         cached = get_cached_cluster_hardware_summary(cluster_id)
         if cached is not None:
@@ -1928,12 +1945,14 @@ async def load_cluster_hardware_summary(
 
 
 def _worker_scheduling_profile_key_from_dedup(
-    worker: Worker, gpu_dedup_keys: List[Tuple[Any, ...]]
+    worker: Worker, gpu_sched_sigs: List[Tuple[Any, ...]]
 ) -> Tuple[Any, ...]:
     status = worker.status
     os_name = getattr(getattr(status, "os", None), "name", None) if status else None
     arch = (
-        getattr(getattr(status, "os", None), "architecture", None) if status else None
+        getattr(getattr(status, "kernel", None), "architecture", None)
+        if status
+        else None
     )
     ram_total = (
         getattr(getattr(status, "memory", None), "total", None) if status else None
@@ -1949,7 +1968,7 @@ def _worker_scheduling_profile_key_from_dedup(
     res_vram = getattr(reserved, "vram", None) if reserved else None
     maint = getattr(worker, "maintenance", None)
     maint_enabled = bool(getattr(maint, "enabled", False)) if maint else False
-    gpu_sig = tuple(sorted(gpu_dedup_keys))
+    gpu_sig = tuple(sorted(gpu_sched_sigs))
     return (
         getattr(worker, "state", None),
         bool(getattr(worker, "unreachable", False)),
@@ -1980,7 +1999,7 @@ def build_cluster_hardware_summary(
     for worker in workers:
         gpus = worker_gpus(worker)
         sigs: List[Tuple[str, str, str, int]] = []
-        dedup_keys: List[Tuple[Any, ...]] = []
+        gpu_sched_sigs: List[Tuple[Any, ...]] = []
         for gpu in gpus:
             vendor = (gpu.vendor or "").lower()
             if vendor:
@@ -1989,13 +2008,15 @@ def build_cluster_hardware_summary(
             if dedup_key not in unique_gpus:
                 unique_gpus[dedup_key] = gpu
             if collect_reps:
-                dedup_keys.append(dedup_key)
+                gpu_sched_sigs.append(_gpu_scheduling_sig(worker, gpu, dedup_key))
             sigs.append(_gpu_summary_signature(gpu))
         if sigs:
             sigs.sort(key=lambda s: s[3], reverse=True)
             profile_counts[tuple(sigs)] += 1
         if collect_reps:
-            sched_key = _worker_scheduling_profile_key_from_dedup(worker, dedup_keys)
+            sched_key = _worker_scheduling_profile_key_from_dedup(
+                worker, gpu_sched_sigs
+            )
             seen = rep_counts.get(sched_key, 0)
             if seen < representative_cap:
                 rep_counts[sched_key] = seen + 1
@@ -2149,8 +2170,11 @@ def _candidate_gpus_from_summary(
 
 
 def _worker_scheduling_profile_key(worker: Worker) -> Tuple[Any, ...]:
-    gpu_dedup_keys = [_gpu_dedup_key(gpu) for gpu in worker_gpus(worker)]
-    return _worker_scheduling_profile_key_from_dedup(worker, gpu_dedup_keys)
+    gpu_sched_sigs = [
+        _gpu_scheduling_sig(worker, gpu, _gpu_dedup_key(gpu))
+        for gpu in worker_gpus(worker)
+    ]
+    return _worker_scheduling_profile_key_from_dedup(worker, gpu_sched_sigs)
 
 
 def _representative_recipe_workers(
@@ -2401,6 +2425,7 @@ def _recipe_eval_workers_and_extra(
 ) -> Tuple[List[Worker], Dict[str, Any]]:
     use_sample = (
         sampled_workers is not workers
+        and spec.source != SourceEnum.LOCAL_PATH
         and not spec.worker_selector
         and not spec.gpu_selector
         and not getattr(spec, "gather", None)

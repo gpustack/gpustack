@@ -612,6 +612,9 @@ async def _load_worker_gpu_inventory(
     if cached is not None and (now - cached[0]) < cached[2]:
         return cached[1]
 
+    # End any prior read transaction before waiting on the singleflight lock so
+    # concurrent cold-cache bursts do not hold pooled DB connections while queued.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _worker_gpu_inventory_lock(cache_key):
         now = time.monotonic()
         cached = _WORKER_GPU_INVENTORY_TTL_CACHE.get(cache_key)

@@ -1,7 +1,8 @@
 """Regression tests for large-fleet GPU devices, backend inventory, cluster
 topology, and recipe evaluation paths."""
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -9,6 +10,7 @@ import pytest
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -16,6 +18,8 @@ from gpustack.api.tenant import TenantContext
 from gpustack.routes import cluster_topology, gpu_devices, inference_backend
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.gpu_devices import GPUDeviceListParams
+from gpustack.schemas.model_sets import ModelSpec
+from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.recipes import (
     RecipeHardware,
@@ -27,6 +31,9 @@ from gpustack.schemas.workers import (
     GPUCoreInfo,
     GPUDeviceConfig,
     GPUDeviceStatus,
+    GPUMaintenance,
+    GPUNetworkInfo,
+    KernelInfo,
     MemoryInfo,
     Worker,
     WorkerStateEnum,
@@ -530,3 +537,254 @@ def test_representative_recipe_workers_preserves_distinct_profiles():
     h200 = [w for w in sampled if w.status.gpu_devices[0].name == "NVIDIA H200 141GB"]
     assert len(h100) == 16
     assert len(h200) == 5
+
+
+@pytest.mark.asyncio
+async def test_gpu_devices_default_order_and_unsized_per_page(tmp_path, monkeypatch):
+    gpu_devices.invalidate_gpu_devices_list_cache()
+    cluster_load.invalidate_cluster_load_cache()
+    monkeypatch.setattr(gpu_devices, "_GPU_DEVICES_LIST_CACHE_THRESHOLD", 0)
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        base_ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            # 60 workers * 2 GPUs = 120 GPUs (> 100) with increasing created_at.
+            for idx in range(1, 61):
+                w = _make_worker(idx, owner_principal_id=10, gpu_count=2)
+                w.created_at = base_ts + timedelta(seconds=idx)
+                s.add(w)
+            await s.commit()
+
+        with patch.object(
+            gpu_devices,
+            "_load_devices_vram",
+            new=AsyncMock(
+                side_effect=lambda _s, devs: {
+                    d.id: gpu_devices.GPUVram(allocated=0) for d in devs
+                }
+            ),
+        ):
+            async with factory() as s:
+                # Default order without sort_by must be created_at DESC (newest worker first).
+                page1 = await gpu_devices._load_gpu_page_from_workers(
+                    s,
+                    ctx=_org_ctx(10),
+                    cluster_id=1,
+                    search=None,
+                    params=GPUDeviceListParams(page=1, perPage=4),
+                    label_filter_groups={},
+                    maintenance=None,
+                )
+                assert [item.worker_id for item in page1.items] == [60, 60, 59, 59]
+                assert [item.index for item in page1.items] == [0, 1, 0, 1]
+
+                # perPage <= 0 returns all matching GPUs rather than capping at 100.
+                for unsized in (-1, 0):
+                    full = await gpu_devices._load_gpu_page_from_workers(
+                        s,
+                        ctx=_org_ctx(10),
+                        cluster_id=1,
+                        search=None,
+                        params=GPUDeviceListParams(page=1, perPage=unsized),
+                        label_filter_groups={},
+                        maintenance=None,
+                    )
+                    assert len(full.items) == 120
+                    assert full.pagination.total == 120
+                    assert full.pagination.perPage == unsized
+                    assert full.pagination.totalPage == 1
+                    assert full.items[0].worker_id == 60
+                    assert full.items[-1].worker_id == 1
+    finally:
+        gpu_devices.invalidate_gpu_devices_list_cache()
+        await engine.dispose()
+
+
+def test_recipe_sampler_distinguishes_gpu_maintenance_arch_network_and_none_cc():
+    # 1. Per-GPU maintenance: first 40 workers have GPU 0 in maintenance, next 40 are healthy.
+    maint_fleet = []
+    for i in range(1, 81):
+        cfg = (
+            {
+                f"uuid:GPU-{i:04d}-0": GPUDeviceConfig(
+                    maintenance=GPUMaintenance(enabled=True)
+                )
+            }
+            if i <= 40
+            else None
+        )
+        maint_fleet.append(_make_worker(i, gpu_configs=cfg))
+    summary = recipe_service.build_cluster_hardware_summary(maint_fleet)
+    assert any(w.id > 40 for w in summary.representative_workers)
+
+    # 2. Kernel CPU architecture: first 40 amd64, next 40 arm64.
+    arch_fleet = []
+    for i in range(1, 81):
+        w = _make_worker(i)
+        w.status.kernel = KernelInfo(
+            name="Linux",
+            release="6.8",
+            version="#1",
+            architecture="amd64" if i <= 40 else "arm64",
+        )
+        arch_fleet.append(w)
+    arch_summary = recipe_service.build_cluster_hardware_summary(arch_fleet)
+    assert any(
+        w.status.kernel.architecture == "arm64"
+        for w in arch_summary.representative_workers
+    )
+
+    # 3. Ascend NPU network state: first 40 down, next 40 up with inet.
+    ascend_fleet = []
+    for i in range(1, 81):
+        w = _make_worker(
+            i,
+            vendor="huawei",
+            gpu_type="cann",
+            gpu_name="Ascend 910B",
+        )
+        for gpu in w.status.gpu_devices:
+            gpu.network = (
+                GPUNetworkInfo(status="down", inet="")
+                if i <= 40
+                else GPUNetworkInfo(status="up", inet=f"10.1.0.{i}")
+            )
+        ascend_fleet.append(w)
+    ascend_summary = recipe_service.build_cluster_hardware_summary(ascend_fleet)
+    assert any(w.id > 40 for w in ascend_summary.representative_workers)
+
+    # 4. Mixed compute_capability (None and str) on the same worker must sort safely.
+    mixed = _make_worker(99, gpu_count=2)
+    mixed.status.gpu_devices[0].compute_capability = None
+    mixed.status.gpu_devices[1].compute_capability = "9.0"
+    assert recipe_service._worker_scheduling_profile_key(mixed) is not None
+
+
+def test_recipe_eval_local_path_disables_worker_sampling():
+    workers = [_make_worker(i) for i in range(1, 81)]
+    sampled = workers[:16]
+    spec = ModelSpec(
+        name="local-m",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/only-on-worker-80",
+        backend="vLLM",
+        categories=["llm"],
+        replicas=1,
+    )
+    eval_workers, extra = recipe_service._recipe_eval_workers_and_extra(
+        spec, workers, sampled, cluster_id=1, revision=1, summary=None
+    )
+    assert eval_workers is workers
+    assert "fleet_profile_digest" not in extra
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_burst_does_not_exhaust_small_connection_pool(
+    tmp_path, monkeypatch
+):
+    """Concurrent cold-cache bursts on a tiny pool must release prior read
+    transactions before waiting on the singleflight lock so the lock holder can
+    always acquire a connection to populate the cache."""
+    db_file = tmp_path / "small_pool.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file}",
+        connect_args={"isolation_level": None},
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=3,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+
+    @sa_event.listens_for(engine.sync_engine, "connect")
+    def _on_connect(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.close()
+
+    @sa_event.listens_for(engine.sync_engine, "begin")
+    def _on_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    monkeypatch.setattr(cluster_topology, "_TOPOLOGY_VIEW_CACHE_MIN_WORKERS", 0)
+    monkeypatch.setattr(inference_backend, "_WORKER_GPU_INVENTORY_CACHE_THRESHOLD", 0)
+    monkeypatch.setattr(recipe_service, "_RECIPE_SUMMARY_CACHE_MIN_WORKERS", 0)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[Cluster.__table__, Worker.__table__],
+            )
+        factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            s.add(_make_worker(1, owner_principal_id=10))
+            s.add(_make_worker(2, owner_principal_id=10))
+            await s.commit()
+
+        # 1. Cluster topology burst (15 concurrent requests on pool_size=3).
+        cluster_topology._invalidate_topology_view_cache()
+        with (
+            patch.object(cluster_topology, "assert_cluster_visible"),
+            patch.object(
+                cluster_topology, "_gather_references", new=AsyncMock(return_value={})
+            ),
+            patch.object(
+                cluster_topology, "_worker_capacity", new=AsyncMock(return_value={})
+            ),
+        ):
+
+            async def _call_topo():
+                async with factory() as s:
+                    resp = await cluster_topology.get_cluster_topology(
+                        session=s, ctx=_org_ctx(10), id=1
+                    )
+                    return resp.body.decode("utf-8")
+
+            bodies = await asyncio.gather(*(_call_topo() for _ in range(15)))
+            assert all('"total_workers":2' in b for b in bodies)
+
+        # 2. Inference backend inventory burst after prior read on same session.
+        inference_backend.invalidate_worker_gpu_inventory_cache()
+
+        async def _call_inv():
+            async with factory() as s:
+                await s.get(Cluster, 1)
+                inv = await inference_backend._load_worker_gpu_inventory(
+                    s, {"deleted_at": None}, (), ("all",)
+                )
+                return inv.gpu_types if inv else None
+
+        invs = await asyncio.gather(*(_call_inv() for _ in range(15)))
+        assert all(i == {"cuda"} for i in invs)
+
+        # 3. Recipe hardware summary burst after prior read on same session.
+        recipe_service.invalidate_recipe_hardware_cache()
+
+        async def _call_recipe_summary():
+            async with factory() as s:
+                await s.get(Cluster, 1)
+                summary = await recipe_service.load_cluster_hardware_summary(s, 1)
+                return sum(cnt for _, cnt in summary.worker_profiles)
+
+        counts = await asyncio.gather(*(_call_recipe_summary() for _ in range(15)))
+        assert all(c == 2 for c in counts)
+    finally:
+        cluster_topology._invalidate_topology_view_cache()
+        inference_backend.invalidate_worker_gpu_inventory_cache()
+        recipe_service.invalidate_recipe_hardware_cache()
+        await engine.dispose()

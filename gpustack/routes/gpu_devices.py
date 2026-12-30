@@ -565,6 +565,16 @@ def _extract_status_gpu_devices(raw_status: Any) -> Optional[List[Any]]:
     return devices if isinstance(devices, list) and devices else None
 
 
+def _sort_default_gpu_entries(entries: List[dict]) -> List[dict]:
+    """Order GPU entries by ``created_at DESC`` (nulls last) with ``id ASC``
+    tie-breaking, matching ``GPUDevice.paginated_by_query`` default order."""
+    by_id = sorted(entries, key=lambda e: e["id"])
+    with_ts = [e for e in by_id if e.get("created_at") is not None]
+    without_ts = [e for e in by_id if e.get("created_at") is None]
+    with_ts.sort(key=lambda e: e["created_at"], reverse=True)
+    return with_ts + without_ts
+
+
 def _extract_raw_gpu_entries(
     rows: Sequence[Tuple[Any, ...]],
 ) -> List[dict]:
@@ -614,8 +624,7 @@ def _extract_raw_gpu_entries(
                     "maintenance_enabled": maint_enabled,
                 }
             )
-    entries.sort(key=lambda e: e["id"])
-    return entries
+    return _sort_default_gpu_entries(entries)
 
 
 def _gpu_entry_sort_value(entry: dict, field: str) -> Any:
@@ -635,7 +644,7 @@ def _sort_gpu_entries(
     entries: List[dict], order_by: Optional[List[Tuple[str, str]]]
 ) -> List[dict]:
     if not order_by:
-        return sorted(entries, key=lambda e: e["id"])
+        return _sort_default_gpu_entries(entries)
     result = list(entries)
     for field, direction in reversed(order_by):
         reverse = direction == "desc"
@@ -733,11 +742,12 @@ def _filter_sort_slice_gpu_entries(
             matched.append(entry)
 
     total = len(matched)
-    if page_param is not None and page_param <= 0:
+    sized = per_page is not None and per_page > 0
+    if (page_param is not None and page_param <= 0) or not sized:
         sorted_entries = (
             matched if not order_by else _sort_gpu_entries(matched, order_by)
         )
-        return sorted_entries, total, page_param
+        return sorted_entries, total, page_param if page_param is not None else 1
 
     page = page_param if page_param is not None else 1
     start = (page - 1) * per_page
@@ -774,6 +784,7 @@ async def _load_gpu_entries_for_scope(
     if cached is not None and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS:
         return cached[1], cached[2]
 
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _get_or_create_lock(_GPU_DEVICES_LIST_LOCKS, cache_key, 64):
         now = time.monotonic()
         cached = _GPU_DEVICES_LIST_TTL_CACHE.get(cache_key)
@@ -850,7 +861,8 @@ async def _load_gpu_page_from_workers(
     )
 
     search_needle = search.lower() if search else None
-    per_page = params.perPage if params.perPage > 0 else 100
+    per_page = params.perPage
+    sized = per_page is not None and per_page > 0
     needs_work = bool(
         search_needle is not None
         or maintenance is not None
@@ -901,7 +913,7 @@ async def _load_gpu_page_from_workers(
             page_param=params.page,
             per_page=per_page,
         )
-    total_page = math.ceil(total / per_page) if total > 0 else 0
+    total_page = math.ceil(total / per_page) if sized else int(total > 0)
 
     page_devices = [_entry_to_gpu_device(entry) for entry in page_entries]
     configs_by_worker = {
@@ -1060,6 +1072,7 @@ async def get_gpu_label_options(
         ):
             return cached[1]
 
+        await prepare_worker_cache_read(session, allow_commit=True)
         async with _get_or_create_lock(_GPU_LABEL_OPTIONS_LOCKS, cache_key, 64):
             now = time.monotonic()
             cached = _GPU_LABEL_OPTIONS_TTL_CACHE.get(cache_key)

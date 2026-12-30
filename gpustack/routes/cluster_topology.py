@@ -386,6 +386,9 @@ async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: i
     ):
         return Response(content=cached[2], media_type="application/json")
 
+    # Release any read transaction held from prior queries before waiting on the
+    # singleflight lock so concurrent cold-cache bursts cannot exhaust the DB pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _topology_view_lock(cache_key):
         now = time.monotonic()
         cached = _TOPOLOGY_VIEW_CACHE.get(cache_key)
