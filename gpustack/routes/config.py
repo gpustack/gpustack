@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 #   - Server mount (routes/routes.py) wraps this router with
 #     Depends(get_admin_user) — only admin users may read or mutate.
 #   - Worker mount (worker/worker.py) wraps it with Depends(worker_auth) —
-#     only callers holding the worker / registration token may read or
-#     mutate that worker's runtime config.
+#     only callers holding that node's worker token may read or mutate its
+#     runtime config.
 # Authentication is intentionally enforced at the mount sites, not on the
 # handlers, because the two deployments use different auth mechanisms
 # (user DB vs. shared token) and the worker has no access to the user DB.

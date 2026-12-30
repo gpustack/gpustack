@@ -1101,6 +1101,31 @@ async def test_worker_auth_accepts_x_api_key():
 
 
 @pytest.mark.asyncio
+async def test_worker_auth_rejects_registration_token_and_empty_expected_token():
+    request = type("Request", (), {})()
+    request.headers = {}
+    request.app = type("App", (), {})()
+    request.app.state = type("State", (), {})()
+    request.app.state.token = "worker-token"
+    request.app.state.config = DummyWorkerConfig()
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(
+            request=request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials="registration-token"
+            ),
+        )
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="registration-token")
+
+    request.app.state.token = ""
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="worker-token")
+
+
+@pytest.mark.asyncio
 async def test_worker_auth_rejects_missing_credentials():
     request = type("Request", (), {})()
     request.headers = {"X-Higress-Llm-Model": "claude-sonnet"}

@@ -107,6 +107,7 @@ GPUStack 支持通过多种环境变量进行配置。
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | 每个 Web UI 会话令牌及其 Cookie 的有效期（分钟，1 到 525600）。活跃会话可在过期前续签。 | `120` | Server |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | 提供方端点（`/get-models`、`/test-model`、`/test-decision-model`）连接调用方指定的基础 URL 时，允许访问的 CIDR、IP 地址和 DNS 名称列表。仅当目标主机名等于某个允许名称或以该名称结尾（以点为边界），或所有解析出的地址均位于某个允许 CIDR 内时，才允许访问。其他目标均被拒绝，包括非 http(s) 基础 URL。为空表示不限制。例如 `api.openai.com,10.0.1.0/24,vllm.internal.corp`。 | (empty) | Server          |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | Worker `/files/*` 接口除自身 `cache_dir` 外允许访问的绝对目录路径列表（逗号分隔）。非空时，所有 `/files/*` 请求解析符号链接后必须落在列表目录或 `cache_dir` 内；列表中的相对路径、`..` 路径段及根目录会被忽略。为空时兼容 `cache_dir` 之外的现有 `local_path` 部署，但仍会拦截 `data_dir` 内除 `cache_dir` 外的 Worker 运行状态文件。例如 `/models,/mnt/nfs/models`。 | (empty) | Worker          |
 
 ### 网关配置 { #gateway-configuration }
 

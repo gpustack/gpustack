@@ -1138,6 +1138,31 @@ async def authenticate_user(
     return user
 
 
+def verify_worker_token(
+    request: Request,
+    bearer_token: Optional[HTTPAuthorizationCredentials],
+    x_api_key: Optional[str],
+    *,
+    allow_registration_token: bool,
+) -> bool:
+    """Validate internal worker bearer/X-API-Key credentials in constant time."""
+    token_value = (bearer_token.credentials if bearer_token else None) or x_api_key
+    if not token_value:
+        return False
+    worker_token = getattr(request.app.state, "token", None)
+    if bool(worker_token) and hmac.compare_digest(
+        token_value.encode("utf-8"), worker_token.encode("utf-8")
+    ):
+        return True
+    if not allow_registration_token:
+        return False
+    config: Optional[Config] = getattr(request.app.state, "config", None)
+    registration_token = getattr(config, "token", None) if config is not None else None
+    return bool(registration_token) and hmac.compare_digest(
+        token_value.encode("utf-8"), registration_token.encode("utf-8")
+    )
+
+
 async def worker_auth(
     request: Request,
     bearer_token: Annotated[
@@ -1145,16 +1170,11 @@ async def worker_auth(
     ] = None,
     x_api_key: Annotated[Optional[str], Depends(api_key_header_auth)] = None,
 ) -> None:
-    """Require a worker or registration token for worker management APIs."""
-    token_value = (bearer_token.credentials if bearer_token else None) or x_api_key
-    if not token_value:
+    """Require the node-specific worker token for worker management APIs."""
+    if not verify_worker_token(
+        request, bearer_token, x_api_key, allow_registration_token=False
+    ):
         raise UnauthorizedException(message="Invalid authentication credentials")
-    token = request.app.state.token
-    config: Config = request.app.state.config
-    registration_token = config.token
-    if token_value in [token, registration_token]:
-        return
-    raise UnauthorizedException(message="Invalid authentication credentials")
 
 
 async def worker_proxy_auth(
@@ -1164,8 +1184,15 @@ async def worker_proxy_auth(
     ] = None,
     x_api_key: Annotated[Optional[str], Depends(api_key_header_auth)] = None,
 ) -> None:
-    """Require internal credentials on every Worker inference proxy target."""
-    await worker_auth(request, bearer_token, x_api_key)
+    """Require internal credentials on every Worker inference proxy target.
+
+    Accepts the node's worker token as well as the cluster registration token
+    injected by the gateway's ai-proxy plugin for inference traffic.
+    """
+    if not verify_worker_token(
+        request, bearer_token, x_api_key, allow_registration_token=True
+    ):
+        raise UnauthorizedException(message="Invalid authentication credentials")
 
 
 def get_scopes(

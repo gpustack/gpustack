@@ -617,7 +617,7 @@ def test_repeated_local_conflicts_stop_after_five_claim_attempts(cluster):
 
 @pytest.mark.parametrize(
     'token,status',
-    [('worker-1', 200), ('registration-token', 200), ('user-token', 401)],
+    [('worker-1', 200), ('registration-token', 401), ('user-token', 401)],
 )
 def test_scheduler_port_snapshot_is_internal_and_needs_no_placement(
     cluster, token, status

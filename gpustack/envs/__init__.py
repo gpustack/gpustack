@@ -778,3 +778,15 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
 # offloaded PLE / Engram lookup tables. When empty, GPUStack uses the built-in
 # vLLM lookup-table tensor pattern.
 LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")
+
+# Comma-separated directory paths that the worker /files/* endpoints may
+# inspect alongside the worker's own cache_dir. Empty -- the default --
+# preserves existing local_path deployments outside cache_dir while still
+# blocking worker runtime state under data_dir outside cache_dir. Once
+# non-empty, every /files/* request must resolve inside one of the configured
+# directories or cache_dir (following symlinks); anything else returns 403.
+WORKER_ALLOWED_MODEL_PATHS = [
+    entry.strip()
+    for entry in os.getenv("GPUSTACK_WORKER_ALLOWED_MODEL_PATHS", "").split(",")
+    if entry.strip()
+]
