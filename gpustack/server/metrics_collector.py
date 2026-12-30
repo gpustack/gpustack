@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlmodel import or_
+from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
@@ -15,7 +15,7 @@ from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 from gpustack.schemas.model_usage import (
     USAGE_QUANTITY_MAX,
     ModelUsage,
@@ -1209,6 +1209,41 @@ async def create_or_update_model_usage(
         await current_usage.save(session=session, auto_commit=auto_commit)
 
 
+async def _reported_lora_targets(
+    session: AsyncSession,
+    metrics: List[ModelUsageMetrics],
+    models: Dict[int, Model],
+    route_names: Dict[int, str],
+) -> Set[Tuple[int, int, str]]:
+    """Batch-check downstream names only for reports that need an alias lookup."""
+    route_ids = {
+        metric.model_route_id
+        for metric in metrics
+        if metric.model_id in models
+        and metric.model_route_id in route_names
+        and metric.model != models[metric.model_id].name
+        and metric.model != route_names[metric.model_route_id]
+    }
+    if not route_ids:
+        return set()
+    rows = await session.exec(
+        select(
+            ModelRouteTarget.route_id,
+            ModelRouteTarget.model_id,
+            ModelRouteTarget.overridden_model_name,
+        )
+        .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
+        .where(
+            ModelRoute.id.in_(route_ids),
+            ModelRoute.deleted_at.is_(None),
+            ModelRouteTarget.deleted_at.is_(None),
+            ModelRouteTarget.model_id == ModelRoute.created_model_id,
+            ModelRouteTarget.overridden_model_name.is_not(None),
+        )
+    )
+    return set(rows.all())
+
+
 def _validate_usage_metric(
     metric: ModelUsageMetrics,
     models: Dict[int, Model],
@@ -1216,6 +1251,7 @@ def _validate_usage_metric(
     user_ids: Set[int],
     route_name_by_id: Dict[int, str],
     route_base_model_id_by_id: Dict[int, int],
+    lora_targets: Optional[Set[Tuple[int, int, str]]] = None,
 ) -> bool:
     if metric.model_id is None and metric.provider_id is None:
         logger.debug(
@@ -1228,16 +1264,17 @@ def _validate_usage_metric(
             logger.debug(f"Model ID {metric.model_id} not found in database.")
             return False
         if model.name != metric.model:
-            # LoRA requests carry the LoRA route name (e.g. "base:adapter") in
-            # `metric.model` since LoRA entries are expanded into ModelRoute
-            # names by `lora_route_name_for` and there is no standalone Model
-            # row. Accept the mismatch when model_route_id binds to a route
-            # whose name == metric.model and whose created_model_id == base.
+            # The gateway can report the adapter name after the LB rewrites
+            # the request body. Keep its public route name for the snapshot.
             route_id = metric.model_route_id
             if (
                 route_id is None
-                or route_name_by_id.get(route_id) != metric.model
                 or route_base_model_id_by_id.get(route_id) != metric.model_id
+                or (
+                    route_name_by_id.get(route_id) != metric.model
+                    and (route_id, metric.model_id, metric.model)
+                    not in (lora_targets or ())
+                )
             ):
                 logger.debug(
                     f"Dropping usage metric: model={metric.model!r} does not "
@@ -1478,7 +1515,7 @@ async def store_usage_metrics(
             if metrics:
                 await acquire_session_rollup_lock(session)
             try:
-                # Load models by name OR id. LoRA requests carry the LoRA route
+                # Load models by name OR id. LoRA requests carry an adapter
                 # name in `metric.model` (no Model row by that name), so the base
                 # model can only be reached via `metric.model_id`.
                 model_conditions = []
@@ -1544,6 +1581,9 @@ async def store_usage_metrics(
                 user_by_id = {u.id: u for u in users}
                 api_key_by_access_key = {k.access_key: k for k in api_keys}
                 model_by_id = {m.id: m for m in models}
+                lora_targets = await _reported_lora_targets(
+                    session, all_metrics, model_by_id, route_name_by_id
+                )
                 cluster_ids = {m.cluster_id for m in models if m.cluster_id is not None}
                 clusters = await Cluster.all_by_fields(
                     session=session,
@@ -1568,6 +1608,7 @@ async def store_usage_metrics(
                         validated_user_ids,
                         route_name_by_id,
                         route_base_model_id_by_id,
+                        lora_targets,
                     ):
                         rollup_dropped += 1
                         logger.info(
@@ -1641,6 +1682,7 @@ async def store_usage_metrics(
                         validated_user_ids,
                         route_name_by_id,
                         route_base_model_id_by_id,
+                        lora_targets,
                     ):
                         detail_dropped += 1
                         logger.info(
