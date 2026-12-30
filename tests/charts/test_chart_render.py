@@ -1918,52 +1918,52 @@ class TestImagePullSecret:
 @pytest.mark.parametrize(
     "override,nvidia,mthreads,denglin,ascend",
     [
-        (None, "nvidia", "mthreads", "dlrt", "ascend"),
+        (None, "nvidia", "mthreads", "dlrt", None),
         (
             "global.manufacturers.nvidia.runtimeName=runc",
             "runc",
             "mthreads",
             "dlrt",
-            "ascend",
+            None,
         ),
         (
             "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
             "nvidia",
             "mt",
             "dlrt",
-            "ascend",
+            None,
         ),
         (
             "global.manufacturers.denglin.runtimeName=dl",
             "nvidia",
             "mthreads",
             "dl",
-            "ascend",
+            None,
         ),
         (
             "global.manufacturers.nvidia.runtimeName=",
             None,
             "mthreads",
             "dlrt",
-            "ascend",
+            None,
         ),
-        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt", "ascend"),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt", None),
         (
             "global.manufacturers.nvidia.runtimeInjectsDriver=false",
             None,
             "mthreads",
             "dlrt",
-            "ascend",
-        ),
-        (
-            "global.manufacturers.ascend.runtimeInjectsDriver=false",
-            "nvidia",
-            "mthreads",
-            "dlrt",
             None,
         ),
         (
-            "global.manufacturers.ascend.runtimeName=hpu",
+            "global.manufacturers.ascend.runtimeInjectsDriver=true",
+            "nvidia",
+            "mthreads",
+            "dlrt",
+            "ascend",
+        ),
+        (
+            "global.manufacturers.ascend.runtimeInjectsDriver=true,global.manufacturers.ascend.runtimeName=hpu",
             "nvidia",
             "mthreads",
             "dlrt",
@@ -1998,9 +1998,9 @@ def test_worker_runtime_classes_match_operator(
     ):
         pod = pods[f"gpustack-worker-{vendor}"]
         if expected is None:
-            # A row that stopped justifying a RuntimeClass has none created.
+            # A row that does not justify a RuntimeClass has none created.
             # Ascend is the exception: its runtimeInjectsDevices field still
-            # creates the class, the worker only stops naming it.
+            # creates the class, the worker only does not name it.
             if vendor == "ascend":
                 assert "ascend" in classes
             else:

@@ -57,18 +57,6 @@ global:
   # `server.nodeSelector` / `worker.nodeSelector`, when non-empty, REPLACE
   # this value entirely (no merging).
   nodeSelector: {}
-  # The Ascend worker runs under the `ascend` RuntimeClass, the handler
-  # ascend-docker-runtime registers. The 950 (A5) generation's libdcmi.so
-  # needs the UB user-space libraries (liburma and its family) the driver
-  # installs in the host's /usr/lib64, and only that runtime injects them
-  # into a pod. The release already creates the class for every cluster
-  # (ascend's runtimeInjectsDevices row does that); this flag makes the
-  # worker, and the operator's device-manager and model-transfer DaemonSets,
-  # name it too. A cluster whose Ascend nodes registered no `ascend` handler
-  # must set this back to false: a pod naming a missing handler cannot start.
-  manufacturers:
-    ascend:
-      runtimeInjectsDriver: true
 
 # Auto-creation of the canonical `gpustack-image-pull-secret` docker-registry
 # Secret. The Secret is created when either:
@@ -466,8 +454,8 @@ worker:
   #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
   #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and
-  #               /usr/local/Ascend/ascend-toolkit, and runs under the
-  #               global.manufacturers.ascend runtime class
+  #               /usr/local/Ascend/ascend-toolkit, and uses
+  #               global.manufacturers.ascend.runtimeName (default "ascend")
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex
