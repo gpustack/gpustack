@@ -61,6 +61,7 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
+    ModelSpecBase,
     RoleEffectiveModel,
     is_gguf_model,
     is_image_or_video_model,
@@ -76,13 +77,17 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.context_length import placement_parallelism
 from gpustack.utils.gpu import copy_worker_with_gpu_devices
-from gpustack.utils.sglang_cuda_graph import resolve_cuda_graphs
+from gpustack.utils.sglang_cuda_graph import (
+    resolve_cuda_graphs,
+    sglang_memory_parameters,
+)
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_instance_workers import (
     SGLANG_MULTI_NODE_DP_ERROR,
     SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
     bound_sglang_routing_plan,
+    is_native_sglang_version,
     parse_sglang_routing,
     sglang_attention_tp_error,
     sglang_parallelism,
@@ -181,6 +186,7 @@ logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
 _EVENT_ACTION_VRAM_EXHAUSTED = "vram_exhausted"
 _VRAM_BALANCE_CHECK_ENV = "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
+_TP_VRAM_BALANCE_RATIO = 0.9
 _TP_OPTIONS = ("tp-size", "tensor-parallel-size", "tp")
 _PP_OPTIONS = ("pp-size", "pipeline-parallel-size")
 _DP_OPTIONS = ("dp-size", "data-parallel-size", "dp")
@@ -193,20 +199,13 @@ def _format_gpu_split(width: int, count: int) -> str:
 
 
 def _project_standalone_command_parallelism(model: Model) -> Model:
-    """Project static parallelism and --nnodes from run_command for standalone selectors."""
+    """Apply the same command projection when the selector runs standalone."""
     try:
         argv = command.sglang_run_command_args(model.run_command, model.env)
     except ValueError:
         return model
-    overrides = model.backend_parameters or []
-    inherited = command.sglang_command_parallelism(argv, overrides)
-    parameters = [f"--{key}={value}" for key, value in inherited.items()]
-    nnodes = find_last_int_parameter(argv, ("nnodes",), tokenized=True)
-    if nnodes is not None and find_last_parameter(overrides, ("nnodes",)) is None:
-        parameters.append(f"--nnodes={nnodes}")
-    if not parameters:
-        return model
-    return model.model_copy(update={"backend_parameters": [*parameters, *overrides]})
+    projected, _ = project_sglang_command(model, argv, for_selection=True)
+    return projected
 
 
 class IncompatibleLocalTP(EngineCompatibilityError):
@@ -275,6 +274,78 @@ def get_local_tp_stages(
         tokenized=True,
     )
     return stages if stages and stages > 1 else None
+
+
+def _sglang_command_constraints(
+    model: ModelSpecBase, argv: List[str], inherited: Dict[str, int]
+) -> List[str]:
+    """Read node and attention constraints without changing the deployment."""
+    overrides = model.backend_parameters or []
+    parameters = []
+    if any(arg.partition("=")[0] == "--enable-dp-attention" for arg in argv):
+        parameters.append("--enable-dp-attention")
+    if "--enable-prefill-cp" in argv:
+        parameters.append("--enable-prefill-cp")
+    for aliases in (
+        ("nnodes",),
+        ("attn-dp-size", "attention-data-parallel-size"),
+        ("attn-cp-size", "attention-context-parallel-size"),
+    ):
+        size = find_last_int_parameter(argv, aliases, tokenized=True)
+        if size is not None and find_last_parameter(overrides, aliases) is None:
+            parameters.append(f"--{aliases[0]}={size}")
+    # A symbolic TP can hide the outer DP count from the static weight layout.
+    # A legacy command can instead use that count for attention inside TP.
+    aliases = ("dp-size", "data-parallel-size", "dp")
+    dp = find_last_int_parameter(argv, aliases, tokenized=True)
+    if (
+        (dp or 1) > 1
+        and "dp-size" not in inherited
+        and find_last_parameter(overrides, aliases) is None
+    ):
+        attention_dp, _, attention = sglang_parallelism([*parameters, *overrides])
+        if not attention:
+            return parameters
+        version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
+        if attention_dp > 1 or is_native_sglang_version(version):
+            parameters.append(f"--dp-size={dp}")
+        elif version and version_in_range(version, ">=0.5.22"):
+            # Do not suppress automatic TP by declaring a weight dimension.
+            parameters.append(f"--attn-dp-size={dp}")
+        elif "tp-size" in inherited or find_last_parameter(
+            overrides, ["tp", "tp-size", "tensor-parallel-size"]
+        ):
+            # With fixed TP, keep the legacy width for graph padding.
+            parameters.append(f"--dp-size={dp}")
+    return parameters
+
+
+def project_sglang_command(
+    model: ModelSpecBase,
+    argv: List[str],
+    *,
+    for_selection: bool,
+    role: Optional[str] = None,
+) -> Tuple[ModelSpecBase, bool]:
+    """Return the placement view and whether the command supplied a weight layout."""
+    overrides = model.backend_parameters or []
+    inherited = command.sglang_command_parallelism(argv, overrides)
+    if not inherited and not for_selection:
+        return model, False
+    parameters = [f"--{key}={value}" for key, value in inherited.items()]
+    parameters.extend(_sglang_command_constraints(model, argv, inherited))
+    if for_selection:
+        # The PD recipe can supply the role only at launch. Explicit arguments
+        # still win in their original order: entrypoint, command, user options.
+        if role in ("prefill", "decode"):
+            parameters.append(f"--disaggregation-mode={role}")
+        parameters.extend(sglang_memory_parameters(argv))
+    if not parameters:
+        return model, False
+    projected = model.model_copy(
+        update={"backend_parameters": [*parameters, *overrides]}
+    )
+    return projected, bool(inherited)
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
@@ -400,6 +471,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._model
         )
         self._set_gpu_count(world_size, strategies)
+        self._manual_count_override = (
+            world_size is not None and self._gpu_count != world_size
+        )
 
     async def _init_model_parameters(self, workers: List[Worker]):
         await super()._init_model_parameters(workers)
@@ -1077,16 +1151,26 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._requires_similar_vram(len(candidate.gpu_indexes)):
             return True
         free = self._free_vram_per_gpu(candidate)
-        return min(free) >= max(free) * 0.9
+        return min(free) >= max(free) * _TP_VRAM_BALANCE_RATIO
+
+    def _can_split_manual_pool(self) -> bool:
+        return (
+            self._model.distributed_inference_across_workers is not False
+            and self._gpu_count < len(self._model.gpu_selector.gpu_ids)
+            and not self._is_diffusion
+        )
+
+    def _manual_requires_multiple_workers(self) -> bool:
+        # The GPU count opt-out does not override an explicit node count.
+        return (
+            self._explicit_parallelism
+            and (self._get_nnodes() or 1) > 1
+            and self._can_split_manual_pool()
+        )
 
     def _manual_stage_width(self) -> Optional[int]:
         stages = self._local_tp_stages
-        if (
-            stages
-            and self._model.distributed_inference_across_workers is not False
-            and self._gpu_count < len(self._model.gpu_selector.gpu_ids)
-            and self._gpu_count % stages == 0
-        ):
+        if stages and self._can_split_manual_pool() and self._gpu_count % stages == 0:
             return self._gpu_count // stages
         return None
 
@@ -1098,8 +1182,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         request: RequestEstimateUsage,
         gpu_type: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
-        # A single Worker cannot host two stages when TP fills its allocation.
-        if self._manual_stage_width() or len(gpu_indexes) < self._gpu_count:
+        # A single-Worker candidate would prevent a required multi-node search.
+        if (
+            len(gpu_indexes) < self._gpu_count
+            or self._manual_stage_width()
+            or self._manual_requires_multiple_workers()
+        ):
             return []
 
         mixed = gpu_type in self._fractions_by_capacity
@@ -1432,7 +1520,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         probe = placement_parallelism(
             self._model, self._backend_family, [self._gpu_count]
         )
-        if probe.weight_shards * probe.dp * probe.pcp != self._gpu_count:
+        if (
+            probe.weight_shards * probe.dp * probe.pcp != self._gpu_count
+            and not self._manual_count_override
+        ):
             return []
         declared = self._get_nnodes()
         if declared is None and probe.dp > 1 and self._validation.mode != "warn":
@@ -1485,6 +1576,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             constraint = ", ".join(parts)
             valid_widths = self._valid_fixed_split_widths()
             if valid_widths:
+                if self._model.distributed_inference_across_workers is False:
+                    return (
+                        f"SGLang cannot fit {self._gpu_count} GPUs with {constraint} on one Worker. "
+                        "Set distributed_inference_across_workers=true to split the replica."
+                    )
                 options = " or ".join(
                     _format_gpu_split(w, self._gpu_count // w) for w in valid_widths[:2]
                 )
@@ -1520,42 +1616,37 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             "the selected Workers."
         )
 
-    def _fixed_split_layouts(
-        self,
-        pool: List[Worker],
-        split_widths: List[int],
-        calculator,
-        minimum: Optional[int],
-        fraction: float,
-    ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int]]]:
-        for width in split_widths:
-            count = self._gpu_count // width
-            eligible_workers = [w for w in pool if len(w.status.gpu_devices) >= width]
-            if len(eligible_workers) < count or all(
-                len(w.status.gpu_devices) == width for w in eligible_workers
-            ):
-                continue
-            eligible = [
-                copy_worker_with_gpu_devices(w, list(w.status.gpu_devices))
-                for w in eligible_workers
-            ]
-            trial_fraction = self._layout_fraction(
-                calculator, eligible, [width] * count, minimum, fraction
-            )
-            if trial_fraction > 0:
-                yield eligible, minimum, trial_fraction, width
+    def _manual_layout_widths(
+        self, workers: List[Worker], skip_count: bool
+    ) -> Iterator[Optional[int]]:
+        """Try whole Workers first unless TP is rendered from the local allocation."""
+        stage_width = self._manual_stage_width()
+        yield stage_width
+        if stage_width or not self._can_split_manual_pool():
+            return
+        if skip_count and not self._manual_requires_multiple_workers():
+            return
+
+        for width in self._valid_fixed_split_widths():
+            if self._gpu_count // width > len(workers):
+                break
+            if any(len(w.status.gpu_devices) > width for w in workers):
+                yield width
 
     def _manual_worker_layouts(
-        self, workers: List[Worker], gpu_type: Optional[str], skip_count: bool
-    ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int]]]:
+        self,
+        workers: List[Worker],
+        gpu_type: Optional[str],
+        skip_count: bool,
+        split_width: Optional[int],
+    ) -> Iterator[Tuple[List[Worker], Optional[int], float]]:
         """Try each capacity before deciding how to split ranks across Workers."""
-        stage_width = self._manual_stage_width()
-        split_widths = (
-            self._valid_fixed_split_widths()
-            if not stage_width and not skip_count and not self._is_diffusion
-            else []
-        )
         calculator = self._layout_calculators.get(gpu_type)
+        declared = (
+            self._get_nnodes()
+            if self._explicit_parallelism and not skip_count
+            else None
+        )
         totals = {
             gpu.memory.total
             for worker in workers
@@ -1572,30 +1663,139 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     for gpu in worker.status.gpu_devices
                     if gpu.memory and (gpu.memory.total or 0) >= (minimum or 1)
                 ]
-                if len(devices) >= (stage_width or 1):
+                if len(devices) >= (split_width or 1):
                     pool.append(copy_worker_with_gpu_devices(worker, devices))
-            groups = [pool] if stage_width else self._split_by_gpu_count(pool)
+            groups = [pool] if split_width else self._split_by_gpu_count(pool)
             # A user-managed layout can combine Workers of different widths
             # or take only some GPUs on the last Worker. Keep the equal groups
             # too: a greedy 3+1 may fail launch validation where 2+2 succeeds.
-            if skip_count and self._explicit_parallelism and len(pool) >= 2:
+            if (
+                not split_width
+                and skip_count
+                and self._explicit_parallelism
+                and len(pool) >= 2
+            ):
                 width = len(pool[0].status.gpu_devices)
                 if len(groups) > 1 or self._gpu_count % width:
-                    yield pool, minimum, fraction, None
+                    yield pool, minimum, fraction
             for group in groups:
-                width = stage_width or len(group[0].status.gpu_devices)
+                width = split_width or len(group[0].status.gpu_devices)
                 count, remainder = divmod(self._gpu_count, width)
                 if remainder or count < 2 or len(group) < count:
+                    continue
+                if declared is not None and count != declared:
                     continue
                 trial_fraction = self._layout_fraction(
                     calculator, group, [width] * count, minimum, fraction
                 )
                 if trial_fraction > 0:
-                    yield group, minimum, trial_fraction, stage_width
-            if split_widths:
-                yield from self._fixed_split_layouts(
-                    pool, split_widths, calculator, minimum, fraction
+                    yield group, minimum, trial_fraction
+
+    def _manual_vram_windows(
+        self, workers: List[Worker], gpu_type: Optional[str], width: int
+    ) -> Iterator[List[Worker]]:
+        """Try a common free-VRAM range before truncating each Worker's pins."""
+        count = self._gpu_count // width
+        devices = []
+        for worker in workers:
+            if len(worker.status.gpu_devices) < width:
+                continue
+            free = self.get_worker_allocatable_resource(worker, gpu_type).vram
+            pins = [(gpu, free.get(gpu.index, 0)) for gpu in worker.status.gpu_devices]
+            devices.append((worker, pins))
+        if len(devices) < count or not any(len(pins) > width for _, pins in devices):
+            return
+
+        # Every balanced subset has a largest member. Try its free VRAM as
+        # the ceiling, keeping the original pin order within the window.
+        ceilings = {vram for _, pins in devices for _, vram in pins if vram > 0}
+        if len(ceilings) < 2:
+            return
+        for ceiling in sorted(ceilings, reverse=True):
+            if ceiling * self._gpu_count < self._vram_claim:
+                break
+            floor = ceiling * _TP_VRAM_BALANCE_RATIO
+            pool = []
+            for worker, pins in devices:
+                selected = [gpu for gpu, vram in pins if floor <= vram <= ceiling]
+                if len(selected) >= width:
+                    pool.append((worker, selected))
+            if len(pool) >= count:
+                yield [
+                    copy_worker_with_gpu_devices(w, selected) for w, selected in pool
+                ]
+
+    def _manual_width_trials(
+        self,
+        workers: List[Worker],
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str],
+        skip_count: bool,
+        width: Optional[int],
+    ) -> Iterator[
+        Tuple[Optional[int], List[ModelInstanceScheduleCandidate], List[str]]
+    ]:
+        """Validate each pool with only its eligible pins and its own diagnostics."""
+        for pool, minimum, fraction in self._manual_worker_layouts(
+            workers, gpu_type, skip_count, width
+        ):
+            trial = copy(self)
+            # Rejected trials must not hide the chosen group's overcommit warning.
+            trial._messages = []
+            trial._manual_minimum = minimum
+            trial._selected_gpu_indexes_by_gpu_type_and_worker = {
+                gpu_type: {
+                    w.name: sorted(g.index for g in w.status.gpu_devices) for w in pool
+                }
+            }
+            candidates = [
+                candidate
+                for candidate in trial._manual_worker_group(
+                    pool, fraction, request, gpu_type, stage_width=width
                 )
+                if trial._manual_trial_fits(candidate, pool, request, skip_count)
+            ]
+            yield minimum, candidates, trial._messages
+
+    def _manual_layout_candidates(
+        self,
+        workers: List[Worker],
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str],
+        skip_count: bool,
+    ) -> Tuple[List[ModelInstanceScheduleCandidate], List[str]]:
+        """Keep the first width with a balanced fit across all capacity tiers."""
+        whole, candidates, errors = [], [], []
+        for width in self._manual_layout_widths(workers, skip_count):
+            for minimum, matches, messages in self._manual_width_trials(
+                workers, request, gpu_type, skip_count, width
+            ):
+                # Keep a valid user-managed split when pricing is uniform.
+                if self._manual_count_override and minimum is None and matches:
+                    return matches, []
+                candidates.extend(matches)
+                errors.extend(messages)
+            if any(
+                not c.overcommit and self._manual_group_balanced(c) for c in candidates
+            ):
+                return candidates, []
+            # Splitting spare pins may improve TP balance, but must not turn
+            # a funded whole-Worker placement into an overcommit.
+            if width is None and any(not c.overcommit for c in candidates):
+                whole, candidates = candidates, []
+            if width and self._requires_similar_vram(width):
+                for window in self._manual_vram_windows(workers, gpu_type, width):
+                    retry = [
+                        c
+                        for _, matches, _ in self._manual_width_trials(
+                            window, request, gpu_type, skip_count, width
+                        )
+                        for c in matches
+                        if not c.overcommit
+                    ]
+                    if retry:
+                        return retry, []
+        return whole or candidates, errors
 
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
@@ -1605,54 +1805,30 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         gpu_type: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
         workers = [w for w in workers if w.status and w.status.gpu_devices]
-        # Exact pins already determine the minimum. Preserve the user-managed
-        # path when an explicit or uniform fraction leaves nothing to compare.
         fixed = self._gpu_count == len(self._model.gpu_selector.gpu_ids)
         skip_count = should_skip_gpu_count_check(
             self._model, backend_family=self._backend_family
         )
-        if fixed or (skip_count and gpu_type not in self._fractions_by_capacity):
+        # A greedy selection can fill the primary and leave no ranks for
+        # a required follower, even when every GPU has the same capacity.
+        if fixed or (
+            skip_count
+            and gpu_type not in self._fractions_by_capacity
+            and not self._manual_requires_multiple_workers()
+        ):
             return self._manual_worker_group(
                 workers, gpu_memory_utilization, request, gpu_type
             )
 
-        candidates, errors = [], []
-        for pool, minimum, fraction, trial_stage_width in self._manual_worker_layouts(
-            workers, gpu_type, skip_count
-        ):
-            trial = copy(self)
-            # A rejected layout must not hide the chosen group's overcommit warning.
-            trial._messages = []
-            trial._manual_minimum = minimum
-            trial._selected_gpu_indexes_by_gpu_type_and_worker = {
-                gpu_type: {
-                    w.name: sorted(g.index for g in w.status.gpu_devices) for w in pool
-                }
-            }
-            for candidate in trial._manual_worker_group(
-                pool,
-                fraction,
-                request,
-                gpu_type,
-                stage_width=trial_stage_width,
-            ):
-                if trial._manual_trial_fits(candidate, pool, request, skip_count):
-                    candidates.append((trial_stage_width is None, candidate))
-            errors.extend(trial._messages)
+        candidates, errors = self._manual_layout_candidates(
+            workers, request, gpu_type, skip_count
+        )
         if candidates:
             # Do not replace a feasible user-managed split with a balanced
             # overcommit from a different capacity tier.
             if skip_count:
-                candidates = [
-                    item for item in candidates if not item[1].overcommit
-                ] or candidates
-            _, best = max(
-                candidates,
-                key=lambda item: self._manual_group_priority(
-                    item[1], whole_worker=item[0]
-                ),
-            )
-            return [best]
+                candidates = [c for c in candidates if not c.overcommit] or candidates
+            return [max(candidates, key=self._manual_group_priority)]
         if errors:
             for message in errors:
                 self._add_message(message)
@@ -1670,16 +1846,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         return []
 
     def _manual_group_priority(
-        self, candidate: ModelInstanceScheduleCandidate, *, whole_worker: bool = True
-    ) -> Tuple[bool, bool, bool, int, int]:
-        """Keep a balanced group if possible, then prefer a fit, whole Workers,
-        wider splits, and more free VRAM per GPU."""
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Tuple[bool, bool, int]:
+        """Keep a balanced group if possible, then prefer a fit over an overcommit."""
         return (
             self._manual_group_balanced(candidate)
             and (not candidate.overcommit or self._can_relax_estimate()),
             not candidate.overcommit,
-            whole_worker,
-            0 if whole_worker else len(candidate.gpu_indexes or []),
             min(self._usable_vram_per_gpu(candidate)),
         )
 
@@ -2053,7 +2226,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     # A window must actually use the capacity that sets its fraction.
                     if start < 0 or last_minimum.get(minimum, -1) < start:
                         continue
-                    if not balance or free >= cards[start].allocatable_vram * 0.9:
+                    if (
+                        not balance
+                        or free
+                        >= cards[start].allocatable_vram * _TP_VRAM_BALANCE_RATIO
+                    ):
                         yield cards, start, fraction
 
     def _gpu_groups(
@@ -2326,7 +2503,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             members = [
                 position
                 for position, (lowest, highest) in enumerate(vram_ranges)
-                if lowest >= floor and highest * 0.9 <= floor
+                if lowest >= floor and highest * _TP_VRAM_BALANCE_RATIO <= floor
             ]
             if members and not (
                 similar_sets and set(members).issubset(similar_sets[-1])
