@@ -6,7 +6,7 @@ import secrets
 import socket
 import uuid
 from enum import Enum
-from typing import Any, List, Literal, Optional, Dict
+from typing import Any, Callable, List, Literal, Optional, Dict
 from urllib.parse import urlparse
 
 import httpx
@@ -412,6 +412,10 @@ class Config(WorkerConfig, BaseSettings):
     shuihua_api_base_url: str = "https://hub.do.top"
 
     disable_builtin_observability: bool = False
+    # Deployment capabilities. External destinations are configured separately
+    # in Settings and must never replace the internal receiver or its TLS keys.
+    managed_trace_export: bool = False
+    managed_log_export: bool = False
     log_otlp_endpoint: Optional[str] = Field(default=None, repr=False)
     log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
     log_otlp_ca_file: Optional[str] = None
@@ -475,6 +479,7 @@ class Config(WorkerConfig, BaseSettings):
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
     _data_dir_was_fresh = False
+    _deployment_fields: frozenset[str] = frozenset()
     _local_trace_proxy_endpoint: Optional[str] = None
 
     model_config = SettingsConfigDict(
@@ -484,7 +489,14 @@ class Config(WorkerConfig, BaseSettings):
         hide_input_in_errors=True,
     )
 
+    def model_post_init(self, context: Any) -> None:
+        # Capture CLI, YAML and BaseSettings environment inputs before validators
+        # and initialization assign derived values (including auth aliases).
+        self._deployment_fields = frozenset(self.model_fields_set)
+
     def __init__(self, **values):
+        if {"system_settings_key", "GPUSTACK_SYSTEM_SETTINGS_KEY"} & values.keys():
+            raise ValueError("Supply GPUSTACK_SYSTEM_SETTINGS_KEY via the environment")
         super().__init__(**values)
         self._set_worker_fields = self.model_dump(
             exclude_defaults=True,
@@ -700,6 +712,44 @@ class Config(WorkerConfig, BaseSettings):
         except URLSecurityError:
             raise ValueError("cas_callback_url must be a valid HTTP(S) URL") from None
         return value
+
+    def uses_chart_trace_receiver(self) -> bool:
+        """Recognize the chart's internal mTLS pair, not an external collector."""
+        name = "alloy" if self.managed_trace_export else "tempo"
+        tls_dir = "alloy-tls" if self.managed_trace_export else "tempo-query-tls"
+        endpoint = self.trace_otlp_endpoint or ""
+        return bool(
+            re.fullmatch(
+                rf"[a-z0-9-]+-{name}\.[a-z0-9-]+\.svc\.[a-z0-9.-]+:4317", endpoint
+            )
+            and self.trace_ingest_url == f"https://{endpoint[:-5]}:4318/v1/traces"
+            and self.trace_otlp_tls_dir == f"/etc/gpustack/{tls_dir}"
+        )
+
+    @model_validator(mode="after")
+    def validate_managed_exports(self):
+        if self.managed_log_export and (
+            self.log_otlp_endpoint
+            or self.log_otlp_authorization
+            or self.log_otlp_ca_file
+        ):
+            raise ValueError("managed_log_export conflicts with direct log export")
+        if self.managed_trace_export and (
+            self.disable_tracing
+            or self.trace_advertise_endpoint
+            or (
+                (
+                    self.trace_otlp_endpoint
+                    or self.trace_ingest_url
+                    or self.trace_otlp_tls_dir
+                )
+                and not self.uses_chart_trace_receiver()
+            )
+        ):
+            raise ValueError(
+                "managed_trace_export requires built-in tracing without a direct receiver"
+            )
+        return self
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
@@ -1356,6 +1406,8 @@ class Config(WorkerConfig, BaseSettings):
         if self.trace_ingest_url:
             return self.trace_ingest_url
         if self.use_builtin_tempo():
+            if self.managed_trace_export:
+                return "https://127.0.0.1:14318/v1/traces"
             return f"https://127.0.0.1:{self.builtin_tempo_otlp_http_port}/v1/traces"
         return None
 
@@ -1367,6 +1419,8 @@ class Config(WorkerConfig, BaseSettings):
         if self._local_trace_proxy_endpoint:
             return self._local_trace_proxy_endpoint
         if self.use_builtin_tempo():
+            if self.managed_trace_export:
+                return "127.0.0.1:14317"
             listen_ip = ipaddress.ip_address(self.builtin_tempo_otlp_listen_address)
             if listen_ip.is_unspecified:
                 host = "::1" if listen_ip.version == 6 else "127.0.0.1"
@@ -1598,11 +1652,16 @@ def worker_trace_endpoint(cfg: Optional[Config]) -> Optional[str]:
 def get_cluster_image_name(
     worker_config: Optional[PredefinedConfigNoDefaults],
     cluster_registry: Optional[str] = None,
+    registry_resolver: Optional[Callable[[Config], Optional[str]]] = None,
 ) -> str:
     cfg = get_global_config()
-    registry = determine_default_registry(
-        cluster_registry or cfg.system_default_container_registry
+    # A resolver can explicitly clear a process-local registry override.
+    default_registry = (
+        registry_resolver(cfg)
+        if registry_resolver
+        else cfg.system_default_container_registry
     )
+    registry = determine_default_registry(cluster_registry or default_registry)
     cluster_override = worker_config.image_name_override if worker_config else None
     cluster_repo = worker_config.image_repo if worker_config else None
     cluster_namespace = worker_config.container_namespace if worker_config else None

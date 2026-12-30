@@ -223,6 +223,8 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
             )
     _check_trace_ingest_routes(docs, 30082 if trace_mode == "builtin" else None)
     server = container_env(docs, "StatefulSet", "gpustack-server")
+    assert "gpustack-alloy" not in names(docs, "Service")
+    assert "gpustack-managed-alloy" not in names(docs, "ConfigMap")
     assert (
         server.get("GPUSTACK_TRACE_QUERY_URL")
         == {
@@ -299,6 +301,369 @@ def test_trace_receiver_override_preserves_an_explicit_worker_server_url():
     worker = container_env(docs, "DaemonSet", "gpustack-worker")
     assert worker["GPUSTACK_SERVER_URL"] == "https://control.example"
     assert "GPUSTACK_WORKER_TRACE_INGEST_PORT" not in worker
+
+
+def _chart_resource(docs, kind, name):
+    return next(
+        doc for doc in docs if doc["kind"] == kind and doc["metadata"]["name"] == name
+    )
+
+
+@pytest.mark.parametrize("traces, logs", [(True, False), (False, True), (True, True)])
+def test_managed_alloy_uses_only_selected_signals(traces, logs, tmp_path):
+    docs = render(
+        "--namespace",
+        "inference",
+        "--set",
+        "worker.enabled=true,clusterDomain=tenant.test,server.replicas=2,"
+        f"tracing.managedExport={str(traces).lower()},logging.managedExport={str(logs).lower()}",
+    )
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")["spec"]
+    pod = server["template"]["spec"]
+    main, sidecar = pod["containers"]
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert server["replicas"] == 2
+    assert ("GPUSTACK_MANAGED_TRACE_EXPORT" in env) is traces
+    assert ("GPUSTACK_MANAGED_LOG_EXPORT" in env) is logs
+    assert "GPUSTACK_LOG_OTLP_ENDPOINT" not in env
+    worker = _chart_resource(docs, "DaemonSet", "gpustack-worker")["spec"]["template"]
+    worker_env = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert ("GPUSTACK_MANAGED_LOG_EXPORT" in worker_env) is logs
+    assert ("GPUSTACK_LOG_POD_RELEASE" in worker_env) is logs
+    assert ("gpustack.ai/log-release" in worker["metadata"]["labels"]) is logs
+    for private in (
+        "GPUSTACK_MANAGED_TRACE_EXPORT",
+        "GPUSTACK_LOG_OTLP",
+        "GPUSTACK_TRACE_OTLP",
+        "GPUSTACK_SYSTEM_SETTINGS_KEY",
+        "managed-token",
+        "alloy-tls",
+        "alloy-logs-tls",
+    ):
+        assert private not in str(worker)
+    _check_managed_token(pod, main, sidecar, tmp_path)
+    volumes = {v["name"]: v for v in pod["volumes"]}
+
+    host = "gpustack-alloy.inference.svc.tenant.test"
+    service = _chart_resource(docs, "Service", "gpustack-alloy")["spec"]
+    assert service["selector"] == server["selector"]["matchLabels"]
+    ports = {p["port"] for p in service["ports"]}
+    assert ports == (({4317, 4318} if traces else set()) | ({4319} if logs else set()))
+    config = _chart_resource(docs, "ConfigMap", "gpustack-managed-alloy")["data"][
+        "managed.alloy"
+    ]
+    assert config.count("client_ca_file") == len(ports)
+    assert 'endpoint = "http://127.0.0.1:19318"' in config
+    assert ("/v1/traces" in config) is traces
+    assert ("/v1/logs" in config) is logs
+    assert "auth = otelcol.auth.bearer.bridge.handler" in config
+    assert "is_secret = true" in config and "nonsensitive" not in config
+    assert 'compression = "none"' in config and config.count("enabled = false") == 2
+    assert ('otelcol.receiver.otlp "traces"' in config) is traces
+    assert ('otelcol.receiver.otlp "logs"' in config) is logs
+    assert (
+        env["GPUSTACK_TRACE_QUERY_URL"]
+        == "https://gpustack-tempo.inference.svc.tenant.test:3200"
+    )
+    assert env["GPUSTACK_TRACE_QUERY_TLS_DIR"] == "/etc/gpustack/tempo-query-tls"
+    if traces:
+        assert env["GPUSTACK_TRACE_OTLP_ENDPOINT"] == f"{host}:4317"
+        assert env["GPUSTACK_TRACE_INGEST_URL"] == f"https://{host}:4318/v1/traces"
+        assert env["GPUSTACK_TRACE_OTLP_TLS_DIR"] == "/etc/gpustack/alloy-tls"
+        assert (
+            'endpoint = "https://gpustack-tempo.inference.svc.tenant.test:4318"'
+            in config
+        )
+        assert (
+            "otelcol.exporter.otlphttp.tempo.input, otelcol.exporter.otlphttp.bridge.input"
+            in config
+        )
+        envoy = _chart_resource(docs, "EnvoyFilter", "gpustack-otel-tracing")
+        cluster = envoy["spec"]["configPatches"][0]["patch"]["value"]
+        tls = cluster["transport_socket"]["typed_config"]
+        assert tls["sni"] == host
+        assert "kubernetes://gpustack-alloy-tls-cacert" in str(tls)
+        assert "gpustack-tempo-query-tls" not in str(tls)
+        assert {i["key"] for i in volumes["alloy-tls"]["secret"]["items"]} == {
+            "ca.crt",
+            "client.crt",
+            "client.key",
+        }
+    assert ("gpustack-alloy" in names(docs, "Role")) is logs
+    assert ("gpustack-alloy" in names(docs, "Deployment")) is logs
+    if logs:
+        _check_managed_log_reader(docs, host)
+
+
+def _check_managed_token(pod, main, sidecar, tmp_path):
+    assert sidecar["name"] == "managed-alloy"
+    assert "--server.http.listen-addr=127.0.0.1:12345" in sidecar["args"]
+    assert not sidecar.get("env") and not sidecar.get("envFrom")
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["managed-token"]["emptyDir"]["medium"] == "Memory"
+    for container in main, sidecar:
+        mount = next(
+            v for v in container["volumeMounts"] if v["name"] == "managed-token"
+        )
+        assert mount["readOnly"]
+    (init,) = pod["initContainers"]
+    assert init["name"] == "managed-token"
+    assert (
+        init["securityContext"]["runAsUser"] == sidecar["securityContext"]["runAsUser"]
+    )
+    # The actual init script must write one private, newline-free token per Pod.
+    target = tmp_path / "managed-token"
+    script = init["args"][0].replace("/run/gpustack/logging/managed-token", str(target))
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, check=True
+    )
+    assert not result.stdout and not result.stderr
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert (
+        len(target.read_bytes()) >= 32
+        and target.read_text().strip() == target.read_text()
+    )
+
+
+def _check_managed_log_reader(docs, host):
+    reader = _chart_resource(docs, "Deployment", "gpustack-alloy")["spec"]
+    assert reader["replicas"] == 1 and reader["strategy"]["type"] == "Recreate"
+    assert "managed-token" not in str(reader)
+    assert "gpustack-alloy-logs-tls" in str(reader)
+    assert "gpustack-alloy-tls" not in str(reader)
+    log_env = container_env(docs, "Deployment", "gpustack-alloy")
+    assert log_env["GPUSTACK_LOG_OTLP_ENDPOINT"] == f"https://{host}:4319/v1/logs"
+    assert log_env["GPUSTACK_MANAGED_LOG_EXPORT"] == "true"
+    assert "GPUSTACK_LOG_HIGRESS_SELECTOR" in log_env
+    assert "GPUSTACK_LOG_OTLP_AUTHORIZATION" not in log_env
+    pipeline = _chart_resource(docs, "ConfigMap", "gpustack-alloy")["data"]
+    assert (
+        'managed = sys.env("GPUSTACK_MANAGED_LOG_EXPORT") == "true"'
+        in pipeline["kubernetes.alloy"]
+    )
+    common = pipeline["common.alloy"]
+    assert common.count("logs = [otelcol.processor.transform.redact.input]") == 3
+    assert common.count("logs = [otelcol.exporter.otlphttp.logs.input]") == 1
+    assert common.count("enabled = !argument.managed.value") == 2
+    assert "auth = argument.auth.value" in common
+    assert "headers = argument.headers.value" in common
+
+
+def test_managed_alloy_separate_tls_identity_and_reuse(tmp_path, monkeypatch):
+    from base64 import b64decode
+    from cryptography import x509
+
+    args = (
+        "--namespace",
+        "inference",
+        "--set",
+        "tracing.managedExport=true,logging.managedExport=true,tracing.tempo.queryTLSSecretName=old-tempo",
+    )
+    docs = render(*args)
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+    assert "old-tempo" in str(server)
+    trace = _chart_resource(docs, "Secret", "gpustack-alloy-tls")
+    logs = _chart_resource(docs, "Secret", "gpustack-alloy-logs-tls")
+    assert logs["data"]["ca.crt"] != trace["data"]["ca.crt"]
+    for secret in trace, logs:
+        data = secret["data"]
+        cert = x509.load_pem_x509_certificate(b64decode(data["server.crt"]))
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        assert san.value.get_values_for_type(x509.DNSName) == [
+            "gpustack-alloy.inference.svc.cluster.local"
+        ]
+    assert trace["data"]["tls.crt"] == trace["data"]["client.crt"]
+    assert trace["data"]["tls.key"] == trace["data"]["client.key"]
+
+    chart = shutil.copytree(CHART, tmp_path / "chart")
+    monkeypatch.setattr(sys.modules[__name__], "CHART", str(chart))
+    template = chart / "templates" / "alloy.yaml"
+    lookup = 'lookup "v1" "Secret" $.Release.Namespace $name'
+    template.write_text(
+        template.read_text().replace(lookup, "get $.Values.existing $name")
+    )
+    existing = {s["metadata"]["name"]: s for s in (trace, logs)}
+    fixture = tmp_path / "existing.yaml"
+    fixture.write_text(yaml.safe_dump({"existing": existing}))
+    reused = render(*args, "-f", str(fixture))
+    for name, original in existing.items():
+        assert _chart_resource(reused, "Secret", name)["data"] == original["data"]
+    assert "Rotate" in render_error(
+        *args, "-f", str(fixture), "--set", "clusterDomain=other.net"
+    )
+    del logs["data"]["client.key"]
+    fixture.write_text(yaml.safe_dump({"existing": existing}))
+    assert "requires client.key" in render_error(*args, "-f", str(fixture))
+
+
+@pytest.mark.parametrize(
+    "option, server, worker",
+    [
+        ("", None, "false"),
+        (",debug=true", "true", "true"),
+        (",debug=false", "false", "false"),
+        (",server.environmentConfig.GPUSTACK_DEBUG=true", "true", "false"),
+        (",worker.environmentConfig.GPUSTACK_DEBUG=true", None, "true"),
+    ],
+)
+def test_debug_is_optional_on_server_and_defaults_off_on_worker(option, server, worker):
+    docs = render("--set", f"worker.enabled=true,tracing.enabled=false{option}")
+    server_data = _chart_resource(docs, "ConfigMap", "server-config")["data"]
+    worker_data = _chart_resource(docs, "ConfigMap", "worker-config")["data"]
+    if server is None:
+        assert "GPUSTACK_DEBUG" not in server_data
+    else:
+        assert server_data["GPUSTACK_DEBUG"] == server
+    assert worker_data["GPUSTACK_DEBUG"] == worker
+
+
+def test_debug_environment_overrides_render_one_key_per_component():
+    # A YAML loader silently discards duplicate keys, so check the manifests.
+    output = subprocess.check_output(
+        [
+            HELM,
+            "template",
+            "gpustack",
+            CHART,
+            *BASE,
+            "--show-only",
+            "templates/server-config.yaml",
+            "--show-only",
+            "templates/worker-config.yaml",
+            "--set",
+            "worker.enabled=true,tracing.enabled=false,debug=true,"
+            "server.environmentConfig.GPUSTACK_DEBUG=false,"
+            "worker.environmentConfig.GPUSTACK_DEBUG=false",
+        ],
+        text=True,
+        timeout=300,
+    )
+    assert output.count("GPUSTACK_DEBUG:") == 2
+    assert output.count('GPUSTACK_DEBUG: "false"') == 2
+
+
+def test_settings_freeze_and_unfreeze_roll_server_pods():
+    key = "GPUSTACK_SYSTEM_SETTINGS_READ_ONLY"
+    checksums = []
+    for value in (None, "true", "false"):
+        options = "tracing.enabled=false"
+        if value:
+            options += f",server.environmentConfig.{key}={value}"
+        docs = render("--set", options)
+        config = _chart_resource(docs, "ConfigMap", "server-config")
+        assert config["data"].get(key) == value
+        server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+        pod = server["spec"]["template"]
+        checksums.append(pod["metadata"]["annotations"]["checksum/server-config"])
+
+    assert len(set(checksums)) == 3
+
+
+def test_settings_registry_and_ingress_url_remain_deployment_inputs():
+    docs = render(
+        "--set",
+        "tracing.enabled=false,global.hub=mirror.example.com,"
+        "server.ingress.hostname=gpustack.example.com",
+    )
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert env["GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY"] == "mirror.example.com"
+    data = _chart_resource(docs, "ConfigMap", "server-config")["data"]
+    assert data["GPUSTACK_SERVER_EXTERNAL_URL"] == "http://gpustack.example.com"
+
+
+def test_settings_key_secret_is_server_only():
+    docs = render(
+        "--set",
+        "worker.enabled=true,server.usageIngest.enabled=true,"
+        "server.externalDatabaseURL=postgresql://db/gpu,server.settingsKeySecretName=offline-key,"
+        "logging.managedExport=true,tracing.enabled=false,server.environmentConfig.GPUSTACK_RUN_DIR=/opt/runtime",
+    )
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+    main, sidecar = server["spec"]["template"]["spec"]["containers"]
+    key = "GPUSTACK_SYSTEM_SETTINGS_KEY"
+    assert next(e for e in main["env"] if e["name"] == key) == {
+        "name": key,
+        "valueFrom": {"secretKeyRef": {"name": "offline-key", "key": key}},
+    }
+    assert "/opt/runtime/logging/managed-token" in str(main)
+    assert "offline-key" not in str(sidecar)
+    assert "gpustack-usage-ingest" in names(docs, "Deployment")
+    assert "gpustack-tempo" not in names(docs, "Deployment")
+    for doc in docs:
+        if doc is not server:
+            assert "offline-key" not in str(doc) and key not in str(doc)
+
+
+@pytest.mark.parametrize("field", ["server", "worker"])
+def test_settings_key_cannot_be_written_to_a_configmap(field):
+    error = render_error(
+        "--set-string",
+        f"{field}.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_KEY=never-print-this",
+    )
+    assert "server.settingsKeySecretName" in error and "never-print-this" not in error
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        (
+            "logging.managedExport=true,logging.endpoint=https://logs/v1/logs",
+            "logging.managedExport",
+        ),
+        (
+            "logging.managedExport=true,logging.caSecret.name=direct",
+            "logging.managedExport",
+        ),
+        (
+            "logging.managedExport=true,logging.authorizationSecret.name=direct",
+            "logging.managedExport",
+        ),
+        ("logging.managedExport=true,logging.redactPatterns={a*}", "must not match"),
+        ("tracing.managedExport=true,tracing.enabled=false", "built-in Tempo"),
+        (
+            "server.environmentConfig.GPUSTACK_MANAGED_LOG_EXPORT=true",
+            "environmentConfig",
+        ),
+        ("tracing.managedExport=true,tracing.endpoint=external:4317", "built-in Tempo"),
+        (
+            "tracing.managedExport=true,tracing.advertiseEndpoint=external:4317",
+            "built-in Tempo",
+        ),
+        (
+            "tracing.managedExport=true,higress-core.global.enableIstioAPI=false",
+            "enableIstioAPI",
+        ),
+        (
+            "tracing.managedExport=true,server.environmentConfig.GPUSTACK_TRACE_OTLP_ENDPOINT=direct:4317",
+            "environmentConfig",
+        ),
+    ],
+)
+def test_managed_export_rejects_conflicting_sources(options, reason):
+    assert reason in render_error("--set", options)
+
+
+@pytest.mark.parametrize("signal", ["logging", "tracing"])
+def test_managed_export_needs_server_and_boolean(signal):
+    assert "requires server.enabled" in render_error(
+        *WORKER_ONLY, *SERVER_AND_TOKEN, "--set", f"{signal}.managedExport=true"
+    )
+    assert "must be a boolean" in render_error(
+        "--set-string", f"{signal}.managedExport=false"
+    )
+
+
+def test_managed_and_direct_can_select_different_signals():
+    docs = render("--set", "logging.managedExport=true,tracing.endpoint=direct:4317")
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert env["GPUSTACK_TRACE_OTLP_ENDPOINT"] == "direct:4317"
+    assert "gpustack-alloy-tls" not in names(docs, "Secret")
+    docs = render(
+        "--set", "tracing.managedExport=true,logging.endpoint=https://direct/v1/logs"
+    )
+    env = container_env(docs, "Deployment", "gpustack-alloy")
+    assert env["GPUSTACK_LOG_OTLP_ENDPOINT"] == "https://direct/v1/logs"
+    assert "gpustack-alloy-logs-tls" not in names(docs, "Secret")
 
 
 @pytest.mark.parametrize("replicas", [1, 2])

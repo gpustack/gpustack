@@ -51,7 +51,7 @@ spec:
               sni: {{ $host | quote }}
               common_tls_context:
                 tls_certificate_sds_secret_configs:
-                  - name: {{ printf "kubernetes://%s" (include "gpustack.tempoQueryTLSSecretName" .) | quote }}
+                  - name: {{ printf "kubernetes://%s" (include "gpustack.traceReceiverSecret" .) | quote }}
                     sds_config:
                       ads: {}
                       resource_api_version: V3
@@ -62,7 +62,7 @@ spec:
                         matcher:
                           exact: {{ $host | quote }}
                   validation_context_sds_secret_config:
-                    name: {{ printf "kubernetes://%s-cacert" (include "gpustack.tempoQueryTLSSecretName" .) | quote }}
+                    name: {{ printf "kubernetes://%s-cacert" (include "gpustack.traceReceiverSecret" .) | quote }}
                     sds_config:
                       ads: {}
                       resource_api_version: V3

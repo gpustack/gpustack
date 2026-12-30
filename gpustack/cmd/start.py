@@ -965,14 +965,18 @@ def export_insecure_tls_env(cfg: Config):
 
 
 def run(args: argparse.Namespace):
+    from gpustack.server.settings.storage import load_deployment_key
+
     try:
+        load_deployment_key()
         cfg = parse_args(args)
         export_insecure_tls_env(cfg)
         setup_application_logging(cfg, "worker" if cfg.server_url else "server")
         debug_env_info()
         set_third_party_env(cfg=cfg)
         start_tracemalloc_if_enabled()
-        initialize_gateway(cfg)
+        if cfg.server_url:
+            initialize_gateway(cfg)
         multiprocessing.set_start_method('spawn')
 
         version, git_commit = resolve_version_info()
@@ -1152,7 +1156,12 @@ def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
     for source in (config_data, env, cli):
         url = source.get("log_query_url")
         if isinstance(url, str) and not url.strip():
-            resolved.update(dict.fromkeys(fields))
+            # Clear supplied credentials without claiming unset fields as
+            # explicit deployment inputs in Settings.
+            resolved["log_query_url"] = None
+            for key in security:
+                if key in resolved or source.get(key) is not None:
+                    resolved[key] = None
             credential_urls.clear()
             continue
         if url is not None:

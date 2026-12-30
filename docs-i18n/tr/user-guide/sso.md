@@ -8,6 +8,22 @@ GPUStack, OIDC, SAML ve CAS gibi Tek Oturum Açma (SSO) kimlik doğrulama yönte
 
 Aynı anda bir SSO yöntemi etkindir ve oturum açma sayfası, SSO düğmesini kullanımdaki protokolle etiketler, ör. `Log in with OIDC`. Bunun yerine kimlik sağlayıcıyı adlandırmak için; `Log in with Okta`, `--external-auth-provider-name`'yi ayarlayın.
 
+Platform yöneticileri **Ayarlar > Kimlik doğrulama ve SSO** bölümünde OIDC, SAML veya CAS seçerek kimlik sağlayıcısını ve öznitelik eşlemelerini yapılandırabilir. Kimlik sağlayıcısına kaydettiğiniz HTTPS geri çağırma adresini kullanın. SSH tüneli üzerinden bağlanıyorsanız geri döngü adresi yerine kayıtlı alan adını girin. CAS için hizmet URL’sinde dinamik `gpustack_cas_state` parametresine izin verin. İstemci sırlarını veya özel anahtarları kaydetmek için [ayar şifreleme anahtarı (otomatik oluşturulan veya `GPUSTACK_SYSTEM_SETTINGS_KEY` ile belirtilen)](../environment-variables.md#authentication-security) gerekir.
+
+SSO’yu etkinleştirmeden veya sağlayıcıyı değiştirmeden önce ayrı bir tarayıcı oturumunda yerel yönetici olarak oturum açabildiğinizi doğrulayın. Ayarları test edip kaydedin, ardından oturum açma ve kapatma işlemlerini doğrulayın. Bağlantı denetimi tek başına kimliği ve yetkileri doğrulamaz. Mevcut hesaplar sağlayıcı veya kullanıcı adı eşlemesi değişikliklerini sınırlayabilir. Dağıtımda SSO ayarları belirtilirse grubun tümü salt okunur olur. Bu seçeneklerin kaldırılması askıya alınan ayarları otomatik olarak yeniden etkinleştirmez.
+
+## SSO yapılandırmasını dağıtım seçeneklerinden Ayarlar'a taşıma { #move-sso-from-deployment-options-to-settings }
+
+Taşımadan önce grup eşitlemeyi, TLS sertifikası doğrulamasını atlama seçeneğini (`--external-auth-insecure-skip-tls-verify`), özel SAML güvenlik ayarlarını (`--saml-security`) veya oturum kapatıldıktan sonra yönlendirme için özel bir parametre adı (`--external-auth-post-logout-redirect-key`) kullanıp kullanmadığınızı kontrol edin. Ayarlar bu seçenekleri desteklemez. Kimlik sağlayıcı URL'leri HTTPS kullanmalı ve sorgu parametresi içermemelidir. Bu seçeneklere, HTTP'ye veya sorgu parametrelerine ihtiyacınız varsa SSO'yu dağıtım seçenekleriyle yönetmeye devam edin.
+
+Salt okunur yükseltme sırasında kimlik sağlayıcıyı, kullanıcı adı eşlemesini, OIDC istemci kimliğini (`--oidc-client-id`), UserInfo sorgusunu atlama ayarını (`--oidc-skip-userinfo`) ve SAML SP varlık kimliğini (`--saml-sp-entity-id`) değiştirmeyin. Bunlardan biri kayıtlı bilgilerle çakışırsa sunucu başlatılamaz. Yükseltmeye devam etmeden önce önceki seçenekleri geri yükleyip sunucuyu yeniden başlatın. Değişiklik gerekiyorsa önce yükseltmeyi tamamlayıp salt okunur modu kapatın.
+
+1. **SSO seçeneklerini kaldırmadan önce** yeni GPUStack sürümünü mevcut seçeneklerle en az bir kez başlatın. Aşamalı yükseltmede önce tüm sunucuları yükseltin ve SSO seçeneklerini koruyarak `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` kısıtlamasını kaldırın. GPUStack, dağıtım sırlarını kopyalamadan etkin kimlik sağlayıcıyı ve kullanıcı adı eşlemesini kaydeder.
+2. Yerel yönetici olarak oturum açın. Dağıtımdaki tüm SSO seçeneklerini kaldırın ve sunucuları yeniden başlatın. Ayarlar'da SSO'yu etkinleştirene kadar SSO ile yeni oturum açılamaz.
+3. **Ayarlar > Kimlik doğrulama ve SSO** bölümünde aynı yapılandırmayı girin veya gözden geçirin, eksik kimlik bilgilerini ekleyin, SSO'yu etkinleştirip kaydedin. Mevcut bir hesapla oturum açmayı doğrulayın.
+
+Bu protokol için mevcut hesaplar varsa ve kimlik bilgileri kayıtla eşleşmiyorsa veya kayıt yoksa GPUStack HTTP 409 döndürür. İlk adımı atladıysanız önceki seçenekleri geri yükleyin, sunucuları yeniden başlatın ve adımları tekrarlayın. Dağıtım seçenekleri kaydedilen ayarları geçici olarak geçersiz kıldıysa yeniden etkinleştirmek için kimlik bilgileri dağıtımda son kullanılanlarla eşleşmelidir.
+
 ## OIDC { #oidc }
 
 OIDC'yi destekleyen herhangi bir kimlik doğrulama sağlayıcısı yapılandırılabilir. Varsa `email`, `name` ve `picture` talepleri kullanılır. İzin verilen yönlendirme URI'si `<server-url>/auth/oidc/callback` içermelidir.
@@ -198,6 +214,8 @@ sudo docker run -d --name gpustack \
     Tüm IdP'ler standart SAML Tek Oturum Kapatma (SLO) sağlamaz. Auth0 SAML bağlantıları genellikle `singleLogoutService`'i açığa çıkarmaz. Mevcut değilse GPUStack, oturum kapatıldığında yerel oturumları temizlemeye devam edecektir; Auth0 ile tarayıcıdan tam çıkış yapmak için, `client_id` ve `returnTo` izinli olarak OIDC `v2/logout`'yi kullanmayı düşünün.
 
 ## CAS { #cas }
+
+Ayarlar sayfasından yapılandırılan CAS için oturum açmayı geri çağırmayı alan ana bilgisayarda HTTPS üzerinden başlatın. CAS geri çağırma adresi yalnızca sunucu için geçerli bir harici HTTPS URL’si ayarlandığında boş bırakılabilir. Aksi halde önerilen HTTPS geri çağırma adresini doğrulayıp kaydedin veya CAS sunucusuna kaydettiğiniz URL’yi girin.
 
 !!! note
 

@@ -42,11 +42,13 @@ from gpustack.routes import (
     custom_recipes,
     source_probe,
     system_diagnostics,
+    system_settings,
     update,
     user_groups,
     users,
     models,
     openai,
+    worker_logs,
     workers,
     usage,
     usage_details,
@@ -136,6 +138,7 @@ SYSTEM_ROUTES = frozenset(
         ("GET", metrics.get_metrics_config),
         ("GET", metrics.get_default_metrics_config),
         ("POST", request_traces.ingest_worker_traces),
+        ("POST", worker_logs.ingest_worker_logs),
     }
 )
 # Cluster credentials serve bootstrap and controller Kubernetes operations.
@@ -399,6 +402,12 @@ worker_client_router.add_api_route(
     tags=["Inference Backend"],
 )
 worker_client_router.include_router(request_traces.worker_trace_router)
+worker_client_router.add_api_route(
+    path="/logs/otlp",
+    endpoint=worker_logs.ingest_worker_logs,
+    methods=["POST"],
+    include_in_schema=False,
+)
 
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
@@ -514,6 +523,12 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        "router": system_settings.router,
+        "prefix": "/system/settings",
+        "tags": ["System Settings"],
+        "include_in_schema": _EXTENDED_API_IN_SCHEMA,
+    },
     {
         "router": system_diagnostics.router,
         "prefix": "/system",

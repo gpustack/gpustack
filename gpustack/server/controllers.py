@@ -254,6 +254,7 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.model_revisions import pd_revision_status
 from gpustack.server.pd.runtime import (
     bound_member_may_launch,
@@ -8694,6 +8695,7 @@ class WorkerProvisioningController:
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
                 worker.cluster.system_default_container_registry,
+                effective_registry,
             ),
             os_image=worker.worker_pool.os_image,
             secret_configs=secret_configs,

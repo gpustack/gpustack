@@ -60,6 +60,8 @@ AUDITED_PUBLIC_SECRET_LIKE_FIELDS: FrozenSet[Tuple[str, str]] = frozenset(
         ),
         # Usage-details metadata summary list of API key IDs and names (no secrets).
         ("gpustack.schemas.usage_details.UsageDetailsMetaResponse", "api_keys"),
+        # Settings exposes only the names of configured credential fields.
+        ("gpustack.schemas.system_settings.SettingPublic", "secrets_set"),
         # Boolean flag indicating whether the user must rotate their password.
         ("gpustack.schemas.users.UserPublic", "require_password_change"),
         # Dedicated worker registration credential response.

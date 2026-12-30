@@ -90,7 +90,7 @@ spec:
     metadata:
       labels:
         app: {{ $w.dsName }}
-        {{- if $.Values.logging.endpoint }}
+        {{- if or $.Values.logging.endpoint $.Values.logging.managedExport }}
         gpustack.ai/log-release: {{ $.Release.Name | quote }}
         gpustack.ai/log-source: application
         {{- end }}

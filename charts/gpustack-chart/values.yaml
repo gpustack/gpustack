@@ -1,7 +1,9 @@
 # Default values for gpustack.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
-debug: false
+# Leave null to manage the Server log level in Settings. Workers default to
+# false. An explicit true or false configures both components at deployment.
+debug: null
 # registrationToken is used to authenticate workers with the server.
 # If null, a random 32-character token is generated on first install and reused on upgrades.
 registrationToken: null
@@ -87,6 +89,9 @@ image:
   tag: null
   pullPolicy: IfNotPresent
 logging:
+  # Collect this release's logs with a namespace Role and send the redacted
+  # output to the Server's Settings-managed exporter. Requires server.enabled.
+  managedExport: false
   # Full OTLP/HTTP logs URL, including /v1/logs. Empty disables export.
   endpoint: ""
   # RE2 patterns to replace with *** in exported log bodies, stack traces, and paths.
@@ -104,6 +109,8 @@ logging:
     key: ca.crt
 tracing:
   enabled: true
+  # Keep built-in Tempo and send a copy to the Settings-managed exporter.
+  managedExport: false
   # External OTLP/gRPC host:port. Takes precedence over built-in Tempo.
   # Worker-only releases can use the Server's authenticated built-in ingest API.
   endpoint: ""
@@ -224,6 +231,9 @@ server:
     # new random value is produced on every sync; set a static `password` here
     # to pin it.
     password: null
+  # Existing Secret containing GPUSTACK_SYSTEM_SETTINGS_KEY for online
+  # credentials. Only the Server container receives the key.
+  settingsKeySecretName: ""
   environmentConfig: {}
   # Extra volume mounts for the server container. Use together with
   # `extraVolumes` to mount additional files into the server pod, e.g. a

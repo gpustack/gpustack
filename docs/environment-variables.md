@@ -13,9 +13,20 @@ Configuration values are applied in the following priority order (highest to low
 1. Command line arguments
 2. Environment variables
 3. Configuration file
-4. Default values
+4. Active values saved in Settings, where supported
+5. Default values
 
 This means that command line arguments will always override environment variables, and environment variables will override values in the configuration file.
+
+### General and Troubleshooting
+
+As a platform administrator, open **Settings → General & troubleshooting**. If you explicitly set any of the following options at deployment, that option takes precedence and is read-only in the UI. After removing an override, review and save any suspended value to apply it again.
+
+- **External Server URL** (`GPUSTACK_SERVER_EXTERNAL_URL`). Enter the HTTPS base URL for login callbacks and cluster access. After saving or clearing the URL, restart **all Servers**.
+- **Default container registry** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Enter a registry without a scheme, such as `registry.example.com:5000/team`. Workers receive this default when they register. Restart existing Workers to apply changes to future deployments. A registry set on the cluster takes precedence.
+- **Server log level** (`GPUSTACK_DEBUG` controls debug mode at deployment). Each Server checks for changes to the GPUStack application log level every 5 seconds. Debug mode is on for `DEBUG` and `TRACE`. Turning it off restores `INFO`. Worker logs are unaffected.
+
+Select **Check for updates** to check the GPUStack version manually. On the same page, manage update sources for the model catalog, built-in backends, community backends, built-in routers and KV cache providers.
 
 ## GPUStack Core Environment Variables
 
@@ -102,8 +113,16 @@ Set these on the server container and restart it. Empty values leave the corresp
 | Variable                            | Description                                                                                                                                                                              | Default | Applies to      |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Lifetime of each Web UI session token and its cookie, in minutes (1 to 525600). Active sessions can renew before expiration. | `120` | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Fernet key for credentials saved in Settings. An explicit value takes precedence over the local key. Use a key distinct from the JWT signing key. | (unset) | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Prevent administrators from changing or testing system settings while Server versions differ. Existing settings still apply. | `false` | Server |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Allowlist of CIDRs, IP addresses and DNS names that the provider endpoints dialing a caller-supplied base URL (`/get-models`, `/test-model`, `/test-decision-model`) may reach. A target is allowed only when its hostname equals or ends with one of the names (dot boundary), or every resolved address falls inside one of the CIDRs; anything else — including a non-http(s) base URL — is refused. Empty means no restriction. e.g., `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (empty) | Server          |
 | `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | Comma-separated absolute directory paths that worker `/files/*` endpoints may inspect alongside the worker's `cache_dir`. When non-empty, every `/files/*` request must resolve (following symlinks) inside one of the listed directories or `cache_dir`; relative paths, `..` segments, and filesystem roots in the list are ignored. Empty preserves existing `local_path` deployments outside `cache_dir` while still blocking worker state under `data_dir` outside `cache_dir`. e.g., `/models,/mnt/nfs/models` | (empty) | Worker          |
+
+With the embedded database, a standalone Docker Server creates `<data_dir>/system_settings_key` on first startup and reuses it on restart if no key is supplied. Back up this file separately from the database. If encrypted settings exist, a missing or damaged key must be restored from backup. GPUStack will not replace it.
+
+For Helm or an external database, supply the same persistent `GPUSTACK_SYSTEM_SETTINGS_KEY` to every Server that stores or reads credentials. For Helm, set `server.settingsKeySecretName` to a Secret containing that entry.
+
+To rotate keys, roll out `old,new` to every Server, then `new,old` to every Server. Use the actual keys separated by a comma. Only the first key encrypts new writes. Keep the old key until every group with encrypted credentials, including suspended groups, has been rewritten and verified with the new key alone. Do not enable a suspended group just to rotate its key.
 
 ### Gateway Configuration
 
@@ -143,6 +162,8 @@ warning.
 
 | Variable | Description | Default | Scope |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Enable the managed trace pipeline for Settings with built-in Tempo. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Enable structured logs for the managed log pipeline in Settings. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | Disable GPUStack-managed trace export and embedded Tempo. | `false` | Server & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | External OTLP/gRPC `host:port` for trace export. Setting it replaces the default embedded Tempo receiver. | — | Server & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | External OTLP/gRPC receiver `host:port` advertised in new Worker registration commands. GPUStack ignores this setting when Server trace ingest is enabled, including with built-in Tempo. | — | Server |

@@ -16,6 +16,16 @@ The following upgrade instructions apply only to GPUStack v2.2.0 and later, whic
 
     If you use an external database (`server.externalDatabaseURL`), follow your database provider's backup procedure instead.
 
+!!! note
+
+    Back up the Helm values and the Secret containing `GPUSTACK_SYSTEM_SETTINGS_KEY` separately from the database.
+
+    If the current version supports Settings, first run `helm upgrade` with the current chart version, the existing values and [`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security). Wait for all Server Pods to restart in read-only mode before upgrading the version.
+
+    Keep the same key and deployment options across replicas. If a deployment option would override an unsuspended settings group, the new replica stops before becoming ready. Revert the conflicting option and retry. Keep the flag enabled throughout the upgrade. Once all Servers are upgraded, update the UI, set the flag to `false` and wait for the Server rollout to finish.
+
+    Before rolling back to a version that only supports a Loki query URL, clear the query credential in the current UI while writes are enabled. For versions without Settings, restore the required integrations in the deployment before rollback.
+
 ## Trace Storage on Helm Upgrades
 
 With built-in Tempo, reserve TCP port `30082` in each Server Pod for Worker trace uploads. A conflict prevents Server startup. To use a different internal port, set `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` in your values file before upgrading. To disable tracing, set `tracing.enabled=false`.
