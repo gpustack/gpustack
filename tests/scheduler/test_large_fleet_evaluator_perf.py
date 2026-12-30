@@ -615,6 +615,109 @@ async def test_local_path_evaluation_is_not_cached_across_filesystem_changes(
 
 
 @pytest.mark.asyncio
+async def test_huggingface_auth_failure_is_not_cached_across_access_grant(config):
+    """Hugging Face gated-repo auth denials depend on external repo access and
+    must re-evaluate immediately once access is granted."""
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/gated-model",
+        backend="vLLM",
+        categories=["llm"],
+        cluster_id=1,
+    )
+    workers = [_make_worker(1)]
+    present = evaluator.ModelEvaluationResult(compatible=True)
+    auth_calls = 0
+
+    def fake_auth_check(*args, **kwargs):
+        nonlocal auth_calls
+        auth_calls += 1
+        if auth_calls == 1:
+            raise Exception(
+                "Access to the model is restricted. Please set a valid Huggingface "
+                "token with proper permissions in the GPUStack server configuration."
+            )
+
+    async def run_eval(*args, **kwargs):
+        compatible, msgs = await evaluator.evaluate_model_metadata(
+            config, model, workers
+        )
+        if not compatible:
+            return evaluator.ModelEvaluationResult(
+                compatible=False, compatibility_messages=msgs
+            )
+        return present
+
+    with (
+        patch.object(
+            evaluator.scheduler,
+            "resolve_scheduling_backend_families",
+            new=AsyncMock(return_value={}),
+        ),
+        patch.object(
+            evaluator.scheduler,
+            "scheduling_backend_context",
+            new=AsyncMock(return_value=({}, {"vLLM": "vLLM"})),
+        ),
+        patch.object(
+            evaluator,
+            "_visible_cache_services",
+            new=AsyncMock(return_value={}),
+        ),
+        patch.object(
+            evaluator,
+            "cache_instances_in",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(
+            evaluator,
+            "evaluation_defaults_revision",
+            new=AsyncMock(return_value="rev-1"),
+        ),
+        patch.object(
+            evaluator,
+            "set_default_spec",
+            new=AsyncMock(return_value=False),
+        ),
+        patch.object(
+            evaluator,
+            "is_repo_cached",
+            return_value=False,
+        ),
+        patch.object(
+            evaluator,
+            "auth_check",
+            side_effect=fake_auth_check,
+        ),
+        patch.object(
+            evaluator.scheduler,
+            "evaluate_pretrained_config",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            evaluator,
+            "evaluate_model",
+            new=AsyncMock(side_effect=run_eval),
+        ),
+    ):
+        denied = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+        granted = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+        cached = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+
+    assert denied.compatible is False
+    assert any("restricted" in msg for msg in denied.compatibility_messages)
+    assert granted.compatible is True
+    assert cached is granted
+    assert auth_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_worker_eval_digest_matches_across_db_snapshot_and_dict_order(tmp_path):
     """Digest must be identical whether a Worker is loaded directly from DB,
     hydrated via the deferred-status snapshot path, or has differently ordered dicts."""
@@ -646,8 +749,20 @@ async def test_worker_eval_digest_matches_across_db_snapshot_and_dict_order(tmp_
         invalidate_worker_status_snapshot()
         await server_cache.cache.clear()
         record_worker_status_snapshot(1, full_loaded.updated_at, full_loaded.status)
-        async with factory() as s:
-            snapshot_hydrated = (await scheduler._hydrate_workers_by_ids(s, [1]))[0]
+        with patch.object(
+            scheduler,
+            "_hydrate_deferred_status_chunks",
+            wraps=scheduler._hydrate_deferred_status_chunks,
+        ) as mock_deferred:
+            async with factory() as s:
+                light_workers = await scheduler._load_light_worker_summaries(s)
+                light_by_id = {lw.id: lw for lw in light_workers}
+                snapshot_hydrated = (
+                    await scheduler._hydrate_workers_by_ids(
+                        s, [1], light_by_id=light_by_id
+                    )
+                )[0]
+            assert mock_deferred.await_count == 1
 
         # Also check a copy whose dict keys were inserted in a different order.
         reordered = Worker.model_validate(

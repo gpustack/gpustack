@@ -213,15 +213,15 @@ from gpustack.utils.profiling import time_decorator
 _EVAL_USER_SUPPLIED_BACKEND_PARAMS: ContextVar[Optional[bool]] = ContextVar(
     "_eval_user_supplied_backend_params", default=None
 )
-_EVAL_LOCAL_PATH_METADATA_FAILED: ContextVar[Optional[List[bool]]] = ContextVar(
-    "_eval_local_path_metadata_failed", default=None
+_EVAL_EXTERNAL_METADATA_FAILED: ContextVar[Optional[List[bool]]] = ContextVar(
+    "_eval_external_metadata_failed", default=None
 )
 
 
-def _mark_local_path_metadata_failed(model: Optional[ModelSpecBase] = None) -> None:
+def _mark_external_metadata_failed(model: Optional[ModelSpecBase] = None) -> None:
     if model is not None and model.source != SourceEnum.LOCAL_PATH:
         return
-    flag = _EVAL_LOCAL_PATH_METADATA_FAILED.get()
+    flag = _EVAL_EXTERNAL_METADATA_FAILED.get()
     if flag is not None:
         flag[0] = True
 
@@ -431,16 +431,16 @@ def _has_router(model: ModelSpec) -> bool:
     return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
 
 
-def _has_uncacheable_local_path_failure(
+def _has_uncacheable_external_failure(
     result: ModelEvaluationResult,
     path_checks: Mapping[Any, Optional[bool]],
-    local_path_metadata_failed: bool,
+    external_metadata_failed: bool,
 ) -> bool:
-    """Return True when an evaluation failed due to live LOCAL_PATH filesystem
-    state outside the cache key (missing/unreadable path or failed worker probe)."""
+    """Return True when an evaluation failed due to external state outside the
+    cache key (missing/unreadable LOCAL_PATH or Hugging Face auth denial)."""
     if result.compatible:
         return False
-    if local_path_metadata_failed:
+    if external_metadata_failed:
         return True
     return any(exists is not True for exists in path_checks.values())
 
@@ -823,7 +823,7 @@ async def evaluate_model_with_cache(
 
         async with evaluate_model_limiter:
             path_checks: Dict[Any, Optional[bool]] = {}
-            local_path_metadata_failed = [False]
+            external_metadata_failed = [False]
             with reuse_path_checks(path_checks):
                 user_supplied = _has_user_supplied_backend_parameters(model)
                 prepared = model.model_copy(deep=True)
@@ -840,8 +840,8 @@ async def evaluate_model_with_cache(
                         compatibility_messages=[redact_text(str(exc), secrets)],
                     )
                 token = _EVAL_USER_SUPPLIED_BACKEND_PARAMS.set(user_supplied)
-                local_path_token = _EVAL_LOCAL_PATH_METADATA_FAILED.set(
-                    local_path_metadata_failed
+                external_failure_token = _EVAL_EXTERNAL_METADATA_FAILED.set(
+                    external_metadata_failed
                 )
                 try:
                     result = await evaluate_model(
@@ -866,7 +866,7 @@ async def evaluate_model_with_cache(
                         retiring_by_worker=retiring_by_worker,
                     )
                 finally:
-                    _EVAL_LOCAL_PATH_METADATA_FAILED.reset(local_path_token)
+                    _EVAL_EXTERNAL_METADATA_FAILED.reset(external_failure_token)
                     _EVAL_USER_SUPPLIED_BACKEND_PARAMS.reset(token)
             secrets = _evaluation_secrets(config, model, prepared)
             for messages in (
@@ -880,8 +880,8 @@ async def evaluate_model_with_cache(
                     ]
             if result.error_message:
                 result.error_message = redact_text(result.error_message, secrets)
-            if cacheable and not _has_uncacheable_local_path_failure(
-                result, path_checks, local_path_metadata_failed[0]
+            if cacheable and not _has_uncacheable_external_failure(
+                result, path_checks, external_metadata_failed[0]
             ):
                 evaluate_cache[cache_key] = result
     except Exception as e:
@@ -2690,6 +2690,27 @@ async def _scope_workers_to_model_cluster(
     return filtered_workers
 
 
+async def _check_remote_repo_auth(config: Config, model: ModelSpec) -> None:
+    repo_id = (
+        model.model_scope_model_id
+        if model.source == SourceEnum.MODEL_SCOPE
+        else model.huggingface_repo_id
+    )
+    if is_repo_cached(repo_id, model.source):
+        return
+    try:
+        await run_in_thread(
+            auth_check,
+            timeout=15,
+            model=model,
+            huggingface_token=config.huggingface_token,
+        )
+    except Exception:
+        if model.source == SourceEnum.HUGGING_FACE:
+            _mark_external_metadata_failed()
+        raise
+
+
 async def evaluate_model_metadata(
     config: Config,
     model: ModelSpec,
@@ -2721,7 +2742,7 @@ async def evaluate_model_metadata(
                             )
                         else:
                             # Path not found on any worker
-                            _mark_local_path_metadata_failed()
+                            _mark_external_metadata_failed()
                             return False, [
                                 "The model file path you specified does not exist."
                                 "Please ensure the model file is accessible from at least one node."
@@ -2740,16 +2761,7 @@ async def evaluate_model_metadata(
             SourceEnum.HUGGING_FACE,
             SourceEnum.MODEL_SCOPE,
         ]:
-            repo_id = model.huggingface_repo_id
-            if model.source == SourceEnum.MODEL_SCOPE:
-                repo_id = model.model_scope_model_id
-            if not is_repo_cached(repo_id, model.source):
-                await run_in_thread(
-                    auth_check,
-                    timeout=15,
-                    model=model,
-                    huggingface_token=config.huggingface_token,
-                )
+            await _check_remote_repo_auth(config, model)
 
         if is_gguf_model(model):
             await scheduler.evaluate_gguf_model(
@@ -2784,7 +2796,7 @@ async def evaluate_model_metadata(
             # Unavailable checks must not become cached compatibility results.
             raise unavailable from None
 
-        _mark_local_path_metadata_failed(model)
+        _mark_external_metadata_failed(model)
         return False, [str(e)]
 
     return True, warnings
