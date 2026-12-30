@@ -610,6 +610,9 @@ async def test_an_exported_configuration_imports_as_ones_own():
     "content, message",
     [
         ("recipes: [", "The document is not valid YAML"),
+        ("name: !!int QAMARKER", "^The document is not valid YAML.$"),
+        ("name: !!bool QAMARKER", "^The document is not valid YAML.$"),
+        ("name: 2026-99-99", "^The document is not valid YAML.$"),
         ("schema_version: 1", "The document lists no recipes under recipes."),
         ("- name: org/New-8B", "The document lists no recipes under recipes."),
         (

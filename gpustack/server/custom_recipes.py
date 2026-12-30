@@ -447,7 +447,8 @@ def read_recipe_import(raw: str) -> List[CustomRecipeIn]:
     """
     try:
         data = yaml.load(raw or "", Loader=_LOADER)
-    except yaml.YAMLError as e:
+    except Exception as e:
+        # PyYAML lets the errors of the values it converts through as they are.
         raise ValueError("The document is not valid YAML.") from e
     if isinstance(data, dict) and data.get("schema_version", 1) != 1:
         raise ValueError("Unsupported recipe schema_version.")
