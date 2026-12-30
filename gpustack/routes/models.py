@@ -1477,7 +1477,7 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
 
 def validate_and_normalize_lora_list(
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
-    backend_family: Optional[BackendEnum] = None,
+    backend_family: Optional[str] = None,
 ) -> None:
     """Normalize each lora_name to the stored "<base>:<short>" form.
 
