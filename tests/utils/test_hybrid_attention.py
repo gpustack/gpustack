@@ -10,8 +10,10 @@ must not be, or the warning sends users after settings that do nothing.
 import types
 
 import pytest
+from transformers import PretrainedConfig
 
 from gpustack.utils.hybrid_attention import has_qwen3_gdn_state, is_hybrid_attention
+from gpustack.utils.model_config import safe_pretrained_config_from_dict
 
 
 def _config(**fields):
@@ -128,3 +130,165 @@ def test_qwen3_gdn_wrapper_model_type(
         "text_config": _config(**text_config) if as_object else text_config,
     }
     assert has_qwen3_gdn_state(_config(**wrapper) if as_object else wrapper) is expected
+
+
+@pytest.mark.parametrize(
+    "outer_type,layer_type,expected",
+    [
+        ("qwen3_5", "linear_attention", True),
+        ("qwen3_5_moe", "linear_attention", True),
+        ("qwen3_5", "full_attention", False),
+        ("llama", "linear_attention", False),
+    ],
+)
+def test_qwen3_gdn_pretrained_config_empty_nested_model_type(
+    outer_type, layer_type, expected
+):
+    nested = PretrainedConfig.from_dict({"layer_types": [layer_type, "full_attention"]})
+    wrapper = PretrainedConfig.from_dict(
+        {"model_type": outer_type, "text_config": nested}
+    )
+    assert wrapper.text_config.model_type == ""
+    assert has_qwen3_gdn_state(wrapper) is expected
+
+
+def test_qwen3_gdn_safe_pretrained_fallback_empty_nested_model_type():
+    parsed = safe_pretrained_config_from_dict(
+        {
+            "model_type": "qwen3_5",
+            "text_config": {"layer_types": ["linear_attention", "full_attention"]},
+        }
+    )
+    assert parsed.text_config.model_type == ""
+    assert has_qwen3_gdn_state(parsed) is True
+
+
+@pytest.mark.parametrize("as_pretrained", [False, True])
+@pytest.mark.parametrize(
+    "raw_config,expected",
+    [
+        (
+            {
+                "model_type": "custom_vlm",
+                "llm_config": {
+                    "model_type": "qwen3_next",
+                    "layer_types": ["linear_attention", "full_attention"],
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "model_type": "custom_multimodal",
+                "language_config": {
+                    "model_type": "qwen3_5_text",
+                    "layer_types": ["linear_attention", "full_attention"],
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "model_type": "qwen3_5_omni",
+                "thinker_config": {
+                    "model_type": "qwen3_5_omni_thinker",
+                    "text_config": {
+                        "model_type": "qwen3_5_moe_text",
+                        "layer_types": ["linear_attention", "full_attention"],
+                    },
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "model_type": "qwen3_5_omni",
+                "thinker_config": {
+                    "text_config": {
+                        "model_type": "other",
+                        "layer_types": ["linear_attention", "full_attention"],
+                    },
+                },
+            },
+            False,
+        ),
+        (
+            {
+                "model_type": "custom_vlm",
+                "llm_config": {
+                    "model_type": "qwen3_5_text",
+                    "layer_types": ["full_attention"],
+                },
+            },
+            False,
+        ),
+    ],
+    ids=[
+        "llm_config_qwen3_next",
+        "language_config_qwen3_5_text",
+        "omni_thinker_text_config",
+        "omni_non_qwen_text_config",
+        "llm_config_plain_attention",
+    ],
+)
+def test_qwen3_gdn_nested_language_wrappers(as_pretrained, raw_config, expected):
+    config = (
+        safe_pretrained_config_from_dict(raw_config) if as_pretrained else raw_config
+    )
+    assert has_qwen3_gdn_state(config) is expected
+
+
+def test_qwen3_gdn_nested_thinker_inherits_or_overrides_outer_model_type():
+    inherited = {
+        "model_type": "qwen3_5",
+        "thinker_config": {
+            "text_config": {"layer_types": ["linear_attention", "full_attention"]}
+        },
+    }
+    overridden = {
+        "model_type": "qwen3_5",
+        "thinker_config": {
+            "text_config": {
+                "model_type": "other",
+                "layer_types": ["linear_attention", "full_attention"],
+            }
+        },
+    }
+    assert has_qwen3_gdn_state(inherited) is True
+    assert has_qwen3_gdn_state(overridden) is False
+
+
+@pytest.mark.parametrize("empty_config", [None, {}])
+def test_qwen3_gdn_empty_inputs(empty_config):
+    assert has_qwen3_gdn_state(empty_config) is False
+
+
+def test_qwen3_gdn_nested_config_priority_matches_text_config_paths():
+    from gpustack.utils.model_config import get_hf_text_config
+
+    llm_gdn_with_plain_text = {
+        "model_type": "custom_vlm",
+        "llm_config": {
+            "model_type": "qwen3_next",
+            "layer_types": ["linear_attention", "full_attention"],
+        },
+        "text_config": {
+            "model_type": "llama",
+            "layer_types": ["full_attention"],
+        },
+    }
+    llm_plain_with_gdn_text = {
+        "model_type": "custom_vlm",
+        "llm_config": {
+            "model_type": "llama",
+            "layer_types": ["full_attention"],
+        },
+        "text_config": {
+            "model_type": "qwen3_next",
+            "layer_types": ["linear_attention", "full_attention"],
+        },
+    }
+    assert get_hf_text_config(llm_gdn_with_plain_text).model_type == "qwen3_next"
+    assert has_qwen3_gdn_state(llm_gdn_with_plain_text) is True
+    assert get_hf_text_config(llm_plain_with_gdn_text).model_type == "llama"
+    assert has_qwen3_gdn_state(llm_plain_with_gdn_text) is False
