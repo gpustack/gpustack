@@ -552,6 +552,8 @@ async def _load_overview_worker_stats(
 
     # Preserve the REPEATABLE READ snapshot opened by usage.begin_snapshot on
     # PostgreSQL/openGauss rather than committing partway through get_overview.
+    # Waiters therefore keep their pooled connection while queued on the lock;
+    # the lock holder reuses its own connection, so this cannot deadlock.
     return await _OVERVIEW_WORKER_STATS_STORE.get_or_load(
         session,
         owner_id,

@@ -46,7 +46,8 @@ from gpustack.schemas.workers import (
     WorkerStatus,
 )
 from gpustack.server import cache as server_cache
-from gpustack.server import cluster_load, worker_request
+from gpustack.server import worker_request
+from gpustack.server.worker_derived_cache import bump_worker_cache_version
 from gpustack.server.pd import router_membership
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_selector import WorkerPathCheckError, WorkerSelector
@@ -159,7 +160,7 @@ async def test_light_worker_summary_cache_respects_wal_snapshot_and_invalidation
             async with factory() as s2:
                 s2.add(_make_worker(3))
                 await s2.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 SimpleNamespace(data=SimpleNamespace(cluster_id=1))
             )
             stale_view = await scheduler._load_light_worker_summaries(
@@ -176,7 +177,7 @@ async def test_light_worker_summary_cache_respects_wal_snapshot_and_invalidation
             assert sorted(w.id for w in fresh) == [1, 3]
             assert scheduler._LIGHT_WORKER_SUMMARY_CACHE
 
-        scheduler._LIGHT_WORKER_SUMMARY_STORE._on_event(None)
+        scheduler._LIGHT_WORKER_SUMMARY_STORE.on_event(None)
         assert not scheduler._LIGHT_WORKER_SUMMARY_CACHE
     finally:
         await server_cache.cache.clear()
@@ -1148,7 +1149,7 @@ async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_
                 w = await s2.get(Worker, 1)
                 w.maintenance = Maintenance(enabled=True, message="draining")
                 await s2.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 SimpleNamespace(data=SimpleNamespace(cluster_id=1))
             )
 

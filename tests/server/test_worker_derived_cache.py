@@ -179,7 +179,7 @@ async def test_eviction_validator_dynamic_ttl_and_cluster_invalidation(tmp_path)
             data=SimpleNamespace(cluster_id=2),
             changed_fields={"state": WorkerStateEnum.READY},
         )
-        cache._on_event(ev_c2)
+        cache.on_event(ev_c2)
         assert (2, "b") not in cache.entries
         assert (3, "c") in cache.entries
 
@@ -189,7 +189,7 @@ async def test_eviction_validator_dynamic_ttl_and_cluster_invalidation(tmp_path)
             data=SimpleNamespace(cluster_id=3),
             changed_fields={"cluster_id": 4},
         )
-        cache._on_event(ev_move)
+        cache.on_event(ev_move)
         assert not cache.entries
     finally:
         await engine.dispose()

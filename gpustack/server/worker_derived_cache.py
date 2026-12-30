@@ -172,8 +172,8 @@ class WorkerDerivedCache(Generic[K, V]):
 
         if register_hooks:
             for topic in topics:
-                register_post_commit_hook(topic, self._on_event)
-                event_bus.add_remote_event_listener(topic, self._on_event)
+                register_post_commit_hook(topic, self.on_event)
+                event_bus.add_remote_event_listener(topic, self.on_event)
             register_cache_clear_hook(self.invalidate)
 
     @property
@@ -232,7 +232,7 @@ class WorkerDerivedCache(Generic[K, V]):
         for key in stale_keys:
             self.entries.pop(key, None)
 
-    def _on_event(self, event: Any) -> None:
+    def on_event(self, event: Any) -> None:
         if self._cluster_id_matcher is None:
             self.invalidate(None)
             return
@@ -249,16 +249,17 @@ class WorkerDerivedCache(Generic[K, V]):
         key: K,
         loader: Callable[[], Awaitable[Tuple[V, bool]]],
         *,
-        allow_commit: bool = True,
+        allow_commit: bool,
         singleflight: bool = True,
         validator: Optional[Callable[[V], bool]] = None,
     ) -> V:
         """Return a fresh cached value or compute one via ``loader``.
 
-        ``loader`` returns ``(value, should_cache)``. When ``singleflight=True``
-        and ``allow_commit=True``, any clean read transaction on ``session`` is
-        released before waiting on the per-key lock so concurrent cold-cache
-        bursts cannot exhaust the database connection pool.
+        ``loader`` returns ``(value, should_cache)``. Passing
+        ``allow_commit=True`` may commit an open clean read transaction on
+        ``session`` (before waiting on the per-key singleflight lock and before
+        taking a fresh MySQL/OceanBase/SQLite snapshot), so callers holding a
+        multi-query snapshot transaction must pass ``allow_commit=False``.
         """
         cached = self.get(key, validator=validator)
         if cached is not None:

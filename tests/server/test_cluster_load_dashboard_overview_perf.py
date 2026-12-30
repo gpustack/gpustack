@@ -42,6 +42,7 @@ from gpustack.server import cluster_load
 from gpustack.server import dashboard_overview
 from gpustack.server.bus import Event, EventType
 from gpustack.server.cache import cache
+from gpustack.server.worker_derived_cache import bump_worker_cache_version
 
 
 def _make_worker(
@@ -214,14 +215,14 @@ async def test_cluster_load_cache_invalidation_and_mid_query_version_guard(monke
             assert counts == (2, 1, 2, 0)
 
         # Moving a worker across clusters invalidates all cluster buckets.
-        cluster_load._invalidate_cluster_load_on_worker_event(
-            Event(
-                type=EventType.UPDATED,
-                id=1,
-                data=SimpleNamespace(cluster_id=2),
-                changed_fields={"cluster_id": ([1], [2])},
-            )
+        move_event = Event(
+            type=EventType.UPDATED,
+            id=1,
+            data=SimpleNamespace(cluster_id=2),
+            changed_fields={"cluster_id": ([1], [2])},
         )
+        bump_worker_cache_version(move_event)
+        cluster_load._CLUSTER_WORKER_BUCKET_STORE.on_event(move_event)
         assert cluster_load._CLUSTER_WORKER_BUCKET_CACHE == {}
 
         # A worker commit mid-fetch must prevent writing the in-flight result to cache.
@@ -229,14 +230,14 @@ async def test_cluster_load_cache_invalidation_and_mid_query_version_guard(monke
 
         async def _fetch_with_concurrent_commit(session, uncached_ids):
             result = await orig_fetch(session, uncached_ids)
-            cluster_load._invalidate_cluster_load_on_worker_event(
-                Event(
-                    type=EventType.UPDATED,
-                    id=1,
-                    data=SimpleNamespace(cluster_id=1),
-                    changed_fields={"state": (["ready"], ["not_ready"])},
-                )
+            update_event = Event(
+                type=EventType.UPDATED,
+                id=1,
+                data=SimpleNamespace(cluster_id=1),
+                changed_fields={"state": (["ready"], ["not_ready"])},
             )
+            bump_worker_cache_version(update_event)
+            cluster_load._CLUSTER_WORKER_BUCKET_STORE.on_event(update_event)
             return result
 
         monkeypatch.setattr(
@@ -372,7 +373,7 @@ async def test_dashboard_overview_raw_projection_tenant_isolation_and_version_gu
 
         async def _resolve_with_commit(session, pairs):
             res = await orig_resolve(session, pairs)
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 Event(
                     type=EventType.UPDATED,
                     id=1,
@@ -439,7 +440,7 @@ async def test_cluster_vendors_raw_projection_respects_maintenance_and_cache(
             assert vendors == {"nvidia"}
             assert 1 in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
 
-        cluster_accelerators._CLUSTER_VENDORS_STORE._on_event(
+        cluster_accelerators._CLUSTER_VENDORS_STORE.on_event(
             Event(
                 type=EventType.UPDATED,
                 id=1,
@@ -500,7 +501,7 @@ async def test_dashboard_worker_summary_cache_isolated_by_tenant_and_version_gua
         orig_summarize = dashboard_route.summarize_worker_rows
 
         def _summarize_with_commit(rows):
-            cluster_load._invalidate_cluster_load_on_worker_event(
+            bump_worker_cache_version(
                 Event(
                     type=EventType.UPDATED,
                     id=1,
@@ -719,13 +720,13 @@ async def test_caches_do_not_pin_repeatable_read_snapshot_and_controller_bypasse
             async with AsyncSession(engine, expire_on_commit=False) as writer:
                 writer.add(_make_worker(wid, cluster_id=1, vendor=vendor))
                 await writer.commit()
-            cluster_load._invalidate_cluster_load_on_worker_event(
-                Event(
-                    type=EventType.CREATED,
-                    id=wid,
-                    data=SimpleNamespace(cluster_id=1),
-                )
+            created_event = Event(
+                type=EventType.CREATED,
+                id=wid,
+                data=SimpleNamespace(cluster_id=1),
             )
+            bump_worker_cache_version(created_event)
+            cluster_load._CLUSTER_WORKER_BUCKET_STORE.on_event(created_event)
             # Prove the caller's open transaction really sees the old snapshot
             # before prepare_worker_cache_read runs.
             pre_count = (

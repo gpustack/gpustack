@@ -33,7 +33,6 @@ from gpustack.server.cache import (
 )
 from gpustack.server.worker_derived_cache import (
     WorkerDerivedCache,
-    bump_worker_cache_version,
     prepare_worker_cache_read,
     release_clean_read_transaction,
     session_dialect_name,
@@ -68,11 +67,6 @@ _CLUSTER_WORKER_BUCKET_CACHE = _CLUSTER_WORKER_BUCKET_STORE.entries
 def invalidate_cluster_load_cache(cluster_id: Optional[int] = None) -> None:
     """Clear cached raw worker aggregations for one or all clusters."""
     _CLUSTER_WORKER_BUCKET_STORE.invalidate(cluster_id)
-
-
-def _invalidate_cluster_load_on_worker_event(event: Any) -> None:
-    bump_worker_cache_version(event)
-    _CLUSTER_WORKER_BUCKET_STORE._on_event(event)
 
 
 def raw_worker_status_text_column():
