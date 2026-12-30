@@ -107,6 +107,13 @@ function runGatewayWithDrain() {
         fi
     done
     trap - TERM INT
+    # pilot-agent exits 0 even when Envoy terminates abnormally (e.g. SIGKILL
+    # or crash). Translate an unexpected zero exit without a shutdown signal
+    # into a non-zero exit so s6 restarts the gateway longrun.
+    if [ "$stopping" -eq 0 ] && [ "$exit_status" -eq 0 ] && [ "$(_serviceWantedUp "${GATEWAY_SERVICE_DIR:-.}")" != "false" ]; then
+        echo "[WARN] Gateway proxy exited with code 0 without a shutdown signal; exiting non-zero for s6 restart." >&2
+        return 1
+    fi
     return "$exit_status"
 }
 
@@ -178,9 +185,10 @@ function waitForConfig() {
 }
 
 function _serviceWantedUp() {
+  local service_dir="${1:-.}"
   if command -v s6-svstat >/dev/null 2>&1; then
     local wanted_up
-    if wanted_up="$(s6-svstat -o wantedup . 2>/dev/null)" && [[ -n "${wanted_up}" ]]; then
+    if wanted_up="$(s6-svstat -o wantedup "${service_dir}" 2>/dev/null)" && [[ -n "${wanted_up}" ]]; then
       echo "${wanted_up}"
       return 0
     fi
@@ -251,7 +259,7 @@ function handleServiceExit() {
 }
 
 function handleOptionalServiceExit() {
-  # For optional services, allow s6 to restart instead of halting the container
+  # For optional and restartable services, allow s6 to restart instead of halting the container
   #
   # s6 finish script exit codes:
   # - exit 0: finish script succeeded, s6 will restart the service (default policy for longrun)
@@ -264,8 +272,8 @@ function handleOptionalServiceExit() {
   # - other non-zero: process crashed or errored
 
   local service_name="$1"
-  local exit_code_service="$2"
-  local exit_code_signal="$3"
+  local exit_code_service="${2:-0}"
+  local exit_code_signal="${3:-0}"
 
   if [[ "$(_serviceWantedUp)" == "false" ]]; then
     if [[ "${exit_code_service}" -eq 256 ]] && [[ "${exit_code_signal}" -ne 15 ]]; then
