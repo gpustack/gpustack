@@ -988,9 +988,25 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._is_diffusion:
             candidates = [c for c in candidates if self._fits_parallelism(c)]
         if self._managed_sglang and candidates:
+            preferred = self._pinned_router_primary()
+            if preferred:
+                candidates = [
+                    c
+                    for c in candidates
+                    if not c.subordinate_workers or c.worker.name == preferred
+                ]
+                if not candidates:
+                    self._add_message(
+                        f"GPUSTACK_MAIN_WORKER requires {preferred} as the primary Worker."
+                    )
+                    return []
             rejected = candidates
             candidates = reserve_sglang_smg_ram(candidates, self)
             if not candidates:
+                if preferred:
+                    self._add_message(
+                        f"GPUSTACK_MAIN_WORKER selects {preferred} as the primary Worker."
+                    )
                 self._add_message(format_sglang_smg_ram_message(rejected, self))
         return candidates
 
@@ -1268,6 +1284,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             gpu_type,
         )
 
+    def _pinned_router_primary(self) -> Optional[str]:
+        if not self._managed_sglang or not self._selected_gpu_workers:
+            return None
+        preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
+        return preferred if preferred in self._selected_gpu_workers else None
+
     def _promote_manual_router_primary(
         self,
         workers: List[Worker],
@@ -1299,12 +1321,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 split_stages or len(pins.get(worker.name, [])) == width
             )
 
-        preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
-        if (
-            preferred
-            and self._selected_gpu_workers
-            and preferred in self._selected_gpu_workers
-        ):
+        if preferred := self._pinned_router_primary():
             for index, worker in enumerate(workers):
                 if worker.name != preferred:
                     continue
@@ -1448,8 +1465,24 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """Keep a complete group starting at a viable primary whenever possible."""
         can_host = {}
         fallback = []
+        preferred = self._pinned_router_primary()
         for pool in reversed(pools):
             if len(pool) < count:
+                continue
+            if preferred:
+                # Select the pinned primary before trimming the group. SMG
+                # admission must check that Worker's RAM, including on retries.
+                ordered = sorted(pool, key=lambda w: w.name != preferred)
+                if ordered[0].name != preferred:
+                    logger.warning(
+                        "Skipping router promotion because GPUSTACK_MAIN_WORKER "
+                        "selects %s outside this group.",
+                        preferred,
+                    )
+                    continue
+                group = self._manual_group_at_minimum(ordered, count)
+                if group:
+                    return group
                 continue
             ordered, start = self._rank_router_pool(pool, fraction, gpu_type, can_host)
             # Without balancing, retain the highest-budget followers when
@@ -1461,24 +1494,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             if ordered and not fallback:
                 fallback = self._manual_group_at_minimum(ordered, count)
 
-        # A pinned primary that lacks router RAM must get the normal SMG
-        # diagnostic instead of silently becoming a follower.
-        preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
-        if fallback and preferred in self._selected_gpu_workers:
-            if all(w.name != preferred for w in fallback):
-                logger.warning(
-                    "Skipping router promotion to %s because GPUSTACK_MAIN_WORKER "
-                    "selects %s outside this group.",
-                    fallback[0].name,
-                    preferred,
-                )
-                return []
-            if fallback[0].name == preferred:
-                return fallback
-            self._add_message(
-                f"GPUSTACK_MAIN_WORKER selects {preferred} as the primary Worker."
-            )
-            fallback.sort(key=lambda w: w.name != preferred)
         return fallback
 
     def _manual_worker_ram_fits(
@@ -1622,7 +1637,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         yield stage_width
         if stage_width or not self._can_split_manual_pool():
             return
-        if skip_count and not self._manual_requires_multiple_workers():
+        if (
+            skip_count
+            and not self._manual_count_override
+            and not self._manual_requires_multiple_workers()
+        ):
             return
 
         for width in self._valid_fixed_split_widths():
@@ -1694,14 +1713,54 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> Iterator[List[Worker]]:
         """Try a common free-VRAM range before truncating each Worker's pins."""
         count = self._gpu_count // width
+        # Graph defaults can make fractions non-monotonic across capacities.
+        # Drop only pins that cannot fit a rank at any applicable fraction.
+        totals = {
+            gpu.memory.total
+            for worker in workers
+            for gpu in worker.status.gpu_devices
+            if gpu.memory and gpu.memory.total
+        }
+        fractions = [
+            fraction
+            for _, fraction in self._capacity_options(gpu_type, totals, [width] * count)
+            if fraction > 0
+        ]
+        if not fractions:
+            return
+        min_fraction, max_fraction = min(fractions), max(fractions)
+        preferred = self._pinned_router_primary()
+        router_hosts = set()
         devices = []
         for worker in workers:
             if len(worker.status.gpu_devices) < width:
                 continue
-            free = self.get_worker_allocatable_resource(worker, gpu_type).vram
-            pins = [(gpu, free.get(gpu.index, 0)) for gpu in worker.status.gpu_devices]
+            available = self.get_worker_allocatable_resource(worker, gpu_type)
+            if ram_not_enough(self._ram_claim, available):
+                continue
+            pins = [
+                (gpu, vram)
+                for gpu in worker.status.gpu_devices
+                if gpu.memory
+                and gpu.memory.total
+                and (vram := available.vram.get(gpu.index, 0)) / gpu.memory.total
+                >= min_fraction
+                and int(vram * max_fraction) * self._gpu_count >= self._vram_claim
+            ]
+            if len(pins) < width:
+                continue
             devices.append((worker, pins))
+            if (
+                self._managed_sglang
+                and (not preferred or preferred == worker.name)
+                and not ram_not_enough(
+                    self._ram_claim + ROUTER_DEFAULT_MEMORY, available
+                )
+            ):
+                router_hosts.add(worker.name)
         if len(devices) < count or not any(len(pins) > width for _, pins in devices):
+            return
+        if self._managed_sglang and not router_hosts:
             return
 
         # Every balanced subset has a largest member. Try its free VRAM as
@@ -1710,15 +1769,15 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if len(ceilings) < 2:
             return
         for ceiling in sorted(ceilings, reverse=True):
-            if ceiling * self._gpu_count < self._vram_claim:
-                break
             floor = ceiling * _TP_VRAM_BALANCE_RATIO
             pool = []
             for worker, pins in devices:
                 selected = [gpu for gpu, vram in pins if floor <= vram <= ceiling]
                 if len(selected) >= width:
                     pool.append((worker, selected))
-            if len(pool) >= count:
+            if len(pool) >= count and (
+                not self._managed_sglang or any(w.name in router_hosts for w, _ in pool)
+            ):
                 yield [
                     copy_worker_with_gpu_devices(w, selected) for w, selected in pool
                 ]
@@ -1768,9 +1827,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             for minimum, matches, messages in self._manual_width_trials(
                 workers, request, gpu_type, skip_count, width
             ):
-                # Keep a valid user-managed split when pricing is uniform.
-                if self._manual_count_override and minimum is None and matches:
-                    return matches, []
+                # Keep a funded user-managed split. Retain an overcommit
+                # only as a fallback while other groups are still available.
+                if self._manual_count_override and minimum is None:
+                    funded = [c for c in matches if not c.overcommit]
+                    if funded:
+                        return funded, []
                 candidates.extend(matches)
                 errors.extend(messages)
             if any(
@@ -1812,6 +1874,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if fixed or (
             skip_count
             and gpu_type not in self._fractions_by_capacity
+            and not self._manual_count_override
             and not self._manual_requires_multiple_workers()
         ):
             return self._manual_worker_group(
