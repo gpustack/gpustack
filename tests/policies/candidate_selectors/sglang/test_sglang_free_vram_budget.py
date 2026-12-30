@@ -22,6 +22,7 @@ from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
     DistributedServers,
+    ExtendedKVCacheConfig,
     GPUSelector,
     ModelInstance,
     ModelInstanceSubordinateWorker,
@@ -782,12 +783,20 @@ async def test_manual_count_opt_out_preserves_uneven_split(
 
 
 @pytest.mark.asyncio
-async def test_manual_count_opt_out_prices_a_partial_follower(config, text_model):
+@pytest.mark.parametrize("with_cache", [False, True])
+async def test_manual_count_opt_out_prices_a_partial_follower(
+    config, text_model, with_cache
+):
     # After removing the 24 GiB GPUs, the busy Worker ranks ahead of b by
     # width. Keep the original group, priced for the one GPU b contributes.
     workers = _workers_of({"a": (3, 80), "b": (3, 80), "busy": (2, 80)})
     for gpu in workers[1].status.gpu_devices[1:]:
         gpu.memory.total = 24 * GIB
+    cache = None
+    if with_cache:
+        cache = ExtendedKVCacheConfig(enabled=True, ram_ratio=2.0)
+        for worker in workers:
+            worker.status.memory.total = 512 * GIB
     [candidate] = await _select(
         config,
         workers,
@@ -799,10 +808,19 @@ async def test_manual_count_opt_out_prices_a_partial_follower(config, text_model
         gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
         skip_gpu_count_check=True,
         replicas=2,
+        extended_kv_cache=cache,
     )
     assert not candidate.overcommit
     assert candidate.computed_resource_claim.vram_utilization == 0.829
-    assert _placement(candidate)["b"] == _reserved(workers[1], 0.829, [0])
+    expected = {
+        "a": _reserved(workers[0], 0.829, [0, 1, 2]),
+        "b": _reserved(workers[1], 0.829, [0]),
+    }
+    assert _placement(candidate) == expected
+    if with_cache:
+        [follower] = candidate.subordinate_workers
+        assert candidate.computed_resource_claim.ram == 2 * sum(expected["a"].values())
+        assert follower.computed_resource_claim.ram == 2 * sum(expected["b"].values())
 
 
 @pytest.mark.asyncio
