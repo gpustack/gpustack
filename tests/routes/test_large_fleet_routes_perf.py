@@ -667,6 +667,19 @@ def test_recipe_sampler_distinguishes_gpu_maintenance_arch_network_and_none_cc()
     mixed.status.gpu_devices[1].compute_capability = "9.0"
     assert recipe_service._worker_scheduling_profile_key(mixed) is not None
 
+    # 5. GPU runtime_version splits distinct profiles.
+    rt_fleet = []
+    for i in range(1, 81):
+        w = _make_worker(i)
+        for gpu in w.status.gpu_devices:
+            gpu.runtime_version = "12.4" if i <= 40 else "12.8"
+        rt_fleet.append(w)
+    rt_summary = recipe_service.build_cluster_hardware_summary(rt_fleet)
+    assert any(
+        w.status.gpu_devices[0].runtime_version == "12.8"
+        for w in rt_summary.representative_workers
+    )
+
 
 def test_recipe_eval_local_path_disables_worker_sampling():
     workers = [_make_worker(i) for i in range(1, 81)]
@@ -783,8 +796,102 @@ async def test_cold_cache_burst_does_not_exhaust_small_connection_pool(
 
         counts = await asyncio.gather(*(_call_recipe_summary() for _ in range(15)))
         assert all(c == 2 for c in counts)
+
+        # 4. PostgreSQL dialect branch with real same-pool checkout inside
+        # get_workers_allocated must not exhaust the pool under a cold burst.
+        cluster_topology._invalidate_topology_view_cache()
+
+        async def _real_pool_allocations(worker_ids):
+            wids = list(worker_ids)
+            async with factory() as alloc_session:
+                await alloc_session.get(Cluster, 1)
+            return {wid: SimpleNamespace(vram={}) for wid in wids}
+
+        monkeypatch.setattr(
+            cluster_load, "session_dialect_name", lambda _s: "postgresql"
+        )
+        with (
+            patch.object(cluster_topology, "assert_cluster_visible"),
+            patch.object(
+                cluster_topology, "_gather_references", new=AsyncMock(return_value={})
+            ),
+            patch(
+                "gpustack.server.worker_allocated_cache.get_workers_allocated",
+                side_effect=_real_pool_allocations,
+            ),
+        ):
+
+            async def _call_topo_pg():
+                async with factory() as s:
+                    resp = await cluster_topology.get_cluster_topology(
+                        session=s, ctx=_org_ctx(10), id=1
+                    )
+                    return resp.body.decode("utf-8")
+
+            pg_bodies = await asyncio.gather(*(_call_topo_pg() for _ in range(15)))
+            assert all(
+                '"total_workers":2' in b and '"free_gpus":4' in b for b in pg_bodies
+            )
     finally:
         cluster_topology._invalidate_topology_view_cache()
         inference_backend.invalidate_worker_gpu_inventory_cache()
         recipe_service.invalidate_recipe_hardware_cache()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cluster_topology_does_not_cache_degraded_capacity_error(
+    tmp_path, monkeypatch
+):
+    cluster_topology._invalidate_topology_view_cache()
+    cluster_load.invalidate_cluster_load_cache()
+    monkeypatch.setattr(cluster_topology, "_TOPOLOGY_VIEW_CACHE_MIN_WORKERS", 0)
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            s.add(_make_worker(1, owner_principal_id=10, gpu_count=2))
+            await s.commit()
+
+        call_count = 0
+
+        async def _flaky_allocations(worker_ids):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("transient db error")
+            return {wid: SimpleNamespace(vram={}) for wid in worker_ids}
+
+        with (
+            patch.object(cluster_topology, "assert_cluster_visible"),
+            patch.object(
+                cluster_topology, "_gather_references", new=AsyncMock(return_value={})
+            ),
+            patch(
+                "gpustack.server.worker_allocated_cache.get_workers_allocated",
+                side_effect=_flaky_allocations,
+            ),
+        ):
+            async with factory() as s:
+                degraded = await cluster_topology.get_cluster_topology(
+                    session=s, ctx=_org_ctx(10), id=1
+                )
+                assert '"free_gpus":0' in degraded.body.decode("utf-8")
+                assert not cluster_topology._TOPOLOGY_VIEW_CACHE
+
+            async with factory() as s:
+                recovered = await cluster_topology.get_cluster_topology(
+                    session=s, ctx=_org_ctx(10), id=1
+                )
+                assert '"free_gpus":2' in recovered.body.decode("utf-8")
+                assert cluster_topology._TOPOLOGY_VIEW_CACHE
+    finally:
+        cluster_topology._invalidate_topology_view_cache()
         await engine.dispose()

@@ -57,6 +57,7 @@ from gpustack.server.bus import event_bus, event_field
 from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
     prepare_worker_cache_read,
+    release_clean_read_transaction,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -386,9 +387,10 @@ async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: i
     ):
         return Response(content=cached[2], media_type="application/json")
 
-    # Release any read transaction held from prior queries before waiting on the
-    # singleflight lock so concurrent cold-cache bursts cannot exhaust the DB pool.
-    await prepare_worker_cache_read(session, allow_commit=True)
+    # Release any read transaction held from prior queries on all dialects
+    # before waiting on the singleflight lock so concurrent cold-cache bursts
+    # cannot exhaust the DB pool.
+    await release_clean_read_transaction(session)
     async with _topology_view_lock(cache_key):
         now = time.monotonic()
         cached = _TOPOLOGY_VIEW_CACHE.get(cache_key)
@@ -402,10 +404,14 @@ async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: i
         topo_version = _topology_cache_version
         worker_version = await prepare_worker_cache_read(session, allow_commit=True)
         workers = await _cluster_workers(session, ctx, id)
+        await release_clean_read_transaction(session)
         if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
-            payload = await _view_public_json(cluster_topology, workers, gather_refs)
+            payload, capacity_complete = await _view_public_json(
+                cluster_topology, workers, gather_refs
+            )
             if (
-                worker_version is not None
+                capacity_complete
+                and worker_version is not None
                 and worker_cache_version() == worker_version
                 and _topology_cache_version == topo_version
             ):
@@ -602,13 +608,14 @@ def _build_view_public_json_sync(
 
 async def _view_public_json(
     topology, workers, gather_refs: Optional[Dict[str, List[str]]] = None
-) -> bytes:
+) -> Tuple[bytes, bool]:
     gather_refs = gather_refs or {}
-    capacity = await _worker_capacity(workers)
+    capacity, complete = await _worker_capacity_with_status(workers)
     try:
-        return await asyncio.to_thread(
+        payload = await asyncio.to_thread(
             _build_view_public_json_sync, topology, workers, capacity, gather_refs
         )
+        return payload, complete
     except TopologyError as e:
         raise BadRequestException(message=str(e))
 
@@ -638,8 +645,11 @@ class _Capacity(BaseModel):
     free_gpus: int = 0
 
 
-async def _worker_capacity(workers) -> Dict[int, _Capacity]:
-    """Per worker: how many GPUs it has, and how many carry nothing.
+async def _worker_capacity_with_status(
+    workers,
+) -> Tuple[Dict[int, _Capacity], bool]:
+    """Per worker: how many GPUs it has, how many carry nothing, and whether
+    every worker's allocation lookup succeeded.
 
     Allocation comes from ``get_workers_allocated``, which derives it from the
     current workload bindings — the same single source of truth the
@@ -649,11 +659,13 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
     """
     from gpustack.server.worker_allocated_cache import get_workers_allocated
 
+    complete = True
     try:
         allocations = await get_workers_allocated(worker.id for worker in workers)
     except Exception:
         logger.exception("Could not read reservations for topology preview")
         allocations = {}
+        complete = False
 
     out: Dict[int, _Capacity] = {}
     for worker in workers:
@@ -673,6 +685,7 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
             # used rather than fully free: the preview's job is to answer "can
             # my group fit here", and an optimistic guess is the one answer
             # that sends an operator to a rack that cannot take the group.
+            complete = False
             logger.warning(
                 "Could not read allocation for worker %s; counting its GPUs as "
                 "used in the topology preview: %s",
@@ -684,7 +697,12 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
             gpus=len(indexes),
             free_gpus=len([i for i in indexes if i not in used]),
         )
-    return out
+    return out, complete
+
+
+async def _worker_capacity(workers) -> Dict[int, _Capacity]:
+    capacity, _ = await _worker_capacity_with_status(workers)
+    return capacity
 
 
 def _to_public(

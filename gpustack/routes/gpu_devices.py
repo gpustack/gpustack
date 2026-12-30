@@ -62,6 +62,7 @@ from gpustack.server.cache import locked_cached, register_cache_clear_hook
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.cluster_load import (
     prepare_worker_cache_read,
+    release_clean_read_transaction,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -784,7 +785,7 @@ async def _load_gpu_entries_for_scope(
     if cached is not None and (now - cached[0]) < _GPU_DEVICES_LIST_CACHE_TTL_SECONDS:
         return cached[1], cached[2]
 
-    await prepare_worker_cache_read(session, allow_commit=True)
+    await release_clean_read_transaction(session)
     async with _get_or_create_lock(_GPU_DEVICES_LIST_LOCKS, cache_key, 64):
         now = time.monotonic()
         cached = _GPU_DEVICES_LIST_TTL_CACHE.get(cache_key)
@@ -1072,7 +1073,7 @@ async def get_gpu_label_options(
         ):
             return cached[1]
 
-        await prepare_worker_cache_read(session, allow_commit=True)
+        await release_clean_read_transaction(session)
         async with _get_or_create_lock(_GPU_LABEL_OPTIONS_LOCKS, cache_key, 64):
             now = time.monotonic()
             cached = _GPU_LABEL_OPTIONS_TTL_CACHE.get(cache_key)

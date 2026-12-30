@@ -88,6 +88,7 @@ from gpustack.server.cache import (
 )
 from gpustack.server.cluster_load import (
     prepare_worker_cache_read,
+    release_clean_read_transaction,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -1710,7 +1711,8 @@ def _gpu_scheduling_sig(
     net_up = bool(
         net and getattr(net, "status", None) == "up" and getattr(net, "inet", None)
     )
-    return (*dedup_key, gpu_maint, net_up)
+    runtime_version = str(getattr(gpu, "runtime_version", None) or "")
+    return (*dedup_key, gpu_maint, net_up, runtime_version)
 
 
 def _raw_gpu_field(raw_gpu: Any, field_name: str) -> Any:
@@ -1901,9 +1903,10 @@ async def load_cluster_hardware_summary(
     if cached is not None:
         return cached
 
-    # Release any prior read transaction before waiting on the singleflight lock
-    # so concurrent cold-cache bursts do not exhaust the DB connection pool.
-    await prepare_worker_cache_read(session, allow_commit=True)
+    # Release any prior read transaction on all dialects before waiting on the
+    # singleflight lock so concurrent cold-cache bursts do not exhaust the DB
+    # connection pool.
+    await release_clean_read_transaction(session)
     async with _recipe_summary_lock(cluster_id):
         cached = get_cached_cluster_hardware_summary(cluster_id)
         if cached is not None:

@@ -86,6 +86,7 @@ from gpustack.server.cache import (
 )
 from gpustack.server.cluster_load import (
     prepare_worker_cache_read,
+    release_clean_read_transaction,
     resolve_worker_statuses,
     session_dialect_name,
     worker_cache_version,
@@ -612,9 +613,10 @@ async def _load_worker_gpu_inventory(
     if cached is not None and (now - cached[0]) < cached[2]:
         return cached[1]
 
-    # End any prior read transaction before waiting on the singleflight lock so
-    # concurrent cold-cache bursts do not hold pooled DB connections while queued.
-    await prepare_worker_cache_read(session, allow_commit=True)
+    # End any prior read transaction on all dialects before waiting on the
+    # singleflight lock so concurrent cold-cache bursts do not hold pooled DB
+    # connections while queued.
+    await release_clean_read_transaction(session)
     async with _worker_gpu_inventory_lock(cache_key):
         now = time.monotonic()
         cached = _WORKER_GPU_INVENTORY_TTL_CACHE.get(cache_key)
