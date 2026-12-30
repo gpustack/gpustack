@@ -1000,22 +1000,37 @@ def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
                 )
 
 
-async def _sglang_validation_template(session, model, family, owner, stopping_only):
-    """Use the same owner-scoped catalog as ordinary SGLang placement."""
-    if (
-        stopping_only
-        or family != BackendEnum.SGLANG
-        or model.roles
-        or is_image_or_video_model(model)
-    ):
+async def _sglang_validation_template(
+    session, model, family, owner, stopping_only, *, backend_families, pd_plan
+):
+    """Read launch templates in the deployment owner's scope before validation."""
+    if stopping_only or pd_plan is not None or is_image_or_video_model(model):
         return None
 
-    from gpustack.scheduler.evaluator import _load_launch_template
+    from gpustack.scheduler.evaluator import sglang_launch_template
+    from gpustack.validation.pd.common import validation_role_model
 
     # A catalog read failure leaves the deployment's own command available.
     # Scheduling retries the lookup before choosing a placement.
     try:
-        return await _load_launch_template(session, model, owner_principal_id=owner)
+        if model.roles:
+            return {
+                role.name: await sglang_launch_template(
+                    session,
+                    validation_role_model(model, role.name),
+                    role.name,
+                    owner_principal_id=owner,
+                )
+                for role in model.roles
+                if not role_takes_no_accelerator(model, role.name)
+                and get_backend_family(model, backend_families, role)
+                == BackendEnum.SGLANG
+            }
+        if family == BackendEnum.SGLANG:
+            return await sglang_launch_template(
+                session, model, None, owner_principal_id=owner
+            )
+        return None
     except ValueError as exc:
         raise BadRequestException(message=f"Invalid SGLang entrypoint: {exc}") from exc
 
@@ -1029,7 +1044,7 @@ def _sglang_validation_view(
 
     entrypoint = []
     command, env = model.run_command, model.env
-    if role and pd_plan and (resolved := pd_plan.roles.get(role.name)):
+    if role and pd_plan is not None and (resolved := pd_plan.roles.get(role.name)):
         # A bound role owns its command and must not inherit a newer catalog.
         entrypoint = resolved.entrypoint
         command, env = resolved.run_command, resolved.env
@@ -1042,6 +1057,9 @@ def _sglang_validation_view(
         )
         if resolved.image_source == "runner":
             model._frozen_pd_runner_image = resolved.pull_reference
+    elif role and isinstance(template, Mapping) and (launch := template.get(role.name)):
+        entrypoint = launch.entrypoint_args
+        command, env = launch.run_command, launch.render_env
     elif role:
         entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role.name)
     elif template is not None:
@@ -1299,7 +1317,13 @@ async def validate_model_in(
     _validate_sglang_smg_policy(
         effective,
         launch_template=await _sglang_validation_template(
-            session, effective, family, owner, stopping_only
+            session,
+            effective,
+            family,
+            owner,
+            stopping_only,
+            backend_families=backend_families,
+            pd_plan=pd_plan,
         ),
         pd_plan=pd_plan,
         backend_family=family,

@@ -105,6 +105,7 @@ from gpustack.schemas.models import (
     find_role,
     get_backend_family,
     get_engine_version,
+    is_frozen_pd_role,
     is_gguf_model,
     is_image_or_video_model,
     is_audio_model,
@@ -1764,6 +1765,7 @@ async def evaluate_group(
         workers,
         model_instances,
         cache_instances,
+        session=session,
         port_snapshots=(
             await port_budget.worker_port_snapshots(
                 workers, retiring_by_worker=retiring_by_worker
@@ -3479,6 +3481,33 @@ async def vllm_version_placement_model(
     return placement
 
 
+async def sglang_launch_template(
+    session: Optional[AsyncSession],
+    spec: ModelSpecBase,
+    role_name: Optional[str],
+    *,
+    owner_principal_id: Any = _UNSET,
+) -> _ResolvedLaunchTemplate:
+    """Use the saved role inputs or resolve the same version as the Worker."""
+    if is_frozen_pd_role(spec, role_name):
+        env = dict(spec.env or {})
+        return _ResolvedLaunchTemplate(
+            entrypoint_args=getattr(spec, "_frozen_pd_entrypoints", {}).get(role_name)
+            or [],
+            run_command=spec.run_command,
+            render_env=env,
+            effective_env=env,
+            backend_parameters=list(spec.backend_parameters or []),
+            role_name=role_name,
+        )
+    # Only image resolution replaces an empty version with the catalog default.
+    if spec.backend_version == "" and not spec.image_name:
+        spec = spec.model_copy(update={"backend_version": None})
+    return await _load_launch_template(
+        session, spec, role_name=role_name, owner_principal_id=owner_principal_id
+    )
+
+
 async def _load_launch_template(
     session: Optional[AsyncSession],
     spec: ModelSpecBase,
@@ -3677,7 +3706,12 @@ async def _collect_role_context_length_entries(
             continue
         effective = role_effective_model(group_model, role.name)
         role_family = get_backend_family(group_model, backend_families, role)
-        template = await _load_launch_template(
+        load_template = (
+            sglang_launch_template
+            if role_family == BackendEnum.SGLANG
+            else _load_launch_template
+        )
+        template = await load_template(
             session,
             effective,
             role_name=role.name,

@@ -219,9 +219,11 @@ from gpustack.server.services import (
 )
 from gpustack.utils.command import (
     GGUF_GPU_LAYER_ALIASES,
+    SGLangPDLaunch,
     find_last_int_parameter,
     find_last_parameter,
     find_parameter,
+    flatten_to_argv,
     sglang_command_parallelism,
     sglang_diffusion_width,
     sglang_run_command_args,
@@ -3602,33 +3604,29 @@ def _project_sglang_diffusion_placement(
 async def _sglang_placement_command(
     session, model, role, for_selection
 ) -> Tuple[Union[Model, ModelSpec], List[str], Optional[int]]:
-    """Read a PD role's saved command without consulting a newer catalog."""
-    from gpustack.scheduler.evaluator import _load_launch_template
+    """Resolve launch order once for sizing, memory estimation and port demand."""
+    from gpustack.scheduler.evaluator import sglang_launch_template
 
-    if role is not None:
-        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role) or []
-        command_args = sglang_run_command_args(model.run_command, model.env)
+    template = await sglang_launch_template(session, model, role)
+    if not template.resolvable:
+        raise SGLangLaunchUnavailable()
+    entrypoint = template.entrypoint_args
+    if role is None and for_selection and not is_image_or_video_model(model):
+        model, command_args = template.sglang_view(model)
     else:
-        # Only image resolution replaces an empty version with the catalog default.
-        spec = (
-            model.model_copy(update={"backend_version": None})
-            if model.backend_version == "" and not model.image_name
-            else model
+        command_args = sglang_run_command_args(
+            template.run_command, template.render_env
         )
-        template = await _load_launch_template(session, spec)
-        if not template.resolvable:
-            raise SGLangLaunchUnavailable()
-        entrypoint = template.entrypoint_args
-        if for_selection and not is_image_or_video_model(model):
-            model, command_args = template.sglang_view(model)
-        else:
-            command_args = sglang_run_command_args(
-                template.run_command, template.render_env
-            )
+    argv = [*entrypoint, *command_args]
+    if role is not None:
+        model = model.model_copy()
+        model._sglang_pd_launch = SGLangPDLaunch(
+            [*argv, *flatten_to_argv(model.backend_parameters)], template.effective_env
+        )
     stages = get_local_tp_stages(
         model, command_args=command_args, entrypoint_args=entrypoint
     )
-    return model, [*entrypoint, *command_args], stages
+    return model, argv, stages
 
 
 def _sglang_command_constraints(model, argv, inherited) -> List[str]:
@@ -3706,7 +3704,7 @@ async def _sglang_placement_model(
     if stages is not None:
         model = _sglang_local_tp_pool(model, stages)
 
-    inherited = sglang_command_parallelism(argv, overrides, pd_role=role is not None)
+    inherited = sglang_command_parallelism(argv, overrides)
     if not inherited and not for_selection:
         return model, stages
     parameters = [f"--{key}={value}" for key, value in inherited.items()]
@@ -3722,7 +3720,7 @@ async def _sglang_placement_model(
     projected = model.model_copy(
         update={"backend_parameters": [*parameters, *overrides]}
     )
-    if not inherited or role is not None:
+    if not inherited:
         return projected, stages
     selector = model.gpu_selector
     if (
@@ -3765,7 +3763,12 @@ async def _placement_models(
     selector, stages, errors = await _sglang_selector_model(
         session, launch, family, role
     )
-    if selector is None or family != BackendEnum.SGLANG or role is not None:
+    if selector is None or family != BackendEnum.SGLANG:
+        return launch, selector, stages, errors
+    if role is not None:
+        # Port admission needs the original argv, without selector-only options.
+        launch = launch.model_copy()
+        launch._sglang_pd_launch = selector._sglang_pd_launch
         return launch, selector, stages, errors
     plan = bound_sglang_routing_plan(selector)
     if instance is not None and not is_image_or_video_model(launch):

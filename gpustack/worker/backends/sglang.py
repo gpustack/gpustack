@@ -35,11 +35,13 @@ from gpustack.schemas.models import (
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
     SGLANG_NATIVE_ROUTER_VERSION,
+    is_frozen_pd_role,
     is_image_or_video_model,
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
     SGLANG_WEIGHT_OPTIONS,
+    SGLangPDLaunch,
     backend_version_in_range,
     find_bool_parameter,
     find_last_parameter,
@@ -60,6 +62,7 @@ from gpustack.utils.sglang_port_layout import (
     SGLangPortBindings,
     SGLangPortLayout,
     cp_uses_attention_tcp,
+    sglang_pd_launch,
     sglang_port_layout_for_instance,
     uses_sglang_rust_server,
 )
@@ -720,7 +723,9 @@ class SGLangServer(InferenceServer):
     def _uses_local_tp_template(self) -> bool:
         """Distinguish Worker-local TP from an equally sized literal TP."""
         command = self._model.run_command
-        if not command:
+        if not command and not is_frozen_pd_role(
+            self._model, getattr(self._model_instance, "role", None)
+        ):
             command, _ = versioned_run_command(
                 self.inference_backend,
                 self._model.backend_version,
@@ -774,7 +779,6 @@ class SGLangServer(InferenceServer):
             local_tp_template=(
                 is_distributed
                 and not uses_default_command
-                and not getattr(self._model_instance, "role", None)
                 and self._uses_local_tp_template()
             ),
         )
@@ -806,7 +810,16 @@ class SGLangServer(InferenceServer):
         speculative_config_arguments = self._get_speculative_arguments()
         arguments.extend(speculative_config_arguments)
 
-        port_bindings = self._port_bindings(is_distributed_leader, port)
+        user_backend_parameters = self._flatten_backend_param()
+        port_bindings = self._port_bindings(
+            is_distributed_leader,
+            port,
+            parameters=(
+                [*(entrypoint or []), *arguments, *user_backend_parameters]
+                if getattr(self._model_instance, "role", None)
+                else None
+            ),
+        )
         arguments.extend(port_bindings.arguments)
 
         # Add hierarchical cache arguments if needed
@@ -849,7 +862,6 @@ class SGLangServer(InferenceServer):
                 )
 
         # Add user-defined backend parameters
-        user_backend_parameters = self._flatten_backend_param()
         routing = None
         if get_model_instance_workloads(self._model_instance) is not None:
             user_backend_parameters, routing = split_sglang_smg_parameters(
@@ -1113,12 +1125,19 @@ class SGLangServer(InferenceServer):
     def _port_layout(self, parameters: Optional[List[str]] = None) -> SGLangPortLayout:
         """Refine possible CP port demand using the launch's cached model config."""
         native = self._smg_router_version == SGLANG_NATIVE_ROUTER_VERSION
-        layout = sglang_port_layout_for_instance(
-            self._model,
-            self._model_instance,
-            backend_family=self._backend_family,
-            native_router=native,
-        )
+        model = self._model
+        role = getattr(self._model_instance, 'role', None)
+        if role in ('encoder', 'prefill', 'decode'):
+            model = model.model_copy()
+            if parameters is None:
+                launch = sglang_pd_launch(
+                    model, role, getattr(self, 'inference_backend', None)
+                )
+                parameters = launch.argv
+            else:
+                env = {**self._family_backend_env(), **(model.env or {})}
+                launch = SGLangPDLaunch(parameters, env)
+            model._sglang_pd_launch = launch
         tokenized = parameters is not None
         parameters = (
             self._model.backend_parameters if parameters is None else parameters
@@ -1144,10 +1163,8 @@ class SGLangServer(InferenceServer):
                 logger.debug(
                     'Model metadata unavailable; preserving conservative CP port demand'
                 )
-        if is_mla is None:
-            return layout
         return sglang_port_layout_for_instance(
-            self._model,
+            model,
             self._model_instance,
             is_mla=is_mla,
             backend_family=self._backend_family,
@@ -1155,7 +1172,11 @@ class SGLangServer(InferenceServer):
         )
 
     def _port_bindings(
-        self, leader: Optional[bool] = None, port: Optional[int] = None
+        self,
+        leader: Optional[bool] = None,
+        port: Optional[int] = None,
+        *,
+        parameters: Optional[List[str]] = None,
     ) -> SGLangPortBindings:
         """Resolve the shared contract against this worker's published allocation."""
         if leader is None:
@@ -1166,7 +1187,7 @@ class SGLangServer(InferenceServer):
                 else self._worker.ip
                 == getattr(self._model_instance, 'worker_ip', self._worker.ip)
             )
-        return self._port_layout().bind(
+        return self._port_layout(parameters).bind(
             self._model_instance, self._worker.ip, is_leader=leader, api_port=port
         )
 
@@ -1332,7 +1353,7 @@ def get_auto_parallelism_arguments(
 
     # A command declaring only DPA still needs TP inferred from the allocation.
     declared = {}
-    if launch_args and not getattr(model_instance, "role", None):
+    if launch_args:
         declared = sglang_command_parallelism(launch_args, backend_parameters)
     if is_distributed:
         tp, pp = cal_distributed_parallelism_arguments(model_instance)

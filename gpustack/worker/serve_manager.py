@@ -54,6 +54,7 @@ from gpustack.utils.sglang_port_layout import (
     SGLANG_CONNECTING_BAND,
     SGLANG_KV_EVENTS_BAND,
     SGLANG_LOAD_BAND,
+    sglang_pd_launch,
     sglang_port_layout_for_instance,
 )
 from gpustack.utils.convert import safe_int
@@ -141,6 +142,7 @@ from gpustack.schemas.models import (
     validate_workload_manifest,
     ModelInstanceStateEnum,
     frozen_backend_family,
+    is_frozen_pd_role,
     get_backend,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
@@ -183,6 +185,7 @@ logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
 _SGLANG_ROUTING_ERROR = 'SGLang routing: '
+_BACKEND_NOT_LOADED = object()
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -5773,6 +5776,8 @@ class ServeManager(ContainerLogPersister):
                 model, mi, backend_family=backend
             ).port_requests()
         else:
+            if backend == BackendEnum.SGLANG:
+                model = self._with_sglang_pd_launch(mi, model)
             requests = model_port_requests(
                 model, mi.role, counts, managed=False, backend_family=backend
             )
@@ -6407,7 +6412,30 @@ class ServeManager(ContainerLogPersister):
 
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
-        return model, definition
+        return self._with_sglang_pd_launch(mi, model, definition), definition
+
+    def _with_sglang_pd_launch(
+        self, mi: ModelInstance, model: Model, definition=_BACKEND_NOT_LOADED
+    ) -> Model:
+        """Share one backend lookup between port allocation and the child process."""
+        if (
+            mi.role not in ('encoder', 'prefill', 'decode')
+            or is_frozen_pd_role(model, mi.role)
+            or getattr(model, '_sglang_pd_launch', None) is not None
+        ):
+            return model
+        # Direct port selection knows the engine family but has no definition.
+        # A launch lookup returning None must not retry against a newer catalog.
+        if definition is _BACKEND_NOT_LOADED:
+            definition = self._get_engine_backend(mi, model, include_built_in=True)
+        elif (
+            backend_family_for_launch(model, definition, role=mi.role)
+            != BackendEnum.SGLANG
+        ):
+            return model
+        projected = model.model_copy()
+        projected._sglang_pd_launch = sglang_pd_launch(model, mi.role, definition)
+        return projected
 
     def _read_instance_model(self, mi: ModelInstance, **options: bool):
         if getattr(mi, "pd_revision_id", None) is None:
@@ -6483,6 +6511,14 @@ class ServeManager(ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
+        if (
+            not independent
+            and is_frozen_pd_role(model, mi.role)
+            and backend == BackendEnum.SGLANG
+        ):
+            return InferenceBackend(
+                backend_name=backend, backend_family=frozen_backend_family(model)
+            )
         definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )

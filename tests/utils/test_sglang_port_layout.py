@@ -375,13 +375,25 @@ def test_rendered_dpa_checks_native_port_capacity_without_mutating_allocation(
     assert mi.model_dump() == before
 
 
-@pytest.mark.parametrize('role', [None, 'prefill'])
-def test_rendered_dpa_preserves_native_single_node_port_selection(role):
-    model, mi = _model(attention=False, pd=role is not None), _instance(role=role)
+def test_rendered_dpa_preserves_native_single_node_port_selection():
+    model, mi = _model(attention=False), _instance()
     mi.named_ports = None
     sglang_port_layout_for_instance(model, mi).validate_runtime_port_demand(
         mi, ['--dp=2', '--enable-dp-attention']
     )
+
+
+@pytest.mark.parametrize(
+    'argv', [['--attn-dp-size=2'], ['--dp=2', '--enable-dp-attention']]
+)
+def test_pd_requires_reserved_band_when_only_rendered_args_enable_dpa(argv):
+    model, mi = _model(attention=False, pd=True), _instance(role='prefill')
+    mi.named_ports = None
+    layout = sglang_port_layout_for_instance(model, mi)
+    assert not layout.attention
+    layout.validate_runtime_port_demand(mi, ['--tp=2'])
+    with pytest.raises(ValueError, match='14 ports'):
+        layout.validate_runtime_port_demand(mi, argv)
 
 
 @pytest.mark.parametrize('count', [None, 1, 13, 14])

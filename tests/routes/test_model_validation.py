@@ -1780,3 +1780,82 @@ async def test_sglang_update_warns_from_merged_command(monkeypatch, image, warni
         assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]
     else:
         assert "Warning" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,entrypoint,seed,command,parameters",
+    [
+        ("0.5.21", None, "--attn-dp-size={{gpu_count}}", None, []),
+        ("1.0.0", "--tp=1", "--attn-dp-size=2", "--tp={{gpu_count}}", []),
+        ("1.0.0", "--tp=1", "--attn-dp-size=2", None, ["--tensor-parallel-size 2"]),
+        ("1.0.0", "--dp=2", "--enable-dp-attention", "--dp-size=1", []),
+        ("1.0.0-custom", "--enable-dp-attention", None, None, []),
+        (None, "--enable-dp-attention", None, None, []),
+    ],
+)
+async def test_sglang_pd_admission_defers_unknowns_and_honors_overrides(
+    monkeypatch, version, entrypoint, seed, command, parameters
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version or "1.0.0",
+        version_configs=VersionConfigDict(
+            root={version or "1.0.0": {"entrypoint": entrypoint, "run_command": seed}}
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors", AsyncMock(return_value=set())
+    )
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[
+            {
+                "name": "prefill",
+                "run_command": command,
+                "backend_parameters": parameters,
+            },
+            {"name": "decode", "backend_version": "0.5.23"},
+            {"name": "router"},
+        ],
+    )
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert lookup.await_count == 2
+    assert await evaluator.evaluate_model_input(
+        MagicMock(), model, backend_families={}
+    ) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_sglang_pd_create_uses_own_command_when_catalog_is_unavailable(
+    monkeypatch,
+):
+    from gpustack.scheduler import evaluator
+
+    lookup = AsyncMock(side_effect=RuntimeError("catalog unavailable"))
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors", AsyncMock(return_value=set())
+    )
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version="1.0.0",
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[{"name": "prefill"}, {"name": "decode"}],
+    )
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert lookup.await_count == 2
+    model.roles[1].run_command = "--enable-dp-attention"
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert "--enable-dp-attention" in error.value.message

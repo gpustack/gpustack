@@ -29,6 +29,8 @@ from enum import Enum
 import logging
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.schemas.models import (
     BackendEnum,
@@ -69,6 +71,8 @@ from gpustack.utils.model_ports import (
     port_accelerator_counts,
 )
 from gpustack.utils.network import parse_port_range
+from gpustack.utils.model_instance_workers import validate_sglang_dpa_version
+from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,7 @@ class _RoleProjection(NamedTuple):
     backend_family: Optional[str] = None
     cpu_millicores: Optional[int] = None
     whole_card_width: Optional[int] = None
+    sglang_local_tp_stages: Optional[int] = None
 
 
 class GroupCapacity:
@@ -114,6 +119,7 @@ class GroupCapacity:
         model_instances: Sequence[ModelInstance],
         cache_instances: Sequence[object] = (),
         *,
+        session: Optional[AsyncSession] = None,
         backend_families: Optional[Mapping[str, str]] = None,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
@@ -121,6 +127,7 @@ class GroupCapacity:
     ):
         self._config = config
         self._model = model
+        self._session = session
         self._pretrained_configs: Dict[Any, Any] = {}
         self._model_weight_sizes: Dict[Any, int] = {}
         self._lookup_tensors: Dict[Any, Dict[str, Dict[str, Any]]] = {}
@@ -1243,6 +1250,8 @@ class GroupCapacity:
             projected.cpu_millicores,
             projected.backend_family,
             projected.whole_card_width,
+            projected.sglang_local_tp_stages,
+            _canonical_value(getattr(model, "_sglang_pd_launch", None)),
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
@@ -1311,6 +1320,7 @@ class GroupCapacity:
                     projected.cpu_millicores,
                     backend_family=projected.backend_family,
                     whole_card_width=projected.whole_card_width,
+                    sglang_local_tp_stages=projected.sglang_local_tp_stages,
                 ),
                 workers=workers,
                 model_instances=instances,
@@ -1327,6 +1337,7 @@ class GroupCapacity:
         *,
         backend_family: Optional[str] = None,
         whole_card_width: Optional[int] = None,
+        sglang_local_tp_stages: Optional[int] = None,
     ):
         # Imported here rather than at module scope: `scheduler` imports a wide
         # slice of the policy stack, and this module is imported by a route.
@@ -1342,6 +1353,7 @@ class GroupCapacity:
             resource_view=self._resource_view.with_model_instances(instances),
             backend_family=backend_family,
             whole_card_width=whole_card_width,
+            sglang_local_tp_stages=sglang_local_tp_stages,
             families_by_owner=self._families_by_owner,
         )
 
@@ -1358,6 +1370,7 @@ class GroupCapacity:
 
     async def _eligible_for(self, role: str) -> Dict[int, Worker]:
         from gpustack.scheduler.scheduler import (
+            SGLangLaunchUnavailable,
             _sglang_placement_model,
             omni_whole_card_width,
             placement_worker_filters,
@@ -1377,15 +1390,35 @@ class GroupCapacity:
             self._model, self._families, find_role(self._model, role)
         )
         # Count offers with the same role-specific memory budget as placement.
+        stages = None
         if family == BackendEnum.SGLANG and not cpu_only:
-            model, _ = await _sglang_placement_model(
-                None, model, family, role, for_selection=True
-            )
+            try:
+                model, stages = await _sglang_placement_model(
+                    self._session, model, family, role, for_selection=True
+                )
+                # A known command incompatibility is a measured refusal. The
+                # offer loop treats exceptions as unavailable Worker capacity.
+                if model._sglang_pd_launch is not None:
+                    validate_sglang_dpa_version(
+                        model,
+                        backend_family=family,
+                        validation=EngineValidation.for_model(
+                            model, config=self._config
+                        ),
+                    )
+            except (SGLangLaunchUnavailable, ValueError) as exc:
+                self._remember_notes(role, [str(exc)])
+                self._projected[role] = _RoleProjection(
+                    model, cpu_only, backend_family=family
+                )
+                self._eligible[role] = {}
+                return self._eligible[role]
         self._projected[role] = _RoleProjection(
             model,
             cpu_only,
             resources.memory if resources is not None else None,
             backend_family=family,
+            sglang_local_tp_stages=stages,
             whole_card_width=await omni_whole_card_width(
                 model, family, cpu_only=cpu_only
             ),
