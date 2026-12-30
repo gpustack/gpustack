@@ -6803,7 +6803,7 @@ class WorkerController:
             cluster_ready,
             cluster_gpus,
             cluster_models,
-        ) = await _load_cluster_summary_counts(session, cluster_id)
+        ) = await _load_cluster_summary_counts(session, cluster_id, use_cache=False)
         copied_cluster = Cluster(
             **cluster.model_dump(
                 exclude={"workers", "ready_workers", "gpus", "models"}

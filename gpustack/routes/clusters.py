@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 import random
@@ -9,7 +10,7 @@ import aiohttp
 from fastapi import APIRouter, Depends, Request, Response, Query
 from fastapi.responses import RedirectResponse, StreamingResponse
 from enum import Enum
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
@@ -42,8 +43,9 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.server.bus import Event, event_field, is_id_only
+from gpustack.server.bus import Event, EventType, event_field, is_id_only
 from gpustack.server.cluster_load import (
+    load_cluster_summary_counts,
     populate_cluster_summary_counts,
     populate_clusters_summary_and_load,
 )
@@ -119,11 +121,6 @@ from gpustack_runtime.detector import ManufacturerEnum
 
 logger = logging.getLogger(__name__)
 
-CLUSTER_LOAD_OPTIONS = [
-    selectinload(Cluster.cluster_workers),
-    selectinload(Cluster.cluster_models),
-]
-
 _CLUSTER_SUMMARY_SORT_FIELDS = frozenset({"workers", "ready_workers", "gpus", "models"})
 
 router = APIRouter()
@@ -141,6 +138,34 @@ async def _redact_cluster_event(event: Event) -> None:
         if key in ClusterPublic.model_fields
         and key not in {"worker_config", "k8s_options"}
     }
+    data = event.data
+    if (
+        event.type != EventType.DELETED
+        and isinstance(data, ClusterPublic)
+        and data.id is not None
+        and data.workers == 0
+        and data.ready_workers == 0
+        and data.gpus == 0
+        and data.models == 0
+    ):
+        from gpustack.server import db as server_db
+
+        if server_db.engine is not None:
+            try:
+                async with async_session() as session:
+                    workers_cnt, ready_cnt, gpus_cnt, models_cnt = (
+                        await load_cluster_summary_counts(session, data.id)
+                    )
+                data.workers = workers_cnt
+                data.ready_workers = ready_cnt
+                data.gpus = gpus_cnt
+                data.models = models_cnt
+            except Exception:
+                logger.debug(
+                    "Failed to populate cluster %s watch summary counts",
+                    data.id,
+                    exc_info=True,
+                )
 
 
 def _can_view_cluster_deployment_options(
@@ -370,7 +395,6 @@ async def get_clusters(
                 ctx,
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
-                options=CLUSTER_LOAD_OPTIONS,
                 visibility_filter=visibility_check,
                 filter_func=_matches_gpu_filter,
                 event_transform=_make_cluster_event_transform(ctx),
@@ -1051,10 +1075,11 @@ async def create_cluster(
         name=f'{system_name_prefix}-{to_create_cluster.hashed_suffix}',
         kind=PrincipalType.SYSTEM,
     )
+    hashed_secret_key = await asyncio.to_thread(get_secret_hash, secret_key)
     to_create_apikey = ApiKey(
         name=f'{system_name_prefix}-{to_create_cluster.hashed_suffix}',
         access_key=access_key,
-        hashed_secret_key=get_secret_hash(secret_key),
+        hashed_secret_key=hashed_secret_key,
         secret_key_digest=new_secret_key_digest(
             secret_key=secret_key, is_custom=False, access_key=access_key
         ),
@@ -1683,6 +1708,7 @@ async def cluster_apiserver_proxy(
         workers = await Worker.all_by_fields(
             session,
             fields={"cluster_id": id, "state": WorkerStateEnum.READY},
+            options=[defer(Worker.status)],
         )
         if not workers:
             # The gpustack-operator polls this proxy for worker API-service
