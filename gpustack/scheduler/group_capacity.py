@@ -337,6 +337,7 @@ class GroupCapacity:
         # Avoids re-running selectors for identical worker/role state across layers.
         self._worker_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
         self._idle_profile_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
+        self._role_idle_profile_reusable: Dict[str, bool] = {}
         self._projection_keys: Dict[str, tuple] = {}
         self._incomplete_workers: Dict[str, Set[int]] = {}
 
@@ -1422,17 +1423,42 @@ class GroupCapacity:
         self._projection_keys[role] = key
         return key
 
-    def _can_reuse_idle_profile(self, projected: _RoleProjection) -> bool:
+    def _can_reuse_idle_profile(self, role: str, projected: _RoleProjection) -> bool:
+        cached = self._role_idle_profile_reusable.get(role)
+        if cached is not None:
+            return cached
         model = projected.model
-        if getattr(model, "source", None) == SourceEnum.LOCAL_PATH:
+        if getattr(model, "source", None) == SourceEnum.LOCAL_PATH or getattr(
+            model, "gpu_type_selector", None
+        ):
+            self._role_idle_profile_reusable[role] = False
             return False
         selector = getattr(model, "gpu_selector", None)
         if selector and getattr(selector, "gpu_ids", None):
+            self._role_idle_profile_reusable[role] = False
             return False
-        return True
+        try:
+            probe_selector = self._selector(
+                projected.model,
+                (),
+                projected.cpu_only,
+                projected.ram_claim,
+                projected.cpu_millicores,
+                backend_family=projected.backend_family,
+                whole_card_width=projected.whole_card_width,
+                sglang_local_tp_stages=projected.sglang_local_tp_stages,
+            )
+            reusable = bool(
+                getattr(probe_selector, "supports_idle_profile_reuse", False)
+            )
+        except Exception:
+            reusable = False
+        self._role_idle_profile_reusable[role] = reusable
+        return reusable
 
     def _lookup_idle_profile_offer(
         self,
+        role: str,
         proj_key: tuple,
         projected: _RoleProjection,
         worker: Worker,
@@ -1443,7 +1469,7 @@ class GroupCapacity:
             or not isinstance(worker, Worker)
             or worker.id in self._occupied_worker_ids
             or self._resource_view.has_reservation(worker.id)
-            or not self._can_reuse_idle_profile(projected)
+            or not self._can_reuse_idle_profile(role, projected)
         ):
             return None, None
         selector = getattr(projected.model, "gpu_selector", None)
@@ -1503,7 +1529,7 @@ class GroupCapacity:
         idle_profile_key = None
         if not worker_placed_key:
             idle_profile_key, rebound = self._lookup_idle_profile_offer(
-                proj_key, projected, worker, limit
+                role, proj_key, projected, worker, limit
             )
             if rebound is not None:
                 self._worker_offer_cache[cache_key] = (limit, rebound)

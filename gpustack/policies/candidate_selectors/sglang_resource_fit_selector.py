@@ -256,6 +256,8 @@ def get_local_tp_stages(
 
 
 class SGLangResourceFitSelector(ScheduleCandidatesSelector):
+    supports_idle_profile_reuse: bool = True
+
     def __init__(
         self,
         cfg: Config,

@@ -54,6 +54,8 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
     which is designed to select deployment candidates.
     """
 
+    supports_idle_profile_reuse: bool = True
+
     def __init__(  # noqa: C901
         self,
         config: Config,

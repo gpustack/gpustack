@@ -185,7 +185,38 @@ async def end_read_transaction(
 
 
 _LAZY_PORT_PROBE_THRESHOLD = 64
-_LAZY_PORT_PROBE_MAX_RETRIES = 8
+_LAZY_PORT_PROBE_RETRY_BATCHES = (32, 256)
+
+
+def _select_port_probe_batch(
+    chosen_workers: Sequence[Worker],
+    eligible_port_workers: Sequence[Worker],
+    probed_port_ids: set[int],
+    batch_size: int,
+) -> List[Worker]:
+    """Select unprobed chosen workers first, padded concurrently up to ``batch_size``
+    from ``eligible_port_workers`` to avoid serial single-worker timeout retries."""
+    targets: List[Worker] = []
+    seen: set[int] = set()
+    for worker in chosen_workers:
+        if (
+            worker.id is not None
+            and worker.id not in probed_port_ids
+            and worker.id not in seen
+        ):
+            seen.add(worker.id)
+            targets.append(worker)
+    for worker in eligible_port_workers:
+        if len(targets) >= batch_size:
+            break
+        if (
+            worker.id is not None
+            and worker.id not in probed_port_ids
+            and worker.id not in seen
+        ):
+            seen.add(worker.id)
+            targets.append(worker)
+    return targets
 
 
 async def _probe_unprobed_workers(
@@ -274,16 +305,26 @@ async def _solve_and_verify_group_placement(
 ) -> Tuple[Optional[GroupPlacement], Optional[Dict[int, object]], List[str]]:
     probed_port_ids: set[int] = set()
     roles_by_instance_id = {row.id: row.role for row in group_instances}
-    max_attempts = _LAZY_PORT_PROBE_MAX_RETRIES + 1 if lazy_port_probe else 1
+    max_attempts = len(_LAZY_PORT_PROBE_RETRY_BATCHES) + 3 if lazy_port_probe else 1
+    batch_idx = 0
 
-    async def _maybe_escalate(attempt: int) -> None:
-        if attempt + 1 == _LAZY_PORT_PROBE_MAX_RETRIES:
-            await _probe_unprobed_workers(
-                eligible_port_workers,
-                probed_port_ids,
-                capacity,
-                mark_all_observed=True,
+    async def _probe_next_batch(chosen: Sequence[Worker]) -> bool:
+        nonlocal batch_idx
+        if batch_idx < len(_LAZY_PORT_PROBE_RETRY_BATCHES):
+            batch_size = _LAZY_PORT_PROBE_RETRY_BATCHES[batch_idx]
+            batch_idx += 1
+            targets = _select_port_probe_batch(
+                chosen, eligible_port_workers, probed_port_ids, batch_size
             )
+            return await _probe_unprobed_workers(
+                targets, probed_port_ids, capacity, mark_all_observed=False
+            )
+        return await _probe_unprobed_workers(
+            eligible_port_workers,
+            probed_port_ids,
+            capacity,
+            mark_all_observed=True,
+        )
 
     for attempt in range(max_attempts):
         placement = await solve_group_placement(
@@ -308,11 +349,23 @@ async def _solve_and_verify_group_placement(
             chosen_workers = [
                 workers_by_id[wid] for wid in chosen_ids if wid in workers_by_id
             ]
-            newly_probed = await _probe_unprobed_workers(
-                chosen_workers, probed_port_ids, capacity
-            )
+            unprobed_chosen = [
+                w
+                for w in chosen_workers
+                if w.id is not None and w.id not in probed_port_ids
+            ]
+            if unprobed_chosen:
+                if batch_idx == 0:
+                    # First attempt probes only the chosen machines so healthy
+                    # fleets pay O(1) port RPCs.
+                    newly_probed = await _probe_unprobed_workers(
+                        unprobed_chosen, probed_port_ids, capacity
+                    )
+                else:
+                    newly_probed = await _probe_next_batch(unprobed_chosen)
             if any(wid not in capacity._port_snapshots for wid in chosen_ids):
-                await _maybe_escalate(attempt)
+                if batch_idx == 0:
+                    await _probe_next_batch(())
                 continue
 
         by_instance, commit_messages = await _commit_group_placement(
@@ -330,7 +383,8 @@ async def _solve_and_verify_group_placement(
             )
             if error:
                 if lazy_port_probe and newly_probed and attempt + 1 < max_attempts:
-                    await _maybe_escalate(attempt)
+                    if batch_idx == 0:
+                        await _probe_next_batch(())
                     continue
                 return None, None, [error]
         return placement, by_instance, []

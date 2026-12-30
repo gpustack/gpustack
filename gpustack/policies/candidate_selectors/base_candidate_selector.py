@@ -297,6 +297,10 @@ class ModelParameters:
 
 
 class ScheduleCandidatesSelector(ABC):
+    # Opt-in flag for idle-worker hardware-profile offer reuse in GroupCapacity.
+    # Selectors that read external per-node state (e.g., K8s Devices CRDs) must
+    # leave this False.
+    supports_idle_profile_reuse: bool = False
     # GPUStack configuration.
     _config: Config
     # Model to be scheduled.

@@ -138,6 +138,8 @@ async def vllm_gguf_pool_width(model: Model, family: str) -> Optional[int]:
 
 
 class GGUFResourceFitSelector(ScheduleCandidatesSelector):
+    supports_idle_profile_reuse: bool = True
+
     def __init__(
         self,
         model: Model,

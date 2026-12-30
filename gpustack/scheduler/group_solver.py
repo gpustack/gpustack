@@ -315,6 +315,14 @@ async def solve_group_placement(
         )
     ceiling = names.index(enforced.layer) if enforced.layer else len(scopes) - 1
     best: Optional[GroupInfeasible] = None
+    cluster_attendants_by_role = {
+        attendant.role: attendant
+        for attendant in attendants
+        if not enforced.must or attendant.cluster_wide
+    }
+    checked_empty_attendants: Set[str] = set()
+    root_worker_ids = root.descendant_worker_ids()
+    total_role_replicas = sum(r.replicas for r in ordered_roles)
 
     # Every domain is sized by the hungriest role with nothing placed, which
     # makes it one question asked once for the whole tree rather than once per
@@ -386,6 +394,19 @@ async def solve_group_placement(
             # as short of room — a message that contradicts itself.
             if best is None or placement.available >= best.available:
                 best = placement
+            global_refusal = await _check_global_attendant_infeasible(
+                placement,
+                cluster_attendants_by_role,
+                checked_empty_attendants,
+                capacity,
+                root,
+                root_worker_ids,
+                total_role_replicas,
+                preference,
+                enforced_must=enforced.must,
+            )
+            if global_refusal is not None:
+                return global_refusal
 
         if fits:
             # This layer holds the group, so no looser one is consulted -- not
@@ -873,6 +894,58 @@ async def _fit_in_domain(
 
 
 _ATTENDANT_PROBE_CHUNK = 32
+
+
+async def _check_global_attendant_infeasible(
+    placement: GroupInfeasible,
+    cluster_attendants_by_role: Dict[str, RoleDemand],
+    checked_empty_attendants: Set[str],
+    capacity: CapacityFn,
+    root: TopologyNode,
+    root_worker_ids: Sequence[int],
+    total_role_replicas: int,
+    preference: Optional[Dict[int, int]],
+    *,
+    enforced_must: bool,
+) -> Optional[GroupInfeasible]:
+    """Short-circuit when a cluster-wide attendant cannot fit even on an empty cluster."""
+    role = placement.role
+    if (
+        role is None
+        or placement.available != total_role_replicas
+        or role in checked_empty_attendants
+    ):
+        return None
+    attendant = cluster_attendants_by_role.get(role)
+    if attendant is None:
+        return None
+    checked_empty_attendants.add(role)
+    empty_slots = await capacity(role, root_worker_ids, ())
+    if _share_out(empty_slots, attendant.replicas, (), preference) is not None:
+        return None
+    unmeasured = len([w for w in root_worker_ids if w not in empty_slots])
+    prefix = (
+        "The group's accelerator-bearing members fit, but nothing"
+        if total_role_replicas
+        else "Nothing"
+    )
+    return GroupInfeasible(
+        reason=(
+            f"{prefix} in this cluster has room for the {role!r} role"
+            + (
+                "."
+                if not unmeasured
+                else f", and capacity could not be measured on "
+                f"{unmeasured} of {len(root_worker_ids)} workers."
+            )
+        ),
+        layer=root.layer if not enforced_must else placement.layer,
+        best_path=root.path() if not enforced_must else placement.best_path,
+        role=role,
+        needed=total_role_replicas,
+        available=total_role_replicas,
+        unmeasured=unmeasured,
+    )
 
 
 async def _fit_attendant_in_workers(

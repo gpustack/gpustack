@@ -8,6 +8,15 @@ import pytest
 
 from gpustack.policies import utils as policy_utils
 from gpustack.policies.base import Allocated, ModelInstanceScheduleCandidate
+from gpustack.policies.candidate_selectors.base_candidate_selector import (
+    ScheduleCandidatesSelector,
+)
+from gpustack.policies.candidate_selectors.instance_type_whole_card_selector import (
+    InstanceTypeWholeCardSelector,
+)
+from gpustack.policies.candidate_selectors.vgpu_resource_fit_selector import (
+    VGPUResourceFitSelector,
+)
 from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
     VLLMResourceFitSelector,
 )
@@ -40,6 +49,7 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     DisaggregationSpec,
     GPUSelector,
+    GPUTypeSelector,
     GatherSpec,
     Model,
     ModelInstance,
@@ -343,7 +353,110 @@ async def test_idle_profile_offer_reuse_skips_local_path_and_gpu_ids(
         model=role_effective_model(model, "prefill"), cpu_only=False
     )
     key, rebound = cap._lookup_idle_profile_offer(
-        ("prefill",), projected, workers[0], 1
+        "prefill", ("prefill",), projected, workers[0], 1
+    )
+    assert key is None
+    assert rebound is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["first_full_rest_open", "first_open_rest_full"])
+async def test_idle_profile_offer_reuse_disabled_for_gpu_type_selector(
+    monkeypatch, config, scenario
+):
+    """Selectors reading external per-node Devices state (vGPU / whole-card
+    InstanceType) must never share idle offers across workers."""
+    assert ScheduleCandidatesSelector.supports_idle_profile_reuse is False
+    assert VGPUResourceFitSelector.supports_idle_profile_reuse is False
+    assert InstanceTypeWholeCardSelector.supports_idle_profile_reuse is False
+
+    monkeypatch.setattr(group_capacity, "_IDLE_PROFILE_CACHE_MIN_WORKERS", 4)
+    workers = [_clone_h100_worker(i) for i in range(1, 21)]
+    model = _pd_model(prefill=1, decode=1, router=0)
+    model.gpu_type_selector = GPUTypeSelector(type="h100-80g")
+
+    available_ids = (
+        {w.id for w in workers[1:]}
+        if scenario == "first_full_rest_open"
+        else {workers[0].id}
+    )
+
+    class _MockVGPUSelector(VGPUResourceFitSelector):
+        async def select_candidates(self, candidate_workers):
+            out = []
+            for w in candidate_workers:
+                if w.id in available_ids:
+                    out.append(
+                        ModelInstanceScheduleCandidate(
+                            worker=w,
+                            gpu_indexes=[0],
+                            computed_resource_claim=ComputedResourceClaim(
+                                vram={0: 16 * GIB}, ram=4 * GIB
+                            ),
+                        )
+                    )
+            return out
+
+    cap = GroupCapacity(
+        config,
+        model,
+        workers,
+        [],
+        resource_view=ResourceView([]),
+    )
+    monkeypatch.setattr(
+        cap,
+        "_selector",
+        lambda *args, **kwargs: _MockVGPUSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+        ),
+    )
+    cap._eligible["prefill"] = {w.id: w for w in workers}
+    cap._projected["prefill"] = _RoleProjection(
+        model=role_effective_model(model, "prefill"), cpu_only=False
+    )
+
+    slots = await cap.sizing("prefill", [w.id for w in workers])
+    positive = {wid for wid, count in slots.items() if count > 0}
+    assert positive == available_ids
+
+
+@pytest.mark.asyncio
+async def test_idle_profile_offer_reuse_defaults_off_for_custom_selector(
+    monkeypatch, config
+):
+    """Any selector that does not opt in via supports_idle_profile_reuse stays
+    unshared by default."""
+    monkeypatch.setattr(group_capacity, "_IDLE_PROFILE_CACHE_MIN_WORKERS", 2)
+    workers = [_clone_h100_worker(i) for i in range(1, 5)]
+    model = _pd_model(prefill=1, decode=1, router=0)
+
+    class _CustomSelector(ScheduleCandidatesSelector):
+        async def select_candidates(self, candidate_workers):
+            return []
+
+    cap = GroupCapacity(
+        config,
+        model,
+        workers,
+        [],
+        resource_view=ResourceView([]),
+    )
+    monkeypatch.setattr(
+        cap,
+        "_selector",
+        lambda *args, **kwargs: _CustomSelector(
+            config, model, [], resource_view=ResourceView([])
+        ),
+    )
+    projected = _RoleProjection(
+        model=role_effective_model(model, "prefill"), cpu_only=False
+    )
+    key, rebound = cap._lookup_idle_profile_offer(
+        "prefill", ("prefill",), projected, workers[0], 1
     )
     assert key is None
     assert rebound is None
@@ -382,13 +495,17 @@ async def test_chunked_attendant_check_stops_early_and_preserves_refusal_diagnos
     )
 
     # When infeasible (5 workers unmeasured, rest have 0 slots), every worker
-    # must still be checked so `unmeasured` reflects the whole cluster.
+    # must still be checked so `unmeasured` reflects the whole cluster, and
+    # the solver short-circuits instead of rescanning all 128 domains (O(N^2)).
     unmeasured_ids = {10, 50, 90, 120, 128}
     seen_infeasible = set()
+    router_call_count = 0
 
     async def cap_infeasible(role, worker_ids, placed):
+        nonlocal router_call_count
         if role == "prefill":
             return {wid: 1 for wid in worker_ids}
+        router_call_count += 1
         seen_infeasible.update(worker_ids)
         return {wid: 0 for wid in worker_ids if wid not in unmeasured_ids}
 
@@ -404,18 +521,45 @@ async def test_chunked_attendant_check_stops_early_and_preserves_refusal_diagnos
     assert isinstance(refusal, GroupInfeasible)
     assert seen_infeasible == {w.id for w in workers}
     assert refusal.unmeasured == len(unmeasured_ids)
+    # 128 / 32 = 4 chunk calls on the first domain + 1 empty-cluster check = 5,
+    # instead of 128 domains x 4 chunks = 512 calls.
+    assert router_call_count <= 5
+
+    # When router only collides with `placed` on domain 1 (empty cluster has
+    # room on worker 1), the solver must NOT short-circuit and must find
+    # prefill on worker 2 + router on worker 1.
+    async def cap_only_worker_1_for_router(role, worker_ids, placed):
+        if role == "prefill":
+            return {wid: 1 for wid in worker_ids}
+        placed_ids = {p.worker_id for p in placed}
+        return {
+            wid: (1 if wid == 1 and wid not in placed_ids else 0) for wid in worker_ids
+        }
+
+    placed_alt = await solve_group_placement(
+        view.root,
+        demands,
+        cap_only_worker_1_for_router,
+        view.scopes(),
+        request,
+        attendants=attendants,
+        limit=1,
+    )
+    assert isinstance(placed_alt, GroupPlacement)
+    assert placed_alt.assignments["prefill"] != [1]
 
 
 @pytest.mark.asyncio
 async def test_schedule_group_lazy_port_probing_retry_and_escalation(
     monkeypatch, config
 ):
-    """Large PD fleets probe only chosen placement machines, retry on live port
-    failure/unreachability, and escalate to eager probing if retries exhaust."""
+    """Large PD fleets probe only chosen placement machines first, escalate in
+    concurrent batches on failure (avoiding serial single-worker timeouts), and
+    fall back to eager probing if batches exhaust."""
     monkeypatch.setattr(group_schedule, "_LAZY_PORT_PROBE_THRESHOLD", 4)
-    monkeypatch.setattr(group_schedule, "_LAZY_PORT_PROBE_MAX_RETRIES", 2)
+    monkeypatch.setattr(group_schedule, "_LAZY_PORT_PROBE_RETRY_BATCHES", (16, 32))
 
-    workers = [_clone_h100_worker(i) for i in range(1, 13)]
+    workers = [_clone_h100_worker(i) for i in range(1, 41)]
     model = _pd_model(prefill=1, decode=1, router=1)
 
     def _ok_snap(wid: int) -> WorkerPortAvailability:
@@ -423,14 +567,6 @@ async def test_schedule_group_lazy_port_probing_retry_and_escalation(
             worker_id=wid,
             port_range="40000-40063",
             unavailable_ports=[],
-            generation=uuid4(),
-        )
-
-    def _full_snap(wid: int) -> WorkerPortAvailability:
-        return WorkerPortAvailability(
-            worker_id=wid,
-            port_range="40000-40063",
-            unavailable_ports=list(range(40000, 40064)),
             generation=uuid4(),
         )
 
@@ -462,7 +598,7 @@ async def test_schedule_group_lazy_port_probing_retry_and_escalation(
         ):
             return await schedule_group(session, config, model, workers, [], group_rows)
 
-    # Case 1: Happy path probes only the 1-2 chosen workers, not all 12.
+    # Case 1: Happy path probes only the 1-2 chosen workers, not all 40.
     happy_calls = []
 
     async def probe_happy(target_workers):
@@ -476,28 +612,28 @@ async def test_schedule_group_lazy_port_probing_retry_and_escalation(
     assert len(happy_calls) == 1
     assert len(happy_calls[0]) <= 2
 
-    # Case 2: First chosen worker has exhausted ports -> retries on next worker and succeeds.
+    # Case 2: First 12 workers are unreachable -> attempt 0 probes 1 machine,
+    # retry expands concurrently by batch size 16 and succeeds on attempt 1
+    # (2 total probe calls instead of 12 serial single-worker timeouts).
     retry_calls = []
-    first_bad = set()
+    unreachable = set(range(1, 13))
 
-    async def probe_first_full(target_workers):
+    async def probe_first_twelve_unreachable(target_workers):
         ids = [w.id for w in target_workers]
         retry_calls.append(ids)
-        if not first_bad:
-            first_bad.update(ids)
-            return {wid: _full_snap(wid) for wid in ids}
-        return {wid: _ok_snap(wid) for wid in ids}
+        return {wid: _ok_snap(wid) for wid in ids if wid not in unreachable}
 
-    by_instance, messages = await _run_with_probe(probe_first_full)
+    by_instance, messages = await _run_with_probe(probe_first_twelve_unreachable)
     assert messages == []
     assert by_instance is not None and len(by_instance) == 2
     assert len(retry_calls) == 2
-    assert all(len(call) <= 2 for call in retry_calls)
+    assert len(retry_calls[0]) <= 2
+    assert len(retry_calls[1]) == 16
     chosen_after_retry = {c.worker.id for c in by_instance.values()}
-    assert chosen_after_retry.isdisjoint(first_bad)
+    assert chosen_after_retry.isdisjoint(unreachable)
 
-    # Case 3: Every probed worker is unreachable -> escalates to eager probing
-    # and refuses cleanly.
+    # Case 3: Every probed worker is unreachable -> escalates in batches
+    # (1 -> 16 -> 23 remaining) and refuses cleanly.
     escalation_calls = []
 
     async def probe_all_unreachable(target_workers):
@@ -507,6 +643,7 @@ async def test_schedule_group_lazy_port_probing_retry_and_escalation(
     by_instance, messages = await _run_with_probe(probe_all_unreachable)
     assert by_instance is None
     assert messages
+    assert len(escalation_calls) <= 4
     probed_union = {wid for call in escalation_calls for wid in call}
     assert probed_union == {w.id for w in workers}
 
