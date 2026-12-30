@@ -134,6 +134,9 @@ async def _load_dashboard_worker_summary(
             cache[cache_key] = summary
         return summary
 
+    # Release the pooled connection before queueing on the lock: the lock holder
+    # checks one out again after its own commit, so waiters must not pin the pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _dashboard_summary_lock(cache_key):
         ttl_entry = _DASHBOARD_WORKER_SUMMARY_TTL_CACHE.get(cache_key)
         if ttl_entry is not None and (

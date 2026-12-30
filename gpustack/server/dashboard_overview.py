@@ -559,6 +559,9 @@ async def _load_overview_worker_stats(
     if cached is not None and (now - cached[0]) < _overview_stats_ttl(cached[1]):
         return cached[1]
 
+    # Release the pooled connection before queueing on the lock: the lock holder
+    # checks one out again after its own commit, so waiters must not pin the pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _overview_stats_lock(owner_id):
         now = time.monotonic()
         cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
