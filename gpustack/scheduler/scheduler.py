@@ -207,6 +207,7 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import (
+    GGUF_GPU_LAYER_ALIASES,
     find_last_int_parameter,
     find_last_parameter,
     find_parameter,
@@ -1033,13 +1034,34 @@ class Scheduler:
         candidate, messages = await _try_with(
             workers, allow_unscoped_sample=not remaining_hydrate_ids
         )
-        if remaining_hydrate_ids and not _is_best_tier_candidate(candidate):
-            extra_workers = await _hydrate_workers_by_ids(
-                session, remaining_hydrate_ids, light_by_id=light_by_id
+        if remaining_hydrate_ids:
+            owner_families = (
+                families_by_owner.get(getattr(model, "owner_principal_id", None))
+                if isinstance(families_by_owner, Mapping)
+                else None
             )
-            await end_read_transaction(session)
-            workers.extend(extra_workers)
-            candidate, messages = await _try_with(workers, allow_unscoped_sample=False)
+            backend_family = None
+            if getattr(model, "backend", None):
+                try:
+                    backend_family = get_backend_family(
+                        model, owner_families, find_role(model, model_instance.role)
+                    )
+                except ValueError:
+                    backend_family = None
+            expected_gpus = _expected_best_tier_gpu_count(
+                model,
+                backend_family=backend_family,
+                cpu_only=role_takes_no_accelerator(model, model_instance.role),
+            )
+            if not _is_best_tier_candidate(candidate, expected_gpu_count=expected_gpus):
+                extra_workers = await _hydrate_workers_by_ids(
+                    session, remaining_hydrate_ids, light_by_id=light_by_id
+                )
+                await end_read_transaction(session)
+                workers.extend(extra_workers)
+                candidate, messages = await _try_with(
+                    workers, allow_unscoped_sample=False
+                )
         return candidate, messages
 
 
@@ -1502,20 +1524,49 @@ async def _hydrate_workers_by_ids(
     return workers
 
 
+def _expected_best_tier_gpu_count(
+    model: Union[Model, ModelSpec],
+    *,
+    backend_family: Optional[str] = None,
+    cpu_only: bool = False,
+) -> int:
+    """Return the single-worker GPU count that constitutes the best placement
+    tier for ``model`` when evaluating a worker sample."""
+    if cpu_only:
+        return 0
+    if getattr(model, "backend_parameters", None) and is_gguf_model(model):
+        if (
+            find_last_int_parameter(model.backend_parameters, GGUF_GPU_LAYER_ALIASES)
+            == 0
+        ):
+            return 0
+    try:
+        width = model_gpus_per_replica(model, backend_family=backend_family)
+    except Exception:
+        width = None
+    if width and width > 0:
+        return width
+    return 1
+
+
 def _is_best_tier_candidate(
     candidate: Optional[ModelInstanceScheduleCandidate],
+    *,
+    expected_gpu_count: int = 1,
 ) -> bool:
     """Return True only when a sampled candidate reaches the highest placement
-    tier (non-overcommit single-worker, single-GPU, full offload). Any lower
-    tier falls back to the full fleet so a better placement outside the sample
-    is never skipped."""
+    tier (non-overcommit single-worker with ``expected_gpu_count`` GPUs and
+    full offload). Any lower tier falls back to the full fleet so a better
+    placement outside the sample is never skipped."""
     if candidate is None or getattr(candidate, "overcommit", False):
         return False
     if getattr(candidate, "subordinate_workers", None):
         return False
     gpu_indexes = getattr(candidate, "gpu_indexes", None) or ()
-    if len(gpu_indexes) != 1:
+    if len(gpu_indexes) != expected_gpu_count:
         return False
+    if expected_gpu_count == 0:
+        return True
     claim = getattr(candidate, "computed_resource_claim", None)
     if claim is not None:
         offload_layers = getattr(claim, "offload_layers", None)
@@ -1584,8 +1635,10 @@ def _pre_rank_unscoped_worker_ids(
         other_ids = sorted(
             (wid for wid in eligible_ids if wid not in ready_set), key=_key
         )
-        fill = max(0, sample_size - len(ready_ids))
-        return ready_ids + other_ids[:fill], other_ids[fill:]
+        selected_ready = ready_ids[:sample_size]
+        overflow_ready = ready_ids[sample_size:]
+        fill = max(0, sample_size - len(selected_ready))
+        return selected_ready + other_ids[:fill], overflow_ready + other_ids[fill:]
 
     ordered = sorted(eligible_ids, key=_key)
     return ordered[:sample_size], ordered[sample_size:]
@@ -4064,8 +4117,9 @@ def _sample_unscoped_workers(
             (w for w in workers if getattr(w, "id", None) not in ready_set),
             key=_rank_key,
         )
-        fill = max(0, sample_size - len(ready_workers))
-        return ready_workers + other_workers[:fill]
+        selected_ready = ready_workers[:sample_size]
+        fill = max(0, sample_size - len(selected_ready))
+        return selected_ready + other_workers[:fill]
 
     return sorted(workers, key=_rank_key)[:sample_size]
 
@@ -4088,6 +4142,7 @@ async def _select_candidates_for_fleet(
     exclude_instance_id: Optional[int],
     backend_family: Optional[str],
     retiring_by_worker: Optional[Mapping[int, Set[int]]],
+    cpu_only: bool = False,
     allow_unscoped_sample: bool = True,
 ) -> Optional[List[ModelInstanceScheduleCandidate]]:
     from gpustack.scheduler import port_budget
@@ -4109,6 +4164,19 @@ async def _select_candidates_for_fleet(
         if candidates is None:
             return None
         if proximity is not None:
+            # Before scoring, and by removal rather than by weight: "do not split
+            # this member across machines more than it has to be" is the FIRST key
+            # of the ordering, and a summing chain cannot hold two strict
+            # priorities. `PairingAffinityScorer` already claims the other one and
+            # is unbounded (`max_score` per opposite sibling), so two siblings
+            # outweigh the split penalty and buy a member spread over two machines
+            # -- trading an all-reduce that runs once per layer per token for a KV
+            # transfer that runs once per request.
+            #
+            # A no-op unless the question actually arises: no topology, no group,
+            # or -- the ordinary case -- every candidate on a single machine, where
+            # they all tie at the tightest rung. It never empties the set, so a
+            # role wider than any one machine still schedules.
             candidates = proximity.narrow_to_tightest_internal_spread(candidates)
         candidates, port_messages = await port_budget.filter_candidates(
             session,
@@ -4144,10 +4212,14 @@ async def _select_candidates_for_fleet(
             ready_file_worker_ids=ready_file_worker_ids,
         )
         if len(sampled_workers) < len(workers):
+            expected_gpus = _expected_best_tier_gpu_count(
+                model, backend_family=backend_family, cpu_only=cpu_only
+            )
             sample_messages: List[str] = []
             candidates = await _run_pass(sampled_workers, sample_messages)
             if candidates is None or any(
-                _is_best_tier_candidate(c) for c in candidates
+                _is_best_tier_candidate(c, expected_gpu_count=expected_gpus)
+                for c in candidates
             ):
                 messages.extend(sample_messages)
                 return candidates
@@ -4460,6 +4532,7 @@ async def find_candidate(
         exclude_instance_id=exclude_instance_id,
         backend_family=backend_family,
         retiring_by_worker=retiring_by_worker,
+        cpu_only=cpu_only,
         allow_unscoped_sample=allow_unscoped_sample,
     )
     if candidates is None:

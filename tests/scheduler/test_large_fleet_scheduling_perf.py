@@ -850,6 +850,164 @@ async def test_unscoped_sampling_always_includes_ready_main_and_draft_file_worke
     assert len(sampled_workers) == 128
     assert 300 in sampled_worker_ids and 400 in sampled_worker_ids
 
+    # When more than sample_size workers have READY files, cap the initial sample
+    # at sample_size and keep the remaining READY workers at the front of overflow.
+    many_ready = set(range(101, 401))
+    capped_ids, capped_overflow = scheduler._pre_rank_unscoped_worker_ids(
+        model, ids, [], sample_size=128, ready_file_worker_ids=many_ready
+    )
+    assert len(capped_ids) == 128
+    assert set(capped_ids).issubset(many_ready)
+    assert len(capped_overflow) == 500 - 128
+    assert set(capped_overflow[: 300 - 128]).issubset(many_ready)
+
+    capped_workers = scheduler._sample_unscoped_workers(
+        model, workers, [], sample_size=128, ready_file_worker_ids=many_ready
+    )
+    assert len(capped_workers) == 128
+    assert {w.id for w in capped_workers}.issubset(many_ready)
+
+
+@pytest.mark.asyncio
+async def test_unscoped_sample_accepts_fixed_multi_gpu_and_cpu_only_best_tiers():
+    fleet = [_make_worker(i, gpu_count=2) for i in range(1, 201)]
+    tp2_model = Model(
+        id=1,
+        name="tp2-model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/tp2",
+        backend="vLLM",
+        backend_parameters=["--tensor-parallel-size=2"],
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+    )
+    seen_tp2 = []
+
+    class _TP2Selector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        async def select_candidates(self, workers):
+            seen_tp2.append(len(workers))
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=workers[0],
+                    gpu_indexes=[0, 1],
+                    computed_resource_claim=ComputedResourceClaim(),
+                )
+            ]
+
+    with (
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value=set()),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+    ):
+        tp2_cands = await scheduler._select_candidates_for_fleet(
+            MagicMock(),
+            _TP2Selector(),
+            tp2_model,
+            fleet,
+            [],
+            False,
+            [],
+            allow_overcommit=False,
+            placed_bands=[],
+            all_workers=fleet,
+            role=None,
+            topology=None,
+            proximity=None,
+            exclude_instance_id=None,
+            backend_family="vLLM",
+            retiring_by_worker=None,
+        )
+    assert seen_tp2 == [128]
+    assert len(tp2_cands) == 1
+    assert tp2_cands[0].gpu_indexes == [0, 1]
+
+    # CPU-only deployments (either cpu_only=True or GGUF --gpu-layers=0) accept
+    # 0-GPU candidates on the initial sample without falling back to the full fleet.
+    cpu_model = Model(
+        id=2,
+        name="cpu-gguf",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/gguf",
+        huggingface_filename="m.gguf",
+        backend="llama-box",
+        backend_parameters=["--gpu-layers=0"],
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+    )
+    assert (
+        scheduler._expected_best_tier_gpu_count(cpu_model, backend_family="llama-box")
+        == 0
+    )
+    assert scheduler._expected_best_tier_gpu_count(tp2_model, cpu_only=True) == 0
+
+    seen_cpu = []
+
+    class _CPUSelector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        async def select_candidates(self, workers):
+            seen_cpu.append(len(workers))
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=workers[0],
+                    gpu_indexes=[],
+                    computed_resource_claim=ComputedResourceClaim(
+                        offload_layers=0, total_layers=32
+                    ),
+                )
+            ]
+
+    with (
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value=set()),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+    ):
+        cpu_cands = await scheduler._select_candidates_for_fleet(
+            MagicMock(),
+            _CPUSelector(),
+            cpu_model,
+            fleet,
+            [],
+            False,
+            [],
+            allow_overcommit=False,
+            placed_bands=[],
+            all_workers=fleet,
+            role=None,
+            topology=None,
+            proximity=None,
+            exclude_instance_id=None,
+            backend_family="llama-box",
+            retiring_by_worker=None,
+        )
+    assert seen_cpu == [128]
+    assert len(cpu_cands) == 1
+    assert cpu_cands[0].gpu_indexes == []
+
 
 @pytest.mark.asyncio
 async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_path):
