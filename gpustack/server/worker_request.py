@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import math
+import os
 import time
 from typing import (
     AsyncGenerator,
@@ -367,6 +368,22 @@ def _remaining_timeout(
     )
 
 
+_PROXY_ENV_KEYS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+)
+
+_DEFAULT_GET_ENV_PROXY = aiohttp.helpers.get_env_proxy_for_url
+
+
+def _has_proxy_env_vars() -> bool:
+    return any(os.environ.get(key) for key in _PROXY_ENV_KEYS)
+
+
 def _resolve_env_proxy(
     url: str,
 ) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
@@ -382,6 +399,11 @@ async def _resolve_env_proxy_async(
     timeout: aiohttp.ClientTimeout,
 ) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
     """Resolve environment proxy config off the event loop within the timeout budget."""
+    if (
+        aiohttp.helpers.get_env_proxy_for_url is _DEFAULT_GET_ENV_PROXY
+        and not _has_proxy_env_vars()
+    ):
+        return None, None
     coro = asyncio.to_thread(_resolve_env_proxy, url)
     budget = _dns_check_timeout(timeout)
     if budget is not None:

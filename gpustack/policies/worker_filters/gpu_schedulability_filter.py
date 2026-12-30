@@ -235,6 +235,13 @@ class GPUSchedulabilityFilter(WorkerFilter):
                 candidates.append(worker)
                 continue
 
+            if not getattr(worker, "gpu_device_configs", None) and not label_selector:
+                device_count = len(devices)
+                total_schedulable_before_label += device_count
+                total_gpus_after += device_count
+                candidates.append(worker)
+                continue
+
             (
                 eligible_gpus,
                 maintenance_excluded,

@@ -236,6 +236,7 @@ class BackendFrameworkFilter(WorkerFilter):
 
         # Check if model has specified backend_version
         has_backend_version = self.model.backend_version is not None
+        support_cache: Dict[Tuple[str, Optional[str], Optional[str]], bool] = {}
 
         for worker in workers:
             # Get and deduplicate query conditions from worker's GPU devices
@@ -248,14 +249,19 @@ class BackendFrameworkFilter(WorkerFilter):
             for gpu_type, runtime_version, backend_version, variant in query_conditions:
                 # Check framework compatibility
 
-                # Get supported runners for this GPU configuration
-                is_supported = await self._has_supported_runners(
-                    inference_backends,
-                    overrides,
-                    gpu_type,
-                    backend_version,
-                    variant,
-                )
+                # Get supported runners for this GPU configuration (memoized per pass)
+                support_key = (gpu_type, backend_version, variant)
+                if support_key in support_cache:
+                    is_supported = support_cache[support_key]
+                else:
+                    is_supported = await self._has_supported_runners(
+                        inference_backends,
+                        overrides,
+                        gpu_type,
+                        backend_version,
+                        variant,
+                    )
+                    support_cache[support_key] = is_supported
 
                 # Check version compatibility
                 if has_backend_version:
