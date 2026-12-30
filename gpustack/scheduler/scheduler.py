@@ -170,7 +170,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
-from gpustack.utils.unit import byte_to_gib, cores_to_millicores
+from gpustack.utils.unit import cores_to_millicores
 from gpustack.utils.model_instance_workers import (
     bound_sglang_routing_plan,
     get_model_instance_workloads,
@@ -1538,6 +1538,16 @@ async def _hydrate_workers_by_ids(
             workers.append(cached if cached is not None else worker)
         if start + _WORKER_HYDRATE_CHUNK_SIZE < len(missing_ids):
             await asyncio.sleep(0)
+    return _order_workers_by_ids(workers, worker_ids)
+
+
+def _order_workers_by_ids(
+    workers: List[Worker], worker_ids: Sequence[int]
+) -> List[Worker]:
+    order: Dict[int, int] = {}
+    for wid in worker_ids:
+        order.setdefault(wid, len(order))
+    workers.sort(key=lambda w: order.get(getattr(w, "id", None), len(order)))
     return workers
 
 
@@ -4421,14 +4431,19 @@ async def _select_candidates(
         and not isinstance(candidates_selector, SGLangResourceFitSelector)
     ):
         from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+            format_sglang_smg_ram_message,
             reserve_sglang_smg_ram,
         )
 
+        rejected = candidates
         candidates = reserve_sglang_smg_ram(candidates, candidates_selector)
         if not candidates:
             messages.append(
-                f"The primary Worker requires an additional "
-                f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
+                format_sglang_smg_ram_message(
+                    rejected,
+                    candidates_selector,
+                    router_memory=ROUTER_DEFAULT_MEMORY,
+                )
             )
 
     return candidates

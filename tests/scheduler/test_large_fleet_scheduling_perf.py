@@ -1168,6 +1168,75 @@ async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_
 
 
 @pytest.mark.asyncio
+async def test_hydrate_workers_by_ids_preserves_requested_order_with_partial_cache(
+    tmp_path,
+):
+    """Hydrated Workers stay in the caller's ID order when mixing cache hits and DB reads."""
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        await server_cache.cache.clear()
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            for wid in (1, 2, 3):
+                s.add(_make_worker(wid))
+            await s.commit()
+
+        async with factory() as s:
+            await scheduler._hydrate_workers_by_ids(s, [2])
+
+        assert (
+            server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 2) is not None
+        )
+        assert server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 1) is None
+        assert server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 3) is None
+
+        fetched_chunks = []
+        orig_all_by_ids = Worker.all_by_ids
+
+        async def _spy_all_by_ids(session, ids, *args, **kwargs):
+            fetched_chunks.append(list(ids))
+            return await orig_all_by_ids(session, ids, *args, **kwargs)
+
+        async with factory() as s:
+            light_workers = await scheduler._load_light_worker_summaries(s)
+            light_by_id = {w.id: w for w in light_workers}
+            with patch.object(Worker, "all_by_ids", side_effect=_spy_all_by_ids):
+                assert [
+                    w.id
+                    for w in await scheduler._hydrate_workers_by_ids(
+                        s, [1, 2, 3], light_by_id=light_by_id
+                    )
+                ] == [1, 2, 3]
+            assert fetched_chunks == [[1, 3]]
+            assert [
+                w.id
+                for w in await scheduler._hydrate_workers_by_ids(
+                    s, [3, 1, 2], light_by_id=light_by_id
+                )
+            ] == [3, 1, 2]
+
+        # Duplicate requested IDs must not make unknown IDs tie with later IDs.
+        unordered = [
+            SimpleNamespace(id=99),
+            SimpleNamespace(id=20),
+            SimpleNamespace(id=10),
+        ]
+        assert [
+            w.id for w in scheduler._order_workers_by_ids(unordered, [10, 10, 20])
+        ] == [10, 20, 99]
+    finally:
+        await server_cache.cache.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_ready_worker_fallback_when_overflow_has_better_strategy_rank():
     # Scenario 1 (SPREAD 1->2): 150 idle 24GB workers (1..150) + 50 80GB workers
     # (151..200). Worker 151 holds replica 1 and READY files; model needs 70GB so

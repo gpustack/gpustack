@@ -1653,6 +1653,316 @@ async def test_manual_router_promotion_preserves_worker_resources(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize(
+    "parameters, run_command",
+    [
+        (["--tp=2", "--pp-size=2", "--attn-dp-size=2"], None),
+        (["--attn-dp-size=2"], "--tp={{gpu_count}} --pp-size=2"),
+    ],
+    ids=["fixed-tp", "template-tp"],
+)
+@pytest.mark.parametrize(
+    "sizes",
+    [(52, 52), (54, 52), (50, 52)],
+    ids=["equal-vram", "a-more-vram", "b-more-vram"],
+)
+async def test_manual_router_overcommit_fallback_is_order_and_vram_independent(
+    config, order, parameters, run_command, sizes
+):
+    """With one manual replica and insufficient engine RAM on Worker a, the
+    fallback selects Worker b as primary in every input order and VRAM tiebreak."""
+    size_by_name = dict(zip(("a", "b"), sizes))
+    workers = _workers_of({name: (2, size_by_name[name]) for name in order})
+    for worker in workers:
+        if worker.name == "a":
+            worker.system_reserved.ram = worker.status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=parameters,
+        run_command=run_command,
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+
+    [candidate] = await selector.select_candidates(workers)
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.name == "b"
+    assert follower.worker_name == "a"
+    assert candidate.overcommit is True
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+    assert follower.computed_resource_claim.ram == GIB
+    assert (
+        "Worker a requires 1.0 GiB of RAM, but only 0.0 GiB is allocatable."
+        in " ".join(selector.get_messages())
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sizes",
+    [(52, 52, 52), (54, 52, 50)],
+    ids=["equal-vram", "lowest-vram-last"],
+)
+@pytest.mark.parametrize(
+    "gpus_per_replica, pp_size",
+    [(4, 2), (6, 3)],
+    ids=["two-of-three", "all-three"],
+)
+async def test_manual_router_overcommit_fallback_promotes_last_of_three_workers(
+    config, sizes, gpus_per_replica, pp_size
+):
+    """When only the third Worker can host SMG, fallback promotes it first."""
+    workers = _workers_of(
+        {name: (2, size) for name, size in zip(("a", "b", "c"), sizes)}
+    )
+    for worker in workers[:2]:
+        worker.system_reserved.ram = worker.status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", f"--pp-size={pp_size}", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(
+            gpu_ids=_gpu_ids(workers), gpus_per_replica=gpus_per_replica
+        ),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+
+    [candidate] = await selector.select_candidates(workers)
+    assert candidate.worker.name == "c"
+    if gpus_per_replica == 4:
+        assert candidate.subordinate_workers[0].worker_name == "a"
+    assert candidate.overcommit is True
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+
+
+@pytest.mark.asyncio
+async def test_manual_router_main_worker_promotion_keeps_overcommit_warning(
+    config, caplog
+):
+    """Promoting GPUSTACK_MAIN_WORKER in fallback keeps the overcommit warning."""
+    workers = _workers_of({"a": (2, 52), "b": (2, 54)})
+    workers[1].system_reserved.ram = workers[1].status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env.update(
+        GPUSTACK_MAIN_WORKER="a", GPUSTACK_MODEL_RAM_CLAIM=str(GIB)
+    )
+
+    with caplog.at_level("INFO"):
+        [candidate] = await selector.select_candidates(workers)
+    assert candidate.worker.name == "a"
+    assert candidate.overcommit is True
+    assert (
+        "Worker b requires 1.0 GiB of RAM, but only 0.0 GiB is allocatable."
+        in " ".join(selector.get_messages())
+    )
+    assert "GPUSTACK_MAIN_WORKER selects a as the primary Worker." in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_manual_router_main_worker_promotion_respects_distributed_limit(
+    config, caplog
+):
+    """Fallback does not promote GPUSTACK_MAIN_WORKER when it is ineligible."""
+    workers = _workers_of({"a": (2, 52), "b": (2, 54)})
+    workers[1].system_reserved.ram = workers[1].status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env.update(
+        GPUSTACK_MAIN_WORKER="a", GPUSTACK_MODEL_RAM_CLAIM=str(GIB)
+    )
+    existing = ModelInstance(
+        id=20,
+        worker_id=workers[0].id,
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=99)]
+        ),
+    )
+    existing.model = new_model(
+        2, "other", huggingface_repo_id="org/other", backend=BackendEnum.SGLANG
+    )
+    selector._model_instances.append(existing)
+
+    assert await selector.select_candidates(workers) == []
+    assert "Skipping GPUSTACK_MAIN_WORKER promotion to a" in caplog.text
+    messages = " ".join(selector.get_messages())
+    assert "only one distributed SGLang instance" in messages
+    assert "Worker 'a'" in messages
+
+
+def test_format_sglang_smg_ram_message_multi_candidate_summary(config):
+    """Multi-candidate SMG rejection summarizes up to three distinct Workers."""
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+        format_sglang_smg_ram_message,
+    )
+
+    workers = _workers_of({name: (1, 16) for name in ("a", "b", "c", "d")})
+    for idx, worker in enumerate(workers):
+        worker.system_reserved.ram = worker.status.memory.total - idx * 512 * 1024**2
+    selector = _selector(config, workers, {}, GIB, 0.5, managed_sglang=True)
+    candidates = [
+        ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_indexes=[0],
+            computed_resource_claim=ComputedResourceClaim(ram=GIB),
+        )
+        for worker in workers
+    ]
+
+    two_msg = format_sglang_smg_ram_message(candidates[:2], selector)
+    assert (
+        "Worker a requires 3.0 GiB of RAM, but only 0.0 GiB is allocatable" in two_msg
+    )
+    assert (
+        "Worker b requires 3.0 GiB of RAM, but only 0.5 GiB is allocatable" in two_msg
+    )
+    assert " more." not in two_msg
+
+    four_msg = format_sglang_smg_ram_message(candidates, selector)
+    assert (
+        "Worker c requires 3.0 GiB of RAM, but only 1.0 GiB is allocatable" in four_msg
+    )
+    assert "Worker d" not in four_msg
+    assert "; and 1 more." in four_msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order, ram_gib_by_name, env, expected_worker, expected_avail",
+    [
+        (("a", "b"), {"a": 0, "b": 1}, {}, "a", "0 GiB"),
+        (("b", "a"), {"a": 0, "b": 1}, {}, "b", "1 GiB"),
+        (("a", "b"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0 GiB"),
+        (("b", "a"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0 GiB"),
+    ],
+    ids=["no-host-ab", "no-host-ba", "pinned-a-ab", "pinned-a-ba"],
+)
+async def test_manual_router_overcommit_fallback_rejects_when_no_worker_fits_and_names_worker(
+    config, order, ram_gib_by_name, env, expected_worker, expected_avail
+):
+    """When no eligible primary fits SMG, rejection names it and its free RAM."""
+    workers = _workers_of({name: (2, 52) for name in order})
+    for worker in workers:
+        free_gib = ram_gib_by_name[worker.name]
+        if free_gib < 64:
+            worker.system_reserved.ram = worker.status.memory.total - free_gib * GIB
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env.update(env, GPUSTACK_MODEL_RAM_CLAIM=str(GIB))
+
+    assert await selector.select_candidates(workers) == []
+    messages = " ".join(selector.get_messages())
+    assert "RAM for SMG" in messages
+    assert f"Worker {expected_worker}" in messages
+    assert "3 GiB" in messages
+    assert expected_avail in messages
+
+
+def test_promote_manual_router_primary_handles_missing_status_and_selection(config):
+    """Promotion handles None worker status and None _selected_gpu_workers cleanly."""
+    workers = _workers_of({"a": (2, 52), "b": (2, 52)})
+    workers[0].status = None
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers[1:]), gpus_per_replica=4),
+    )
+    selector._selected_gpu_workers = None
+    selector._model.env["GPUSTACK_MAIN_WORKER"] = "a"
+
+    ranked = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked] == ["a", "b"]
+
+    selector._selected_gpu_workers = ["a", "b"]
+    selector._selected_gpu_indexes_by_gpu_type_and_worker = {"cuda": {"b": [0, 1]}}
+    ranked_pinned = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_pinned] == ["a", "b"]
+
+    selector._model.env.pop("GPUSTACK_MAIN_WORKER")
+    ranked_auto = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_auto] == ["a", "b"]
+
+    # With exact_total False -> True across remaining reported GPUs, valid Worker promotes.
+    selector._gpu_count = 2
+    ranked_exact = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_exact] == ["b", "a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+async def test_manual_router_overcommit_fallback_still_rejects_two_replicas(
+    config, order
+):
+    """Multi-replica manual placement still rejects overcommit in both orders."""
+    workers = _workers_of({name: (2, 52) for name in order})
+    for worker in workers:
+        if worker.name == "a":
+            worker.system_reserved.ram = worker.status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        replicas=2,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env["GPUSTACK_MODEL_RAM_CLAIM"] = str(GIB)
+
+    assert await selector.select_candidates(workers) == []
+    assert "does not allow overcommit" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pinned", [2, 3])
 @pytest.mark.parametrize("shortage", ["ram", "vram"])
 async def test_manual_balance_does_not_introduce_overcommit(config, pinned, shortage):

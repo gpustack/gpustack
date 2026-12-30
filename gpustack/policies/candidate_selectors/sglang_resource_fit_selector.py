@@ -116,6 +116,67 @@ def reserve_sglang_smg_ram(
     return result
 
 
+def format_sglang_smg_ram_message(
+    candidates: List[ModelInstanceScheduleCandidate],
+    selector: ScheduleCandidatesSelector,
+    *,
+    router_memory: Optional[int] = None,
+) -> str:
+    """Describe why no candidate primary Worker can host the managed Router."""
+    reserve = ROUTER_DEFAULT_MEMORY if router_memory is None else router_memory
+    reserve_gib = byte_to_gib(reserve)
+    get_allocatable = (
+        selector.get_worker_allocatable_resource
+        if isinstance(selector, ScheduleCandidatesSelector)
+        else None
+    )
+    entries: List[Tuple[str, int, int]] = []
+    seen_workers: set = set()
+    if get_allocatable is not None:
+        for candidate in candidates:
+            if not isinstance(candidate, ModelInstanceScheduleCandidate):
+                continue
+            worker = candidate.worker
+            worker_key = worker.id if worker.id is not None else worker.name
+            if worker_key in seen_workers:
+                continue
+            seen_workers.add(worker_key)
+            total_ram = (candidate.computed_resource_claim.ram or 0) + reserve
+            available = get_allocatable(worker, candidate.gpu_type)
+            entries.append((worker.name, total_ram, available.ram or 0))
+
+    if len(entries) == 1:
+        worker_name, total_ram, available_ram = entries[0]
+        return (
+            f"The primary Worker {worker_name} requires an additional "
+            f"{reserve_gib:g} GiB of RAM for SMG ({byte_to_gib(total_ram):g} GiB total, "
+            f"but only {byte_to_gib(available_ram):g} GiB is allocatable)."
+        )
+    if entries:
+        max_named = 3
+        parts = [
+            f"Worker {name} requires {byte_to_gib(total)} GiB of RAM, "
+            f"but only {byte_to_gib(avail)} GiB is allocatable"
+            for name, total, avail in entries[:max_named]
+        ]
+        summary = "; ".join(parts)
+        if len(entries) > max_named:
+            summary += f"; and {len(entries) - max_named} more"
+        return (
+            f"The primary Worker requires an additional {reserve_gib:g} GiB of RAM "
+            f"for SMG: {summary}."
+        )
+    return (
+        f"The primary Worker requires an additional "
+        f"{reserve_gib:g} GiB of RAM for SMG."
+    )
+
+
+def _worker_gpu_count(worker: Worker) -> int:
+    """Return the number of reported GPU devices on a Worker, or 0 if unavailable."""
+    return len(worker.status.gpu_devices or []) if worker.status else 0
+
+
 logger = logging.getLogger(__name__)
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
 _EVENT_ACTION_VRAM_EXHAUSTED = "vram_exhausted"
@@ -790,12 +851,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._is_diffusion:
             candidates = [c for c in candidates if self._fits_parallelism(c)]
         if self._managed_sglang and candidates:
+            rejected = candidates
             candidates = reserve_sglang_smg_ram(candidates, self)
             if not candidates:
-                self._add_message(
-                    "The primary Worker requires an additional "
-                    f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
-                )
+                self._add_message(format_sglang_smg_ram_message(rejected, self))
         return candidates
 
     def _compute_ram_claim(
@@ -1052,7 +1111,83 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> List[Worker]:
         return self._prefer_balanced_manual_pool(
             workers, gpu_memory_utilization, gpu_type
-        ) or super()._rank_manual_workers(workers, gpu_memory_utilization, gpu_type)
+        ) or self._promote_manual_router_primary(
+            super()._rank_manual_workers(workers, gpu_memory_utilization, gpu_type),
+            gpu_memory_utilization,
+            gpu_type,
+        )
+
+    def _promote_manual_router_primary(
+        self,
+        workers: List[Worker],
+        fraction: float,
+        gpu_type: Optional[str],
+        *,
+        split_stages: bool = False,
+    ) -> List[Worker]:
+        """Place a Worker able to host the managed Router first in manual fallback ranking."""
+        if not self._managed_sglang or len(workers) < 2:
+            return workers
+
+        pins = self._selected_gpu_indexes_by_gpu_type_and_worker.get(gpu_type, {})
+        available_keys = (
+            None
+            if split_stages
+            else {
+                w.id if w.id is not None else w.name
+                for w in self._available_manual_workers(workers)
+            }
+        )
+
+        def is_eligible(worker: Worker) -> bool:
+            key = worker.id if worker.id is not None else worker.name
+            if available_keys is not None and key not in available_keys:
+                return False
+            width = _worker_gpu_count(worker)
+            return width > 0 and (
+                split_stages or len(pins.get(worker.name, [])) == width
+            )
+
+        preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
+        if (
+            preferred
+            and self._selected_gpu_workers
+            and preferred in self._selected_gpu_workers
+        ):
+            for index, worker in enumerate(workers):
+                if worker.name != preferred:
+                    continue
+                if index == 0:
+                    return workers
+                if not is_eligible(worker):
+                    logger.warning(
+                        "Skipping GPUSTACK_MAIN_WORKER promotion to %s because it is "
+                        "not eligible as a manual primary Worker.",
+                        preferred,
+                    )
+                    return workers
+                logger.info(
+                    "GPUSTACK_MAIN_WORKER selects %s as the primary Worker.", preferred
+                )
+                return [worker, *workers[:index], *workers[index + 1 :]]
+            return workers
+
+        lead_width = _worker_gpu_count(workers[0])
+        exact_total = (
+            self._gpu_count is not None
+            and sum(_worker_gpu_count(w) for w in workers) == self._gpu_count
+        )
+        for require_lead_width in (True, False) if exact_total else (True,):
+            for index, worker in enumerate(workers):
+                if require_lead_width and _worker_gpu_count(worker) != lead_width:
+                    continue
+                if is_eligible(worker) and self._manual_worker_ram_fits(
+                    worker, fraction, gpu_type, reserve_router=True
+                ):
+                    if index == 0:
+                        return workers
+                    return [worker, *workers[:index], *workers[index + 1 :]]
+        return workers
 
     def _prefer_balanced_manual_pool(
         self,
@@ -1448,12 +1583,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return []
         ranked = self._prefer_balanced_manual_pool(
             available, gpu_memory_utilization, gpu_type, split_stages=True
-        ) or sorted(
-            available,
-            key=lambda worker: self._manual_stage_sort_key(
-                worker, gpu_memory_utilization, gpu_type
+        ) or self._promote_manual_router_primary(
+            sorted(
+                available,
+                key=lambda worker: self._manual_stage_sort_key(
+                    worker, gpu_memory_utilization, gpu_type
+                ),
+                reverse=True,
             ),
-            reverse=True,
+            gpu_memory_utilization,
+            gpu_type,
+            split_stages=True,
         )
         return [
             _create_candidate(
