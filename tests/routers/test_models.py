@@ -3246,6 +3246,47 @@ async def test_overwrite_preserves_renamed_primary_route(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("address", ["rn-llm-a", "custom-route"])
+async def test_overwrite_preserves_a_retargeted_primary_route(
+    engine, no_gpu_lookup, address
+):
+    from gpustack.routes.model_routes import update_model_route_target
+    from gpustack.schemas.model_routes import ModelRouteTargetUpdateWithPlugins
+
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        result = await _import(session, ctx, _routed_deployment(with_lora=False))
+        model_id = result.items[0].id
+        (other,) = await _seed(session, _model_row("other"))
+        primary = await ModelRoute.one_by_field(session, "created_model_id", model_id)
+        target = await ModelRouteTarget.one_by_field(session, "route_id", primary.id)
+        route_id, other_id = primary.id, other.id
+        primary.name = target.route_name = address
+        await session.commit()
+        await update_model_route_target(
+            target.id,
+            session,
+            ctx,
+            ModelRouteTargetUpdateWithPlugins(model_id=other_id, weight=100),
+        )
+
+        exported = await export_models(
+            session, ctx, DeploymentExportRequest(ids=[model_id])
+        )
+        (entry,) = _entries(exported)
+        assert entry["enable_model_route"] is True
+        entry["description"] = "edited"
+        doc = yaml.safe_dump(entry)
+        plan = await _import(session, ctx, doc, dry_run=True)
+        assert plan.valid and _plan(plan) == [("rn-llm-a", "update", ["description"])]
+        await _import(session, ctx, doc, overwrite=["rn-llm-a"])
+        assert await _route_names(session) == [address]
+        await session.refresh(target)
+        assert (target.route_id, target.model_id) == (route_id, other_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lora_route_name", ["rn-llm-a:sql", "sql-alias"])
 async def test_lora_only_routes_never_count_as_primary(
     engine, no_gpu_lookup, lora_route_name

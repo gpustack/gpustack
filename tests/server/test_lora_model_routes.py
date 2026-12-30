@@ -427,6 +427,62 @@ async def test_adapter_cleanup_notifies_plugins_for_the_removed_object(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remaining", ["base", "adapter", "other"])
+async def test_target_delete_event_preserves_a_live_creator_binding(
+    session, monkeypatch, remaining
+):
+    from gpustack.server import controllers
+
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    sibling = ModelRouteTarget(
+        name="sibling",
+        route_id=child.id,
+        route_name=child.name,
+        model_id=model.id,
+        state=TargetStateEnum.UNAVAILABLE,
+    )
+    model.lora_list = []
+    if remaining == "adapter":
+        await _add_primary(session, model)
+        sibling.overridden_model_name = "qwen3:extra"
+        model.lora_list = [LoraListEntry(lora_name="extra")]
+    elif remaining == "other":
+        await _share_route(session, child)
+        # A soft-deleted sibling does not keep the creator attached.
+        sibling.deleted_at = child.created_at
+    session.add(sibling)
+    await session.commit()
+
+    published = AsyncMock()
+    monkeypatch.setattr(controllers.event_bus, "publish", published)
+    assert await cleanup_orphan_lora_routes(session, model)
+    await session.commit()
+    (event,) = [
+        call.args[1]
+        for call in published.call_args_list
+        if call.args[0] == ModelRouteTarget.__name__.lower()
+        and call.args[1].type == controllers.EventType.DELETED
+    ]
+    monkeypatch.setattr(
+        controllers,
+        "async_session",
+        lambda: AsyncSession(session.bind, expire_on_commit=False),
+    )
+    await controllers.ModelRouteTargetController(None)._reconcile(event)
+    await session.refresh(child)
+    assert child.created_model_id == (None if remaining == "other" else model.id)
+
+    if remaining == "adapter":
+        model.name = "new"
+        await reconcile_lora_model_routes(session, model)
+        await session.commit()
+        await session.refresh(sibling)
+        assert sibling.overridden_model_name == "new:extra"
+        assert await ModelRoute.one_by_field(session, "name", "new:extra") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("startup", [False, True])
 async def test_cleanup_keeps_an_adapter_route_serving_other_targets(session, startup):
     from gpustack.server.server import Server

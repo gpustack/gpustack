@@ -92,14 +92,16 @@ async def load_deployment_routes(
 
 def is_primary_route(model: Model, route: ModelRoute) -> bool:
     """A route can serve the base model and an adapter at the same address."""
-    if route.owner_principal_id != model.owner_principal_id:
+    if (
+        route.owner_principal_id != model.owner_principal_id
+        or route.created_model_id != model.id
+    ):
         return False
-    if not route.route_targets:
-        return route.name == model.name or ":" not in route.name
-    return any(
-        target.model_id == model.id and target.overridden_model_name is None
-        for target in route.route_targets
-    )
+    own_targets = [t for t in route.route_targets if t.model_id == model.id]
+    if own_targets:
+        return any(t.overridden_model_name is None for t in own_targets)
+    # A primary edited in place can point entirely at other deployments.
+    return route.name == model.name or ":" not in route.name
 
 
 def has_primary_route(model: Model, routes: List[ModelRoute]) -> bool:
