@@ -1921,6 +1921,9 @@ async def test_legacy_update_cannot_enable_managed_path(report_api):
 @pytest.mark.asyncio
 async def test_create_cannot_bypass_manifest_registration(report_api):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -3683,6 +3686,9 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     payload["distributed_servers"]["workloads"] = None
     payload['distributed_servers'].update(intent)
@@ -3698,6 +3704,10 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
 @pytest.mark.parametrize('method', ['POST', 'PUT'])
 async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
     api = report_api
+    if method == 'POST':
+        api.ctx.user.kind = PrincipalType.USER
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode='json')
     payload['name'] = 'router-7-1-rr'
     payload['distributed_servers'] = None

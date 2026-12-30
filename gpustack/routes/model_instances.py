@@ -60,6 +60,7 @@ from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId, MAX_DATABASE_ID, Pagination
 from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.api.auth import is_server_token_principal
 from gpustack.api.tenant import (
     TenantContext,
     assert_resource_visible,
@@ -1856,12 +1857,27 @@ def _apply_authoritative_worker_addresses(
                     setattr(sub, field, None)
 
 
+def _is_scoped_system_principal(user) -> bool:
+    """Whether ``user`` is a scoped SYSTEM principal (worker or cluster),
+    rather than a user or the legacy platform server token."""
+    return getattr(user, "kind", None) == PrincipalType.SYSTEM and not (
+        hasattr(user, "id")
+        and user.id is None
+        and isinstance(getattr(user, "name", None), str)
+        and is_server_token_principal(user)
+    )
+
+
 @router.post("", response_model=ModelInstancePublic)
 async def create_model_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     model_instance_in: ModelInstanceCreate,
 ):
+    if _is_scoped_system_principal(ctx.user):
+        raise ForbiddenException(
+            message="Service accounts cannot create model instances"
+        )
     if model_instance_in.model_id is None:
         raise NotFoundException(message="Model not found")
     if model_instance_in.pd_revision_id is not None:
@@ -3210,7 +3226,7 @@ async def _check_runtime_report_launch_binding(
 
 
 async def _locked_reporting_worker(session, ctx):
-    worker = ctx.user.worker
+    worker = getattr(ctx.user, "worker", None)
     if ctx.user.kind != PrincipalType.SYSTEM or worker is None:
         return None
     return await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
@@ -3352,13 +3368,17 @@ async def _prepare_snapshot_update(
     )
     if health_snapshot and unmanaged:
         _legacy_snapshot_readiness(model_instance, model_instance_in, current_worker)
-    reporting_worker = (
-        getattr(ctx.user, "worker", None)
-        if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
-        # Persisted SYSTEM principals always have id; server-token principals use id=None.
-        and getattr(ctx.user, "id", None) is not None
-        else None
-    )
+    if _is_scoped_system_principal(ctx.user):
+        reporting_worker = getattr(ctx.user, "worker", None)
+        if (
+            reporting_worker is None
+            or getattr(reporting_worker, "deleted_at", None) is not None
+        ):
+            raise ForbiddenException(
+                message="A bound Worker is required to update model instances"
+            )
+    else:
+        reporting_worker = None
     allow_dynamic_vgpu_rekey = False
     if reporting_worker is not None and unmanaged:
         model, allow_dynamic_vgpu_rekey = await _resolve_allow_dynamic_vgpu_rekey(
@@ -3403,7 +3423,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
     worker_report = (
         member_report or stop_report or health_snapshot or cpu_rejection is not None
     )
-    worker = ctx.user.worker if worker_report else None
+    worker = getattr(ctx.user, "worker", None) if worker_report else None
     current_worker = (
         await _locked_reporting_worker(session, ctx) if worker_report else None
     )
@@ -3760,6 +3780,26 @@ async def delete_model_instance(
         model_instance,
         not_found_message="Model instance not found",
     )
+    if _is_scoped_system_principal(ctx.user):
+        worker = getattr(ctx.user, "worker", None)
+        if (
+            worker is None
+            or getattr(worker, "deleted_at", None) is not None
+            or worker.cluster_id != model_instance.cluster_id
+        ):
+            raise ForbiddenException(
+                message="A Worker can only delete model instances assigned to itself"
+            )
+        if worker_id == worker.id and _placement_changed(
+            model_instance, worker_id, worker_ip, worker_ifname
+        ):
+            raise PreconditionFailedException(
+                message="Model instance placement has changed"
+            )
+        if model_instance.worker_id != worker.id:
+            raise ForbiddenException(
+                message="A Worker can only delete model instances assigned to itself"
+            )
     # Compared with the row locked above: a placement committed after the
     # caller listed the instance is seen here, and no new one can be
     # committed before the delete.

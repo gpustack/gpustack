@@ -153,32 +153,126 @@ async def test_org_member_cannot_write_instances(api, method):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "identity, allowed",
+    "identity, method, expected",
     [
-        ("admin", True),
-        ("admin_act_as", False),
-        ("legacy_system", True),
-        ("same_cluster_system", True),
-        ("other_cluster_system", False),
+        ("admin", "POST", 200),
+        ("admin", "PUT", 200),
+        ("admin_act_as", "POST", 404),
+        ("admin_act_as", "PUT", 404),
+        ("legacy_system", "POST", 200),
+        ("legacy_system", "PUT", 200),
+        ("same_cluster_worker", "POST", 403),
+        ("same_cluster_worker", "PUT", 200),
+        ("other_worker_same_cluster", "POST", 403),
+        ("other_worker_same_cluster", "PUT", 409),
+        ("cluster_system", "POST", 403),
+        ("cluster_system", "PUT", 403),
+        ("other_cluster_worker", "POST", 403),
+        ("other_cluster_worker", "PUT", 404),
     ],
 )
-@pytest.mark.parametrize("method", ["POST", "PUT"])
-async def test_privileged_identity_scope(api, identity, allowed, method):
+async def test_privileged_identity_scope(api, monkeypatch, identity, method, expected):
+    from gpustack.schemas.workers import WorkerStateEnum
+
     api.parent.owner_principal_id = 20
     api.instance.owner_principal_id = 20
+    api.instance.worker_id = 11
+    worker_rows = {
+        11: SimpleNamespace(
+            id=11,
+            name="worker-11",
+            ip="10.0.0.11",
+            advertise_address=None,
+            ifname="eth0",
+            cluster_id=1,
+            system_principal_id=7,
+            deleted_at=None,
+            state=WorkerStateEnum.READY,
+            unreachable=False,
+        ),
+        12: SimpleNamespace(
+            id=12,
+            name="worker-12",
+            ip="10.0.0.12",
+            advertise_address=None,
+            ifname="eth0",
+            cluster_id=1,
+            system_principal_id=8,
+            deleted_at=None,
+            state=WorkerStateEnum.READY,
+            unreachable=False,
+        ),
+        13: SimpleNamespace(
+            id=13,
+            name="worker-13",
+            ip="10.0.0.13",
+            advertise_address=None,
+            ifname="eth0",
+            cluster_id=2,
+            system_principal_id=10,
+            deleted_at=None,
+            state=WorkerStateEnum.READY,
+            unreachable=False,
+        ),
+    }
+    monkeypatch.setattr(
+        routes.Worker,
+        "one_by_id",
+        AsyncMock(side_effect=lambda _s, wid, **_kw: worker_rows.get(wid)),
+    )
+    monkeypatch.setattr(
+        routes.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[worker_rows[11]]),
+    )
     if identity.startswith("admin"):
         api.ctx.is_platform_admin = True
         if identity == "admin":
             api.ctx.current_principal_id = None
-    else:
-        api.ctx.user.kind = PrincipalType.SYSTEM
+    elif identity == "legacy_system":
+        api.ctx.user = SimpleNamespace(
+            id=None, name="system/worker/server", kind=PrincipalType.SYSTEM
+        )
         api.ctx.current_principal_id = None
-        if identity != "legacy_system":
-            api.ctx.scoped_cluster_id = 1 if identity == "same_cluster_system" else 2
-            api.ctx.scoped_cluster_owner_id = 20
+    else:
+        api.ctx.current_principal_id = None
+        if identity == "same_cluster_worker":
+            api.ctx.user = SimpleNamespace(
+                id=7,
+                name="system/worker/w1",
+                kind=PrincipalType.SYSTEM,
+                worker=SimpleNamespace(id=11, cluster_id=1),
+            )
+            api.ctx.scoped_cluster_id = 1
+        elif identity == "other_worker_same_cluster":
+            api.ctx.user = SimpleNamespace(
+                id=8,
+                name="system/worker/w2",
+                kind=PrincipalType.SYSTEM,
+                worker=SimpleNamespace(id=12, cluster_id=1),
+            )
+            api.ctx.scoped_cluster_id = 1
+        elif identity == "cluster_system":
+            api.ctx.user = SimpleNamespace(
+                id=9,
+                name="system/cluster/c1",
+                kind=PrincipalType.SYSTEM,
+                worker=None,
+                cluster=SimpleNamespace(id=1),
+            )
+            api.ctx.scoped_cluster_id = 1
+        else:
+            api.ctx.user = SimpleNamespace(
+                id=10,
+                name="system/worker/w3",
+                kind=PrincipalType.SYSTEM,
+                worker=SimpleNamespace(id=13, cluster_id=2),
+            )
+            api.ctx.scoped_cluster_id = 2
+        api.ctx.scoped_cluster_owner_id = 20
     response = await _request(api, method)
-    assert response.status_code == (200 if allowed else 404)
-    if not allowed:
+    assert response.status_code == expected
+    if expected != 200:
         api.create.assert_not_awaited()
         api.update.assert_not_awaited()
 
@@ -204,9 +298,23 @@ async def test_update_rejects_binding_changes(api, fields):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("full_report", [False, True])
-async def test_update_accepts_unchanged_or_omitted_binding(api, full_report):
+async def test_update_accepts_unchanged_or_omitted_binding(
+    api, monkeypatch, full_report
+):
     if full_report:
-        api.ctx.user.kind = PrincipalType.SYSTEM
+        api.instance.worker_id = 11
+        live_worker = SimpleNamespace(
+            id=11, cluster_id=1, system_principal_id=7, deleted_at=None
+        )
+        monkeypatch.setattr(
+            routes.Worker, "one_by_id", AsyncMock(return_value=live_worker)
+        )
+        api.ctx.user = SimpleNamespace(
+            id=7,
+            name="system/worker/w1",
+            kind=PrincipalType.SYSTEM,
+            worker=live_worker,
+        )
         api.ctx.scoped_cluster_id = 1
         api.ctx.scoped_cluster_owner_id = 10
         api.payload = ModelInstancePublic.model_validate(api.instance).model_dump(
@@ -254,8 +362,25 @@ async def test_user_status_update_preserves_private_snapshot(api):
 
 
 @pytest.mark.asyncio
-async def test_cluster_system_can_write_snapshot_without_exposing_it(api):
-    api.ctx.user.kind = PrincipalType.SYSTEM
+async def test_cluster_system_can_write_snapshot_without_exposing_it(api, monkeypatch):
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    api.instance.worker_id = 11
+    live_worker = SimpleNamespace(
+        id=11,
+        cluster_id=1,
+        system_principal_id=7,
+        deleted_at=None,
+        state=WorkerStateEnum.READY,
+        unreachable=False,
+    )
+    monkeypatch.setattr(routes.Worker, "one_by_id", AsyncMock(return_value=live_worker))
+    api.ctx.user = SimpleNamespace(
+        id=7,
+        name="system/worker/w1",
+        kind=PrincipalType.SYSTEM,
+        worker=live_worker,
+    )
     api.ctx.current_principal_id = None
     api.ctx.scoped_cluster_id = 1
     api.ctx.scoped_cluster_owner_id = 10
@@ -266,6 +391,194 @@ async def test_cluster_system_can_write_snapshot_without_exposing_it(api):
     assert api.instance.model_config_snapshot.env == {"TOKEN": "private-config-value"}
     assert "model_config_snapshot" not in response.json()
     assert "private-config-value" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_state", ["running", "starting"])
+@pytest.mark.parametrize(
+    "caller_worker_id, deleted, expected",
+    [
+        (10, False, 200),
+        (11, False, 200),
+        (12, False, 409),
+        (10, True, 403),
+        (None, False, 403),
+    ],
+)
+async def test_multi_node_worker_update_allows_primary_and_subordinate_only(
+    api, monkeypatch, target_state, caller_worker_id, deleted, expected
+):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    api.instance.worker_id = 10
+    api.instance.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=11)]
+    )
+    worker = (
+        SimpleNamespace(
+            id=caller_worker_id,
+            cluster_id=1,
+            system_principal_id=7,
+            deleted_at=datetime.now(timezone.utc) if deleted else None,
+            state=WorkerStateEnum.READY,
+            unreachable=False,
+        )
+        if caller_worker_id is not None
+        else None
+    )
+    monkeypatch.setattr(routes.Worker, "one_by_id", AsyncMock(return_value=worker))
+    api.ctx.user = SimpleNamespace(
+        id=7,
+        name="system/worker/test" if worker is not None else "system/cluster/c1",
+        kind=PrincipalType.SYSTEM,
+        worker=worker,
+        cluster=None if worker is not None else SimpleNamespace(id=1),
+    )
+    api.ctx.current_principal_id = None
+    api.ctx.scoped_cluster_id = 1
+    api.ctx.scoped_cluster_owner_id = 10
+
+    response = await _request(api, "PUT", state=target_state)
+    assert response.status_code == expected
+    assert api.update.await_count == int(expected == 200)
+
+
+def test_is_scoped_system_principal_handles_stubs_without_id():
+    stub_without_id = SimpleNamespace(
+        kind=PrincipalType.SYSTEM, name="system/worker/stub"
+    )
+    server_token = SimpleNamespace(
+        id=None, kind=PrincipalType.SYSTEM, name="system/worker/server"
+    )
+    assert routes._is_scoped_system_principal(stub_without_id) is True
+    assert routes._is_scoped_system_principal(server_token) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "instance_worker_id, instance_ip, params, expected",
+    [
+        # Rescheduled to another worker or unassigned after listing: 412.
+        (
+            11,
+            "192.0.2.5",
+            {"worker_id": 10, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"},
+            412,
+        ),
+        (
+            None,
+            None,
+            {"worker_id": 10, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"},
+            412,
+        ),
+        # Still on caller worker, but IP changed: 412.
+        (
+            10,
+            "192.0.2.5",
+            {"worker_id": 10, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"},
+            412,
+        ),
+        # Still on caller worker with matching placement: 200.
+        (
+            10,
+            "192.0.2.4",
+            {"worker_id": 10, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"},
+            200,
+        ),
+        # Unconditional delete or targeting another worker's instance: 403.
+        (11, "192.0.2.5", {}, 403),
+        (
+            11,
+            "192.0.2.5",
+            {"worker_id": 11, "worker_ip": "192.0.2.5", "worker_ifname": "eth0"},
+            403,
+        ),
+    ],
+)
+async def test_worker_conditional_delete_preserves_412_on_reschedule(
+    api, monkeypatch, instance_worker_id, instance_ip, params, expected
+):
+    api.instance.worker_id = instance_worker_id
+    api.instance.worker_ip = instance_ip
+    api.instance.worker_ifname = "eth0" if instance_ip else None
+    api.ctx.user = SimpleNamespace(
+        id=7,
+        name="system/worker/w10",
+        kind=PrincipalType.SYSTEM,
+        worker=SimpleNamespace(id=10, cluster_id=1, deleted_at=None),
+    )
+    api.ctx.current_principal_id = None
+    api.ctx.scoped_cluster_id = 1
+    api.ctx.scoped_cluster_owner_id = 10
+    service = MagicMock(delete=AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "ModelInstanceService", lambda session: service)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(api.app), base_url="http://server"
+    ) as client:
+        response = await client.delete("/v2/model-instances/1", params=params)
+
+    assert response.status_code == expected
+    assert service.delete.await_count == int(expected == 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_worker_id, deleted, instance_worker_id, expected",
+    [
+        (10, False, 10, 200),
+        (11, False, 10, 403),
+        (12, False, 10, 403),
+        (10, False, None, 403),
+        (10, True, 10, 403),
+        (None, False, 10, 403),
+    ],
+)
+async def test_worker_delete_requires_own_assignment(
+    api, monkeypatch, caller_worker_id, deleted, instance_worker_id, expected
+):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+
+    api.instance.worker_id = instance_worker_id
+    api.instance.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=11)]
+    )
+    worker = (
+        SimpleNamespace(
+            id=caller_worker_id,
+            cluster_id=1,
+            deleted_at=datetime.now(timezone.utc) if deleted else None,
+        )
+        if caller_worker_id is not None
+        else None
+    )
+    api.ctx.user = SimpleNamespace(
+        id=7,
+        name="system/worker/test" if worker is not None else "system/cluster/c1",
+        kind=PrincipalType.SYSTEM,
+        worker=worker,
+        cluster=None if worker is not None else SimpleNamespace(id=1),
+    )
+    api.ctx.current_principal_id = None
+    api.ctx.scoped_cluster_id = 1
+    api.ctx.scoped_cluster_owner_id = 10
+    service = MagicMock(delete=AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "ModelInstanceService", lambda session: service)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(api.app), base_url="http://server"
+    ) as client:
+        response = await client.delete("/v2/model-instances/1")
+
+    assert response.status_code == expected
+    assert service.delete.await_count == int(expected == 200)
 
 
 @pytest.mark.asyncio

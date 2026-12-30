@@ -74,6 +74,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstancesPublic,
     BackendEnum,
+    member_worker_ids,
     canonical_builtin_backend_name,
     canonicalize_changed_role_backends,
     canonicalize_model_backend_names,
@@ -4012,7 +4013,9 @@ async def _save_worker_metadata(
     """
     worker = getattr(user, "worker", None)
     if not is_server_token_principal(user) and (
-        worker is None or worker.cluster_id != model.cluster_id
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
     ):
         raise ForbiddenException(
             message="A bound Worker in the model's cluster must report metadata."
@@ -4022,6 +4025,15 @@ async def _save_worker_metadata(
     model._assert_immutable_update(
         {name: getattr(update, name) for name in update.model_fields_set}
     )
+    if not is_server_token_principal(user):
+        members = await ModelInstance.all_by_fields(
+            session,
+            fields={"model_id": model.id, "deleted_at": None},
+        )
+        if not any(worker.id in member_worker_ids(member) for member in members):
+            raise ForbiddenException(
+                message="The Worker has no active instance of this model."
+            )
     if not _worker_update_matches_backend(model, update):
         await session.commit()
         return model
@@ -4079,7 +4091,11 @@ async def _save_pd_worker_metadata(
     """Record observations without letting a Worker alter the desired plan."""
     worker = getattr(user, "worker", None)
     state = model.pd_revision_state
-    if worker is None or worker.cluster_id != model.cluster_id:
+    if (
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
+    ):
         raise ForbiddenException(
             message="A bound Worker must report its PD model metadata."
         )

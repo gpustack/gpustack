@@ -29,6 +29,8 @@ async def test_instance_update_preserves_snapshot_unless_a_replacement_is_suppli
         model_name="m1",
         source=SourceEnum.LOCAL_PATH,
         local_path="/models/m1",
+        cluster_id=1,
+        worker_id=1,
         model_config_snapshot=stored_config,
         state=ModelInstanceStateEnum.STARTING,
     )
@@ -55,9 +57,26 @@ async def test_instance_update_preserves_snapshot_unless_a_replacement_is_suppli
     monkeypatch.setattr(
         route, "ModelInstanceService", lambda _: SimpleNamespace(update=persist)
     )
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    live_worker = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=7,
+        deleted_at=None,
+        state=WorkerStateEnum.READY,
+        unreachable=False,
+    )
+    monkeypatch.setattr(route.Worker, "one_by_id", AsyncMock(return_value=live_worker))
     result = await route.update_model_instance(
         session,
-        SimpleNamespace(user=SimpleNamespace(kind=PrincipalType.SYSTEM)),
+        SimpleNamespace(
+            user=SimpleNamespace(
+                id=7,
+                kind=PrincipalType.SYSTEM,
+                worker=live_worker,
+            )
+        ),
         instance.id,
         update,
     )
