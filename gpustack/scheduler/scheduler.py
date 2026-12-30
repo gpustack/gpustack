@@ -8,7 +8,18 @@ import os
 import queue
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1599,6 +1610,105 @@ async def _load_ready_model_file_worker_ids(
         return set()
 
 
+def _add_claim_allocation(
+    wid: Optional[int],
+    claim: Any,
+    allocated_vram: Dict[int, int],
+    allocated_ram: Dict[int, int],
+) -> None:
+    if wid is None or claim is None:
+        return
+    vram = getattr(claim, "vram", None)
+    if isinstance(vram, Mapping):
+        vram_sum = sum(v for v in vram.values() if v)
+        if vram_sum:
+            allocated_vram[wid] = allocated_vram.get(wid, 0) + vram_sum
+    ram = getattr(claim, "ram", None)
+    if ram:
+        allocated_ram[wid] = allocated_ram.get(wid, 0) + ram
+
+
+def _worker_placement_stats(
+    model: Union[Model, ModelSpec],
+    model_instances: Sequence[ModelInstance],
+) -> Tuple[Dict[int, int], Dict[int, int], Dict[int, int], Dict[int, int]]:
+    model_id = getattr(model, "id", None)
+    current_counts: Dict[int, int] = {}
+    total_counts: Dict[int, int] = {}
+    allocated_vram: Dict[int, int] = {}
+    allocated_ram: Dict[int, int] = {}
+    for mi in model_instances:
+        for wid in member_worker_ids(mi):
+            total_counts[wid] = total_counts.get(wid, 0) + 1
+            if model_id is not None and mi.model_id == model_id:
+                current_counts[wid] = current_counts.get(wid, 0) + 1
+        _add_claim_allocation(
+            getattr(mi, "worker_id", None),
+            getattr(mi, "computed_resource_claim", None),
+            allocated_vram,
+            allocated_ram,
+        )
+        dist = getattr(mi, "distributed_servers", None)
+        for sw in getattr(dist, "subordinate_workers", None) or ():
+            _add_claim_allocation(
+                getattr(sw, "worker_id", None),
+                getattr(sw, "computed_resource_claim", None),
+                allocated_vram,
+                allocated_ram,
+            )
+    return current_counts, total_counts, allocated_vram, allocated_ram
+
+
+def _rank_unscoped_items(
+    model: Union[Model, ModelSpec],
+    items: Sequence[Any],
+    model_instances: Sequence[ModelInstance],
+    *,
+    key_worker_id: Callable[[Any], int],
+    key_gpu_count: Optional[Callable[[Any], int]] = None,
+    sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
+    ready_file_worker_ids: Optional[Set[int]] = None,
+) -> Tuple[List[Any], List[Any]]:
+    """Split unscoped worker candidates into a priority sample (capped at
+    ``sample_size``) and remainder using READY model file locality, allocated
+    VRAM/RAM, and placement counts."""
+    current_counts, total_counts, allocated_vram, allocated_ram = (
+        _worker_placement_stats(model, model_instances)
+    )
+    strategy = getattr(model, "placement_strategy", None)
+    is_binpack = getattr(strategy, "value", strategy) == "binpack"
+
+    def _sort_key(item: Any) -> Tuple[int, int, int, int, int, int]:
+        wid = key_worker_id(item)
+        gpus = key_gpu_count(item) if key_gpu_count is not None else 0
+        cur = current_counts.get(wid, 0)
+        tot = total_counts.get(wid, 0)
+        vram = allocated_vram.get(wid, 0)
+        ram = allocated_ram.get(wid, 0)
+        if is_binpack:
+            busy = 0 if (vram > 0 or ram > 0 or tot > 0) else 1
+            return (busy, -vram, -ram, -tot, -gpus, wid)
+        return (cur, tot, vram, ram, -gpus, wid)
+
+    ready_set = set(ready_file_worker_ids or ())
+    if ready_set:
+        ready_items = sorted(
+            (item for item in items if key_worker_id(item) in ready_set),
+            key=_sort_key,
+        )
+        other_items = sorted(
+            (item for item in items if key_worker_id(item) not in ready_set),
+            key=_sort_key,
+        )
+        selected_ready = ready_items[:sample_size]
+        overflow_ready = ready_items[sample_size:]
+        fill = max(0, sample_size - len(selected_ready))
+        return selected_ready + other_items[:fill], overflow_ready + other_items[fill:]
+
+    ordered = sorted(items, key=_sort_key)
+    return ordered[:sample_size], ordered[sample_size:]
+
+
 def _pre_rank_unscoped_worker_ids(
     model: Union[Model, ModelSpec],
     eligible_ids: Sequence[int],
@@ -1607,41 +1717,16 @@ def _pre_rank_unscoped_worker_ids(
     ready_file_worker_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[int], List[int]]:
     """Split large unscoped candidate IDs into a priority sample and remainder
-    using only lightweight placement counts and READY model file locality,
     avoiding full ``Worker.status`` hydration for the rest of the fleet unless
     the top sample fails to reach the best placement tier."""
-    model_id = getattr(model, "id", None)
-    current_counts: Dict[int, int] = {}
-    total_counts: Dict[int, int] = {}
-    for mi in model_instances:
-        for wid in member_worker_ids(mi):
-            total_counts[wid] = total_counts.get(wid, 0) + 1
-            if model_id is not None and mi.model_id == model_id:
-                current_counts[wid] = current_counts.get(wid, 0) + 1
-
-    strategy = getattr(model, "placement_strategy", None)
-    is_binpack = getattr(strategy, "value", strategy) == "binpack"
-
-    def _key(wid: int) -> Tuple[int, int, int]:
-        cur = current_counts.get(wid, 0)
-        tot = total_counts.get(wid, 0)
-        if is_binpack:
-            return (0 if tot > 0 else 1, -tot, wid)
-        return (cur, tot, wid)
-
-    ready_set = set(ready_file_worker_ids or ())
-    if ready_set:
-        ready_ids = sorted((wid for wid in eligible_ids if wid in ready_set), key=_key)
-        other_ids = sorted(
-            (wid for wid in eligible_ids if wid not in ready_set), key=_key
-        )
-        selected_ready = ready_ids[:sample_size]
-        overflow_ready = ready_ids[sample_size:]
-        fill = max(0, sample_size - len(selected_ready))
-        return selected_ready + other_ids[:fill], overflow_ready + other_ids[fill:]
-
-    ordered = sorted(eligible_ids, key=_key)
-    return ordered[:sample_size], ordered[sample_size:]
+    return _rank_unscoped_items(
+        model,
+        eligible_ids,
+        model_instances,
+        key_worker_id=lambda wid: wid,
+        sample_size=sample_size,
+        ready_file_worker_ids=ready_file_worker_ids,
+    )
 
 
 def _can_presample_scheduling_workers(
@@ -4084,44 +4169,20 @@ def _sample_unscoped_workers(
     sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
     ready_file_worker_ids: Optional[Set[int]] = None,
 ) -> List[Worker]:
-    """Pre-rank workers cheaply according to placement strategy and READY model
-    file locality, always keeping warm workers and filling up to
-    ``sample_size`` candidates for fast-path selection on large fleets."""
-    model_id = getattr(model, "id", None)
-    current_counts: Dict[int, int] = {}
-    total_counts: Dict[int, int] = {}
-    for mi in model_instances:
-        for wid in member_worker_ids(mi):
-            total_counts[wid] = total_counts.get(wid, 0) + 1
-            if model_id is not None and mi.model_id == model_id:
-                current_counts[wid] = current_counts.get(wid, 0) + 1
-
-    strategy = getattr(model, "placement_strategy", None)
-    is_binpack = getattr(strategy, "value", strategy) == "binpack"
-
-    def _rank_key(worker: Worker) -> Tuple[int, int, int, int]:
-        wid = getattr(worker, "id", 0) or 0
-        gpus = len(getattr(getattr(worker, "status", None), "gpu_devices", None) or ())
-        cur = current_counts.get(wid, 0)
-        tot = total_counts.get(wid, 0)
-        if is_binpack:
-            return (0 if tot > 0 else 1, -tot, -gpus, wid)
-        return (cur, tot, -gpus, wid)
-
-    ready_set = set(ready_file_worker_ids or ())
-    if ready_set:
-        ready_workers = sorted(
-            (w for w in workers if getattr(w, "id", None) in ready_set), key=_rank_key
-        )
-        other_workers = sorted(
-            (w for w in workers if getattr(w, "id", None) not in ready_set),
-            key=_rank_key,
-        )
-        selected_ready = ready_workers[:sample_size]
-        fill = max(0, sample_size - len(selected_ready))
-        return selected_ready + other_workers[:fill]
-
-    return sorted(workers, key=_rank_key)[:sample_size]
+    """Pre-rank workers according to placement strategy, allocated resources,
+    and READY model file locality for fast-path selection on large fleets."""
+    sampled, _ = _rank_unscoped_items(
+        model,
+        workers,
+        model_instances,
+        key_worker_id=lambda w: getattr(w, "id", 0) or 0,
+        key_gpu_count=lambda w: len(
+            getattr(getattr(w, "status", None), "gpu_devices", None) or ()
+        ),
+        sample_size=sample_size,
+        ready_file_worker_ids=ready_file_worker_ids,
+    )
+    return sampled
 
 
 async def _select_candidates_for_fleet(

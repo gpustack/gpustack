@@ -263,6 +263,38 @@ async def test_presample_ranking_and_full_fleet_fallback():
     )
     assert binpack_top[:2] == [2, 1]
 
+    # BINPACK prefers higher allocated VRAM/RAM even with fewer instances.
+    weighted_instances = [
+        SimpleNamespace(
+            model_id=2,
+            worker_id=2,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 2 * 1024**3}),
+            distributed_servers=None,
+        ),
+        SimpleNamespace(
+            model_id=3,
+            worker_id=2,
+            computed_resource_claim=ComputedResourceClaim(vram={1: 2 * 1024**3}),
+            distributed_servers=None,
+        ),
+        SimpleNamespace(
+            model_id=4,
+            worker_id=5,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 40 * 1024**3}),
+            distributed_servers=None,
+        ),
+    ]
+    weighted_ids, _ = scheduler._pre_rank_unscoped_worker_ids(
+        model_binpack, ids, weighted_instances, sample_size=3
+    )
+    assert weighted_ids[:2] == [5, 2]
+
+    weighted_workers = [_make_worker(i, gpu_count=2) for i in ids]
+    sampled_weighted = scheduler._sample_unscoped_workers(
+        model_binpack, weighted_workers, weighted_instances, sample_size=3
+    )
+    assert [w.id for w in sampled_weighted[:2]] == [5, 2]
+
     # Verify _find_and_validate_candidate hydrates remaining_hydrate_ids on None/overcommit.
     sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
     sched._config = MagicMock()
