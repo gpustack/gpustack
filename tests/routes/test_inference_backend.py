@@ -2215,6 +2215,24 @@ async def test_failed_org_seed_does_not_log_parameters(monkeypatch, caplog):
     assert 'QAMARKER' not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_other_org_seed_error_hides_parameters(monkeypatch):
+    failure = AsyncMock(
+        side_effect=DBAPIError(
+            'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'create', failure)
+    row = InferenceBackend(backend_name='vllm', owner_principal_id=7)
+
+    with pytest.raises(DBAPIError) as error:
+        await ib_route._seed_org_row(AsyncMock(), row)
+
+    assert 'driver' in str(error.value)
+    assert 'QAMARKER' not in str(error.value)
+    failure.assert_awaited_once()
+
+
 @pytest.mark.parametrize("model_cls", [InferenceBackendCreate, InferenceBackendUpdate])
 @pytest.mark.parametrize("from_json", [False, True])
 @pytest.mark.parametrize(

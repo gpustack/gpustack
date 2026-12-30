@@ -1447,9 +1447,11 @@ async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
     for _ in range(2):
         try:
             return await InferenceBackend.create(session, new_row, auto_commit=False)
-        except IntegrityError as e:
+        except StatementError as e:
             # The bound parameters can hold environment values.
             e.hide_parameters = True
+            if not isinstance(e, IntegrityError):
+                raise
             last_error = e
             # The rollback expires every instance in the session, so the
             # winner is re-read fresh instead of reusing expired state.
