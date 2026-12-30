@@ -89,6 +89,8 @@ observability_services = S6Services(
     support_pipeline=True,
 )
 log_collection_services = S6Services(S6Service("alloy"))
+managed_trace_receivers = S6Services(S6Service("alloy", [14317, 14318]))
+managed_export_bridge = S6Services(S6Service(gpustack_service_name, [19318]))
 trace_storage_services = S6Services(
     S6Service(
         "tempo",

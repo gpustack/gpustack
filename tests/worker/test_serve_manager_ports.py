@@ -32,7 +32,7 @@ from gpustack.schemas.pd_modes import (
     PDPortScopeEnum,
     PDPortSpec,
 )
-from gpustack.server.pd.mode_catalog import get_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_mode, get_pd_modes
 from gpustack.utils import network
 from gpustack.utils.model_ports import PDPortScopeUnsupportedError
 from gpustack.utils.vllm_topology import (
@@ -1553,6 +1553,15 @@ def test_sglang_component_ports_preserve_engine_and_connecting_layout(
             '40000-40012',
         ),
         ('SGLang', ['--dp=4'], [4], True, [], '40000-40003'),
+        ('SGLang', ['--dp=2', '--policy=cache_aware'], [2], True, [], '40000-40005'),
+        (
+            'SGLang',
+            ['--tp=2', '--attn-dp-size=2', '--dp-rank-policy=least_tokens'],
+            [2],
+            True,
+            [],
+            '40000-40020',
+        ),
         ('SGLang', ['--attn-dp-size=4', '--tp-size=4'], [4], True, [], '40000-40016'),
         (
             'SGLang',
@@ -1643,6 +1652,74 @@ def test_native_sglang_router_shares_its_api_without_reducing_engine_ports(
     }
     assert mi.named_ports['_sglang_connecting'].count == width
     assert model_instance_ports(mi, 1) == set(range(40000, 40002 + width))
+
+
+@pytest.mark.parametrize(
+    'options,rank_count,internal',
+    [
+        (['--dp-size=2'], 2, 1),
+        (['--tp-size=2', '--attn-dp-size=2'], 2, 14),
+        (['--data-parallel-size=4'], 4, 1),
+    ],
+)
+@pytest.mark.parametrize(
+    'policy', [[], ['--policy=cache_aware'], ['--policy=session_aware']]
+)
+def test_sglang_load_feed_reserves_distinct_per_rank_bands(
+    options, rank_count, internal, policy
+):
+    from gpustack.utils.sglang_port_layout import sglang_port_layout_for_instance
+    from gpustack.worker.port_reservations import model_instance_ports
+
+    manager = _manager()
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version='1.0.0',
+        backend_parameters=[*options, *policy, '--dp-rank-policy=least_tokens'],
+    )
+    unavailable = set()
+    for instance_id in (1, 2):
+        mi = _instance(instance_id, role=None, cards=rank_count)
+        mi.distributed_servers = DistributedServers(workloads=[])
+        manager._select_ports(
+            mi, model, BackendEnum.SGLANG, set(unavailable), PORT_RANGE
+        )
+        reserved = model_instance_ports(mi, 1)
+        assert len(reserved) == 2 + internal + 2 * rank_count
+        assert not reserved & unavailable
+        unavailable.update(reserved)
+        kv = mi.named_ports['_sglang_kv_events']
+        load = mi.named_ports['_sglang_load']
+        assert kv.count == load.count == rank_count
+        layout = sglang_port_layout_for_instance(model, mi)
+        layout.validate_runtime_port_demand(mi, options)
+        binding = layout.bind(mi, mi.worker_ip)
+        assert set(binding.declared_ports) == reserved - {
+            mi.named_ports['_sglang_smg_api'].base
+        }
+        args = layout.publisher_arguments(mi)
+        assert args[0] == '--kv-events-config'
+        assert f'tcp://127.0.0.1:{kv.base}' in args[1]
+        assert args[2:] == ['--load-publish-endpoint', f'tcp://*:{load.base}']
+
+
+def test_sglang_partial_load_range_never_publishes_an_allocation():
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version='1.0.0',
+        backend_parameters=['--dp=2', '--dp-rank-policy=least_tokens'],
+    )
+    mi = _instance(role=None, cards=2)
+    mi.distributed_servers = DistributedServers(workloads=[])
+    with pytest.raises(network.PortRangeExhaustedError):
+        _manager()._select_ports(mi, model, BackendEnum.SGLANG, set(), '40000-40005')
+    assert mi.port is None and not mi.ports and not mi.named_ports
 
 
 def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
@@ -2232,3 +2309,158 @@ def test_assign_ports_waits_when_terminating_k8s_pod_exhausts_range(monkeypatch)
     manager._clientset.model_instances.get.assert_called_once_with(
         id=2, use_cache=False
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['entrypoint', 'version', 'model', 'role', 'bound'])
+@pytest.mark.parametrize(
+    'options,rust,count',
+    [
+        ('--attn-dp-size=8', True, 16),
+        ('--attention-data-parallel-size=2', False, 14),
+        ('--dp=2 --enable-dp-attention', False, 14),
+        ('--dp=2 --enable-prefill-cp', False, 14),
+        ('--enable-nsa-prefill-context-parallel', False, 14),
+    ],
+)
+async def test_sglang_pd_command_ports_match_placement_and_launch(
+    monkeypatch, source, options, rust, count
+):
+    from unittest.mock import AsyncMock
+
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.scheduler.port_budget import member_port_requests
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.utils.command import find_last_int_parameter
+    from gpustack.worker.port_reservations import model_instance_ports
+    from tests.worker.backends.test_backend import _sglang_command_contract_backend
+
+    version = '0.5.23'
+    role = RoleSpec(name='prefill')
+    if source in ('role', 'bound'):
+        role.run_command = options
+    model = _pd_model(
+        PDModeEnum.SGLANG_MOONCAKE,
+        backend='SGLang',
+        backend_version=version,
+        owner_principal_id=17,
+        env={'SGLANG_RUST_SERVER': '1' if rust else '0'},
+        run_command=options if source == 'model' else None,
+        roles=[role, RoleSpec(name='decode')],
+    )
+    if source == 'bound':
+        model._frozen_pd_mode = get_pd_mode('sglang-mooncake')
+        model._frozen_pd_entrypoints = {'prefill': ['sglang', 'serve']}
+    definition = InferenceBackend(
+        backend_name='SGLang',
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                version: {
+                    'entrypoint': (
+                        f'sglang serve {options}' if source == 'entrypoint' else None
+                    ),
+                    'run_command': options if source == 'version' else '--tp=8',
+                }
+            }
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, 'load_backend_definition', lookup)
+    effective = role_effective_model(model, 'prefill')
+    launch, selector, _, errors = await scheduler._placement_models(
+        AsyncMock(), effective, BackendEnum.SGLANG, 'prefill'
+    )
+    assert not errors
+    for projected in (launch, selector):
+        assert (count, None) in member_port_requests(projected, 'prefill', [8])
+
+    manager = _manager()
+    manager._get_model = lambda _: effective
+    backend_lookup = manager._inference_backend_manager.get_backend_by_name
+    backend_lookup.return_value = definition
+    mi = _instance(cards=8)
+    if source == 'version':
+        # The allocator can also receive a role before the launch lookup.
+        manager._select_ports(mi, effective, BackendEnum.SGLANG, set(), PORT_RANGE)
+    else:
+        allocation, definition = manager._get_launch_model(mi)
+        manager._assign_local_ports(mi, allocation, BackendEnum.SGLANG, set())
+    if source == 'bound':
+        lookup.assert_not_awaited()
+        backend_lookup.assert_not_called()
+    else:
+        backend_lookup.assert_called_once_with('SGLang', 17)
+    band = mi.named_ports['_sglang_connecting']
+    assert band.count == count
+    assert set(range(band.base, band.base + count)) <= model_instance_ports(mi, 1)
+    backend = _sglang_command_contract_backend(None)
+    backend._model_spec, backend._model = model, effective
+    backend._model_instance = mi
+    backend._worker = SimpleNamespace(id=1, ip=mi.worker_ip)
+    backend.inference_backend = definition
+    backend._pd_injection = lambda **kwargs: None
+    backend._pd_template_variables = dict
+    entry = backend._get_configured_entrypoint(['sglang', 'serve'])
+    args, _ = backend._build_command_args(mi.port, False, True, entry)
+    offset = 15 if rust else 7
+    for argv in (args, backend._port_bindings().arguments):
+        assert (
+            find_last_int_parameter(argv, ['nccl-port'], tokenized=True)
+            == band.base + offset
+        )
+    layout = backend._port_layout()
+    layout.validate_runtime_port_demand(mi, [*entry, *args])
+    band.count -= 1
+    with pytest.raises(ValueError, match=f'{count} ports'):
+        layout.validate_runtime_port_demand(mi, [*entry, *args])
+
+
+def test_sglang_pd_port_selection_reuses_missing_launch_definition():
+    manager = _manager()
+    model = _pd_model(
+        PDModeEnum.SGLANG_MOONCAKE,
+        backend='SGLang',
+        owner_principal_id=17,
+        run_command='--attn-dp-size=2',
+    )
+    manager._get_model = lambda _: model
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    lookup.return_value = None
+    mi = _instance(cards=2)
+    launch, definition = manager._get_launch_model(mi)
+    assert definition is None
+    manager._select_ports(mi, launch, BackendEnum.SGLANG, set(), PORT_RANGE)
+    lookup.assert_called_once_with('SGLang', 17)
+    assert mi.named_ports['_sglang_connecting'].count == 14
+    assert model._sglang_pd_launch is None
+
+
+@pytest.mark.parametrize('source', ['entrypoint', 'command'])
+def test_sglang_kv_events_checks_declared_weight_layout_in_command(source):
+    from gpustack.scheduler.port_budget import member_port_requests
+
+    model = _sglang_kv_events_model(PDModeEnum.SGLANG_MOONCAKE, ['--attn-dp-size=2'])
+    role = role_effective_model(model, 'prefill')
+    if source == 'entrypoint':
+        role._frozen_pd_entrypoints = {'prefill': ['sglang', 'serve', '--tp-size=4']}
+    else:
+        role.run_command = '--tp-size=4'
+    with pytest.raises(ValueError, match='KV Events.*head node'):
+        member_port_requests(role, 'prefill', [2, 2])
+    role.backend_parameters.append('--pp-size=2')
+    assert (14, None) in member_port_requests(role, 'prefill', [2, 2])
+
+
+def test_sglang_kv_events_checks_cp_and_rank_overrides_in_launch_order():
+    from gpustack.utils.sglang_port_layout import sglang_port_layout
+
+    model = _sglang_kv_events_model(PDModeEnum.SGLANG_MOONCAKE, ['--dp=2'])
+    role = role_effective_model(model, 'prefill')
+    role._frozen_pd_entrypoints = {'prefill': ['sglang', 'serve', '--dp-size=8']}
+    role.run_command = '--enable-prefill-cp'
+    layout = sglang_port_layout(role, 'prefill', [2])
+    assert layout.kv_events and layout.ranks == 2 and layout.internal_count == 14
+    role.backend_parameters = ['--data-parallel-size=1']
+    layout = sglang_port_layout(role, 'prefill', [1])
+    assert layout.ranks == 1 and not layout.internal_count

@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from gpustack.schemas.models import Model, ModelInstance, ModelInstanceCreate
 from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
@@ -71,6 +72,22 @@ async def router_worker_ips(
     Returns:
         Worker IP addresses keyed by worker id.
     """
+    from gpustack.server.cluster_load import session_dialect_name
+
+    if session_dialect_name(session) is not None:
+        stmt = (
+            select(Worker.id, Worker.ip)
+            .where(
+                Worker.cluster_id == cluster_id,
+                Worker.deleted_at.is_(None),
+                Worker.ip.is_not(None),
+            )
+            .execution_options(autoflush=False)
+        )
+        res = await session.exec(stmt)
+        rows = res.all() if res is not None else []
+        return {wid: ip for wid, ip in rows if ip}
+
     workers = await Worker.all_by_field(session, "cluster_id", cluster_id, refresh=True)
     return {
         worker.id: worker.ip

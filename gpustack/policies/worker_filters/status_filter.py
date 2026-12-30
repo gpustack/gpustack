@@ -1,6 +1,7 @@
 import logging
 from typing import List, Tuple
 
+from gpustack.policies.base import WorkerFilter
 from gpustack.schemas.models import Model
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.utils.model_instance_workers import (
@@ -8,6 +9,16 @@ from gpustack.utils.model_instance_workers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ReportedStatusFilter(WorkerFilter):
+    async def filter(self, workers: List[Worker]) -> Tuple[List[Worker], List[str]]:
+        candidates = [worker for worker in workers if worker.status is not None]
+        if len(candidates) == len(workers):
+            return candidates, []
+        return candidates, [
+            f"Matched {len(candidates)}/{len(workers)} workers with reported status."
+        ]
 
 
 class StatusFilter:

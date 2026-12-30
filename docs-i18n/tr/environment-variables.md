@@ -17,9 +17,20 @@ Yapılandırma değerleri aşağıdaki öncelik sırasına göre uygulanır (en 
 1. Komut satırı argümanları
 2. Ortam değişkenleri
 3. Yapılandırma dosyası
-4. Varsayılan değerler
+4. Ayarlar sayfasında kaydedilmiş etkin değerler (desteklenen seçenekler için)
+5. Varsayılan değerler
 
 Bu, komut satırı argümanlarının her zaman ortam değişkenlerini geçersiz kılacağı ve ortam değişkenlerinin de yapılandırma dosyasındaki değerleri geçersiz kılacağı anlamına gelir.
+
+### Genel ve sorun giderme { #general-and-troubleshooting }
+
+Platform yöneticisi olarak **Ayarlar → Genel ve sorun giderme** bölümünü açın. Dağıtım sırasında açıkça belirtilen değerler önceliklidir ve ilgili seçenekler arayüzde salt okunur olur. Bu değerleri kaldırdıktan sonra askıya alınan ayarları yeniden uygulamak için gözden geçirip kaydedin.
+
+- **Harici sunucu URL’si** (`GPUSTACK_SERVER_EXTERNAL_URL`). Oturum açma geri çağrıları ve küme erişimi için HTTPS temel URL’sini girin. Adresi kaydettikten veya sildikten sonra **tüm sunucuları** yeniden başlatın.
+- **Varsayılan imaj kayıt defteri** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Adresi `registry.example.com:5000/team` örneğindeki gibi protokolsüz girin. Worker süreçleri varsayılan kayıt defterini kayıt sırasında alır. Değişikliğin sonraki dağıtımlarda geçerli olması için mevcut Worker süreçlerini yeniden başlatın. Kümede belirtilen kayıt defteri önceliklidir.
+- **Sunucu günlük düzeyi** (dağıtım sırasında hata ayıklama modunu `GPUSTACK_DEBUG` belirler). Her sunucu, GPUStack uygulamasının günlük düzeyindeki değişiklikleri 5 saniyede bir kontrol eder. `DEBUG` ve `TRACE` düzeylerinde hata ayıklama modu açıktır. Kapatıldığında `INFO` düzeyine dönülür. Worker günlükleri etkilenmez.
+
+GPUStack sürümünü elle kontrol etmek için **Güncellemeleri denetle** seçeneğine tıklayın. Aynı sayfada model kataloğu, yerleşik altyapılar, topluluk altyapıları, yerleşik yönlendiriciler ve KV önbellek sağlayıcıları için güncelleme kaynaklarını yönetebilirsiniz.
 
 ## GPUStack Çekirdek Ortam Değişkenleri { #gpustack-core-environment-variables }
 
@@ -106,7 +117,16 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. | `120` | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Ayarlarda saklanan kimlik bilgilerini şifreleyen Fernet anahtarı. Açıkça belirtilen değer yerel anahtardan önceliklidir. JWT imzalama anahtarından farklı bir anahtar kullanın. | (ayarlanmamış) | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Farklı sunucu sürümleri birlikte çalışırken yöneticilerin sistem ayarlarını değiştirmesini veya test etmesini engeller. Mevcut ayarlar geçerliliğini korur. | `false` | Sunucu |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Arayan tarafından sağlanan bir temel URL'yi (`/get-models`, `/test-model`, `/test-decision-model`) çevirerek sağlayıcı uç noktalarının ulaşabileceği CIDR'lerin, IP adreslerinin ve DNS adlarının izin verilenler listesi. Bir hedefe yalnızca ana bilgisayar adının adlardan birine eşit olması veya bu adlardan biriyle bitmesi (nokta sınırı) veya çözümlenen her adresin CIDR'lerden birinin içinde olması durumunda izin verilir; http(s) olmayan temel URL dahil olmak üzere diğer her şey reddedilir. Boş, kısıtlama olmadığı anlamına gelir. örneğin, `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (boş) | Sunucu |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | İşçi `/files/*` uç noktalarının `cache_dir` ile birlikte inceleyebileceği virgülle ayrılmış mutlak dizin yolları listesi. Boş olmadığında, her `/files/*` isteği sembolik bağlantılar çözümlendikten sonra listedeki dizinlerden birinin veya `cache_dir` dizininin içinde yer almalıdır; listedeki göreli yollar, `..` bölümleri ve kök dizin yok sayılır. Boş bırakıldığında `cache_dir` dışındaki mevcut `local_path` dağıtımları korunur, ancak `data_dir` altında `cache_dir` dışındaki işçi çalışma zamanı dosyalarına erişim yine de engellenir. Örneğin `/models,/mnt/nfs/models` | (boş) | İşçi |
+
+Yerleşik veritabanı kullanan bağımsız bir Docker sunucusunda anahtar belirtilmezse ilk başlatmada `<data_dir>/system_settings_key` oluşturulur ve sonraki başlatmalarda aynı dosya kullanılır. Dosyayı veritabanından ayrı yedekleyin. Şifrelenmiş ayarlar varsa GPUStack kaybolan veya bozulan anahtarı otomatik olarak değiştirmez. Özgün anahtarı yedekten geri yükleyin.
+
+Helm veya harici veritabanı kullanıyorsanız kimlik bilgilerini okuyan veya kaydeden tüm sunucularda aynı kalıcı `GPUSTACK_SYSTEM_SETTINGS_KEY` değerini kullanın. Helm’de `server.settingsKeySecretName` alanına bu anahtarı içeren Secret nesnesinin adını girin.
+
+Anahtarları yenilemek için önce tüm sunuculara `old,new`, ardından tümüne `new,old` değerini uygulayın. Gerçek anahtarları virgülle ayırın. Yazma sırasında yalnızca ilk anahtar kullanılır. Askıya alınanlar dahil, şifrelenmiş kimlik bilgileri içeren tüm grupları yeni anahtarla yeniden kaydedin. Yalnızca yeni anahtarla şifrelerinin çözülebildiğini doğruladıktan sonra eski anahtarı kaldırın. Askıya alınan grupları sırf anahtar yenilemek için etkinleştirmeyin.
 
 ### Ağ Geçidi Yapılandırması { #gateway-configuration }
 
@@ -133,6 +153,8 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Kapsam |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Yerleşik Tempo’yu koruyarak yönetilen izleme yolunu etkinleştirir. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Yönetilen günlük aktarımı için yapılandırılmış günlükleri etkinleştirir. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | GPUStack tarafından yönetilen iz aktarımını ve yerleşik Tempo'yu devre dışı bırakır. | `false` | Sunucu & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | İzleri aktarmak için harici OTLP/gRPC `host:port` adresi. Ayarlandığında varsayılan yerleşik Tempo alıcısının yerine kullanılır. | — | Sunucu & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |

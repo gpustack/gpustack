@@ -21,6 +21,8 @@ _sglang_engine_api                   | 1      | Managed Engine HTTP API.
 _sglang_connecting                   | varies | Internal communication band.
 _sglang_smg_api                      | 1      | SMG HTTP API.
 _sglang_smg_metrics                  | 1      | Legacy or unconfirmed SMG only.
+_sglang_kv_events                    | D      | Ordinary KV event publishers.
+_sglang_load                         | D      | Ordinary token load publishers.
 _vllm_external_api                   | D / 1  | Rank APIs / shared Hybrid API.
 _vllm_external_rpc                   | 1      | DP coordinator RPC.
 _vllm_mp_connecting                  | 10     | MP/DP protection window.

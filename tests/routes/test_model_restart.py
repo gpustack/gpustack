@@ -912,7 +912,13 @@ async def test_delete_bound_instance_allows_current_and_stale_generation_cleanup
     )
     ctx = SimpleNamespace(
         user=SimpleNamespace(
-            kind=PrincipalType.SYSTEM if system else PrincipalType.USER
+            id=7,
+            kind=PrincipalType.SYSTEM if system else PrincipalType.USER,
+            worker=(
+                SimpleNamespace(id=instance.worker_id, cluster_id=instance.cluster_id)
+                if system
+                else None
+            ),
         )
     )
     response = Response()

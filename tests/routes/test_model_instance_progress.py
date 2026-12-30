@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     PDRevisionState,
     RouterCPURejection,
+    SGLangRoutingPlan,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -488,7 +489,14 @@ def test_missing_workloads_keeps_legacy_contract():
     ],
 )
 def test_manifest_round_trips_through_existing_json_column(dialect, workloads):
-    servers = DistributedServers(workloads=workloads)
+    servers = DistributedServers(
+        workloads=workloads,
+        sglang_routing_plan=(
+            {"ranks": 2, "attention": True, "router": "native"}
+            if workloads == []
+            else None
+        ),
+    )
     column_type = ModelInstance.__table__.c.distributed_servers.type
     stored = column_type.bind_processor(dialect)(servers)
     restored = column_type.result_processor(dialect, None)(stored)
@@ -1921,6 +1929,9 @@ async def test_legacy_update_cannot_enable_managed_path(report_api):
 @pytest.mark.asyncio
 async def test_create_cannot_bypass_manifest_registration(report_api):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -2718,8 +2729,11 @@ async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
         _sg_component(api_port=40000, dp_size=2),
         _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
     ]
+    plan = SGLangRoutingPlan(ranks=2, attention=True, router='legacy')
+    api.instance.distributed_servers.sglang_routing_plan = plan
     payload = api.instance.model_dump(mode='json')
     payload['distributed_servers'].pop('smg_create_attempt', None)
+    payload['distributed_servers'].pop('sglang_routing_plan')
     claim = {'restart_count': 0, 'smg_create_attempt': 0}
     path = '/model-instances/7/workload-report'
     async with httpx.AsyncClient(
@@ -2730,11 +2744,18 @@ async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
         assert first.json()['distributed_servers']['smg_create_attempt'] == 0
         assert (await client.put(path, json=claim)).status_code == 409
         assert (await client.put('/model-instances/7', json=payload)).status_code == 200
+        payload['distributed_servers']['sglang_routing_plan'] = {
+            **plan.model_dump(),
+            'ranks': 4,
+        }
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 409
+        payload['distributed_servers'].pop('sglang_routing_plan')
         payload['distributed_servers']['smg_create_attempt'] = 1
         assert (await client.put('/model-instances/7', json=payload)).status_code == 409
     tasks = api.instance.distributed_servers.workloads
     assert (await put(api, tasks)).status_code == 200
     assert api.instance.distributed_servers.smg_create_attempt == 0
+    assert api.instance.distributed_servers.sglang_routing_plan == plan
 
 
 @pytest.mark.asyncio
@@ -3676,6 +3697,7 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
     [
         {'stop_requested': True},
         {'smg_create_attempt': 0},
+        {'sglang_routing_plan': {'ranks': 2, 'attention': True, 'router': 'native'}},
         {'group_recovery': False},
         {'group_recovery': True},
         {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},
@@ -3683,6 +3705,9 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     payload["distributed_servers"]["workloads"] = None
     payload['distributed_servers'].update(intent)
@@ -3698,6 +3723,10 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
 @pytest.mark.parametrize('method', ['POST', 'PUT'])
 async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
     api = report_api
+    if method == 'POST':
+        api.ctx.user.kind = PrincipalType.USER
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode='json')
     payload['name'] = 'router-7-1-rr'
     payload['distributed_servers'] = None

@@ -420,6 +420,242 @@ def collector_path(tmp_path, monkeypatch):
     return run / "logging" / "config.alloy"
 
 
+@pytest.mark.parametrize("traces,logs", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("both", [False, True])
+def test_managed_alloy_prerun(
+    tmp_path, monkeypatch, collector_path, caplog, traces, logs, both
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://database/test",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        enable_worker=both,
+        managed_trace_export=traces,
+        managed_log_export=logs,
+        builtin_tempo_otlp_http_port=13418,
+    )
+    monkeypatch.setattr(prerun, "parse_args", lambda args: cfg)
+    monkeypatch.setattr(prerun, "setup_logging", Mock())
+    monkeypatch.setattr(prerun, "reserve_ports_against_ephemeral", Mock())
+    available = Mock(return_value=True)
+    monkeypatch.setattr(prerun, "is_port_available", available)
+    s6 = tmp_path / "s6-rc.d"
+    prerun.run(argparse.Namespace(s6_base_path=str(s6)))
+    services = s6 / "user/contents.d"
+    assert (services / "alloy").exists() and (services / "tempo").exists()
+    assert cfg.server_role() == (
+        Config.ServerRole.BOTH if both else Config.ServerRole.SERVER
+    )
+    probed = {call.args[0] for call in available.call_args_list}
+    assert 19318 in probed and 13418 in probed
+    assert probed.intersection({14317, 14318}) == ({14317, 14318} if traces else set())
+    token_path = collector_path.with_name("managed-token")
+    token = token_path.read_text()
+    assert token.isascii() and len(token) >= 32 and token == token.strip()
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert collector_path.stat().st_mode & 0o777 == 0o600
+    rendered = collector_path.read_text()
+    assert token not in rendered + caplog.text + cfg.model_dump_json()
+    assert str(token_path) in rendered
+    assert "convert.nonsensitive" not in rendered
+    assert "token = local.file.managed_token.content" in rendered
+    assert "is_secret = true" in rendered
+    assert rendered.count("otelcol.auth.bearer.managed.handler") == int(traces) + int(
+        logs
+    )
+    assert ("headers = {}" in rendered) is logs
+    assert ('endpoint = "127.0.0.1:14317"' in rendered) is traces
+    assert ('endpoint = "127.0.0.1:14318"' in rendered) is traces
+    assert ("http://127.0.0.1:19318/v1/traces" in rendered) is traces
+    assert ("http://127.0.0.1:19318/v1/logs" in rendered) is logs
+    assert ('gpustack.logs "export"' in rendered) is logs
+    assert ("managed = true" in rendered) is logs
+    assert ("gpustack.logs.export.engine" in rendered) is logs
+    if traces:
+        assert cfg.effective_trace_otlp_endpoint == "127.0.0.1:14317"
+        assert cfg.get_trace_ingest_url() == "https://127.0.0.1:14318/v1/traces"
+        assert cfg.get_trace_query_url() == "https://127.0.0.1:3200"
+        assert "https://127.0.0.1:13418" in rendered
+        assert "otelcol.exporter.otlphttp.tempo.input" in rendered
+        assert "otelcol.exporter.otlphttp.managed.input" in rendered
+        assert "compression = \"none\"" in rendered
+        assert rendered.count("enabled = false") == 2
+        assert rendered.count("client_ca_file") == 2
+        for name in ("server.crt", "server.key", "client.crt", "client.key", "ca.crt"):
+            cert_path = Path(cfg.get_trace_tls_dir()) / name
+            assert cert_path.is_file() and str(cert_path) in rendered
+
+
+@pytest.mark.parametrize("managed_trace", [True, False])
+def test_docker_mixed_direct_and_managed_signals(
+    tmp_path, monkeypatch, collector_path, managed_trace
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="disabled",
+        managed_trace_export=managed_trace,
+        managed_log_export=not managed_trace,
+        log_otlp_endpoint="https://logs.example/v1/logs" if managed_trace else None,
+        log_otlp_authorization="Bearer direct" if managed_trace else None,
+        trace_otlp_endpoint=None if managed_trace else "trace.example:4317",
+    )
+    assert tempo.prepare_builtin_tempo(cfg) is managed_trace
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    assert ("Bearer direct" in rendered) is managed_trace
+    assert ("https://logs.example/v1/logs" in rendered) is managed_trace
+    assert ("managed = true" in rendered) is not managed_trace
+    assert ("127.0.0.1:19318/v1/logs" in rendered) is not managed_trace
+    assert ("127.0.0.1:19318/v1/traces" in rendered) is managed_trace
+    if not managed_trace:
+        assert cfg.effective_trace_otlp_endpoint == "trace.example:4317"
+
+
+def test_managed_token_rotates_and_is_removed_on_opt_out(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_log_export=True)
+    token = collector_path.with_name("managed-token")
+    assert alloy.prepare_log_collection(cfg)
+    first = token.read_text()
+    assert alloy.prepare_log_collection(cfg)
+    assert token.read_text() != first
+    assert not alloy.prepare_log_collection(
+        cfg.model_copy(update={"managed_log_export": False})
+    )
+    assert not token.exists() and not collector_path.exists()
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_managed_exports_skip_worker_trace_and_chart(
+    tmp_path, monkeypatch, collector_path, worker
+):
+    if worker:
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        server_url="http://server" if worker else None,
+        token="test" if worker else None,
+        gateway_mode="disabled",
+        managed_log_export=not worker,
+        managed_trace_export=True,
+    )
+    token = collector_path.with_name("managed-token")
+    if not worker:
+        token.parent.mkdir(parents=True)
+        token.write_text("mounted")
+    assert not alloy.prepare_log_collection(cfg)
+    assert not collector_path.exists()
+    assert (not token.exists()) if worker else token.read_text() == "mounted"
+    assert not {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg))
+
+
+def test_standalone_docker_worker_uses_only_local_log_credentials(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        server_url="https://trusted.test",
+        token="registration-secret",
+        managed_log_export=True,
+        managed_trace_export=True,
+        gateway_mode="disabled",
+    )
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    token = collector_path.with_name("managed-token")
+    assert token.stat().st_mode & 0o777 == 0o600
+    assert token.read_text() not in rendered and cfg.token not in rendered
+    assert (
+        "trusted.test" not in rendered
+        and "otelcol.auth.bearer.managed.handler" in rendered
+    )
+    assert "gpustack.logs.export.engine" in rendered
+    assert "gpustack.logs.export.higress" not in rendered
+    assert "/v1/traces" not in rendered and "127.0.0.1:19318/v1/logs" in rendered
+    assert {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg)) == {19318}
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    assert not alloy.prepare_log_collection(cfg)
+    assert not {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg))
+
+
+def test_managed_application_logs_need_socket_but_keep_file_sources(
+    tmp_path, monkeypatch, collector_path, caplog
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        f"17 16 8:1 /docker/containers/{'a' * 64}/hosts /etc/hosts rw - ext4 /dev/root rw\n"
+    )
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", mountinfo)
+    monkeypatch.setattr(
+        alloy.runtime_envs, "GPUSTACK_RUNTIME_DOCKER_HOST", f"unix://{tmp_path}/missing"
+    )
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        managed_log_export=True,
+    )
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    assert "Docker socket unavailable" in caplog.text
+    assert "loki.source.docker" not in rendered
+    assert "gpustack.logs.export.higress" in rendered
+    assert "gpustack.logs.export.engine" in rendered
+
+
+@pytest.mark.parametrize("port", [14317, 14318, 19318])
+def test_managed_ports_reject_conflicts(tmp_path, monkeypatch, collector_path, port):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="disabled",
+        managed_trace_export=True,
+    )
+    with pytest.raises(Exception, match=f"Port conflict: {port}"):
+        prerun.ports_for_services(cfg.model_copy(update={"port": port}))
+    monkeypatch.setattr(prerun, "is_port_available", lambda p: p != port)
+    monkeypatch.setattr(prerun, "is_port_reusable", lambda p: False)
+    with pytest.raises(Exception, match="required ports"):
+        check_ports_availability(cfg, "alloy", "tempo")
+
+
+def test_managed_config_refuses_symlink_escape(tmp_path, monkeypatch, collector_path):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    collector_path.parent.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    collector_path.parent.symlink_to(outside)
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_log_export=True)
+    with pytest.raises(ValueError, match="managed Docker telemetry"):
+        alloy.prepare_log_collection(cfg)
+    assert not list(outside.iterdir())
+
+
+def test_managed_trace_requires_tempo_credentials(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_trace_export=True)
+    with pytest.raises(ValueError, match="managed Docker telemetry"):
+        alloy.prepare_log_collection(cfg)
+    assert (
+        not collector_path.exists()
+        and not collector_path.with_name("managed-token").exists()
+    )
+
+
 @pytest.mark.parametrize("worker", [False, True])
 def test_log_collector_is_independent_of_builtin_observability(
     tmp_path, monkeypatch, collector_path, worker
@@ -469,10 +705,28 @@ def test_log_collector_is_independent_of_builtin_observability(
         tmp_path / "data/log-collector/alloy"
     )
     assert 'otelcol.receiver.filelog "higress"' not in rendered
-    for name in ("container.log", "container.workload-*.log"):
+    for name in (
+        "container.log",
+        "container.workload-*.log",
+        "component.sglang_smg.log",
+    ):
         assert (
             str(tmp_path / f"logs/engine-export/archives/*/{name}.[0-9]*") in rendered
         )
+    archive = "/engine-export/archives/1.2.3.4.0.engine.567/"
+    pattern = re.compile(
+        re.search(r"regex = `(/engine-export/archives/[^`]+)`", rendered)[1]
+    )
+    prefix, role = re.search(
+        r'type = "add",\s+if = `attributes\["log.file.name"\] startsWith "([^"]+)"`,'
+        r'\s+field = "attributes.role",\s+value = "([^"]+)"',
+        rendered,
+    ).groups()
+    for name in ("component.sglang_smg.log", "component.sglang_smg.log.1"):
+        assert pattern.fullmatch(archive + name)
+        assert name.startswith(prefix) and role == "router"
+    assert not "container.log".startswith(prefix)
+    assert not pattern.fullmatch(archive + "component.other.log")
     assert 'endpoint = "https://collector.example/v1/logs"' in rendered
     assert 'headers = {"Authorization" = "Bearer literal$token"}' in rendered
 
@@ -977,6 +1231,42 @@ def test_alloy_engine_format_accepts_pd_router_runtime_logs():
         assert not payload_drop_re.search(
             line
         ), f"router payload filter dropped normal log: {line!r}"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_native_sgl_router_access_log_correlates_the_platform_request(method):
+    pipeline = (
+        Path(__file__).parents[2] / "charts/gpustack-chart/files/alloy/common.alloy"
+    ).read_text()
+    ansi, access = re.findall(
+        r'(?:replace_pattern|ExtractPatterns)\(log\.cache\["sgl_router_access"\], '
+        r'("(?:[^"\\]|\\.)*")',
+        pipeline,
+    )
+    request_id = "43f63040-94b0-4fac-b0a5-049316636475"
+    line = (
+        "2026-12-14T08:06:18.484329Z  INFO sgl_router::server::app: "
+        f"http_request pod_id=router-1 request_id={request_id} method={method} "
+        'path=/v1/rerank status=200 engine_rid="0123456789abcdef"'
+    )
+    pattern = re.compile(json.loads(access))
+    colored = line.replace("request_id=", "\x1b[3mrequest_id\x1b[0m\x1b[2m=\x1b[0m")
+    for record in (line, colored):
+        match = pattern.search(re.sub(json.loads(ansi), "", record))
+        assert match and match.group("request_id") == request_id
+    assert not pattern.search(line.replace(request_id, "-"))
+    assert not pattern.search(line.replace("http_request", "other_event"))
+    assert not pattern.search(line.replace(f"method={method}", "method=GET"))
+
+    json_method, json_id = re.findall(
+        r'IsMatch\(log\.cache\["sgl_router_json"\]\["fields"\]\["(?:method|request_id)"\], "([^"]+)"\)',
+        pipeline,
+    )
+    assert re.fullmatch(json_method, method)
+    assert not re.fullmatch(json_method, "GET")
+    assert re.fullmatch(json_id, request_id)
+    assert re.fullmatch(json_id, request_id.replace("-", ""))
+    assert not re.fullmatch(json_id, "-")
 
 
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])

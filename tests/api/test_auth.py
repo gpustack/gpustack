@@ -1101,6 +1101,31 @@ async def test_worker_auth_accepts_x_api_key():
 
 
 @pytest.mark.asyncio
+async def test_worker_auth_rejects_registration_token_and_empty_expected_token():
+    request = type("Request", (), {})()
+    request.headers = {}
+    request.app = type("App", (), {})()
+    request.app.state = type("State", (), {})()
+    request.app.state.token = "worker-token"
+    request.app.state.config = DummyWorkerConfig()
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(
+            request=request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials="registration-token"
+            ),
+        )
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="registration-token")
+
+    request.app.state.token = ""
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="worker-token")
+
+
+@pytest.mark.asyncio
 async def test_worker_auth_rejects_missing_credentials():
     request = type("Request", (), {})()
     request.headers = {"X-Higress-Llm-Model": "claude-sonnet"}
@@ -1418,14 +1443,14 @@ def test_provider_gate_allows_only_matching_active_provider():
         request = MagicMock()
         # The matching provider passes.
         request.app.state.server_config.external_auth_type = guarded
-        assert gate(request) is None
+        assert gate(request, (None, request.app.state.server_config)) is None
         # Every other provider (and the unconfigured None) is rejected.
         for other in (None, *all_providers):
             if other == guarded:
                 continue
             request.app.state.server_config.external_auth_type = other
             with pytest.raises(BadRequestException):
-                gate(request)
+                gate(request, (None, request.app.state.server_config))
 
 
 def _sso_test_client(external_auth_type) -> TestClient:
@@ -1436,6 +1461,10 @@ def _sso_test_client(external_auth_type) -> TestClient:
     register_handlers(app)
     app.include_router(auth_route.router, prefix="/auth")
     app.state.server_config = SimpleNamespace(external_auth_type=external_auth_type)
+    app.dependency_overrides[auth_route._auth_snapshot] = lambda: (
+        None,
+        app.state.server_config,
+    )
     return TestClient(app)
 
 

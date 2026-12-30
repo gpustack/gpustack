@@ -57,6 +57,9 @@ class LocalPathFilter(WorkerFilter):
         ):
             return workers, []
 
+        if not workers:
+            return [], []
+
         candidates = []
         invalid_workers = []
         unchecked_workers = []

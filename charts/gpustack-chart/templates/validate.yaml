@@ -83,6 +83,44 @@ supplying a username and password asks for.
 {{- fail "imagePullSecret.credentials are set but imagePullSecret.create is false: the credentials would be discarded. Drop them, or set create=true to have this release own the Secret." }}
 {{- end }}
 
+{{- range $name, $signal := dict "logging" .Values.logging "tracing" .Values.tracing }}
+{{- if and (hasKey $signal "managedExport") (not (kindIs "bool" $signal.managedExport)) }}
+{{- fail (printf "%s.managedExport must be a boolean." $name) }}
+{{- end }}
+{{- if and $signal.managedExport (not $.Values.server.enabled) }}
+{{- fail (printf "%s.managedExport requires server.enabled in this release." $name) }}
+{{- end }}
+{{- end }}
+{{- if .Values.tracing.managedExport }}
+{{- if or (not (include "gpustack.builtinTempoEnabled" .)) .Values.tracing.advertiseEndpoint }}
+{{- fail "tracing.managedExport requires built-in Tempo with tracing.enabled and no tracing.endpoint or tracing.advertiseEndpoint." }}
+{{- end }}
+{{- if and (index .Values "higress-core" "enabled") (not (index .Values "higress-core" "global" "enableIstioAPI")) }}
+{{- fail "tracing.managedExport requires higress-core.global.enableIstioAPI for the bundled gateway." }}
+{{- end }}
+{{- end }}
+{{- if and .Values.logging.managedExport (or .Values.logging.endpoint .Values.logging.authorizationSecret.name .Values.logging.caSecret.name) }}
+{{- fail "logging.managedExport cannot be combined with logging.endpoint, logging.authorizationSecret or logging.caSecret." }}
+{{- end }}
+{{- range $component := list .Values.server .Values.worker }}
+{{- if hasKey ($component.environmentConfig | default dict) "GPUSTACK_SYSTEM_SETTINGS_KEY" }}
+{{- fail "Use server.settingsKeySecretName for GPUSTACK_SYSTEM_SETTINGS_KEY, never environmentConfig." }}
+{{- end }}
+{{- if $component.enabled }}
+{{- range $key, $value := $component.environmentConfig }}
+{{- if has $key (list "GPUSTACK_MANAGED_TRACE_EXPORT" "GPUSTACK_MANAGED_LOG_EXPORT") }}
+{{- fail (printf "Use tracing.managedExport or logging.managedExport instead of %s in environmentConfig." $key) }}
+{{- end }}
+{{- if and $.Values.tracing.managedExport (has $key (list "GPUSTACK_TRACE_OTLP_ENDPOINT" "GPUSTACK_TRACE_INGEST_URL" "GPUSTACK_TRACE_OTLP_TLS_DIR" "GPUSTACK_TRACE_ADVERTISE_ENDPOINT" "GPUSTACK_DISABLE_TRACING")) }}
+{{- fail (printf "tracing.managedExport conflicts with %s in environmentConfig." $key) }}
+{{- end }}
+{{- if and $.Values.logging.managedExport (has $key (list "GPUSTACK_LOG_OTLP_ENDPOINT" "GPUSTACK_LOG_OTLP_AUTHORIZATION" "GPUSTACK_LOG_OTLP_CA_FILE")) }}
+{{- fail (printf "logging.managedExport conflicts with %s in environmentConfig." $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
 {{- with .Values.logging.endpoint }}
 {{- if not (regexMatch "^https?://[^/@?#[:space:]]+/[^?#[:space:]]*$" .) }}
 {{- fail "logging.endpoint must be a full OTLP/HTTP logs URL without credentials, query, or fragment." }}
@@ -90,6 +128,8 @@ supplying a username and password asks for.
 {{- if and (or $.Values.logging.authorizationSecret.name $.Values.logging.caSecret.name) (not (hasPrefix "https://" .)) }}
 {{- fail "logging.authorizationSecret and logging.caSecret require an HTTPS logging.endpoint." }}
 {{- end }}
+{{- end }}
+{{- if or .Values.logging.endpoint .Values.logging.managedExport }}
 {{- if not (kindIs "slice" $.Values.logging.redactPatterns) }}
 {{- fail "logging.redactPatterns must be a list of non-empty RE2 expressions." }}
 {{- end }}

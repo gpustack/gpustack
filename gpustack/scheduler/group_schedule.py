@@ -279,6 +279,7 @@ async def schedule_group(
         in_cluster,
         model_instances,
         cache_instances,
+        session=session,
         resource_view=resource_view,
         backend_families=backend_families,
         families_by_owner=families_by_owner,

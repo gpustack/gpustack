@@ -17,13 +17,15 @@ fields of a deployment form.
 import asyncio
 import fnmatch
 import hashlib
+import json
 import logging
 import os
 import re
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from time import monotonic
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
@@ -71,7 +73,6 @@ from gpustack.schemas.recipes import (
 )
 from gpustack.schemas.runner_source import RunnerOverrideEntry, merged_runners
 from gpustack.schemas.source import SourceTypeEnum
-from gpustack.server.cache import evaluation_defaults_revision
 from gpustack.server.catalog import (
     catalog_entry_marks,
     only_modelscope,
@@ -79,6 +80,20 @@ from gpustack.server.catalog import (
 )
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import event_bus, event_field
+from gpustack.server.cache import (
+    evaluation_defaults_revision,
+    register_cache_clear_hook,
+)
+from gpustack.server.cluster_load import (
+    prepare_worker_cache_read,
+    release_clean_read_transaction,
+    resolve_worker_statuses,
+    session_dialect_name,
+    worker_cache_version,
+)
+from gpustack.utils.gpu_config import get_gpu_device_config
 from gpustack.utils.inference_backend import version_config_supports_framework
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
@@ -1123,11 +1138,15 @@ async def catalog_with_recipes(
 
 
 async def read_model_file(
-    source: ModelSource, workers: List[Worker], filename: str = "config.json"
+    source: ModelSource,
+    workers: List[Worker],
+    filename: str = "config.json",
+    *,
+    allow_server_local_path: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """A JSON file of the model's, ``config.json`` by default, from wherever the
-    model lives: the hub, the server's disk, or a worker's. None when it
-    cannot be read."""
+    model lives: the hub, a worker's disk, or (when explicitly allowed for
+    platform admins) the server's disk. None when it cannot be read."""
     from gpustack.scheduler.calculator import read_local_path_file_from_workers
     from gpustack.utils.hub import read_repo_file_content
 
@@ -1135,8 +1154,10 @@ async def read_model_file(
         if source.source == SourceEnum.LOCAL_PATH:
             if not source.local_path:
                 return None
-            if os.path.isdir(source.local_path):
+            if allow_server_local_path and os.path.isdir(source.local_path):
                 return await asyncio.to_thread(read_repo_file_content, source, filename)
+            if not workers:
+                return None
             return await read_local_path_file_from_workers(
                 ModelSpec(name="recipe-identify", **source.model_dump()),
                 filename,
@@ -1155,13 +1176,20 @@ async def read_model_file(
 
 
 async def read_quantization(
-    source: ModelSource, workers: List[Worker], config: Optional[Dict[str, Any]]
+    source: ModelSource,
+    workers: List[Worker],
+    config: Optional[Dict[str, Any]],
+    *,
+    allow_server_local_path: bool = False,
 ) -> str:
     """How the model's weights are stored: as ``config`` says, or, where it
     says nothing, as a ModelSlim description beside it does."""
     if not isinstance(config, dict) or declares_quantization(config):
         return quantization_key(config)
-    description = await read_model_file(source, workers, MODELSLIM_DESCRIPTION)
+    read_kwargs = {"allow_server_local_path": True} if allow_server_local_path else {}
+    description = await read_model_file(
+        source, workers, MODELSLIM_DESCRIPTION, **read_kwargs
+    )
     return quantization_key(config, description)
 
 
@@ -1212,6 +1240,8 @@ async def identify(
     source: ModelSource,
     workers: List[Worker],
     owner_principal_id: Optional[int] = None,
+    *,
+    allow_server_local_path: bool = False,
 ) -> RecipeIdentifyResponse:
     """The recipes written for a model, and which of their variants fit it.
 
@@ -1242,7 +1272,8 @@ async def identify(
     if response.matches:
         return response
 
-    config = await read_model_file(source, workers)
+    read_kwargs = {"allow_server_local_path": True} if allow_server_local_path else {}
+    config = await read_model_file(source, workers, **read_kwargs)
     fingerprint = model_fingerprint(config)
     if not fingerprint:
         return response
@@ -1250,7 +1281,9 @@ async def identify(
     # A ModelSlim checkpoint's config reads as unquantized; its description,
     # one more read, is worth it only where a recipe has such configurations.
     if any(_stores_modelslim(index.recipes[rid]) for rid in rids):
-        response.quantization_key = await read_quantization(source, workers, config)
+        response.quantization_key = await read_quantization(
+            source, workers, config, **read_kwargs
+        )
     else:
         response.quantization_key = quantization_key(config)
     for rid in rids:
@@ -1665,33 +1698,623 @@ class _StaticFit:
     missing_modelscope: List[str] = field(default_factory=list)
 
 
+def _gpu_summary_signature(gpu: GPUDeviceStatus) -> Tuple[str, str, str, int]:
+    vendor = (gpu.vendor or "").lower()
+    variant = ""
+    if gpu.vendor == ManufacturerEnum.ASCEND:
+        variant = (get_ascend_cann_variant(gpu.arch_family) or "").lower()
+    name = normalize_gpu_name(gpu.name)
+    mem_total = (gpu.memory.total or 0) if gpu.memory else 0
+    return (vendor, variant, name, mem_total)
+
+
+def _gpu_dedup_key(gpu: GPUDeviceStatus) -> Tuple[Any, ...]:
+    return (
+        (gpu.vendor or "").lower(),
+        gpu.type or "",
+        gpu.arch_family or "",
+        normalize_gpu_name(gpu.name),
+        str(getattr(gpu, "compute_capability", None) or ""),
+        (gpu.memory.total or 0) if gpu.memory else 0,
+    )
+
+
+def _gpu_scheduling_sig(
+    worker: Worker, gpu: GPUDeviceStatus, dedup_key: Tuple[Any, ...]
+) -> Tuple[Any, ...]:
+    configs = getattr(worker, "gpu_device_configs", None)
+    cfg = get_gpu_device_config(configs, gpu) if configs else None
+    gpu_maint = bool(cfg and cfg.maintenance and cfg.maintenance.enabled)
+    net = getattr(gpu, "network", None)
+    net_up = bool(
+        net and getattr(net, "status", None) == "up" and getattr(net, "inet", None)
+    )
+    runtime_version = str(getattr(gpu, "runtime_version", None) or "")
+    return (*dedup_key, gpu_maint, net_up, runtime_version)
+
+
+def _raw_gpu_field(raw_gpu: Any, field_name: str) -> Any:
+    if isinstance(raw_gpu, dict):
+        return raw_gpu.get(field_name)
+    return getattr(raw_gpu, field_name, None)
+
+
+def _raw_gpu_summary_and_dedup(
+    raw_gpu: Any,
+) -> Tuple[Tuple[str, str, str, int], Tuple[Any, ...]]:
+    vendor_raw = _raw_gpu_field(raw_gpu, "vendor")
+    vendor = str(vendor_raw or "").lower()
+    arch_family = _raw_gpu_field(raw_gpu, "arch_family") or ""
+    variant = ""
+    if vendor_raw == ManufacturerEnum.ASCEND or vendor == ManufacturerEnum.ASCEND.value:
+        variant = (get_ascend_cann_variant(arch_family) or "").lower()
+    name = normalize_gpu_name(_raw_gpu_field(raw_gpu, "name"))
+    mem = _raw_gpu_field(raw_gpu, "memory")
+    mem_total = (_raw_gpu_field(mem, "total") or 0) if mem is not None else 0
+    sig = (vendor, variant, name, mem_total)
+    dedup = (
+        vendor,
+        _raw_gpu_field(raw_gpu, "type") or "",
+        arch_family,
+        name,
+        str(_raw_gpu_field(raw_gpu, "compute_capability") or ""),
+        mem_total,
+    )
+    return sig, dedup
+
+
+_RECIPE_SUMMARY_CACHE_TTL_SECONDS = 10.0
+_RECIPE_SUMMARY_CACHE_MIN_WORKERS = 100
+_RECIPE_REPRESENTATIVE_DEFAULT_CAP = 32
+_EXCLUDED_RECIPE_WORKER_STATES = (
+    WorkerStateEnum.PROVISIONING,
+    WorkerStateEnum.DELETING,
+    WorkerStateEnum.ERROR,
+)
+_CLUSTER_HARDWARE_SUMMARY_CACHE: Dict[
+    Optional[int], Tuple[float, "_ClusterHardwareSummary"]
+] = {}
+_CLUSTER_HARDWARE_SUMMARY_LOCKS: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
+
+
+def _recipe_summary_lock(cluster_id: Optional[int]) -> asyncio.Lock:
+    loop_key = (id(asyncio.get_running_loop()), cluster_id)
+    lock = _CLUSTER_HARDWARE_SUMMARY_LOCKS.get(loop_key)
+    if lock is None:
+        if len(_CLUSTER_HARDWARE_SUMMARY_LOCKS) >= 64:
+            for stale_key in [
+                k
+                for k, existing in _CLUSTER_HARDWARE_SUMMARY_LOCKS.items()
+                if not existing.locked()
+            ]:
+                _CLUSTER_HARDWARE_SUMMARY_LOCKS.pop(stale_key, None)
+        lock = asyncio.Lock()
+        _CLUSTER_HARDWARE_SUMMARY_LOCKS[loop_key] = lock
+    return lock
+
+
+def invalidate_recipe_hardware_cache(cluster_id: Optional[int] = None) -> None:
+    if cluster_id is None:
+        _CLUSTER_HARDWARE_SUMMARY_CACHE.clear()
+    else:
+        _CLUSTER_HARDWARE_SUMMARY_CACHE.pop(cluster_id, None)
+
+
+def _invalidate_recipe_hardware_on_worker_event(event: Any) -> None:
+    changed = getattr(event, "changed_fields", None)
+    if isinstance(changed, dict) and "cluster_id" in changed:
+        invalidate_recipe_hardware_cache(None)
+        return
+    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
+    invalidate_recipe_hardware_cache(
+        cluster_id if isinstance(cluster_id, int) else None
+    )
+
+
+register_post_commit_hook("worker", _invalidate_recipe_hardware_on_worker_event)
+event_bus.add_remote_event_listener(
+    "worker", _invalidate_recipe_hardware_on_worker_event
+)
+register_cache_clear_hook(invalidate_recipe_hardware_cache)
+
+
+def get_cached_cluster_hardware_summary(
+    cluster_id: Optional[int],
+) -> Optional["_ClusterHardwareSummary"]:
+    entry = _CLUSTER_HARDWARE_SUMMARY_CACHE.get(cluster_id)
+    if (
+        entry is not None
+        and (monotonic() - entry[0]) < _RECIPE_SUMMARY_CACHE_TTL_SECONDS
+    ):
+        return entry[1]
+    return None
+
+
+@dataclass
+class _ClusterHardwareSummary:
+    """Pre-aggregated cluster hardware profile shared across all variants of a
+    recipe evaluation, avoiding O(variants * workers * gpus) rescans."""
+
+    present_vendors: frozenset[str]
+    unique_gpus: Tuple[GPUDeviceStatus, ...]
+    # Distinct per-worker GPU signature tuple -> number of workers with it.
+    worker_profiles: Tuple[Tuple[Tuple[Tuple[str, str, str, int], ...], int], ...]
+    profile_counts_digest: str
+    representative_workers: Tuple[Worker, ...] = ()
+    representative_cap: int = 0
+
+
+def _extract_raw_status_gpu_devices(raw_status: Any) -> Optional[List[Any]]:
+    if not raw_status:
+        return None
+    if isinstance(raw_status, str):
+        try:
+            parsed = json.loads(raw_status)
+        except Exception:
+            return None
+        devices = parsed.get("gpu_devices") if isinstance(parsed, dict) else None
+    elif isinstance(raw_status, dict):
+        devices = raw_status.get("gpu_devices")
+    else:
+        devices = getattr(raw_status, "gpu_devices", None)
+    return devices if isinstance(devices, list) and devices else None
+
+
+def _coerce_unique_gpu(raw_gpu: Any) -> Optional[GPUDeviceStatus]:
+    if isinstance(raw_gpu, GPUDeviceStatus):
+        return raw_gpu
+    if isinstance(raw_gpu, dict):
+        try:
+            return GPUDeviceStatus.model_validate(raw_gpu)
+        except Exception:
+            return None
+    return None
+
+
+def _build_cluster_hardware_summary_from_raw_statuses(
+    raw_statuses: Sequence[Any],
+) -> _ClusterHardwareSummary:
+    present_vendors: Set[str] = set()
+    unique_gpus: Dict[Tuple[Any, ...], GPUDeviceStatus] = {}
+    profile_counts: Counter[Tuple[Tuple[str, str, str, int], ...]] = Counter()
+    for raw_status in raw_statuses:
+        devices = _extract_raw_status_gpu_devices(raw_status)
+        if not devices:
+            continue
+        sigs: List[Tuple[str, str, str, int]] = []
+        for raw_gpu in devices:
+            if raw_gpu is None:
+                continue
+            sig, dedup_key = _raw_gpu_summary_and_dedup(raw_gpu)
+            if sig[0]:
+                present_vendors.add(sig[0])
+            if dedup_key not in unique_gpus:
+                coerced = _coerce_unique_gpu(raw_gpu)
+                if coerced is None:
+                    continue
+                unique_gpus[dedup_key] = coerced
+            sigs.append(sig)
+        if sigs:
+            sigs.sort(key=lambda s: s[3], reverse=True)
+            profile_counts[tuple(sigs)] += 1
+    profiles = tuple(profile_counts.items())
+    digest_items = sorted(
+        ([list(sig) for sig in profile], count) for profile, count in profiles
+    )
+    digest = hashlib.sha256(repr(digest_items).encode("utf-8")).hexdigest()[:16]
+    return _ClusterHardwareSummary(
+        present_vendors=frozenset(present_vendors),
+        unique_gpus=tuple(unique_gpus.values()),
+        worker_profiles=profiles,
+        profile_counts_digest=digest,
+    )
+
+
+async def load_cluster_hardware_summary(
+    session: AsyncSession, cluster_id: Optional[int]
+) -> Optional[_ClusterHardwareSummary]:
+    """Load or reuse the pre-aggregated hardware summary for ``cluster_id``
+    without hydrating full ``Worker`` ORM rows."""
+    if not session_dialect_name(session):
+        return None
+    cached = get_cached_cluster_hardware_summary(cluster_id)
+    if cached is not None:
+        return cached
+
+    # Release any prior read transaction on all dialects before waiting on the
+    # singleflight lock so concurrent cold-cache bursts do not exhaust the DB
+    # connection pool.
+    await release_clean_read_transaction(session)
+    async with _recipe_summary_lock(cluster_id):
+        cached = get_cached_cluster_hardware_summary(cluster_id)
+        if cached is not None:
+            return cached
+
+        cache_version = await prepare_worker_cache_read(session, allow_commit=True)
+        stmt = select(Worker.id, Worker.updated_at).where(
+            Worker.deleted_at.is_(None),
+            ~(Worker.state.in_(list(_EXCLUDED_RECIPE_WORKER_STATES))),
+        )
+        if cluster_id is not None:
+            stmt = stmt.where(Worker.cluster_id == cluster_id)
+        light_rows = list(
+            (await session.exec(stmt.execution_options(autoflush=False))).all()
+        )
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        raw_statuses = [statuses_by_id.get(row[0]) for row in light_rows]
+        if len(raw_statuses) > 200:
+            summary = await asyncio.to_thread(
+                _build_cluster_hardware_summary_from_raw_statuses, raw_statuses
+            )
+        else:
+            summary = _build_cluster_hardware_summary_from_raw_statuses(raw_statuses)
+        if (
+            cluster_id is not None
+            and len(light_rows) > _RECIPE_SUMMARY_CACHE_MIN_WORKERS
+            and cache_version is not None
+            and worker_cache_version() == cache_version
+        ):
+            _CLUSTER_HARDWARE_SUMMARY_CACHE[cluster_id] = (monotonic(), summary)
+        elif (
+            cluster_id is not None
+            and len(light_rows) <= _RECIPE_SUMMARY_CACHE_MIN_WORKERS
+        ):
+            _CLUSTER_HARDWARE_SUMMARY_CACHE.pop(cluster_id, None)
+        return summary
+
+
+def _worker_scheduling_profile_key_from_dedup(
+    worker: Worker, gpu_sched_sigs: List[Tuple[Any, ...]]
+) -> Tuple[Any, ...]:
+    status = worker.status
+    os_name = getattr(getattr(status, "os", None), "name", None) if status else None
+    arch = (
+        getattr(getattr(status, "kernel", None), "architecture", None)
+        if status
+        else None
+    )
+    ram_total = (
+        getattr(getattr(status, "memory", None), "total", None) if status else None
+    )
+    pd_versions = (
+        tuple(getattr(status, "pd_execution_versions", None) or ()) if status else ()
+    )
+    pd_features = (
+        tuple(getattr(status, "pd_execution_features", None) or ()) if status else ()
+    )
+    reserved = getattr(worker, "system_reserved", None)
+    res_ram = getattr(reserved, "ram", None) if reserved else None
+    res_vram = getattr(reserved, "vram", None) if reserved else None
+    maint = getattr(worker, "maintenance", None)
+    maint_enabled = bool(getattr(maint, "enabled", False)) if maint else False
+    gpu_sig = tuple(sorted(gpu_sched_sigs))
+    return (
+        getattr(worker, "state", None),
+        bool(getattr(worker, "unreachable", False)),
+        maint_enabled,
+        os_name,
+        arch,
+        getattr(worker, "worker_version", None),
+        pd_versions,
+        pd_features,
+        res_ram,
+        res_vram,
+        ram_total,
+        gpu_sig,
+    )
+
+
+def build_cluster_hardware_summary(
+    workers: List[Worker],
+    *,
+    representative_cap: int = _RECIPE_REPRESENTATIVE_DEFAULT_CAP,
+) -> _ClusterHardwareSummary:
+    present_vendors: Set[str] = set()
+    unique_gpus: Dict[Tuple[Any, ...], GPUDeviceStatus] = {}
+    profile_counts: Counter[Tuple[Tuple[str, str, str, int], ...]] = Counter()
+    collect_reps = representative_cap > 0 and len(workers) > 64
+    rep_workers: List[Worker] = []
+    rep_counts: Dict[Tuple[Any, ...], int] = {}
+    for worker in workers:
+        gpus = worker_gpus(worker)
+        sigs: List[Tuple[str, str, str, int]] = []
+        gpu_sched_sigs: List[Tuple[Any, ...]] = []
+        for gpu in gpus:
+            vendor = (gpu.vendor or "").lower()
+            if vendor:
+                present_vendors.add(vendor)
+            dedup_key = _gpu_dedup_key(gpu)
+            if dedup_key not in unique_gpus:
+                unique_gpus[dedup_key] = gpu
+            if collect_reps:
+                gpu_sched_sigs.append(_gpu_scheduling_sig(worker, gpu, dedup_key))
+            sigs.append(_gpu_summary_signature(gpu))
+        if sigs:
+            sigs.sort(key=lambda s: s[3], reverse=True)
+            profile_counts[tuple(sigs)] += 1
+        if collect_reps:
+            sched_key = _worker_scheduling_profile_key_from_dedup(
+                worker, gpu_sched_sigs
+            )
+            seen = rep_counts.get(sched_key, 0)
+            if seen < representative_cap:
+                rep_counts[sched_key] = seen + 1
+                rep_workers.append(worker)
+    profiles = tuple(profile_counts.items())
+    digest_items = sorted(
+        (
+            [list(sig) for sig in profile],
+            count,
+        )
+        for profile, count in profiles
+    )
+    digest = hashlib.sha256(repr(digest_items).encode("utf-8")).hexdigest()[:16]
+    return _ClusterHardwareSummary(
+        present_vendors=frozenset(present_vendors),
+        unique_gpus=tuple(unique_gpus.values()),
+        worker_profiles=profiles,
+        profile_counts_digest=digest,
+        representative_workers=tuple(rep_workers),
+        representative_cap=representative_cap if collect_reps else 0,
+    )
+
+
+def _sig_matches_hardware(
+    hardware: RecipeHardware, sig: Tuple[str, str, str, int]
+) -> bool:
+    vendor, variant, name, _ = sig
+    if vendor != hardware.vendor.lower():
+        return False
+    if hardware.vendor_variant and variant != hardware.vendor_variant.lower():
+        return False
+    if hardware.gpu_names:
+        return any(
+            fnmatch.fnmatchcase(name, normalize_gpu_name(pattern))
+            for pattern in hardware.gpu_names
+        )
+    return True
+
+
+def _shape_matches_summary(
+    hardware: RecipeHardware,
+    summary: _ClusterHardwareSummary,
+    requirements: Optional[List[Tuple[int, int]]] = None,
+) -> bool:
+    weighted_counts = [
+        (sum(_sig_matches_hardware(hardware, sig) for sig in profile), worker_count)
+        for profile, worker_count in summary.worker_profiles
+    ]
+    requirements = requirements or [(hardware.gpu_count, hardware.worker_count)]
+    return all(
+        sum(w_cnt for matched, w_cnt in weighted_counts if matched >= cards) >= required
+        for cards, required in requirements
+    )
+
+
+def _worker_memory_weighted(
+    variant: RecipeVariant, summary: _ClusterHardwareSummary
+) -> List[Tuple[List[int], int]]:
+    vendors = declared_vendors(variant)
+    vendor_set = set(vendors) if vendors else None
+    weighted: List[Tuple[List[int], int]] = []
+    for profile, worker_count in summary.worker_profiles:
+        # Profile signatures are already sorted by memory descending.
+        memory = [
+            mem
+            for vendor, _, _, mem in profile
+            if vendor_set is None or vendor in vendor_set
+        ]
+        if memory and memory[0]:
+            weighted.append((memory, worker_count))
+    return weighted
+
+
+def _top_weighted_sum(weighted_values: List[Tuple[int, int]], k: int) -> int:
+    if k <= 0 or not weighted_values:
+        return 0
+    total = 0
+    remaining = k
+    for val, cnt in sorted(weighted_values, key=lambda item: item[0], reverse=True):
+        take = min(remaining, cnt)
+        total += val * take
+        remaining -= take
+        if remaining <= 0:
+            break
+    return total
+
+
+def _available_vram_gb_weighted(
+    memory: List[Tuple[List[int], int]], requirements: List[Tuple[int, int]]
+) -> int:
+    if not requirements:
+        return max((sum(row) for row, _ in memory), default=0) // (1024**3)
+    total = 0
+    previous = 0
+    for cards, required in reversed(requirements):
+        sizes = [
+            (sum(row[previous:cards]), cnt) for row, cnt in memory if len(row) >= cards
+        ]
+        total += _top_weighted_sum(sizes, required)
+        previous = cards
+    return total // (1024**3)
+
+
+def _checkpoint_capacity_weighted(
+    variant: RecipeVariant, memory: List[Tuple[List[int], int]]
+) -> Tuple[int, int]:
+    pd = variant.disaggregation
+    if not pd or pd.topology != "epd":
+        return _available_vram_gb_weighted(
+            memory, _worker_requirements(variant)
+        ), spanned_workers(variant)
+
+    members = [role for role in pd.members if role.name != ENCODER_ROLE]
+    requirements = _role_requirements(members)
+    spans = requirements[-1][1]
+    hardware = variant.hardware
+    if hardware and _shared_layout(variant):
+        spans = min(spans, hardware.worker_count)
+        requirements = [(hardware.gpu_count, spans)]
+        cards = sum(r.gpu_count * r.worker_count * r.replicas for r in members)
+        sizes = [
+            (size, cnt) for row, cnt in memory for size in row[: hardware.gpu_count]
+        ]
+        limit = _top_weighted_sum(sizes, cards) // (1024**3)
+        return min(limit, _available_vram_gb_weighted(memory, requirements)), spans
+    return _available_vram_gb_weighted(memory, requirements), spans
+
+
+def _declared_hardware_met_summary(
+    variant: RecipeVariant, summary: _ClusterHardwareSummary
+) -> bool:
+    if variant.hardware:
+        return _shape_matches_summary(
+            variant.hardware, summary, _worker_requirements(variant)
+        )
+    if variant.gpu_filters:
+        spec = ModelSpec.model_construct(gpu_filters=variant.gpu_filters)
+        return any(filter_specs_by_gpu([gpu], [spec]) for gpu in summary.unique_gpus)
+    return True
+
+
+def _candidate_gpus_from_summary(
+    variant: RecipeVariant, summary: _ClusterHardwareSummary
+) -> List[GPUDeviceStatus]:
+    vendors = declared_vendors(variant)
+    return [
+        gpu
+        for gpu in summary.unique_gpus
+        if not vendors or (gpu.vendor or "").lower() in vendors
+    ]
+
+
+def _worker_scheduling_profile_key(worker: Worker) -> Tuple[Any, ...]:
+    gpu_sched_sigs = [
+        _gpu_scheduling_sig(worker, gpu, _gpu_dedup_key(gpu))
+        for gpu in worker_gpus(worker)
+    ]
+    return _worker_scheduling_profile_key_from_dedup(worker, gpu_sched_sigs)
+
+
+def _representative_recipe_workers(
+    workers: List[Worker], max_per_profile: int
+) -> List[Worker]:
+    """Compress a homogeneous large fleet to at most ``max_per_profile``
+    representative workers per distinct hardware/runtime profile for empty-cluster
+    recipe feasibility checks."""
+    cap = max(max_per_profile, 16)
+    if len(workers) <= cap:
+        return workers
+    selected: List[Worker] = []
+    counts: Dict[Tuple[Any, ...], int] = {}
+    for worker in workers:
+        key = _worker_scheduling_profile_key(worker)
+        seen = counts.get(key, 0)
+        if seen < cap:
+            counts[key] = seen + 1
+            selected.append(worker)
+    return selected
+
+
+def _check_static_worker_requirements(
+    variant: RecipeVariant,
+    vendors: List[str],
+    summary: Optional[_ClusterHardwareSummary],
+    workers: List[Worker],
+) -> Tuple[Optional[_StaticFit], Any]:
+    if summary is not None:
+        memory: Any = _worker_memory_weighted(variant, summary)
+        for per_worker, required_workers in _worker_requirements(variant):
+            equipped = sum(cnt for row, cnt in memory if len(row) >= per_worker)
+            if equipped < required_workers:
+                cards = f"{per_worker} {' or '.join(vendors) or 'any'} accelerators"
+                return (
+                    _StaticFit(
+                        RecipeFitEnum.INCOMPATIBLE,
+                        messages=[
+                            f"Needs {cards} on each of {required_workers} workers; the cluster "
+                            f"has {equipped} such workers."
+                        ],
+                        required_workers=required_workers,
+                        available_workers=equipped,
+                        gpus_per_worker=per_worker,
+                    ),
+                    memory,
+                )
+        return None, memory
+
+    memory = _worker_memory(variant, workers)
+    for per_worker, required_workers in _worker_requirements(variant):
+        equipped = sum(len(row) >= per_worker for row in memory)
+        if equipped < required_workers:
+            cards = f"{per_worker} {' or '.join(vendors) or 'any'} accelerators"
+            return (
+                _StaticFit(
+                    RecipeFitEnum.INCOMPATIBLE,
+                    messages=[
+                        f"Needs {cards} on each of {required_workers} workers; the cluster "
+                        f"has {equipped} such workers."
+                    ],
+                    required_workers=required_workers,
+                    available_workers=equipped,
+                    gpus_per_worker=per_worker,
+                ),
+                memory,
+            )
+    return None, memory
+
+
+def _resolve_static_version(
+    variant: RecipeVariant,
+    vendors: List[str],
+    workers: List[Worker],
+    catalog: BackendCatalog,
+    summary: Optional[_ClusterHardwareSummary],
+    version_cache: Optional[Dict[Tuple[str, Tuple[str, ...]], Set[str]]],
+) -> Optional[str]:
+    vkey = (variant.backend, tuple(sorted(vendors)))
+    if version_cache is not None and vkey in version_cache:
+        available_versions = version_cache[vkey]
+    else:
+        gpus = (
+            _candidate_gpus_from_summary(variant, summary)
+            if summary is not None
+            else candidate_gpus(variant, workers)
+        )
+        available_versions = catalog.versions(variant.backend, gpus)
+        if version_cache is not None:
+            version_cache[vkey] = available_versions
+    return resolve_version(variant.backend_version, available_versions)
+
+
 def static_fit(
-    variant: RecipeVariant, workers: List[Worker], catalog: BackendCatalog
+    variant: RecipeVariant,
+    workers: List[Worker],
+    catalog: BackendCatalog,
+    *,
+    summary: Optional[_ClusterHardwareSummary] = None,
+    version_cache: Optional[Dict[Tuple[str, Tuple[str, ...]], Set[str]]] = None,
 ) -> _StaticFit:
     """What the hardware and the available versions alone say about a variant."""
     vendors = declared_vendors(variant)
-    present = {(gpu.vendor or "").lower() for gpu in cluster_gpus(workers)}
+    present = (
+        summary.present_vendors
+        if summary is not None
+        else {(gpu.vendor or "").lower() for gpu in cluster_gpus(workers)}
+    )
     if vendors and present.isdisjoint(vendors):
         return _StaticFit(
             RecipeFitEnum.INCOMPATIBLE,
             messages=[f"The cluster has no {' or '.join(vendors)} accelerators."],
             missing_vendors=vendors,
         )
-    memory = _worker_memory(variant, workers)
-    for per_worker, required_workers in _worker_requirements(variant):
-        equipped = sum(len(row) >= per_worker for row in memory)
-        if equipped < required_workers:
-            cards = f"{per_worker} {' or '.join(vendors) or 'any'} accelerators"
-            return _StaticFit(
-                RecipeFitEnum.INCOMPATIBLE,
-                messages=[
-                    f"Needs {cards} on each of {required_workers} workers; the cluster "
-                    f"has {equipped} such workers."
-                ],
-                required_workers=required_workers,
-                available_workers=equipped,
-                gpus_per_worker=per_worker,
-            )
+    req_failure, memory = _check_static_worker_requirements(
+        variant, vendors, summary, workers
+    )
+    if req_failure is not None:
+        return req_failure
     # Only P/D replicas need the full checkpoint. Encoder cards count toward
     # placement above, but the checkpoint estimate cannot size the vision tower.
     members = (
@@ -1704,7 +2327,14 @@ def static_fit(
         else 1
     )
     required = (variant.vram_gb or 0) * members
-    available, spans = _checkpoint_capacity(variant, memory) if required else (0, 0)
+    if required:
+        available, spans = (
+            _checkpoint_capacity_weighted(variant, memory)
+            if summary is not None
+            else _checkpoint_capacity(variant, memory)
+        )
+    else:
+        available, spans = (0, 0)
     if required and required > available:
         largest = (
             "the largest worker has"
@@ -1720,24 +2350,29 @@ def static_fit(
             required_vram_gb=required,
             available_vram_gb=available,
         )
-    fit = (
-        RecipeFitEnum.MATCHED
-        if declared_hardware_met(variant, workers)
-        else RecipeFitEnum.COMPATIBLE
+    hardware_met = (
+        _declared_hardware_met_summary(variant, summary)
+        if summary is not None
+        else declared_hardware_met(variant, workers)
     )
-    if variant.gpu_filters and not declared_hardware_met(
-        variant.model_copy(update={"hardware": None}), workers
-    ):
-        return _StaticFit(
-            RecipeFitEnum.INCOMPATIBLE,
-            messages=["No GPU satisfies the required filters."],
+    fit = RecipeFitEnum.MATCHED if hardware_met else RecipeFitEnum.COMPATIBLE
+    if variant.gpu_filters:
+        filter_variant = variant.model_copy(update={"hardware": None})
+        filter_met = (
+            _declared_hardware_met_summary(filter_variant, summary)
+            if summary is not None
+            else declared_hardware_met(filter_variant, workers)
         )
+        if not filter_met:
+            return _StaticFit(
+                RecipeFitEnum.INCOMPATIBLE,
+                messages=["No GPU satisfies the required filters."],
+            )
     # A variant with its own image needs no backend version.
     if variant.deployment.get("image_name"):
         return _StaticFit(fit)
-    version = resolve_version(
-        variant.backend_version,
-        catalog.versions(variant.backend, candidate_gpus(variant, workers)),
+    version = _resolve_static_version(
+        variant, vendors, workers, catalog, summary, version_cache
     )
     if version is None:
         wanted = variant.backend_version or "any version"
@@ -1801,6 +2436,57 @@ def evaluation_spec(
     return spec
 
 
+def _recipe_eval_workers_and_extra(
+    spec: ModelSpec,
+    workers: List[Worker],
+    sampled_workers: List[Worker],
+    cluster_id: Optional[int],
+    revision: Any,
+    summary: Optional[_ClusterHardwareSummary],
+) -> Tuple[List[Worker], Dict[str, Any]]:
+    use_sample = (
+        sampled_workers is not workers
+        and spec.source != SourceEnum.LOCAL_PATH
+        and not spec.worker_selector
+        and not spec.gpu_selector
+        and not getattr(spec, "gather", None)
+    )
+    eval_workers = sampled_workers if use_sample else workers
+    extra: Dict[str, Any] = {
+        "recipe": True,
+        "cluster_id": cluster_id,
+        "defaults_revision": revision,
+        "distributed_inference_defaulted": (
+            "distributed_inference_across_workers" not in spec.model_fields_set
+        ),
+    }
+    if use_sample and summary is not None:
+        extra["fleet_profile_digest"] = summary.profile_counts_digest
+    return eval_workers, extra
+
+
+async def _resolve_recipe_sampled_workers(
+    workers: List[Worker],
+    variants: List[RecipeVariant],
+    summary: Optional[_ClusterHardwareSummary],
+) -> List[Worker]:
+    if len(workers) <= 64:
+        return workers
+    max_spanned = max((spanned_workers(v) for v in variants), default=1)
+    needed_cap = max(max_spanned, 16)
+    if (
+        summary is not None
+        and summary.representative_workers
+        and summary.representative_cap >= needed_cap
+    ):
+        return list(summary.representative_workers)
+    if len(workers) > 200:
+        return await asyncio.to_thread(
+            _representative_recipe_workers, workers, max_spanned
+        )
+    return _representative_recipe_workers(workers, max_spanned)
+
+
 async def _scheduled_fits(
     config: Config,
     session: AsyncSession,
@@ -1811,6 +2497,8 @@ async def _scheduled_fits(
     cluster_id: Optional[int],
     variants: List[RecipeVariant],
     statics: Dict[str, "_StaticFit"],
+    *,
+    summary: Optional[_ClusterHardwareSummary] = None,
 ) -> List[RecipeVariantFit]:
     """Each variant scheduled on the cluster's hardware alone; one its hardware
     or version already rules out is not.
@@ -1853,6 +2541,8 @@ async def _scheduled_fits(
     )
     revision = await evaluation_defaults_revision()
 
+    sampled_workers = await _resolve_recipe_sampled_workers(workers, variants, summary)
+
     results: Dict[str, ModelEvaluationResult] = {}
 
     async def schedule(spec: ModelSpec) -> ModelEvaluationResult:
@@ -1860,17 +2550,13 @@ async def _scheduled_fits(
             session, spec, [], families_by_owner
         )
         backend_families = dict(families)
+        eval_workers, extra = _recipe_eval_workers_and_extra(
+            spec, workers, sampled_workers, cluster_id, revision, summary
+        )
         key = make_hashable_key(
             spec,
-            workers,
-            extra={
-                "recipe": True,
-                "cluster_id": cluster_id,
-                "defaults_revision": revision,
-                "distributed_inference_defaulted": (
-                    "distributed_inference_across_workers" not in spec.model_fields_set
-                ),
-            },
+            eval_workers,
+            extra=extra,
             backend_families=backend_families,
         )
         if key not in evaluate_cache:
@@ -1878,7 +2564,7 @@ async def _scheduled_fits(
                 config,
                 session,
                 spec,
-                workers,
+                eval_workers,
                 [],
                 cluster_id=cluster_id,
                 resource_view=ResourceView([], {}),
@@ -1947,6 +2633,7 @@ async def evaluate_recipe(
     backend: Optional[str] = None,
     names: Optional[List[str]] = None,
     quick: bool = False,
+    summary: Optional[_ClusterHardwareSummary] = None,
 ) -> RecipeEvaluateResponse:
     """Judge a recipe's variants against a cluster.
 
@@ -1970,7 +2657,18 @@ async def evaluate_recipe(
     by_name = {v.name: v for v in variants}
     # A generic variant names no checkpoint to schedule without the model.
     quick = quick or (recipe.generic and source is None)
-    statics = {v.name: static_fit(v, workers, catalog) for v in variants}
+    if summary is None:
+        if len(workers) > 200:
+            summary = await asyncio.to_thread(build_cluster_hardware_summary, workers)
+        else:
+            summary = build_cluster_hardware_summary(workers)
+    version_cache: Dict[Tuple[str, Tuple[str, ...]], Set[str]] = {}
+    statics = {
+        v.name: static_fit(
+            v, workers, catalog, summary=summary, version_cache=version_cache
+        )
+        for v in variants
+    }
     # Deploying from ModelScope, what a variant downloads comes from there too.
     for variant in variants:
         source_hub = source.source if source else variant.source
@@ -2011,6 +2709,7 @@ async def evaluate_recipe(
             cluster_id,
             judged,
             statics,
+            summary=summary,
         )
     backend_rank = {b.backend: i for i, b in enumerate(response.backends)}
     # From its card, each variant deploys its own checkpoint: the card's first.
@@ -2258,25 +2957,30 @@ async def load_backend_catalog(
 
 
 async def cluster_workers(
-    session: AsyncSession, cluster_id: Optional[int] = None
+    session: AsyncSession,
+    cluster_id: Optional[int] = None,
+    extra_conditions: Optional[List[Any]] = None,
 ) -> List[Worker]:
     """The cluster's workers that can take a model, as evaluation counts them;
     every cluster's without one."""
     fields = {"deleted_at": None}
     if cluster_id is not None:
         fields["cluster_id"] = cluster_id
+    conditions: List[Any] = [
+        ~(
+            Worker.state.in_(
+                [
+                    WorkerStateEnum.PROVISIONING,
+                    WorkerStateEnum.DELETING,
+                    WorkerStateEnum.ERROR,
+                ]
+            )
+        )
+    ]
+    if extra_conditions:
+        conditions.extend(extra_conditions)
     return await Worker.all_by_fields(
         session,
         fields=fields,
-        extra_conditions=[
-            ~(
-                Worker.state.in_(
-                    [
-                        WorkerStateEnum.PROVISIONING,
-                        WorkerStateEnum.DELETING,
-                        WorkerStateEnum.ERROR,
-                    ]
-                )
-            )
-        ],
+        extra_conditions=conditions,
     )

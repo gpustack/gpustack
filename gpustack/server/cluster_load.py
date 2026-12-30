@@ -9,7 +9,7 @@ from time import monotonic
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from cachetools import LRUCache
-from sqlalchemy import Text, cast, func, literal_column
+from sqlalchemy import Text, case, cast, func
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -25,6 +25,8 @@ from gpustack.schemas.workers import (
     WorkerStateEnum,
     WorkerStatus,
 )
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import event_bus, event_field
 from gpustack.server.cache import (
     get_cache_by_key_sync,
     has_cached_instance_of,
@@ -34,6 +36,128 @@ from gpustack.server.cache import (
 from gpustack.utils.hardware_metrics import is_gpu_partition
 
 logger = logging.getLogger(__name__)
+
+_CLUSTER_LOAD_CACHE_TTL_SECONDS = 5.0
+_CLUSTER_LOAD_LARGE_CACHE_TTL_SECONDS = 10.0
+_CLUSTER_LOAD_LARGE_MIN_WORKERS = 500
+_CLUSTER_LOAD_CACHE_MIN_WORKERS = 100
+_CLUSTER_WORKER_BUCKET_CACHE: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+_CLUSTER_LOAD_LOCKS: Dict[Tuple[int, Tuple[int, ...]], asyncio.Lock] = {}
+_worker_cache_version = 0
+
+
+def worker_cache_version() -> int:
+    """Return a monotonically increasing version bumped on worker ORM/remote events."""
+    return _worker_cache_version
+
+
+async def release_clean_read_transaction(session: Any) -> bool:
+    """End an open clean read transaction on any dialect so its pooled DB
+    connection is returned before waiting on a singleflight lock or invoking a
+    helper that acquires its own session."""
+    if not isinstance(session, AsyncSession):
+        return False
+    if session.new or session.dirty or session.deleted:
+        return False
+    if not session.in_transaction():
+        return True
+    sync_session = getattr(session, "sync_session", session)
+    if not getattr(sync_session, "expire_on_commit", True) or not session.identity_map:
+        await session.commit()
+        return True
+    return False
+
+
+async def prepare_worker_cache_read(
+    session: Any,
+    *,
+    allow_commit: bool = False,
+) -> Optional[int]:
+    """Return a ``worker_cache_version()`` safe to guard a TTL cache fill on
+    ``session``, or ``None`` if the caller must skip writing to the cache.
+
+    Always reuses ``session`` (never checking out a second connection from the
+    shared DB pool, which would deadlock under concurrency when the pool is full):
+    - PostgreSQL / openGauss run at READ COMMITTED by default, so a clean
+      session observes committed worker rows without ending its transaction.
+    - MySQL / OceanBase (REPEATABLE READ) and SQLite snapshot transactions keep
+      the snapshot from an earlier query until that transaction ends. Clean
+      read-only callers with ``allow_commit=True`` end the prior transaction via
+      ``await session.commit()`` when ``expire_on_commit`` is False (or no ORM
+      objects are loaded in ``identity_map``), then capture the version. Callers
+      that cannot end their transaction (``allow_commit=False``, e.g.
+      ``cluster_vendors``) read on ``session`` and skip caching.
+
+    Ending the transaction returns the connection to the pool, so a caller that
+    fills the cache under a singleflight lock must also call this before waiting
+    on the lock. Otherwise the waiters can hold every pooled connection while the
+    lock holder waits to check one out again.
+    """
+    if not isinstance(session, AsyncSession):
+        return None
+    if session.new or session.dirty or session.deleted:
+        return None
+    dialect = session_dialect_name(session)
+    if dialect == "postgresql":
+        return worker_cache_version()
+    if dialect in ("mysql", "sqlite"):
+        if not session.in_transaction():
+            return worker_cache_version()
+        sync_session = getattr(session, "sync_session", session)
+        if allow_commit and (
+            not getattr(sync_session, "expire_on_commit", True)
+            or not session.identity_map
+        ):
+            await session.commit()
+            return worker_cache_version()
+        return None
+    return None
+
+
+def _cluster_load_lock(key: Tuple[int, ...]) -> asyncio.Lock:
+    loop_key = (id(asyncio.get_running_loop()), key)
+    lock = _CLUSTER_LOAD_LOCKS.get(loop_key)
+    if lock is None:
+        if len(_CLUSTER_LOAD_LOCKS) >= 64:
+            for stale_key in [
+                k
+                for k, existing in _CLUSTER_LOAD_LOCKS.items()
+                if not existing.locked()
+            ]:
+                _CLUSTER_LOAD_LOCKS.pop(stale_key, None)
+        lock = asyncio.Lock()
+        _CLUSTER_LOAD_LOCKS[loop_key] = lock
+    return lock
+
+
+def _cluster_bucket_ttl(bucket: Dict[str, Any]) -> float:
+    if bucket.get("workers", 0) >= _CLUSTER_LOAD_LARGE_MIN_WORKERS:
+        return _CLUSTER_LOAD_LARGE_CACHE_TTL_SECONDS
+    return _CLUSTER_LOAD_CACHE_TTL_SECONDS
+
+
+def invalidate_cluster_load_cache(cluster_id: Optional[int] = None) -> None:
+    """Clear cached raw worker aggregations for one or all clusters."""
+    if cluster_id is None:
+        _CLUSTER_WORKER_BUCKET_CACHE.clear()
+    else:
+        _CLUSTER_WORKER_BUCKET_CACHE.pop(cluster_id, None)
+
+
+def _invalidate_cluster_load_on_worker_event(event: Any) -> None:
+    global _worker_cache_version
+    _worker_cache_version += 1
+    changed = getattr(event, "changed_fields", None)
+    if isinstance(changed, dict) and "cluster_id" in changed:
+        invalidate_cluster_load_cache(None)
+        return
+    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
+    invalidate_cluster_load_cache(cluster_id if isinstance(cluster_id, int) else None)
+
+
+register_post_commit_hook("worker", _invalidate_cluster_load_on_worker_event)
+event_bus.add_remote_event_listener("worker", _invalidate_cluster_load_on_worker_event)
+register_cache_clear_hook(invalidate_cluster_load_cache)
 
 
 def raw_worker_status_text_column():
@@ -356,6 +480,18 @@ async def load_worker_pool_counts(
     session: AsyncSession, worker_pool_id: int
 ) -> Tuple[int, int]:
     """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
+    if session_dialect_name(session) is not None:
+        ready_expr = func.coalesce(
+            func.sum(case((Worker.state == WorkerStateEnum.READY, 1), else_=0)), 0
+        )
+        res = await session.exec(
+            select(func.count(Worker.id), ready_expr)
+            .where(Worker.worker_pool_id == worker_pool_id)
+            .execution_options(autoflush=False)
+        )
+        row = res.one() if res is not None else (0, 0)
+        return int(row[0] or 0), int(row[1] or 0)
+
     res = await session.exec(
         select(Worker.state)
         .where(Worker.worker_pool_id == worker_pool_id)
@@ -372,26 +508,58 @@ async def load_worker_pool_counts(
 
 
 async def load_cluster_summary_counts(
-    session: AsyncSession, cluster_id: int
+    session: AsyncSession,
+    cluster_id: int,
+    *,
+    use_cache: bool = True,
 ) -> Tuple[int, int, int, int]:
     """Compute (workers, ready_workers, gpus, models) for a cluster using
-    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
+    warm worker caches or lightweight column projections instead of eager-loading
+    full Worker/Model ORM rows.
     """
-    worker_res = await session.exec(
-        select(Worker.state, literal_column("workers.status"))
-        .where(Worker.cluster_id == cluster_id)
-        .execution_options(autoflush=False)
-    )
-    rows = worker_res.all() if worker_res is not None else []
-    if not isinstance(rows, list):
-        rows = []
-    total_workers = len(rows)
-    ready_workers = 0
-    total_gpus = 0
-    for st, raw_status in rows:
-        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
-            ready_workers += 1
-        total_gpus += raw_gpu_device_count(raw_status)
+    cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cluster_id) if use_cache else None
+    if cached is not None and (monotonic() - cached[0]) < _cluster_bucket_ttl(
+        cached[1]
+    ):
+        bucket = cached[1]
+        total_workers = bucket["workers"]
+        ready_workers = bucket["ready_workers"]
+        total_gpus = bucket["gpus"]
+    elif session_dialect_name(session) is not None and has_warm_worker_cache():
+        worker_res = await session.exec(
+            select(Worker.id, Worker.updated_at, Worker.state)
+            .where(Worker.cluster_id == cluster_id)
+            .execution_options(autoflush=False)
+        )
+        light_rows = worker_res.all() if worker_res is not None else []
+        if not isinstance(light_rows, list):
+            light_rows = list(light_rows)
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        total_workers = len(light_rows)
+        ready_workers = 0
+        total_gpus = 0
+        for wid, _, st in light_rows:
+            if getattr(st, "value", st) == WorkerStateEnum.READY.value:
+                ready_workers += 1
+            total_gpus += raw_gpu_device_count(statuses_by_id.get(wid))
+    else:
+        worker_res = await session.exec(
+            select(Worker.state, raw_worker_status_text_column())
+            .where(Worker.cluster_id == cluster_id)
+            .execution_options(autoflush=False)
+        )
+        rows = worker_res.all() if worker_res is not None else []
+        if not isinstance(rows, list):
+            rows = []
+        total_workers = len(rows)
+        ready_workers = 0
+        total_gpus = 0
+        for st, raw_status in rows:
+            if getattr(st, "value", st) == WorkerStateEnum.READY.value:
+                ready_workers += 1
+            total_gpus += raw_gpu_device_count(raw_status)
 
     model_res = await session.exec(
         select(func.count(Model.id))
@@ -415,13 +583,16 @@ async def populate_worker_pool_counts(
 
 
 async def populate_cluster_summary_counts(
-    session: AsyncSession, cluster: Cluster
+    session: AsyncSession,
+    cluster: Cluster,
+    *,
+    use_cache: bool = True,
 ) -> None:
     """Attach lightweight summary counts to a Cluster without eager-loading workers or models."""
     if cluster.id is None:
         return
     workers, ready_workers, gpus, models = await load_cluster_summary_counts(
-        session, cluster.id
+        session, cluster.id, use_cache=use_cache
     )
     cluster._workers = workers
     cluster._ready_workers = ready_workers
@@ -464,6 +635,26 @@ def _avg_and_max(values: Sequence[float]) -> tuple[Optional[float], Optional[flo
     return round(sum(values) / len(values), 1), round(max(values), 1)
 
 
+def _avg_and_max_from_stats(
+    total: float, count: int, maximum: Optional[float]
+) -> tuple[Optional[float], Optional[float]]:
+    if count <= 0 or maximum is None:
+        return None, None
+    return round(total / count, 1), round(maximum, 1)
+
+
+def _accumulate_rate_stat(
+    rate: Optional[float], total: float, count: int, maximum: Optional[float]
+) -> tuple[float, int, Optional[float]]:
+    if rate is None:
+        return total, count, maximum
+    return (
+        total + rate,
+        count + 1,
+        rate if maximum is None or rate > maximum else maximum,
+    )
+
+
 def _is_mig_partition(device: object) -> bool:
     if isinstance(device, dict):
         return str(device.get("uuid") or "").upper().startswith("MIG-")
@@ -492,9 +683,50 @@ def _accumulate_memory(
     return total, used, has_used
 
 
+def _accumulate_memory_stats(
+    memory: object,
+    rate_sum: float,
+    rate_count: int,
+    rate_max: Optional[float],
+    total: int,
+    used: int,
+    has_used: bool,
+) -> tuple[float, int, Optional[float], int, int, bool]:
+    if memory is None:
+        return rate_sum, rate_count, rate_max, total, used, has_used
+    rate = _memory_utilization_rate(memory)
+    rate_sum, rate_count, rate_max = _accumulate_rate_stat(
+        rate, rate_sum, rate_count, rate_max
+    )
+    mem_total = _finite_number(_get_attr(memory, "total"))
+    if mem_total is not None and mem_total > 0:
+        total += int(mem_total)
+    mem_used = _finite_number(_get_attr(memory, "used"))
+    if mem_used is not None and mem_used >= 0:
+        used += int(mem_used)
+        has_used = True
+    return rate_sum, rate_count, rate_max, total, used, has_used
+
+
+def _instance_worker_ids(instances: Iterable[ModelInstance]) -> set[int]:
+    referenced: set[int] = set()
+    for mi in instances:
+        wid = getattr(mi, "worker_id", None)
+        if wid is not None:
+            referenced.add(wid)
+        dist = getattr(mi, "distributed_servers", None)
+        subs = getattr(dist, "subordinate_workers", None) if dist is not None else None
+        if subs:
+            for sw in subs:
+                sw_id = getattr(sw, "worker_id", None)
+                if sw_id is not None:
+                    referenced.add(sw_id)
+    return referenced
+
+
 def _compute_allocated_vram(
     instances: Iterable[ModelInstance],
-    ready_worker_ids: Sequence[int],
+    ready_worker_ids: Iterable[int],
     vram_total: Optional[int],
 ) -> tuple[Optional[int], Optional[float]]:
     if vram_total is None:
@@ -502,7 +734,22 @@ def _compute_allocated_vram(
     active_instances = [
         mi for mi in instances if getattr(mi, "deleted_at", None) is None
     ]
-    allocated_by_worker = compute_workers_allocated(active_instances, ready_worker_ids)
+    if not active_instances:
+        return 0, 0.0
+    referenced_ids = _instance_worker_ids(active_instances)
+    if not referenced_ids:
+        return 0, 0.0
+    ready_set = (
+        ready_worker_ids
+        if isinstance(ready_worker_ids, (set, frozenset))
+        else set(ready_worker_ids)
+    )
+    relevant_worker_ids = referenced_ids & ready_set
+    if not relevant_worker_ids:
+        return 0, 0.0
+    allocated_by_worker = compute_workers_allocated(
+        active_instances, relevant_worker_ids
+    )
     vram_allocated = sum(
         int(vram)
         for allocated in allocated_by_worker.values()
@@ -703,12 +950,20 @@ def _aggregate_raw_cluster_workers(
                 "ready_workers": 0,
                 "gpus": 0,
                 "live_ready_workers": 0,
-                "ready_worker_ids": [],
+                "ready_worker_ids": set(),
                 "online_gpus": 0,
-                "gpu_rates": [],
-                "vram_rates": [],
-                "cpu_rates": [],
-                "ram_rates": [],
+                "gpu_rate_sum": 0.0,
+                "gpu_rate_count": 0,
+                "gpu_rate_max": None,
+                "vram_rate_sum": 0.0,
+                "vram_rate_count": 0,
+                "vram_rate_max": None,
+                "cpu_rate_sum": 0.0,
+                "cpu_rate_count": 0,
+                "cpu_rate_max": None,
+                "ram_rate_sum": 0.0,
+                "ram_rate_count": 0,
+                "ram_rate_max": None,
                 "vram_total": 0,
                 "vram_used": 0,
                 "has_vram_used": False,
@@ -735,24 +990,39 @@ def _aggregate_raw_cluster_workers(
 
         bucket["live_ready_workers"] += 1
         if worker_id is not None:
-            bucket["ready_worker_ids"].append(worker_id)
+            bucket["ready_worker_ids"].add(worker_id)
         if status is None:
             continue
 
         cpu_rate = _finite_number(
             _get_attr(_get_attr(status, "cpu"), "utilization_rate")
         )
-        if cpu_rate is not None:
-            bucket["cpu_rates"].append(cpu_rate)
+        (
+            bucket["cpu_rate_sum"],
+            bucket["cpu_rate_count"],
+            bucket["cpu_rate_max"],
+        ) = _accumulate_rate_stat(
+            cpu_rate,
+            bucket["cpu_rate_sum"],
+            bucket["cpu_rate_count"],
+            bucket["cpu_rate_max"],
+        )
 
-        bucket["ram_total"], bucket["ram_used"], bucket["has_ram_used"] = (
-            _accumulate_memory(
-                _get_attr(status, "memory"),
-                bucket["ram_rates"],
-                bucket["ram_total"],
-                bucket["ram_used"],
-                bucket["has_ram_used"],
-            )
+        (
+            bucket["ram_rate_sum"],
+            bucket["ram_rate_count"],
+            bucket["ram_rate_max"],
+            bucket["ram_total"],
+            bucket["ram_used"],
+            bucket["has_ram_used"],
+        ) = _accumulate_memory_stats(
+            _get_attr(status, "memory"),
+            bucket["ram_rate_sum"],
+            bucket["ram_rate_count"],
+            bucket["ram_rate_max"],
+            bucket["ram_total"],
+            bucket["ram_used"],
+            bucket["has_ram_used"],
         )
 
         if devices:
@@ -763,16 +1033,31 @@ def _aggregate_raw_cluster_workers(
                     gpu_rate = _finite_number(
                         _get_attr(_get_attr(device, "core"), "utilization_rate")
                     )
-                    if gpu_rate is not None:
-                        bucket["gpu_rates"].append(gpu_rate)
-                bucket["vram_total"], bucket["vram_used"], bucket["has_vram_used"] = (
-                    _accumulate_memory(
-                        _get_attr(device, "memory"),
-                        bucket["vram_rates"],
-                        bucket["vram_total"],
-                        bucket["vram_used"],
-                        bucket["has_vram_used"],
+                    (
+                        bucket["gpu_rate_sum"],
+                        bucket["gpu_rate_count"],
+                        bucket["gpu_rate_max"],
+                    ) = _accumulate_rate_stat(
+                        gpu_rate,
+                        bucket["gpu_rate_sum"],
+                        bucket["gpu_rate_count"],
+                        bucket["gpu_rate_max"],
                     )
+                (
+                    bucket["vram_rate_sum"],
+                    bucket["vram_rate_count"],
+                    bucket["vram_rate_max"],
+                    bucket["vram_total"],
+                    bucket["vram_used"],
+                    bucket["has_vram_used"],
+                ) = _accumulate_memory_stats(
+                    _get_attr(device, "memory"),
+                    bucket["vram_rate_sum"],
+                    bucket["vram_rate_count"],
+                    bucket["vram_rate_max"],
+                    bucket["vram_total"],
+                    bucket["vram_used"],
+                    bucket["has_vram_used"],
                 )
 
     return by_cluster
@@ -785,10 +1070,18 @@ def _build_cluster_load_from_bucket(
     if not bucket or bucket["live_ready_workers"] == 0:
         return ClusterLoadSummary(ready_workers=0, online_gpus=0)
 
-    gpu_avg, gpu_max = _avg_and_max(bucket["gpu_rates"])
-    vram_avg, vram_max = _avg_and_max(bucket["vram_rates"])
-    cpu_avg, cpu_max = _avg_and_max(bucket["cpu_rates"])
-    ram_avg, ram_max = _avg_and_max(bucket["ram_rates"])
+    gpu_avg, gpu_max = _avg_and_max_from_stats(
+        bucket["gpu_rate_sum"], bucket["gpu_rate_count"], bucket["gpu_rate_max"]
+    )
+    vram_avg, vram_max = _avg_and_max_from_stats(
+        bucket["vram_rate_sum"], bucket["vram_rate_count"], bucket["vram_rate_max"]
+    )
+    cpu_avg, cpu_max = _avg_and_max_from_stats(
+        bucket["cpu_rate_sum"], bucket["cpu_rate_count"], bucket["cpu_rate_max"]
+    )
+    ram_avg, ram_max = _avg_and_max_from_stats(
+        bucket["ram_rate_sum"], bucket["ram_rate_count"], bucket["ram_rate_max"]
+    )
 
     vram_total_out: Optional[int] = (
         bucket["vram_total"] if bucket["vram_total"] > 0 else None
@@ -831,6 +1124,100 @@ def _build_cluster_load_from_bucket(
     )
 
 
+async def _fetch_uncached_cluster_buckets(
+    session: AsyncSession, uncached_ids: List[int]
+) -> Dict[int, Dict[str, Any]]:
+    if session_dialect_name(session) is not None and has_warm_worker_cache():
+        stmt = select(
+            Worker.id,
+            Worker.updated_at,
+            Worker.cluster_id,
+            Worker.state,
+            Worker.deleted_at,
+        ).where(col(Worker.cluster_id).in_(uncached_ids))
+        worker_res = await session.exec(stmt.execution_options(autoflush=False))
+        light_rows = worker_res.all() if worker_res is not None else []
+        if not isinstance(light_rows, list):
+            light_rows = list(light_rows)
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        worker_rows = [
+            (row[0], row[2], row[3], row[4], statuses_by_id.get(row[0]))
+            for row in light_rows
+        ]
+    else:
+        stmt = select(
+            Worker.id,
+            Worker.cluster_id,
+            Worker.state,
+            Worker.deleted_at,
+            raw_worker_status_text_column(),
+        ).where(col(Worker.cluster_id).in_(uncached_ids))
+        worker_res = await session.exec(stmt.execution_options(autoflush=False))
+        worker_rows = worker_res.all() if worker_res is not None else []
+        if not isinstance(worker_rows, list):
+            worker_rows = list(worker_rows)
+
+    if len(worker_rows) > 100:
+        return await asyncio.to_thread(_aggregate_raw_cluster_workers, worker_rows)
+    return _aggregate_raw_cluster_workers(worker_rows)
+
+
+async def _load_cluster_worker_buckets(
+    session: AsyncSession, cluster_ids: Sequence[int]
+) -> Dict[int, Dict[str, Any]]:
+    now = monotonic()
+    buckets: Dict[int, Dict[str, Any]] = {}
+    uncached_ids: List[int] = []
+    for cid in cluster_ids:
+        cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cid)
+        if cached is not None and (now - cached[0]) < _cluster_bucket_ttl(cached[1]):
+            buckets[cid] = cached[1]
+        else:
+            uncached_ids.append(cid)
+
+    if not uncached_ids:
+        return buckets
+
+    lock_key = tuple(sorted(set(uncached_ids)))
+    # Release the pooled connection before queueing on the lock: the lock holder
+    # checks one out again after its own commit, so waiters must not pin the pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
+    async with _cluster_load_lock(lock_key):
+        now = monotonic()
+        still_uncached: List[int] = []
+        for cid in uncached_ids:
+            cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cid)
+            if cached is not None and (now - cached[0]) < _cluster_bucket_ttl(
+                cached[1]
+            ):
+                buckets[cid] = cached[1]
+            else:
+                still_uncached.append(cid)
+        if not still_uncached:
+            return buckets
+
+        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
+        fetched = await _fetch_uncached_cluster_buckets(session, still_uncached)
+
+        fill_ts = monotonic()
+        can_store = (
+            captured_version is not None and worker_cache_version() == captured_version
+        )
+        for cid in still_uncached:
+            bucket = fetched.get(cid)
+            if bucket is not None:
+                buckets[cid] = bucket
+                if can_store and bucket["workers"] > _CLUSTER_LOAD_CACHE_MIN_WORKERS:
+                    _CLUSTER_WORKER_BUCKET_CACHE[cid] = (fill_ts, bucket)
+                else:
+                    _CLUSTER_WORKER_BUCKET_CACHE.pop(cid, None)
+            else:
+                _CLUSTER_WORKER_BUCKET_CACHE.pop(cid, None)
+    return buckets
+
+
 async def populate_clusters_summary_and_load(
     session: AsyncSession,
     clusters: Sequence[Cluster],
@@ -844,25 +1231,7 @@ async def populate_clusters_summary_and_load(
     if not cluster_ids:
         return
 
-    worker_res = await session.exec(
-        select(
-            Worker.id,
-            Worker.cluster_id,
-            Worker.state,
-            Worker.deleted_at,
-            literal_column("workers.status"),
-        )
-        .where(col(Worker.cluster_id).in_(cluster_ids))
-        .execution_options(autoflush=False)
-    )
-    worker_rows = worker_res.all() if worker_res is not None else []
-    if not isinstance(worker_rows, list):
-        worker_rows = []
-
-    if len(worker_rows) > 100:
-        buckets = await asyncio.to_thread(_aggregate_raw_cluster_workers, worker_rows)
-    else:
-        buckets = _aggregate_raw_cluster_workers(worker_rows)
+    buckets = await _load_cluster_worker_buckets(session, cluster_ids)
 
     model_res = await session.exec(
         select(Model.cluster_id, func.count(Model.id))

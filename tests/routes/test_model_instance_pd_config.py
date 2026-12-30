@@ -2,18 +2,30 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import ConflictException, ForbiddenException
 from gpustack.routes import model_instances as routes
 from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
     ModelInstance,
     ModelInstanceCreate,
     ModelInstancePublic,
     ModelInstanceUpdate,
 )
-from gpustack.schemas.principals import PrincipalType
-from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR
+from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.schemas.workers import (
+    PD_CONFIGURED_KV_CONDUCTOR,
+    PD_FROZEN_BACKEND_FAMILY,
+    Worker,
+    WorkerStatus,
+)
+from gpustack.server.cache import delete_cache_by_key
+from gpustack.server.services import UserService
+
+load_worker = Worker.one_by_id
 
 
 @pytest.fixture
@@ -53,6 +65,7 @@ def launch_config(monkeypatch):
     )
     reader = AsyncMock(return_value=revision)
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=worker))
     monkeypatch.setattr(routes, "model_revision_by_id", reader)
     monkeypatch.setattr(routes, "assert_resource_visible", lambda *args, **kwargs: None)
     return SimpleNamespace(
@@ -129,6 +142,70 @@ async def test_execution_config_requires_the_assigned_bound_worker(
             launch_config.session, launch_config.ctx, launch_config.instance.id
         )
     launch_config.reader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_execution_config_requires_a_worker_that_still_exists(
+    launch_config, monkeypatch, deleted
+):
+    stored = SimpleNamespace(id=9, deleted_at=1) if deleted else None
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=stored))
+
+    with pytest.raises(ForbiddenException):
+        await routes.get_pd_execution_config(
+            launch_config.session, launch_config.ctx, launch_config.instance.id
+        )
+    launch_config.reader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_family", [None, "vLLM"])
+async def test_execution_config_with_the_cached_principal(
+    launch_config, monkeypatch, backend_family
+):
+    """Authentication caches the Worker detached and without its status."""
+    monkeypatch.setattr(Worker, "one_by_id", load_worker)
+    if backend_family:
+        launch_config.revision.plan["roles"]["prefill"].update(
+            backend="vendor", backend_family=backend_family
+        )
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            for table in (Principal, Cluster, Worker):
+                await conn.run_sync(table.__table__.create)
+        async with AsyncSession(engine) as session:
+            session.add(Principal(id=77, kind=PrincipalType.SYSTEM, name="worker"))
+            session.add(
+                Worker(
+                    id=9,
+                    name="worker",
+                    cluster_id=5,
+                    worker_uuid="uuid",
+                    hostname="host",
+                    ip="192.0.2.1",
+                    ifname="eth0",
+                    port=10150,
+                    system_principal_id=77,
+                    status=WorkerStatus(
+                        pd_execution_features=[PD_FROZEN_BACKEND_FAMILY]
+                    ),
+                )
+            )
+            await session.commit()
+        async with AsyncSession(engine) as session:
+            user = await UserService(session).get_by_id(77)
+        async with AsyncSession(engine) as session:
+            result = await routes.get_pd_execution_config(
+                session, SimpleNamespace(user=user), launch_config.instance.id
+            )
+    finally:
+        await delete_cache_by_key(UserService.get_by_id, 77, sync_coordinator=False)
+        await engine.dispose()
+
+    assert result.plan.roles["prefill"].backend_family == backend_family
 
 
 @pytest.mark.asyncio

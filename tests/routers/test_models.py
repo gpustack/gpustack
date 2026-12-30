@@ -460,7 +460,15 @@ async def _capture_update_patch(
     ctx = _ctx(CUSTOM_ORG_ID)
     if worker:
         ctx.user.kind = PrincipalType.SYSTEM
-        ctx.user.worker = MagicMock(cluster_id=model.cluster_id)
+        ctx.user.worker = SimpleNamespace(
+            id=7, cluster_id=model.cluster_id, deleted_at=None
+        )
+        monkeypatch.setattr(
+            "gpustack.routes.models.ModelInstance.all_by_fields",
+            AsyncMock(
+                return_value=[SimpleNamespace(worker_id=7, distributed_servers=None)]
+            ),
+        )
         await models_route.save_model_update(session, ctx, model, model_in)
     else:
         await _apply_model_update(session, ctx, model, model_in)

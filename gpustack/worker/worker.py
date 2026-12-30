@@ -48,6 +48,8 @@ from gpustack.utils.network import (
 from gpustack.client import ClientSet
 from gpustack.logging import set_worker_log_identity, setup_logging, uvicorn_log_config
 from gpustack_runtime.deployer import list_workloads
+from gpustack.observability.alloy import docker_worker_logs
+from gpustack.observability.managed_export import worker_log_proxy
 from gpustack.observability.trace_proxy import (
     TRACE_TOKEN_HEADER,
     LocalOTLPTraceProxy,
@@ -546,6 +548,10 @@ class Worker:
             app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
             try:
                 async with AsyncExitStack() as stack:
+                    if docker_worker_logs(self._config):
+                        await stack.enter_async_context(
+                            worker_log_proxy(self._config, self._clientset)
+                        )
                     app.state.inference_tracer = None
                     local_endpoint = self._config._local_trace_proxy_endpoint
                     await self._set_api_tracer(app, stack)

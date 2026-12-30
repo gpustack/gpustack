@@ -54,7 +54,7 @@ from gpustack.schemas.links import (
 )
 from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
-from gpustack.utils.command import find_parameter, find_bool_parameter
+from gpustack.utils.command import SGLangPDLaunch, find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
@@ -1249,6 +1249,18 @@ def canonicalize_changed_role_backends(
     return canonical_roles
 
 
+class SGLangRoutingPlan(BaseModel):
+    """Routing dimensions fixed before an ordinary Engine is placed."""
+
+    ranks: PositiveInt
+    attention: bool
+    router: Optional[Literal["native", "legacy", "auto"]]
+
+    @property
+    def native_router(self) -> Optional[bool]:
+        return None if self.router == "auto" else self.router == "native"
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1295,6 +1307,8 @@ class ModelSpecBase(SQLModel, ModelSource):
     # Keep them out of model.env, which also controls resource overrides.
     _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
     _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
+    _sglang_routing_plan: Optional[SGLangRoutingPlan] = PrivateAttr(default=None)
+    _sglang_pd_launch: Optional[SGLangPDLaunch] = PrivateAttr(default=None)
 
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
@@ -2614,6 +2628,13 @@ class DistributedServers(BaseModel):
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    # Only the resolved dimensions cross the Worker boundary. Version commands
+    # can contain private environment values and can change after placement.
+    sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
+    )
     # There is one SMG per instance. Its create claim survives Worker restarts,
     # including loss of the runtime response before the first RUNNING report.
     smg_create_attempt: Optional[int] = PydanticField(
@@ -3370,6 +3391,14 @@ def get_engine_version(
         role_backend_field(role, "backend_version", model.backend_version)
         if role is not None
         else model.backend_version
+    )
+
+
+def is_frozen_pd_role(model: ModelSpecBase, role: Optional[str]) -> bool:
+    """A saved role owns its launch inputs even when its entrypoint is empty."""
+    return role is not None and (
+        getattr(model, "_frozen_pd_mode", None) is not None
+        or role in getattr(model, "_frozen_pd_entrypoints", {})
     )
 
 

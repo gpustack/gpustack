@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from gpustack.api.exceptions import (
     BadRequestException,
@@ -2141,8 +2141,9 @@ async def test_create_requires_an_existing_owner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('from_yaml', [False, True])
 @pytest.mark.parametrize('from_put', [False, True])
-async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put):
+async def test_database_error_is_not_returned(monkeypatch, caplog, from_put, from_yaml):
     failure = AsyncMock(
         side_effect=DBAPIError(
             'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
@@ -2155,17 +2156,81 @@ async def test_yaml_database_error_is_not_returned(monkeypatch, caplog, from_put
     monkeypatch.setattr(InferenceBackend, 'update', failure)
     ctx = _all_mode_admin_ctx()
     payload = {'content': 'backend_name: my-custom'}
+    backend_in = InferenceBackendUpdate(backend_name='my-custom')
 
     with pytest.raises(InternalServerErrorException) as error:
-        if from_put:
+        if from_yaml and from_put:
             await ib_route.update_inference_backend_from_yaml(None, ctx, 1, payload)
-        else:
+        elif from_yaml:
             await ib_route.create_inference_backend_from_yaml(None, ctx, payload)
+        elif from_put:
+            await ib_route.update_inference_backend(None, ctx, 1, backend_in)
+        else:
+            await ib_route.create_inference_backend(None, ctx, backend_in)
 
     action = 'update' if from_put else 'create'
-    assert error.value.message == f'Failed to {action} inference backend from YAML'
+    suffix = ' from YAML' if from_yaml else ''
+    assert error.value.message == f'Failed to {action} inference backend{suffix}'
     assert 'driver' in caplog.text
     assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delete_error_is_not_returned(monkeypatch, caplog):
+    failure = AsyncMock(
+        side_effect=DBAPIError(
+            'DELETE FROM inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    backend = InferenceBackend(id=1, backend_name='my-custom')
+    monkeypatch.setattr(InferenceBackend, 'one_by_id', AsyncMock(return_value=backend))
+    monkeypatch.setattr(InferenceBackend, 'delete', failure)
+    monkeypatch.setattr(
+        ib_route, 'check_backend_in_use', AsyncMock(return_value=(False, []))
+    )
+
+    with pytest.raises(InternalServerErrorException) as error:
+        await ib_route.delete_inference_backend(None, _all_mode_admin_ctx(), 1)
+
+    assert error.value.message == 'Failed to delete inference backend'
+    assert 'driver' in caplog.text
+    assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_org_seed_does_not_log_parameters(monkeypatch, caplog):
+    failure = AsyncMock(
+        side_effect=IntegrityError(
+            'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'create', failure)
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', AsyncMock(return_value=None))
+    row = InferenceBackend(backend_name='vllm', owner_principal_id=7)
+
+    with pytest.raises(InternalServerErrorException):
+        await ib_route._seed_org_row(AsyncMock(), row)
+
+    assert 'driver' in caplog.text
+    assert 'QAMARKER' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_other_org_seed_error_hides_parameters(monkeypatch):
+    failure = AsyncMock(
+        side_effect=DBAPIError(
+            'INSERT INTO inference_backends', {'env': 'QAMARKER'}, Exception('driver')
+        )
+    )
+    monkeypatch.setattr(InferenceBackend, 'create', failure)
+    row = InferenceBackend(backend_name='vllm', owner_principal_id=7)
+
+    with pytest.raises(DBAPIError) as error:
+        await ib_route._seed_org_row(AsyncMock(), row)
+
+    assert 'driver' in str(error.value)
+    assert 'QAMARKER' not in str(error.value)
+    failure.assert_awaited_once()
 
 
 @pytest.mark.parametrize("model_cls", [InferenceBackendCreate, InferenceBackendUpdate])

@@ -1652,12 +1652,15 @@ async def _run_breakdown(
     # ActiveRecordMixin.page_query): the trend chart needs every bucket, so an
     # order-by-metric page would drop low-usage (often most recent) buckets and
     # leave gaps. Replaces the old ``perPage=10000`` workaround on the client.
-    items_stmt = grouped
-    if request.page > 0:
-        items_stmt = items_stmt.offset((request.page - 1) * request.perPage).limit(
-            request.perPage
-        )
-    rows = (await session.exec(items_stmt)).all()
+    if request.page > 0 and (request.page - 1) * request.perPage >= total:
+        rows = []
+    else:
+        items_stmt = grouped
+        if request.page > 0:
+            items_stmt = items_stmt.offset((request.page - 1) * request.perPage).limit(
+                request.perPage
+            )
+        rows = (await session.exec(items_stmt)).all()
 
     def metrics_of(row) -> Dict[str, Any]:
         return _metrics_of(row, metric_keys)

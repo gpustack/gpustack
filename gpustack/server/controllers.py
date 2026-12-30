@@ -122,7 +122,6 @@ from gpustack.utils.model_instance_workers import (
     managed_worker_observed_ready,
     managed_workload_serving_apis,
     model_instance_endpoints,
-    sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
@@ -133,7 +132,6 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
-    resolve_backend_family_name,
 )
 from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -256,6 +254,7 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.model_revisions import pd_revision_status
 from gpustack.server.pd.runtime import (
     bound_member_may_launch,
@@ -2349,19 +2348,18 @@ async def _reap_managed_instances(
 
 async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
     """Converge ordinary replicas with event-driven task cleanup."""
+    from gpustack.scheduler.evaluator import ordinary_replica_launch
 
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
-        family = await resolve_backend_family_name(
-            session, get_backend(model), model.owner_principal_id
-        )
+        launch = await ordinary_replica_launch(session, model, cached=True)
         managed = (
-            family == BackendEnum.VLLM
+            launch.family == BackendEnum.VLLM
             and not manual_dp_enabled(model.env)
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or sglang_smg_mode(model, backend_family=family)
+        ) or (launch.plan is not None and launch.plan.router is not None)
         for _ in range(model.replicas - len(instances)):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
@@ -2375,7 +2373,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 model_scope_model_id=model.model_scope_model_id,
                 model_scope_file_path=model.model_scope_file_path,
                 local_path=model.local_path,
-                state=ModelInstanceStateEnum.PENDING,
+                state=(
+                    ModelInstanceStateEnum.ERROR
+                    if launch.error
+                    else ModelInstanceStateEnum.PENDING
+                ),
+                state_message=launch.error,
                 cluster_id=model.cluster_id,
                 # Inherit the parent Model's tenant binding — the schema
                 # default of platform_principal_id() would otherwise
@@ -2386,8 +2389,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
+            if managed or launch.plan is not None:
+                instance.distributed_servers = DistributedServers(
+                    workloads=[] if managed else None,
+                    sglang_routing_plan=launch.plan,
+                )
             if managed:
-                instance.distributed_servers = DistributedServers(workloads=[])
                 instance.spec_digest = await model_spec_digest(session, model)
 
             await ModelInstanceService(session).create(instance)
@@ -6803,7 +6810,7 @@ class WorkerController:
             cluster_ready,
             cluster_gpus,
             cluster_models,
-        ) = await _load_cluster_summary_counts(session, cluster_id)
+        ) = await _load_cluster_summary_counts(session, cluster_id, use_cache=False)
         copied_cluster = Cluster(
             **cluster.model_dump(
                 exclude={"workers", "ready_workers", "gpus", "models"}
@@ -8688,6 +8695,7 @@ class WorkerProvisioningController:
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
                 worker.cluster.system_default_container_registry,
+                effective_registry,
             ),
             os_image=worker.worker_pool.os_image,
             secret_configs=secret_configs,

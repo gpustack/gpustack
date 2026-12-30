@@ -16,6 +16,7 @@ from gpustack.api.auth import BearerTokenAuthenticator
 from gpustack.config.config import Config
 from gpustack import envs
 from gpustack.logging import log_export_configured
+from gpustack.observability import managed_export
 from gpustack.observability.tempo import tempo_http_client
 from gpustack.observability.tracing import inference_tracing
 from gpustack.observability.request_traces import TempoQueryClient
@@ -98,6 +99,7 @@ def create_app(cfg: Config) -> FastAPI:
             )
             try:
                 async with (
+                    managed_export.deployment_exports(cfg),
                     assistant_mcp.run(),
                     inference_tracing(
                         cfg.effective_trace_otlp_endpoint,

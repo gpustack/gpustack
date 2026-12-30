@@ -41,7 +41,6 @@ from gpustack.websocket_proxy.proxy_server import (
     HTTPSProxyServer,
     ProxyTarget,
     _handle_connect,
-    _redact_headers,
     _url_host,
 )
 from tests.routes.test_worker_proxy import _fake_inference_server
@@ -849,29 +848,50 @@ class TestMetricsAuthentication:
 
 
 class TestHeaderRedaction:
-    """The trace-level header log must not record credentials."""
+    """Verbose proxy logs must not record request credentials."""
 
-    @pytest.mark.parametrize(
-        "header",
-        [
-            "authorization",
-            "proxy-authorization",
-            "Authorization",
-            "Proxy-Authorization",
-        ],
-    )
-    def test_credential_headers_are_masked(self, header):
-        headers = {header: "Bearer gpustack_secret_value"}
-        redacted = _redact_headers(headers)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("allowed", [True, False])
+    async def test_request_metadata_only(self, caplog, allowed):
+        from unittest.mock import AsyncMock, MagicMock
+        from gpustack.logging import TRACE_LEVEL
 
-        assert redacted[header] == "<redacted>"
-        # The caller's dict is left untouched: the real headers still
-        # travel with the request.
-        assert headers[header] == "Bearer gpustack_secret_value"
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"GET http://worker:8080/logs?token=private-query HTTP/1.1\r\n"
+            b"Authorization: Bearer private-token\r\n"
+            b"Proxy-Authorization: Bearer private-proxy\r\n"
+            b"Cookie: private-cookie\r\n"
+            b"X-Custom-Key: private-key\r\n"
+            b"Accept: text/plain\r\n\r\n"
+        )
+        reader.feed_eof()
+        writer = MagicMock(wait_closed=AsyncMock(), drain=AsyncMock())
+        remote = AsyncMock()
+        remote.read.return_value = b""
+        manager = MagicMock(connect=AsyncMock(return_value=remote))
+        authenticate = AsyncMock(return_value=allowed)
+        proxy = HTTPSProxyServer(
+            "127.0.0.1", 0, lambda host: manager, authenticator=authenticate
+        )
+        with caplog.at_level(TRACE_LEVEL, logger="gpustack.websocket_proxy"):
+            await proxy._handle_client(reader, writer)
 
-    def test_other_headers_pass_through(self):
-        headers = {"host": "127.0.0.1:8080", "accept": "text/plain"}
-        assert _redact_headers(headers) == headers
+        headers = authenticate.await_args.args[0]
+        assert headers["proxy-authorization"] == "Bearer private-proxy"
+        assert "private-" not in caplog.text
+        assert "x-custom-key" in caplog.text
+        assert "GET" in caplog.text
+        if allowed:
+            assert "worker:8080" in caplog.text
+            forwarded = remote.write.await_args.args[0]
+            assert b"/logs?token=private-query" in forwarded
+            assert b"authorization: Bearer private-token" in forwarded
+            assert b"x-custom-key: private-key" in forwarded
+            assert b"accept: text/plain" in forwarded
+            assert b"private-proxy" not in forwarded
+        else:
+            manager.connect.assert_not_awaited()
 
 
 if __name__ == "__main__":
@@ -973,11 +993,15 @@ async def test_tunnel_preserves_native_rank_payload(path, chunked):
                     'Content-Type': 'application/json; charset=utf-8',
                     'X-Data-Parallel-Rank': '9',
                     'X-SMG-Routing-Key': 'conversation-123',
+                    'X-Session-Id': 'router-session',
+                    'Session-Id': 'gateway-session',
                 },
             )
     assert response.status_code == 200
     data, headers, sent = received[0]
     assert headers['x-smg-routing-key'] == 'conversation-123'
+    assert headers['x-session-id'] == 'router-session'
+    assert headers['session-id'] == 'gateway-session'
     assert data == {'prompt': '你好', 'routed_dp_rank': 9, 'data_parallel_rank': 8}
     assert sent == raw
     assert headers['x-data-parallel-rank'] == '9'

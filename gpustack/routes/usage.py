@@ -1757,16 +1757,6 @@ async def get_usage_breakdown(
     summary_row = await _get_first_row(session, query.summary_statement)
     granularity = query.granularity
 
-    items_statement = query.items_statement
-    # ``page <= 0`` is the project-wide "no pagination" sentinel (mirrors
-    # ActiveRecordMixin.page_query): return every bucket unsliced. The trend
-    # chart needs the full date series — a token-sorted page would drop the
-    # low-traffic (often most recent) buckets and leave gaps in the chart.
-    if request.page > 0:
-        items_statement = items_statement.offset(
-            (request.page - 1) * request.perPage
-        ).limit(request.perPage)
-
     total = _row_count_value(await _get_first_row(session, query.count_statement))
     # No-pagination (page <= 0) returns the whole series. ``total`` (the bucket
     # count) is already computed above, so reject an over-large result before
@@ -1780,7 +1770,20 @@ async def get_usage_breakdown(
                 "date range or add filters."
             )
         )
-    item_rows = await _get_rows(session, items_statement)
+
+    # ``page <= 0`` is the project-wide "no pagination" sentinel (mirrors
+    # ActiveRecordMixin.page_query): return every bucket unsliced. The trend
+    # chart needs the full date series — a token-sorted page would drop the
+    # low-traffic (often most recent) buckets and leave gaps in the chart.
+    if request.page > 0 and (request.page - 1) * request.perPage >= total:
+        item_rows = []
+    else:
+        items_statement = query.items_statement
+        if request.page > 0:
+            items_statement = items_statement.offset(
+                (request.page - 1) * request.perPage
+            ).limit(request.perPage)
+        item_rows = await _get_rows(session, items_statement)
 
     # Resolve which referenced entities still exist so gone ones are tagged
     # ``(Deleted)`` — every id is FK-less now, so a deleted entity keeps its

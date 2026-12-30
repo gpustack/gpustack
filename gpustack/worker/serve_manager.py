@@ -52,7 +52,10 @@ from gpustack.schemas.inference_backend import (
 from gpustack.utils import network
 from gpustack.utils.sglang_port_layout import (
     SGLANG_CONNECTING_BAND,
-    sglang_port_layout,
+    SGLANG_KV_EVENTS_BAND,
+    SGLANG_LOAD_BAND,
+    sglang_pd_launch,
+    sglang_port_layout_for_instance,
 )
 from gpustack.utils.convert import safe_int
 from gpustack.utils.attrs import set_attr
@@ -105,6 +108,19 @@ from gpustack.worker.pd_router import (
 )
 from gpustack.worker.pd_diagnostics import RestartTracker, diagnose
 from gpustack.worker.pd_execution import read_model_for_instance
+from gpustack.worker.sglang_pd_router import sglang_publisher_error
+from gpustack.worker.sglang_smg_deployer import (
+    SGLangSMGConflict,
+    create_sglang_smg_workload,
+    retry_smg_pause_cleanup,
+    unstarted_smg_pause,
+)
+from gpustack.worker.tokenizer_assets import (
+    TokenizerAssetError,
+    cleanup_sglang_tokenizer,
+    prepare_sglang_tokenizer,
+    sglang_smg_snapshot_path,
+)
 from gpustack.worker.port_reservations import (
     PortReservationSnapshot,
     WorkerPortReservations,
@@ -126,6 +142,7 @@ from gpustack.schemas.models import (
     validate_workload_manifest,
     ModelInstanceStateEnum,
     frozen_backend_family,
+    is_frozen_pd_role,
     get_backend,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
@@ -152,6 +169,7 @@ from gpustack.utils.model_instance_workers import (
     ModelInstanceTarget,
     ModelInstanceEndpoint,
     ready_sglang_engine_workloads,
+    is_native_sglang_version,
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
@@ -166,6 +184,8 @@ from gpustack.utils.inference_backend import backend_family_for_launch
 logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
+_SGLANG_ROUTING_ERROR = 'SGLang routing: '
+_BACKEND_NOT_LOADED = object()
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -721,7 +741,10 @@ class ServeManager(ContainerLogPersister):
             and mi.role in (None, "prefill", "decode")
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or (mi.role is None and sglang_smg_mode(model, backend_family=family))
+        ) or (
+            mi.role is None
+            and sglang_smg_mode(model, backend_family=family, instance=mi)
+        )
 
     @staticmethod
     def _has_hybrid_components(mi: ModelInstance) -> bool:
@@ -1340,6 +1363,14 @@ class ServeManager(ContainerLogPersister):
             ),
             current.model_name,
             current.worker_ip,
+            current.backend_version,
+            current.resolved_path,
+            tuple(
+                sorted(
+                    (name, band.base, band.count)
+                    for name, band in (current.named_ports or {}).items()
+                )
+            ),
             [
                 w.model_dump()
                 for w in get_model_instance_workloads(current)
@@ -1423,13 +1454,18 @@ class ServeManager(ContainerLogPersister):
             or observed[main.name][0].state != WorkloadStatusStateEnum.RUNNING
         ):
             return
-        _, policy = split_sglang_smg_parameters(
-            model.backend_parameters, router_version
-        )
+        try:
+            _, routing = split_sglang_smg_parameters(
+                model.backend_parameters, router_version
+            )
+            directory = self._prepare_smg_assets(current, model, main, routing)
+        except ValueError as exc:
+            self._report_smg_blocked(current, f'SMG recovery is blocked: {exc}')
+            return
         plan = build_sglang_smg_workload(
             item.name,
             main.component.image,
-            policy,
+            routing,
             item.component,
             worker.ip,
             f'http://{current.worker_ip}:{main.component.api_port}',
@@ -1444,17 +1480,73 @@ class ServeManager(ContainerLogPersister):
             **(plan.labels or {}),
             **self._registered_workload_labels(current, item),
         }
-        # CPU preparation is pure and synchronous under the instance lifecycle
-        # lock; a stop cannot acknowledge absence while this create is in flight.
-        if not self._claim_smg_create(current, item):
-            return
-        if not self._smg_authority_matches(current, item, identity):
-            return
+        self._launch_smg_attempt(current, item, identity, plan, directory)
+
+    def _prepare_smg_assets(self, current, model, main, routing) -> Optional[Path]:
+        """Check the registered Engine contract without selecting a new image."""
+        if not routing.needs_kv_events:
+            return None
+        plan = current.distributed_servers.sglang_routing_plan
+        if (plan is not None and plan.native_router is False) or (
+            not plan
+            and current.backend_version
+            and not is_native_sglang_version(current.backend_version)
+        ):
+            raise ValueError(
+                'The Engine version does not support native event routing.'
+            )
+        layout = sglang_port_layout_for_instance(
+            model, current, backend_family=BackendEnum.SGLANG, native_router=True
+        )
+        if not layout.publishes_kv_events or main.component.dp_size != layout.ranks:
+            raise ValueError(
+                'The Engine rank count does not match the routing configuration.'
+            )
+        layout.validate_publisher_bands(current)
+        if not routing.needs_tokenizer:
+            return None
+        return prepare_sglang_tokenizer(
+            self._config.cache_dir,
+            self._worker_id,
+            current.id,
+            current.restart_count or 0,
+            current.resolved_path,
+        )
+
+    def _launch_smg_attempt(self, current, item, identity, plan, directory):
+        authorized = False
+
+        def before_create() -> None:
+            nonlocal authorized
+            # Snapshot and mount preparation can outlive a stop or an edit.
+            # Consume the attempt only when the runtime is ready to write.
+            if directory is not None:
+                fresh = self._smg_create_current(current, item)
+                if fresh is None or self._smg_preparation_identity(fresh) != identity:
+                    raise SGLangSMGConflict('SMG preparation is stale')
+            if not self._claim_smg_create(
+                current, item
+            ) or not self._smg_authority_matches(current, item, identity):
+                raise SGLangSMGConflict('SMG attempt is not authorized')
+            authorized = True
+
         try:
-            create_workload(plan)
+            if directory is None:
+                before_create()
+                create_workload(plan)
+            else:
+                create_sglang_smg_workload(plan, directory, before_create=before_create)
             if not self._smg_authority_matches(current, item, identity):
                 self._stop_smg(current, item)
+        except SGLangSMGConflict:
+            # Observation checks ownership before adopting an existing attempt.
+            return
         except Exception as exc:
+            if not authorized:
+                if isinstance(exc, TokenizerAssetError):
+                    self._report_smg_blocked(current, f'SMG recovery is blocked: {exc}')
+                    return
+                raise
             logger.warning('SMG %s creation is uncertain: %s', item.name, exc)
             self._stop_smg(current, item)
 
@@ -1550,6 +1642,32 @@ class ServeManager(ContainerLogPersister):
         except Exception as exc:
             logger.warning('Cannot observe SGLang components %s: %s', mi.id, exc)
 
+    def _schedule_smg_pause_cleanup(self, current, report, runtime_workloads):
+        if SGLANG_KV_EVENTS_BAND not in (current.named_ports or {}):
+            return
+        for item in report:
+            if (
+                item.component.kind != 'sglang_smg'
+                or item.state != ModelInstanceWorkloadStateEnum.UNKNOWN
+                or item.component.attempt
+                != current.distributed_servers.smg_create_attempt
+            ):
+                continue
+            matches = runtime_workloads.get(item.name, [])
+            if len(matches) == 1 and (pause := unstarted_smg_pause(matches[0])):
+                self._schedule_managed_task(
+                    current,
+                    partial(self._retry_smg_pause_cleanup, pause=pause),
+                    teardown=True,
+                )
+
+    @_model_lifecycle
+    def _retry_smg_pause_cleanup(self, mi, pause):
+        generation = sglang_smg_snapshot_path(
+            self._config.cache_dir, self._worker_id, mi.id, mi.restart_count or 0
+        )
+        retry_smg_pause_cleanup(generation, pause)
+
     def _observe_sglang_components(
         self, current, *, background=False, checked_smg=None
     ):
@@ -1599,6 +1717,8 @@ class ServeManager(ContainerLogPersister):
                     partial(self._retry_smg_stop, item=failed[0]),
                     teardown=True,
                 )
+        elif not background and runtime_workloads:
+            self._schedule_smg_pause_cleanup(current, report, runtime_workloads)
         self._sync_managed_rank_health(current)
 
         # Observation can be the only lookup when preparation cannot run.
@@ -2080,6 +2200,7 @@ class ServeManager(ContainerLogPersister):
                 "Cannot confirm managed model instance %s stopped: %s", mi.id, exc
             )
             return False
+        self._cleanup_stopped_smg_tokenizer(mi)
         self._stop_container_log_persistence(mi.id)
         with self._model_instance_start_lock:
             delete_logs = self._managed_stopping.get(key, delete_logs)
@@ -2098,6 +2219,19 @@ class ServeManager(ContainerLogPersister):
                 if component_key[:2] == key:
                     self._smg_stopping.pop(component_key, None)
         return True
+
+    def _cleanup_stopped_smg_tokenizer(self, mi: ModelInstance) -> None:
+        """A snapshot belongs to the Engine generation, not an SMG attempt."""
+        if self._worker_id != mi.worker_id or SGLANG_KV_EVENTS_BAND not in (
+            mi.named_ports or {}
+        ):
+            return
+        try:
+            cleanup_sglang_tokenizer(
+                self._config.cache_dir, self._worker_id, mi.id, mi.restart_count or 0
+            )
+        except TokenizerAssetError as exc:
+            logger.warning('Cannot remove tokenizer for instance %s: %s', mi.id, exc)
 
     def _legacy_preparers_absent(self, mi):
         """Find orphaned legacy preparers without trusting a reused numeric PID."""
@@ -3490,7 +3624,7 @@ class ServeManager(ContainerLogPersister):
                     )
         return targets
 
-    def _collect_component_health(self, report, targets, completed):
+    def _collect_component_health(self, report, targets, completed, state_message=None):
         diagnostic, processed = {}, []
         by_name = {w.name: w for w in report}
         for key in completed:
@@ -3510,6 +3644,15 @@ class ServeManager(ContainerLogPersister):
             if not healthy and failures >= threshold:
                 target.component.ready = False
                 target.state = ModelInstanceWorkloadStateEnum.FAILED
+            if check.startup and target.component.kind == 'sglang_engine':
+                # A successful /server_info can expose a persistent launch
+                # mismatch before the deferred Router is ever created.
+                if healthy and (state_message or '').startswith(_SGLANG_ROUTING_ERROR):
+                    diagnostic['state_message'] = ''
+                elif (
+                    reason.startswith(_SGLANG_ROUTING_ERROR) and reason != state_message
+                ):
+                    diagnostic['state_message'] = reason
             if not healthy:
                 message = (
                     f'{target.component.kind} health on Worker {self._worker_id}: {reason}; '
@@ -3540,7 +3683,7 @@ class ServeManager(ContainerLogPersister):
                 for w in get_model_instance_workloads(current, self._worker_id)
             ]
             diagnostic, processed = self._collect_component_health(
-                report, targets, completed
+                report, targets, completed, current.state_message
             )
         if diagnostic or report != get_model_instance_workloads(
             current, self._worker_id
@@ -5585,9 +5728,8 @@ class ServeManager(ContainerLogPersister):
 
     @staticmethod
     def _select_sglang_ports(mi, model, unavailable, port_range) -> None:
-        counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
-        layout = sglang_port_layout(
-            model, mi.role, counts, backend_family=BackendEnum.SGLANG
+        layout = sglang_port_layout_for_instance(
+            model, mi, backend_family=BackendEnum.SGLANG
         )
         if not layout.components:
             raise ValueError(
@@ -5595,9 +5737,7 @@ class ServeManager(ContainerLogPersister):
             )
         bands = ServeManager._allocate_port_plan(
             mi,
-            model_port_requests(
-                model, mi.role, counts, backend_family=BackendEnum.SGLANG
-            ),
+            layout.port_requests(),
             unavailable,
             port_range,
         )
@@ -5631,9 +5771,16 @@ class ServeManager(ContainerLogPersister):
                 else None
             ),
         )
-        requests = model_port_requests(
-            model, mi.role, counts, managed=False, backend_family=backend
-        )
+        if backend == BackendEnum.SGLANG and mi.role is None:
+            requests = sglang_port_layout_for_instance(
+                model, mi, backend_family=backend
+            ).port_requests()
+        else:
+            if backend == BackendEnum.SGLANG:
+                model = self._with_sglang_pd_launch(mi, model)
+            requests = model_port_requests(
+                model, mi.role, counts, managed=False, backend_family=backend
+            )
         bands = self._allocate_port_plan(mi, requests, unavailable_ports, port_range)
         connector_names = [spec.name for spec in band_specs_for(model, mi.role)]
         named = dict(mi.named_ports or {})
@@ -6265,7 +6412,30 @@ class ServeManager(ContainerLogPersister):
 
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
-        return model, definition
+        return self._with_sglang_pd_launch(mi, model, definition), definition
+
+    def _with_sglang_pd_launch(
+        self, mi: ModelInstance, model: Model, definition=_BACKEND_NOT_LOADED
+    ) -> Model:
+        """Share one backend lookup between port allocation and the child process."""
+        if (
+            mi.role not in ('encoder', 'prefill', 'decode')
+            or is_frozen_pd_role(model, mi.role)
+            or getattr(model, '_sglang_pd_launch', None) is not None
+        ):
+            return model
+        # Direct port selection knows the engine family but has no definition.
+        # A launch lookup returning None must not retry against a newer catalog.
+        if definition is _BACKEND_NOT_LOADED:
+            definition = self._get_engine_backend(mi, model, include_built_in=True)
+        elif (
+            backend_family_for_launch(model, definition, role=mi.role)
+            != BackendEnum.SGLANG
+        ):
+            return model
+        projected = model.model_copy()
+        projected._sglang_pd_launch = sglang_pd_launch(model, mi.role, definition)
+        return projected
 
     def _read_instance_model(self, mi: ModelInstance, **options: bool):
         if getattr(mi, "pd_revision_id", None) is None:
@@ -6341,6 +6511,14 @@ class ServeManager(ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
+        if (
+            not independent
+            and is_frozen_pd_role(model, mi.role)
+            and backend == BackendEnum.SGLANG
+        ):
+            return InferenceBackend(
+                backend_name=backend, backend_family=frozen_backend_family(model)
+            )
         definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )
@@ -6857,6 +7035,38 @@ def _component_json(url: str, deadline: float) -> dict:
         response.close()
 
 
+def _sglang_engine_readiness(mi, info, expected_dp, router_version) -> Tuple[bool, str]:
+    """Match the registered Engine's ranks and active listeners, including Auto."""
+    actual = info.get('dp_size') if isinstance(info, dict) else None
+    attention = info.get('attn_dp_size', 1) if isinstance(info, dict) else None
+    bands = mi.named_ports or {}
+    kv = bands.get(SGLANG_KV_EVENTS_BAND)
+    load = bands.get(SGLANG_LOAD_BAND)
+    publishing = router_version == SGLANG_NATIVE_ROUTER_VERSION and (kv or load)
+    if not (
+        type(actual) is int
+        and type(attention) is int
+        and actual >= 1
+        and attention >= 1
+        and actual * attention == expected_dp
+    ):
+        prefix = _SGLANG_ROUTING_ERROR if publishing else ''
+        return False, prefix + 'Engine dp_size mismatch or invalid server_info'
+    if publishing:
+        if not kv or kv.count != expected_dp or (load and load.count != expected_dp):
+            return False, _SGLANG_ROUTING_ERROR + 'publisher port count mismatch'
+        error = sglang_publisher_error(
+            info,
+            hosts=('127.0.0.1',),
+            port=kv.base,
+            ranks=expected_dp,
+            load_port=load.base if load else None,
+        )
+        if error:
+            return False, _SGLANG_ROUTING_ERROR + error
+    return True, ''
+
+
 def _probe_sglang_component_health(
     mi: ModelInstance,
     kind: str,
@@ -6886,18 +7096,7 @@ def _probe_sglang_component_health(
                 response.close()
             if fallback:
                 info = _component_json(f'{url}/get_server_info', deadline)
-            actual = info.get('dp_size') if isinstance(info, dict) else None
-            attention_dp = (
-                info.get('attn_dp_size', 1) if isinstance(info, dict) else None
-            )
-            # Each replica exposes one routing target per attention DP rank.
-            return (
-                type(actual) is int
-                and type(attention_dp) is int
-                and actual >= 1
-                and attention_dp >= 1
-                and actual * attention_dp == expected_dp
-            ), 'Engine dp_size mismatch or invalid server_info'
+            return _sglang_engine_readiness(mi, info, expected_dp, router_version)
         if router_version == SGLANG_NATIVE_ROUTER_VERSION:
             status = _component_status(f'{url}/readyz', deadline)
             return status == 200, f'SMG readyz HTTP {status}'

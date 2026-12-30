@@ -4,6 +4,9 @@ import.file "gpustack" {
 
 gpustack.logs "export" {
   endpoint = sys.env("GPUSTACK_LOG_OTLP_ENDPOINT")
+  managed = sys.env("GPUSTACK_MANAGED_LOG_EXPORT") == "true"
+  cert_file = sys.env("GPUSTACK_LOG_OTLP_CERT_FILE")
+  key_file = sys.env("GPUSTACK_LOG_OTLP_KEY_FILE")
   // Select an empty header map when the optional credential is absent.
   headers = {
     "false" = {},

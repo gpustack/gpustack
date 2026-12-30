@@ -2221,11 +2221,15 @@ async def test_component_proxy_preserves_native_unicode_body(component, chunked)
                     'Content-Type': 'application/json',
                     'X-Data-Parallel-Rank': '9',
                     'X-SMG-Routing-Key': 'conversation-123',
+                    'X-Session-Id': 'router-session',
+                    'Session-Id': 'gateway-session',
                 },
             )
     assert response.status_code == 200
     data, headers, sent = received[0]
     assert headers['x-smg-routing-key'] == 'conversation-123'
+    assert headers['x-session-id'] == 'router-session'
+    assert headers['session-id'] == 'gateway-session'
     assert data == payload
     assert headers['x-data-parallel-rank'] == '9'
     assert sent == raw

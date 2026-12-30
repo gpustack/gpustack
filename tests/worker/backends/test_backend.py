@@ -478,6 +478,53 @@ def test_vllm_rust_frontend_skips_auto_engine_tracing(
         )
 
 
+@pytest.mark.parametrize(
+    "version,rust,auto",
+    [
+        ("1.0.0", "1", False),
+        ("1.0.0", "true", False),
+        ("1.0.0", "YES", False),
+        ("1.0.0", "y", False),
+        ("1.0.0", "on", False),
+        ("1.0.0", "0", True),
+        ("0.5.23", "1", True),
+    ],
+)
+def test_sglang_rust_frontend_skips_auto_engine_tracing(tmp_path, version, rust, auto):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        version_override=version,
+        model_env={"SGLANG_RUST_SERVER": rust},
+        local_trace_proxy=True,
+    )
+    args = launch["command_args"]
+    assert "--log-requests" in args
+    assert launch["env"]["SGLANG_LOG_REQUEST_HEADERS"] == "x-request-id"
+    assert ("--enable-trace" in args) is auto
+    assert ("--otlp-traces-endpoint" in args) is auto
+    for key in (
+        "SGLANG_TRACE_LEVEL",
+        "OTEL_SERVICE_NAME",
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    ):
+        assert (key in launch["env"]) is auto
+
+
+def test_sglang_rust_frontend_preserves_explicit_tracing(tmp_path):
+    parameters = ["--enable-trace", "--otlp-traces-endpoint=custom:4317"]
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        version_override="1.0.0",
+        model_env={"SGLANG_RUST_SERVER": "1"},
+        parameters=parameters,
+    )
+    assert all(launch["command_args"].count(arg) == 1 for arg in parameters)
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+
+
 def test_vllm_rust_frontend_preserves_explicit_otlp_traces_endpoint(tmp_path, caplog):
     parameters = ["--otlp-traces-endpoint=custom:4317"]
     with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):
@@ -3485,7 +3532,12 @@ def test_sglang_short_alias_prevents_conflicting_auto_parallelism_arguments(alia
         (["--enable-cfg-parallel"], [], []),
         ([], ["--num-gpus=2", "--ulysses-degree=2"], []),
         ([], ["--tp-size=2"], []),
-        (["sglang", "serve", "--model-path", "/models/flux"], [], ["--tp-size", "2"]),
+        ([], [], ["--num-gpus", "2"]),
+        (
+            ["sglang", "serve", "--model-path", "/models/flux"],
+            [],
+            ["--num-gpus", "2"],
+        ),
     ],
 )
 def test_sglang_diffusion_auto_parallelism_respects_declared_layout(
@@ -3505,21 +3557,23 @@ def test_sglang_diffusion_auto_parallelism_respects_declared_layout(
 
 
 @pytest.mark.parametrize(
-    "entrypoint,run_command,backend_parameters,expect_tp",
+    "entrypoint,run_command,backend_parameters,expect_num_gpus",
     [
         (["sglang", "serve", "--num-gpus=2", "--ulysses-degree=2"], None, [], False),
         (
             ["sglang", "serve"],
             "--model-path {{model_path}} --num-gpus=2 --ulysses-degree=2",
             [],
-            False,
+            True,
         ),
-        (["sglang", "serve"], None, ["--num-gpus=2", "--ulysses-degree=2"], False),
+        (["sglang", "serve"], None, ["--num-gpus=2", "--ulysses-degree=2"], True),
+        # Nothing declared: the device count is injected and the parallel width
+        # is left alone, so the engine starts (#7803).
         (["sglang", "serve"], None, [], True),
     ],
 )
 def test_sglang_build_command_args_for_diffusion_respects_declared_layout(
-    entrypoint, run_command, backend_parameters, expect_tp
+    entrypoint, run_command, backend_parameters, expect_num_gpus
 ):
     backend = SGLangServer.__new__(SGLangServer)
     backend.inference_backend = types.SimpleNamespace(
@@ -3553,10 +3607,10 @@ def test_sglang_build_command_args_for_diffusion_respects_declared_layout(
     if run_command is not None:
         assert "--num-gpus=2" in arguments
         assert "--ulysses-degree=2" in arguments
-    if expect_tp:
-        assert "--tp-size" in arguments
-    else:
-        assert "--tp-size" not in arguments
+    assert any(argument.startswith("--num-gpus") for argument in arguments) is (
+        expect_num_gpus
+    )
+    assert not any(argument.startswith("--tp-size") for argument in arguments)
 
 
 def test_vox_box_command_args_return_injected_parameters():
@@ -6006,10 +6060,10 @@ def test_sglang_smg_policy_is_native_and_nonmutating(
     from gpustack.worker.backends.sglang import split_sglang_smg_parameters
 
     original = list(parameters)
-    assert split_sglang_smg_parameters(parameters, router_version) == (
-        expected,
-        policy,
-    )
+    engine, routing = split_sglang_smg_parameters(parameters, router_version)
+    assert engine == expected
+    assert routing.policy == policy
+    assert routing.rank_policy is None
     assert parameters == original
 
 
@@ -6033,10 +6087,9 @@ def test_sglang_policy_preserves_opaque_values(value, tokenized):
     ]
     original = list(parameters)
     kwargs = {'tokenized': True} if tokenized else {}
-    assert split_sglang_smg_parameters(parameters, '0.3.2', **kwargs) == (
-        ['--dp=4', native],
-        'manual',
-    )
+    engine, routing = split_sglang_smg_parameters(parameters, '0.3.2', **kwargs)
+    assert engine == ['--dp=4', native]
+    assert routing.policy == 'manual'
     assert parameters == original
 
 
@@ -6390,6 +6443,66 @@ def test_explicit_sglang_runner_uses_catalog_router(
     assert model.backend_parameters == ['--dp-size=2', f'--policy={policy}']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit_image', [True, False])
+@pytest.mark.parametrize('command_ranks', [True, False])
+async def test_independent_sglang_uses_selected_runner_for_routing(
+    config, monkeypatch, explicit_image, command_ranks
+):
+    from unittest.mock import AsyncMock
+    from gpustack.routes.models import _validate_sglang_smg_policy
+    from gpustack.scheduler import evaluator
+    from gpustack.utils import network
+    from gpustack.worker.serve_manager import ServeManager
+    from tests.server.test_sync_replicas_roles import _run as sync_replicas
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    model, mi = backend._model, backend._model_instance
+    model.backend, model.backend_version = 'vendor-sglang', 'release'
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    model.image_name = image if explicit_image else None
+    model.backend_parameters = ['--dp-rank-policy=round_robin']
+    if not command_ranks:
+        model.backend_parameters.append('--dp-size=2')
+    definition = InferenceBackend(
+        backend_name=model.backend,
+        backend_family=BackendEnum.SGLANG,
+        version_configs=VersionConfigDict(
+            root={
+                'release': VersionConfig(
+                    image_name='private/other' if explicit_image else image,
+                    run_command='--model-path {{model_path}}'
+                    + (' --dp-size=2' if command_ranks else ''),
+                )
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, 'load_backend_definition', AsyncMock(return_value=definition)
+    )
+    monkeypatch.setattr(network, 'is_port_available', lambda *args, **kwargs: True)
+    backend.inference_backend = definition
+    backend._backend_family = BackendEnum.SGLANG
+    session = AsyncMock()
+    template = await evaluator._load_launch_template(session, model)
+    _validate_sglang_smg_policy(
+        model, backend_family=BackendEnum.SGLANG, launch_template=template
+    )
+    [replica] = (await sync_replicas(model, [])).created
+    mi.distributed_servers = replica.distributed_servers
+    assert mi.distributed_servers.sglang_routing_plan.router == 'native'
+    mi.gpu_indexes = [0, 1]
+    ServeManager._select_sglang_ports(mi, model, set(), '40000-40063')
+    assert '_sglang_smg_metrics' not in mi.named_ports
+    backend._start()
+    (engine, _), (_, router) = backend._workload_plan_callback.call_args.args
+    assert engine.component.dp_size == 2 and engine.component.router_version == '0.1.0'
+    assert router.containers[0].execution.command == ['sgl-router']
+    assert router.containers[0].image == image
+    assert model.backend == 'vendor-sglang' and model.backend_version == 'release'
+    assert model.image_name == (image if explicit_image else None)
+
+
 def test_explicit_sglang_runner_requires_consistent_platform_metadata(monkeypatch):
     from gpustack.utils import model_instance_workers as workers
 
@@ -6414,6 +6527,226 @@ def _probed_sglang_backend(config, monkeypatch, image, dependencies):
 
     backend._resolve_image = _resolve_image
     return backend
+
+
+def _sglang_tokenizer_directory(tmp_path):
+    model = tmp_path / 'model'
+    model.mkdir()
+    for name in ('tokenizer.json', 'tokenizer_config.json'):
+        (model / name).write_text('{}')
+        (model / name).chmod(0o600)
+    return model
+
+
+@pytest.mark.parametrize(
+    'fault,reason',
+    [
+        ('missing', 'requires tokenizer.json'),
+        ('auto_map', 'custom tokenizer code'),
+        ('oversize', 'file limits'),
+        ('link', 'regular tokenizer files'),
+        ('asset_link', 'could not open tokenizer.json'),
+    ],
+)
+def test_sglang_cache_checks_tokenizer_before_engine_handoff(
+    config, monkeypatch, tmp_path, fault, reason
+):
+    from gpustack.utils.model_tokenizer import MAX_TOKENIZER_BYTES, TokenizerAssetError
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    backend._model.image_name = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    backend._model.backend_version = None
+    backend._model.backend_parameters = ['--dp-size=2', '--policy=cache_aware']
+    mi = backend._model_instance
+    mi.named_ports['_sglang_kv_events'] = PortBand(base=40004, count=2)
+    mi.ports.append(40004)
+    directory = _sglang_tokenizer_directory(tmp_path)
+    asset = directory / 'tokenizer.json'
+    if fault == 'missing':
+        asset.unlink()
+    elif fault == 'auto_map':
+        (directory / 'config.json').write_text('{"auto_map":{"AutoModel":"custom"}}')
+    elif fault == 'oversize':
+        with asset.open('wb') as stream:
+            stream.truncate(MAX_TOKENIZER_BYTES + 1)
+    elif fault == 'link':
+        link = tmp_path / 'alias'
+        link.symlink_to(directory, target_is_directory=True)
+        directory = link
+    else:
+        asset.rename(tmp_path / 'blob')
+        asset.symlink_to(tmp_path / 'blob')
+    mi.resolved_path = backend._model_path = str(directory)
+    with pytest.raises(TokenizerAssetError, match=reason):
+        backend._start()
+    backend._workload_plan_callback.assert_not_called()
+
+
+@pytest.mark.parametrize('attention', [False, True])
+@pytest.mark.parametrize(
+    'policy,rank_policy,header',
+    [
+        ('cache_aware', None, None),
+        ('cache_aware', 'least_tokens', None),
+        ('session_aware', 'round_robin', 'session-id'),
+        ('session_aware', 'least_tokens', None),
+        (None, 'least_tokens', None),
+    ],
+)
+def test_native_sglang_routing_launch(
+    config, monkeypatch, tmp_path, attention, policy, rank_policy, header
+):
+    from gpustack.utils.model_ports import model_port_requests
+    from gpustack.worker.tokenizer_assets import SGLANG_TOKENIZER_DIR
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    model, mi = backend._model, backend._model_instance
+    if policy == 'cache_aware':
+        backend._model_path = str(_sglang_tokenizer_directory(tmp_path))
+    monkeypatch.setattr(backend._config, 'cache_dir', str(tmp_path / 'cache'))
+    model.image_name = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    model.backend_version = None
+    params = ['--tp=2', '--attn-dp-size=2'] if attention else ['--dp-size=2']
+    if rank_policy:
+        params.append(f'--dp-rank-policy={rank_policy}')
+    if policy:
+        params.append(f'--policy {policy}')
+    if header:
+        params.append(f'--session-id-header={header}')
+    model.backend_parameters = list(params)
+    mi.gpu_indexes = [0, 1]
+    mi.named_ports = {}
+    port = mi.port
+    for name, count, _ in model_port_requests(model, None, [2]):
+        mi.named_ports[name] = PortBand(base=port, count=count)
+        port += count
+    mi.ports = [band.base for band in mi.named_ports.values()]
+    backend._start()
+    assert not (tmp_path / 'cache' / '_tokenizers').exists()
+
+    (engine, smg), (engine_plan, router_plan) = (
+        backend._workload_plan_callback.call_args.args
+    )
+    assert model.backend_parameters == params
+    assert engine.component.dp_size == 2 and smg.component.metrics_port is None
+    container = engine_plan.containers[0]
+    engine_argv = container.execution.command
+    assert not any(
+        arg.partition('=')[0]
+        in {'--policy', '--dp-rank-policy', '--session-id-header', '--chat-routing'}
+        for arg in engine_argv
+    )
+    router = router_plan.containers[0].execution.args
+    assert router.count('--dp-aware') == router.count('--chat-routing') == 1
+    assert router[router.index('--chat-routing') + 1] == 'reorg'
+    assert router[router.index('--dp-rank-policy') + 1] == (
+        rank_policy or 'least_in_flight'
+    )
+    if policy:
+        assert router[router.index('--policy') + 1] == policy
+    else:
+        assert '--policy' not in router
+    if header:
+        assert router[router.index('--session-id-header') + 1] == header
+    cache = policy == 'cache_aware'
+    load = rank_policy == 'least_tokens'
+    assert ('--no-tokenizer' in router) is not cache
+    assert ('--disable-input-ids-forwarding' in router) is cache
+    if cache:
+        assert router[router.index('--tokenizer-path') + 1] == (
+            f'{SGLANG_TOKENIZER_DIR}/tokenizer.json'
+        )
+    assert ('--kv-events-config' in engine_argv) is (cache or load)
+    assert ('--load-publish-endpoint' in engine_argv) is load
+    declared = {p.internal for p in container.ports}
+    if cache or load:
+        events = json.loads(engine_argv[engine_argv.index('--kv-events-config') + 1])
+        base = mi.named_ports['_sglang_kv_events'].base
+        assert events == {
+            'publisher': 'zmq',
+            'endpoint': f'tcp://127.0.0.1:{base}',
+            'bind': True,
+            'topic': '',
+        }
+        assert {base, base + 1} <= declared
+    if load:
+        base = mi.named_ports['_sglang_load'].base
+        assert {base, base + 1} <= declared
+        assert engine_argv[engine_argv.index('--load-publish-endpoint') + 1] == (
+            f'tcp://*:{base}'
+        )
+    assert smg.component.api_port not in declared
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_sglang_auto_cache_uses_resolved_port_subset(
+    config, monkeypatch, tmp_path, native
+):
+    version = '1.0.1' if native else '0.5.23'
+    image = 'gpustack/runner:cuda13.4-sglang1.0.1' if native else 'legacy-image'
+    deps = {'sglang': version} if native else {'sglang-router': '0.3.2'}
+    backend = _probed_sglang_backend(config, monkeypatch, image, deps)
+    if native:
+        backend._model_path = str(_sglang_tokenizer_directory(tmp_path))
+    monkeypatch.setattr(config, 'system_default_container_registry', 'mirror.example')
+    backend._model.backend_version = None
+    backend._model.backend_parameters = ['--dp-size=2', '--policy=cache_aware']
+    mi = backend._model_instance
+    mi.named_ports['_sglang_kv_events'] = PortBand(base=40004, count=2)
+    mi.ports.append(40004)
+    backend._start()
+
+    (_, smg), (engine_plan, router_plan) = (
+        backend._workload_plan_callback.call_args.args
+    )
+    engine = engine_plan.containers[0]
+    assert engine.image == router_plan.containers[0].image == f'mirror.example/{image}'
+    assert smg.component.metrics_port == (None if native else 40003)
+    assert {p.internal for p in engine.ports} == (
+        {40000, 40001, 40004, 40005} if native else {40000, 40001}
+    )
+    assert ('--kv-events-config' in engine.execution.command) is native
+    assert ('--tokenizer-path' in router_plan.containers[0].execution.args) is native
+    assert len(mi.named_ports) == 5
+
+
+@pytest.mark.parametrize('override', ['--model=/other', '--model-path /other'])
+def test_sglang_cache_routing_rejects_different_engine_model(
+    config, monkeypatch, override
+):
+    backend = _sglang_launch_backend(config, monkeypatch)
+    backend._model.image_name = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    backend._model.backend_version = None
+    backend._model.backend_parameters = [
+        '--dp-size=2',
+        '--policy=cache_aware',
+        override,
+    ]
+    mi = backend._model_instance
+    mi.named_ports['_sglang_kv_events'] = PortBand(base=40004, count=2)
+    mi.ports.append(40004)
+    with pytest.raises(ValueError, match='deployment model path'):
+        backend._start()
+    backend._workload_plan_callback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'image,version',
+    [
+        ('vendor/runner:cuda13.0-sglang1.0.0', '1.0.0'),
+        ('gpustack/runner:cuda13.0-sglang1.0.0', '1.0.1'),
+    ],
+)
+def test_sglang_load_routing_requires_matching_runner_evidence(
+    config, monkeypatch, image, version
+):
+    backend = _probed_sglang_backend(
+        config, monkeypatch, image, {'sglang': version, 'sgl-router': '0.1.0'}
+    )
+    backend._model.backend_parameters = ['--dp-size=2', '--dp-rank-policy=least_tokens']
+    with pytest.raises(ValueError, match='least_tokens requires a known'):
+        backend._start()
+    backend._workload_plan_callback.assert_not_called()
 
 
 @pytest.mark.parametrize('source', ['override', 'backend', 'auto'])
@@ -7252,6 +7585,20 @@ def _set_sglang_pipeline_workers(backend, local_width, nodes):
     ]
 
 
+@pytest.mark.parametrize('count', [1, 14])
+def test_unmanaged_sglang_checks_dpa_in_entrypoint(count):
+    backend = _sglang_command_contract_backend('--model-path "{{model_path}}"')
+    _set_sglang_pipeline_workers(backend, 1, 2)
+    backend._model.image_name = 'vendor/sglang:latest'
+    backend._model_instance.named_ports['_sglang_connecting'].count = count
+    entrypoint = ['sglang', 'serve', '--attn-dp-size=2']
+    if count == 1:
+        with pytest.raises(ValueError, match='14 ports'):
+            backend._build_command_args(40000, True, True, entrypoint=entrypoint)
+    else:
+        backend._build_command_args(40000, True, True, entrypoint=entrypoint)
+
+
 @pytest.mark.parametrize("command_source", ["model", "version", "family-default"])
 @pytest.mark.parametrize(
     "command,parameters,local_width,nodes,expected_tp,expected_pp",
@@ -7453,6 +7800,7 @@ def test_bound_image_uses_registry_override_without_replacing_its_digest(
 
 def test_smg_recovery_plan_is_pure_cpu_and_preserves_resolved_image():
     from gpustack.schemas.models import ModelInstanceComponent
+    from gpustack.utils.model_instance_workers import SGLangRouting
     from gpustack.worker.backends.sglang import build_sglang_smg_workload
 
     component = ModelInstanceComponent(
@@ -7461,7 +7809,7 @@ def test_smg_recovery_plan_is_pure_cpu_and_preserves_resolved_image():
     plan = build_sglang_smg_workload(
         'instance-r3-smg-a2',
         'mirror/engine:chosen',
-        'cache_aware',
+        SGLangRouting(policy='cache_aware'),
         component,
         '10.0.0.1',
         'http://10.0.0.1:41000',

@@ -40,6 +40,7 @@ from gpustack.server.deps import (
     TenantContextDep,
 )
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.worker_status_buffer import (
     heartbeat_flush_buffer,
     heartbeat_flush_buffer_lock,
@@ -896,10 +897,9 @@ def _build_worker_config_dict(cluster: Cluster) -> Dict[str, Any]:
     # the existing PredefinedConfig channel.
     cfg = get_global_config()
     cluster_registry = (cluster.system_default_container_registry or "").strip()
-    cfg_registry = (cfg.system_default_container_registry or "").strip()
-    effective_registry = cluster_registry or cfg_registry
-    if effective_registry:
-        worker_config["system_default_container_registry"] = effective_registry
+    registry = cluster_registry or (effective_registry(cfg) or "").strip()
+    if registry:
+        worker_config["system_default_container_registry"] = registry
     # Standalone workers do not inherit the server process's Config. Resolve
     # the namespace fallback here so their inference images stay consistent
     # with the worker image named during registration.

@@ -154,14 +154,28 @@ _SGL_ROUTER_INFERENCE_ENDPOINTS = {
 }
 
 
-def _smg_unified_labels(family: str, labels: dict) -> Optional[dict]:
+def _instance_mapping_domain(instance: ModelInstance, family: str, config: dict) -> str:
+    # Custom configs without a standalone Router mapping use the Engine family.
+    if (
+        instance.role == "router"
+        and instance.backend == "sgl-router"
+        and get_runtime_metrics_config(config, "sgl-router") is not None
+    ):
+        return "sgl-router"
+    return family
+
+
+def _sglang_router_unified_labels(family: str, labels: dict) -> Optional[dict]:
     """Preserve raw Router labels and add the dashboard's endpoint or worker."""
     if family == "sgl_router_requests":
         endpoint = _SGL_ROUTER_INFERENCE_ENDPOINTS.get(
             (labels.get("method"), labels.get("route"))
         )
         return {**labels, "endpoint": endpoint} if endpoint else None
-    if family == "sgl_router_worker_inflight_requests" and "worker_url" in labels:
+    if (
+        family in ("sgl_router_worker_inflight_requests", "sgl_router_worker_health")
+        and "worker_url" in labels
+    ):
         return {**labels, "worker": labels["worker_url"]}
     return labels
 
@@ -314,7 +328,9 @@ class RuntimeMetricsAggregator:
                 self._process_endpoint_metrics(
                     metrics,
                     base_labels,
-                    current.runtime_family,
+                    _instance_mapping_domain(
+                        mi, current.runtime_family, metrics_config
+                    ),
                     runtime_version,
                     unified_metrics,
                     raw_metrics,
@@ -516,8 +532,8 @@ class RuntimeMetricsAggregator:
             model = model_id_to_model.get(mi.model_id)
             if model is None or mi.cluster_id != self._worker.cluster_id:
                 continue
-            # PD routers expose metrics in the deployment's mapping domain.
-            # The router's launch backend does not select an engine probe.
+            # Keep the deployment runtime label even when the Router has its
+            # own metric mapping. Its launch backend never selects an Engine probe.
             effective = role_effective_model(
                 model, mi.role if mi.role != 'router' else None
             )
@@ -541,8 +557,9 @@ class RuntimeMetricsAggregator:
                     f"Cannot identify metrics engine for instance {mi.id}: {exc}",
                 )
                 continue
+            domain = _instance_mapping_domain(mi, runtime_family, metrics_config)
             if self._should_skip_endpoint(
-                effective, runtime_family, metrics_config, model_instance=mi
+                effective, domain, metrics_config, model_instance=mi
             ):
                 logger.trace(f"Skipping model instance {mi.id} in metrics aggregation.")
                 continue
@@ -864,8 +881,8 @@ class RuntimeMetricsAggregator:
                 continue
             if not (can_unify and unified_name and cfg):
                 continue
-            if source_kind == "sglang_smg":
-                labels = _smg_unified_labels(source_family_name, labels)
+            if mapping_domain in ("SGLangSMG", "sgl-router"):
+                labels = _sglang_router_unified_labels(source_family_name, labels)
                 if labels is None:
                     continue
             if unified_name not in unified_metrics:
@@ -900,7 +917,7 @@ class RuntimeMetricsAggregator:
     def _sample_scope(self, sample, base_labels, runtime):
         labels = dict(base_labels)
         kind = labels.get("source_kind")
-        if kind in ("sglang_smg", "motor_router"):
+        if kind in ("sglang_smg", "motor_router") or runtime == "sgl-router":
             labels["exposition_scope"] = "router"
             labels.pop("gpu_indexes", None)
             labels.pop("endpoint_dp_rank", None)

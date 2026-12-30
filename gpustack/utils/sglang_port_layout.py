@@ -6,18 +6,27 @@ Engine TCP listeners follow runtime options. Only a known native Router can
 omit the standalone SMG metrics reservation during admission.
 """
 
+import json
 from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import Dict, List, Optional, Tuple
 
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelInstance,
+    ModelInstancePreparation,
     PortBand,
+    SGLangRoutingPlan,
+    get_backend,
+    is_frozen_pd_role,
     is_image_or_video_model,
+    require_backend_family,
 )
 from gpustack.utils.command import (
     SGLANG_WEIGHT_OPTIONS,
+    SGLangPDLaunch,
     find_bool_parameter,
     find_last_int_parameter,
     find_last_parameter,
@@ -25,18 +34,72 @@ from gpustack.utils.command import (
     flatten_to_argv,
     sglang_run_command_args,
 )
+from gpustack.utils.inference_backend import versioned_run_command
 from gpustack.utils.model_instance_workers import (
+    SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
     get_model_instance_workloads,
-    sglang_parallelism,
+    is_native_sglang_version,
+    parse_sglang_routing,
+    sglang_routing_plan,
     sglang_routing_ranks,
-    sglang_smg_mode,
-    uses_native_sglang_router,
+    sglang_runner_version,
 )
 
 SGLANG_CONNECTING_BAND = '_sglang_connecting'
 SGLANG_ENGINE_API_BAND = '_sglang_engine_api'
 SGLANG_SMG_API_BAND = '_sglang_smg_api'
 SGLANG_SMG_METRICS_BAND = '_sglang_smg_metrics'
+SGLANG_KV_EVENTS_BAND = '_sglang_kv_events'
+SGLANG_LOAD_BAND = '_sglang_load'
+
+
+def uses_sglang_rust_server(model: Model, env: Dict[str, str]) -> bool:
+    """Match SGLang's boolean parsing for the embedded Rust frontend."""
+    value = str(env.get('SGLANG_RUST_SERVER', '')).lower()
+    if value == 'on':
+        # 0.5.x ignores "on". Reserve the Rust slots until Auto resolves the image.
+        version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
+        return version is None or is_native_sglang_version(version)
+    return value in ('1', 'true', 'yes', 'y')
+
+
+def sglang_pd_launch(
+    model: Model,
+    role: Optional[str],
+    definition: Optional[InferenceBackend] = None,
+) -> SGLangPDLaunch:
+    """Read a projected launch or use the Worker's selected backend definition."""
+    if launch := getattr(model, '_sglang_pd_launch', None):
+        return launch
+    entrypoint = getattr(model, '_frozen_pd_entrypoints', {}).get(role)
+    command = getattr(model, 'run_command', None)
+    env = getattr(model, 'env', None) or {}
+    if definition is not None and not is_frozen_pd_role(model, role):
+        version = model.backend_version
+        if not version and not model.image_name:
+            # Image selection fills the version before the Worker builds argv.
+            version = definition.resolve_target_version(None)
+        entrypoint = definition.get_container_entrypoint(version)
+        family = bool(
+            definition.backend_family and definition.backend_name == model.backend
+        )
+        if not command:
+            command, _ = versioned_run_command(
+                definition, version, family_backend=family
+            )
+        if family:
+            defaults = definition.get_backend_env(
+                definition.resolve_target_version(version)
+            )
+            env = {**defaults, **env}
+    return SGLangPDLaunch(
+        [
+            *(entrypoint or []),
+            *sglang_run_command_args(command, env),
+            *flatten_to_argv(model.backend_parameters),
+        ],
+        env,
+    )
 
 
 def sglang_kv_event_parallelism(
@@ -49,6 +112,10 @@ def sglang_kv_event_parallelism(
 ) -> Tuple[int, bool]:
     """Resolve the publisher count and DPA port demand from a Prefill's argv."""
     argv = [*(entrypoint or []), *sglang_run_command_args(command, env), *parameters]
+    return _kv_event_parallelism(argv, nnodes)
+
+
+def _kv_event_parallelism(argv: List[str], nnodes: Optional[int]) -> Tuple[int, bool]:
     ranks, attention = sglang_routing_ranks(argv)
     nodes = nnodes or find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1
     # Without a weight override a distributed PD Worker injects at least one
@@ -56,8 +123,7 @@ def sglang_kv_event_parallelism(
     if (
         ranks > 1
         and nodes > 1
-        and find_parameter(parameters, SGLANG_WEIGHT_OPTIONS, tokenized=True)
-        is not None
+        and find_parameter(argv, SGLANG_WEIGHT_OPTIONS, tokenized=True) is not None
     ):
         _check_publisher_nodes(argv, nodes)
     return ranks, attention
@@ -158,6 +224,8 @@ class SGLangPortLayout:
     cp_model_is_mla: Optional[bool] = None
     native_router: bool = False
     kv_events: bool = False
+    publishes_kv_events: bool = False
+    publishes_load: bool = False
 
     @property
     def api_band(self) -> str:
@@ -225,6 +293,16 @@ class SGLangPortLayout:
             ports.append(SGLangRuntimePort('rendezvous', 'external', 'instance'))
         return tuple(ports)
 
+    def _publisher_names(self) -> Tuple[str, ...]:
+        """Ordinary Engine publishers. The load feed is discovered via KV Events."""
+        if not self.publishes_kv_events:
+            return ()
+        if self.nnodes > 1:
+            raise ValueError(SGLANG_ROUTING_PUBLISHER_NODE_ERROR)
+        if self.publishes_load:
+            return (SGLANG_KV_EVENTS_BAND, SGLANG_LOAD_BAND)
+        return (SGLANG_KV_EVENTS_BAND,)
+
     def port_requests(self) -> List[Tuple[str, int, Optional[int]]]:
         """Return native Engine/SMG bands without PD connector declarations."""
         internal = (
@@ -236,13 +314,58 @@ class SGLangPortLayout:
             router = [(SGLANG_SMG_API_BAND, 1, None)]
             if not self.native_router:
                 router.append((SGLANG_SMG_METRICS_BAND, 1, None))
-            return [(self.api_band, 1, None)] + internal + router
+            publishers = [(name, self.ranks, None) for name in self._publisher_names()]
+            return [(self.api_band, 1, None)] + internal + router + publishers
         return internal + [(self.api_band, 1, None)]
 
-    def validate_runtime_port_demand(
+    def validate_publisher_bands(self, instance: ModelInstance) -> Dict[str, PortBand]:
+        """Check persisted reservations, including unused Auto bands for overlap."""
+        required = self._publisher_names()
+        if not required:
+            return {}
+        bands = instance.named_ports or {}
+        ModelInstancePreparation(ports=instance.ports, named_ports=bands)
+        for name in required:
+            if (
+                name not in bands
+                or bands[name].count != self.ranks
+                or bands[name].base not in (instance.ports or [])
+            ):
+                raise ValueError(
+                    f'SGLang {name} requires {self.ranks} consecutive publisher ports. '
+                    'Use Restart Model to allocate the required ports.'
+                )
+        return {name: bands[name] for name in required}
+
+    def publisher_arguments(self, instance: ModelInstance) -> List[str]:
+        """Bind local KV events and explicitly place the distinct load range."""
+        bands = self.validate_publisher_bands(instance)
+        if not bands:
+            return []
+        events = {
+            'publisher': 'zmq',
+            'endpoint': f'tcp://127.0.0.1:{bands[SGLANG_KV_EVENTS_BAND].base}',
+            'bind': True,
+            'topic': '',
+        }
+        args = ['--kv-events-config', json.dumps(events, separators=(',', ':'))]
+        if self.publishes_load:
+            # SGLang requires a wildcard host for load. Auto packing cannot
+            # follow a loopback KV endpoint or account for other reservations.
+            args.extend(
+                ['--load-publish-endpoint', f'tcp://*:{bands[SGLANG_LOAD_BAND].base}']
+            )
+        return args
+
+    def _check_publisher_demand(
         self, instance: ModelInstance, parameters: List[str]
     ) -> None:
-        """Check rendered DPA port demand without changing parallelism or ports."""
+        if self.publishes_kv_events:
+            if (
+                find_last_int_parameter(parameters, ['nnodes'], tokenized=True) or 1
+            ) > 1:
+                raise ValueError(SGLANG_ROUTING_PUBLISHER_NODE_ERROR)
+            self.validate_publisher_bands(instance)
         if self.kv_events:
             publishers = (instance.named_ports or {}).get('kv_events')
             ranks, _ = sglang_routing_ranks(parameters)
@@ -253,6 +376,24 @@ class SGLangPortLayout:
                 )
             if ranks > 1:
                 _check_publisher_nodes(parameters, self.nnodes)
+
+    def validate_runtime_port_demand(
+        self, instance: ModelInstance, parameters: List[str]
+    ) -> None:
+        """Check rendered publisher and DPA demand without expanding reservations."""
+        if self.components:
+            ranks, attention = sglang_routing_ranks(parameters)
+            if ranks != self.ranks:
+                raise ValueError(
+                    f'SGLang requires {ranks} routing ranks but the allocated DP/DPA '
+                    f'layout has {self.ranks}. Use Restart Model to reallocate ports.'
+                )
+            plan = getattr(instance.distributed_servers, 'sglang_routing_plan', None)
+            if plan and attention != plan.attention:
+                raise ValueError(
+                    'SGLang attention DP changed after allocation. Use Restart Model.'
+                )
+        self._check_publisher_demand(instance, parameters)
         band = (instance.named_ports or {}).get(SGLANG_CONNECTING_BAND)
         implicit_dpa = cp_uses_attention_tcp(
             parameters, tokenized=True, is_mla=self.cp_model_is_mla
@@ -260,6 +401,7 @@ class SGLangPortLayout:
         if not self.engine or (
             self.nnodes == 1
             and not self.components
+            and self.role is None
             and (band is None or band.count <= 1)
             and not implicit_dpa
         ):
@@ -294,8 +436,8 @@ class SGLangPortLayout:
         if band is None or band.count < required:
             raise ValueError(
                 f'SGLang DPA requires a complete reserved internal port band '
-                f'of {required} ports; declare DPA options in backend_parameters '
-                'and restart the model deployment after all Workers are upgraded'
+                f'of {required} ports. Check the command and backend_parameters, '
+                'then restart the model deployment after all Workers are upgraded.'
             )
 
     def _uses_native_ports(self, band: Optional[PortBand]) -> bool:
@@ -349,9 +491,10 @@ class SGLangPortLayout:
             return ()
         if self.attention and (band is None or band.count < self.internal_count):
             raise ValueError(
-                'SGLang DPA requires a complete reserved internal port band; '
-                'restart the model deployment after all Workers are upgraded '
-                'to allocate it'
+                'SGLang DPA requires a complete reserved internal port band '
+                f'of {self.internal_count} ports. Check the command and '
+                'backend_parameters, then restart the model deployment after '
+                'all Workers are upgraded to allocate it.'
             )
         published = instance.ports or []
         if band is None and not published:
@@ -394,6 +537,8 @@ class SGLangPortLayout:
     ) -> Tuple[int, ...]:
         if self.components:
             ports = {instance.port} if leader and instance.port is not None else set()
+            for item in self.validate_publisher_bands(instance).values():
+                ports.update(range(item.base, item.base + item.count))
         else:
             ports = set(instance.ports or [])
             if instance.port is not None:
@@ -413,6 +558,8 @@ def sglang_port_layout(
     backend_family: Optional[str] = None,
     managed: bool = True,
     is_mla: Optional[bool] = None,
+    native_router: Optional[bool] = None,
+    routing_plan: Optional[SGLangRoutingPlan] = None,
 ) -> SGLangPortLayout:
     """Describe native ports; PD connector ports are supplied by the catalog."""
     engine = role in (
@@ -429,37 +576,54 @@ def sglang_port_layout(
         and mode.router
         and mode.router.sglang_kv_events
     )
-    if kv_events:
-        ranks, attention = sglang_kv_event_parallelism(
-            getattr(model, '_frozen_pd_entrypoints', {}).get(role),
-            model.run_command,
-            model.env,
-            flatten_to_argv(model.backend_parameters),
-            nnodes=len(gpu_per_node),
+    env = getattr(model, 'env', None) or {}
+    parameters = model.backend_parameters
+    ordinary = engine and role is None and model.disaggregation is None
+    if ordinary:
+        routing_plan = routing_plan or sglang_routing_plan(
+            model, native_router=native_router, backend_family=backend_family
+        )
+        ranks, attention = routing_plan.ranks, routing_plan.attention
+    elif engine:
+        launch = sglang_pd_launch(model, role)
+        parameters, env = launch.argv, launch.env
+        ranks, attention = (
+            _kv_event_parallelism(parameters, len(gpu_per_node))
+            if kv_events
+            else sglang_routing_ranks(parameters)
         )
     else:
-        ranks, _, attention = (
-            sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
-        )
-    env = getattr(model, 'env', None) or {}
+        ranks, attention = 1, False
     components = (
-        engine
+        ordinary
         and managed
-        and role is None
-        and sglang_smg_mode(model, backend_family=backend_family)
+        and require_backend_family(get_backend(model), backend_family)
+        == BackendEnum.SGLANG
+        and routing_plan.router is not None
     )
+    routing = None
+    if components:
+        if native_router is None:
+            native_router = routing_plan.native_router
+        _, routing = parse_sglang_routing(
+            model.backend_parameters, native=native_router
+        )
     return SGLangPortLayout(
         role=role,
         nnodes=max(1, len(gpu_per_node)),
         ranks=ranks,
         attention=attention
-        or (engine and cp_uses_attention_tcp(model.backend_parameters, is_mla=is_mla)),
-        rust=str(env.get('SGLANG_RUST_SERVER', '')).lower()
-        in ('1', 'true', 'yes', 'y'),
+        or (
+            engine
+            and cp_uses_attention_tcp(parameters, tokenized=not ordinary, is_mla=is_mla)
+        ),
+        rust=uses_sglang_rust_server(model, env),
         managed=managed,
         components=components,
         kv_events=kv_events,
-        native_router=components and uses_native_sglang_router(model),
+        native_router=components and native_router is True,
+        publishes_kv_events=routing is not None and routing.needs_kv_events,
+        publishes_load=routing is not None and routing.needs_load,
         engine=engine,
         engine_version=model.backend_version,
         rendezvous_override=env.get('SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE'),
@@ -473,6 +637,7 @@ def sglang_port_layout_for_instance(
     *,
     backend_family: Optional[str] = None,
     is_mla: Optional[bool] = None,
+    native_router: Optional[bool] = None,
 ) -> SGLangPortLayout:
     """Build the same contract from a persisted instance allocation."""
     servers = instance.distributed_servers
@@ -488,5 +653,7 @@ def sglang_port_layout_for_instance(
         allocation,
         managed=get_model_instance_workloads(instance) is not None,
         is_mla=is_mla,
+        native_router=native_router,
+        routing_plan=getattr(servers, 'sglang_routing_plan', None),
         backend_family=backend_family,
     )

@@ -20,6 +20,16 @@ Aşağıdaki yükseltme talimatları yalnızca Helm aracılığıyla dağıtıla
 
     Harici bir veritabanı (`server.externalDatabaseURL`) kullanıyorsanız, bunun yerine veritabanı sağlayıcınızın yedekleme prosedürünü izleyin.
 
+!!! note
+
+    Helm değerlerini ve `GPUSTACK_SYSTEM_SETTINGS_KEY` içeren Secret nesnesini veritabanından ayrı yedekleyin.
+
+    Geçerli sürüm Ayarlar özelliğini destekliyorsa önce mevcut chart sürümü ve değerleriyle `helm upgrade` komutunu [`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) seçeneğini ekleyerek çalıştırın. Sürümü yükseltmeden önce tüm sunucu Pod’larının salt okunur modda yeniden başlamasını bekleyin.
+
+    Tüm replikalarda aynı anahtarı ve dağıtım seçeneklerini koruyun. Bir dağıtım seçeneği askıya alınmamış bir ayar grubunu geçersiz kılacaksa yeni replika hazır duruma geçmeden durur. Çakışan seçeneği eski değerine döndürüp yeniden deneyin. Yükseltme boyunca salt okunur modu açık tutun. Tüm sunucuları yükselttikten sonra arayüzü güncelleyin, seçeneği `false` olarak ayarlayın ve sunucu Pod’larının aşamalı olarak yeniden başlatılmasını bekleyin.
+
+    Yalnızca Loki sorgu URL’sini destekleyen bir sürüme dönmeden önce yazmaya izin verilirken geçerli arayüzden sorgu kimlik bilgilerini temizleyin. Ayarlar özelliğini desteklemeyen bir sürüme dönmeden önce gerekli entegrasyonları dağıtım yapılandırmasında geri yükleyin.
+
 ## Helm yükseltmelerinde iz depolama { #trace-storage-on-helm-upgrades }
 
 Yerleşik Tempo kullanıyorsanız her sunucu Pod'unda Worker izleri için `30082` numaralı TCP portunu ayırın. Port çakışması sunucunun başlatılmasını engeller. Dahili portu değiştirmek için yükseltmeden önce values dosyasında `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` değerini ayarlayın. İzlemeyi devre dışı bırakmak için `tracing.enabled=false` ayarını kullanın.

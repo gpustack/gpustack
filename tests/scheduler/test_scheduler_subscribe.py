@@ -456,6 +456,7 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
             return_value=scheduling.Model(
                 id=1,
                 name='router-model',
+                cluster_id=1,
                 source='local_path',
                 local_path='/nonexistent/router-model',
                 backend='vLLM',

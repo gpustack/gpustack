@@ -121,6 +121,9 @@ Bundles the pre-release schema changes for v2.4.0:
 14. ``metrics_configs``: shared custom metrics mapping configuration stored as
     a singleton row so every Server instance reads and writes the same values.
 
+15. ``system_settings``: one versioned row per configured group.
+    Deployment settings stay with the deployment and are never imported.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -458,6 +461,7 @@ def upgrade() -> None:
 
     _upgrade_revoked_sessions()
     _upgrade_metrics_config()
+    _create_system_settings()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -700,7 +704,34 @@ def _downgrade_request_priority_mode() -> None:
             _request_priority_mode_enum().drop(bind, checkfirst=True)
 
 
+def _create_system_settings() -> None:
+    if table_exists('system_settings'):
+        return
+    op.create_table(
+        'system_settings',
+        sa.Column('key', sa.String(64), primary_key=True),
+        sa.Column('format_version', sa.Integer(), nullable=False),
+        sa.Column('revision', sa.Integer(), nullable=False),
+        sa.Column('value', sa.JSON(), nullable=False),
+        # JSON escaping and encryption can exceed MySQL's 64 KiB TEXT limit.
+        sa.Column(
+            'encrypted_secrets',
+            sa.Text().with_variant(mysql.MEDIUMTEXT(), 'mysql'),
+            nullable=True,
+        ),
+        sa.Column('suspended', sa.Boolean(), nullable=False),
+        sa.Column('updated_by', sa.Integer(), nullable=True),
+        sa.Column('updated_at', sa.TIMESTAMP(), nullable=False),
+    )
+
+
+def _drop_system_settings() -> None:
+    if table_exists('system_settings'):
+        op.drop_table('system_settings')
+
+
 def downgrade() -> None:
+    _drop_system_settings()
     _downgrade_metrics_config()
     _downgrade_revoked_sessions()
 

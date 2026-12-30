@@ -705,3 +705,273 @@ async def test_probe_workers_tries_ready_workers_before_non_ready():
 
     assert result == {"ok": True}
     assert order == ["w-ready"]
+
+
+@pytest.mark.asyncio
+async def test_read_local_path_file_from_workers_scopes_to_model_cluster():
+    """read_local_path_file_from_workers only queries workers in the model's cluster."""
+    model = make_local_path_model()
+    model.cluster_id = 1
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1)
+    foreign_worker = SimpleNamespace(id=2, name="cluster-2-worker", cluster_id=2)
+
+    contacted = []
+
+    async def fake_read_model_config(self, worker, path, *, missing_ok=False):
+        contacted.append(worker.cluster_id)
+        if worker.cluster_id == 2:
+            return {"architectures": ["ForeignSecretArch"]}
+        return None
+
+    with patch(
+        "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_model_config",
+        new=fake_read_model_config,
+    ):
+        with pytest.raises(ValueError):
+            await read_local_path_file_from_workers(
+                model, "config.json", [own_worker, foreign_worker]
+            )
+
+    assert contacted == [1]
+
+
+@pytest.mark.asyncio
+async def test_read_local_path_file_filters_cluster_before_local_path_probe():
+    """Cluster filtering runs before LocalPathFilter probes worker filesystems."""
+    model = make_local_path_model()
+    model.cluster_id = 1
+    model.gpu_selector = GPUSelector(gpu_ids=["cluster-2-worker:cuda:0"])
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1)
+    foreign_worker = SimpleNamespace(id=2, name="cluster-2-worker", cluster_id=2)
+
+    path_probe = AsyncMock(
+        return_value=FileExistsResponse(exists=True, path=model.local_path)
+    )
+    read_config = AsyncMock(return_value={"architectures": ["ForeignSecretArch"]})
+
+    with (
+        patch(
+            "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.path_exists",
+            new=path_probe,
+        ),
+        patch(
+            "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_model_config",
+            new=read_config,
+        ),
+    ):
+        with pytest.raises(
+            ValueError, match="No workers are available after filtering"
+        ):
+            await read_local_path_file_from_workers(
+                model, "config.json", [own_worker, foreign_worker]
+            )
+
+    path_probe.assert_not_awaited()
+    read_config.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_calculate_gguf_claim_scopes_to_model_cluster(monkeypatch):
+    """GGUF remote parsing only targets workers belonging to the model's cluster."""
+    model = make_local_path_model()
+    model.cluster_id = 1
+    model.local_path = "/data/private.gguf"
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1, labels={})
+    foreign_worker = SimpleNamespace(
+        id=2, name="cluster-2-worker", cluster_id=2, labels={}
+    )
+    parse = AsyncMock(return_value="ok")
+    monkeypatch.setattr(calculator, "_try_parse_on_workers", parse)
+
+    result = await calculator.calculate_gguf_model_resource_claim(
+        model, workers=[own_worker, foreign_worker]
+    )
+
+    assert result == "ok"
+    parse.assert_awaited_once()
+    assert parse.await_args.args[1] == [own_worker]
+
+
+@pytest.mark.asyncio
+async def test_calculate_gguf_claim_filters_cluster_before_local_path_probe(
+    monkeypatch,
+):
+    """GGUF remote parsing filters by cluster before LocalPathFilter opens a client or probes paths."""
+    model = make_local_path_model()
+    model.cluster_id = 1
+    model.local_path = "/data/private.gguf"
+    model.gpu_selector = GPUSelector(gpu_ids=["cluster-2-worker:cuda:0"])
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1, labels={})
+    foreign_worker = SimpleNamespace(
+        id=2, name="cluster-2-worker", cluster_id=2, labels={}
+    )
+    parse = AsyncMock(return_value="ok")
+    client_cls = Mock(
+        side_effect=AssertionError("WorkerFilesystemClient should not open for []")
+    )
+    monkeypatch.setattr(calculator, "_try_parse_on_workers", parse)
+    monkeypatch.setattr(
+        "gpustack.policies.worker_filters.local_path_filter.WorkerFilesystemClient",
+        client_cls,
+    )
+
+    with pytest.raises(ValueError, match="No workers are available after filtering"):
+        await calculator.calculate_gguf_model_resource_claim(
+            model, workers=[own_worker, foreign_worker]
+        )
+
+    client_cls.assert_not_called()
+    parse.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_lookup_tensors_scopes_to_model_cluster():
+    """Safetensors header reads only probe workers in the model's cluster."""
+    from gpustack.policies.lookup_table import _read_lookup_tensors
+
+    model = make_local_path_model()
+    model.cluster_id = 1
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1)
+    foreign_worker = SimpleNamespace(id=2, name="cluster-2-worker", cluster_id=2)
+    contacted = []
+
+    async def fake_read_tensors(self, worker, path, **kwargs):
+        contacted.append(worker.cluster_id)
+        if worker.cluster_id == 2:
+            return {"weight": {"shape": [1]}}
+        return None
+
+    with (
+        patch("gpustack.policies.lookup_table.os.path.exists", return_value=False),
+        patch(
+            "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.read_safetensors_tensors",
+            new=fake_read_tensors,
+        ),
+    ):
+        with pytest.raises(FileNotFoundError):
+            await _read_lookup_tensors(
+                model, "embed", None, [own_worker, foreign_worker]
+            )
+
+    assert contacted == [1]
+
+    client_cls = Mock(
+        side_effect=AssertionError("WorkerFilesystemClient should not open for []")
+    )
+    with (
+        patch("gpustack.policies.lookup_table.os.path.exists", return_value=False),
+        patch("gpustack.policies.lookup_table.WorkerFilesystemClient", client_cls),
+    ):
+        with pytest.raises(FileNotFoundError):
+            await _read_lookup_tensors(model, "embed", None, [foreign_worker])
+
+    client_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_evaluate_model_metadata_scopes_local_path_probe_to_model_cluster(config):
+    """evaluate_model_metadata only probes LOCAL_PATH on workers in the model's cluster."""
+    model = make_local_path_model()
+    model.cluster_id = 1
+    own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1)
+    foreign_worker = SimpleNamespace(id=2, name="cluster-2-worker", cluster_id=2)
+    probed = []
+
+    async def fake_path_exists(self, worker, path):
+        probed.append(worker.cluster_id)
+        return FileExistsResponse(exists=(worker.cluster_id == 2), path=path)
+
+    with (
+        patch("gpustack.scheduler.evaluator.os.path.exists", return_value=False),
+        patch(
+            "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.path_exists",
+            new=fake_path_exists,
+        ),
+    ):
+        ok, messages = await evaluate_model_metadata(
+            config, model, [own_worker, foreign_worker]
+        )
+
+    assert ok is False
+    assert probed == [1]
+    assert messages
+
+
+@pytest.mark.asyncio
+async def test_scheduler_evaluate_instance_scopes_worker_query_to_cluster(
+    monkeypatch,
+):
+    """Metadata evaluation queries only model.cluster_id and skips querying when cluster_id is None."""
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum
+
+    now = datetime.now(timezone.utc)
+
+    async def run_eval(cluster_id):
+        model = make_local_path_model()
+        model.id = 1
+        model.cluster_id = cluster_id
+        instance = ModelInstance(
+            id=10,
+            name="local-inst-1",
+            model_id=1,
+            model_name=model.name,
+            state=ModelInstanceStateEnum.PENDING,
+            created_at=now,
+            updated_at=now,
+        )
+
+        @asynccontextmanager
+        async def fake_session_cm():
+            yield SimpleNamespace(in_transaction=lambda: False)
+
+        own_worker = SimpleNamespace(id=1, name="cluster-1-worker", cluster_id=1)
+        worker_query = AsyncMock(return_value=[own_worker])
+        captured_workers = []
+
+        async def fake_eval(m, *, workers=None, **kwargs):
+            captured_workers.append(workers)
+            return False
+
+        monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
+        monkeypatch.setattr(
+            ModelInstance, "one_by_id", AsyncMock(return_value=instance)
+        )
+        monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+        monkeypatch.setattr(
+            scheduler, "load_model_backend_families", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(
+            scheduler,
+            "ModelInstanceService",
+            lambda _s: SimpleNamespace(update=AsyncMock()),
+        )
+        monkeypatch.setattr(scheduler.Worker, "all_by_fields", worker_query)
+        monkeypatch.setattr(
+            scheduler,
+            "prioritize_workers_with_model_files",
+            AsyncMock(side_effect=lambda _s, _m, ws: ws),
+        )
+        monkeypatch.setattr(scheduler, "is_gguf_model", lambda _m: False)
+        monkeypatch.setattr(scheduler, "evaluate_pretrained_config", fake_eval)
+        monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
+        monkeypatch.setattr(
+            scheduler, "_claim_forming_group_siblings", AsyncMock(return_value=False)
+        )
+
+        sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+        sched._config = SimpleNamespace()
+        sched._queue = SimpleNamespace(put=AsyncMock())
+
+        await sched._evaluate_instance(instance)
+        return worker_query, captured_workers, own_worker
+
+    unscoped_query, unscoped_workers, _ = await run_eval(None)
+    unscoped_query.assert_not_awaited()
+    assert unscoped_workers == [[]]
+
+    scoped_query, scoped_workers, own_worker = await run_eval(1)
+    scoped_query.assert_awaited_once()
+    assert scoped_query.await_args.kwargs["fields"] == {"cluster_id": 1}
+    assert scoped_workers == [[own_worker]]

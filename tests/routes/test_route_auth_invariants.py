@@ -1045,11 +1045,17 @@ async def test_principal_tiers_are_confined_to_their_route_boundaries(
     ],
     ids=["missing", "bearer-api-key", "x-api-key", "wrong-bearer"],
 )
-@pytest.mark.parametrize("auth_dep", [worker_request_auth, worker_proxy_auth])
+@pytest.mark.parametrize(
+    "auth_dep, registration_status",
+    [
+        (worker_request_auth, 401),
+        (worker_proxy_auth, 200),
+    ],
+)
 async def test_worker_auth_rejects_arbitrary_api_keys_and_missing_credentials(
-    auth_dep, headers
+    auth_dep, registration_status, headers
 ):
-    """Worker auth dependencies accept only the worker or registration token."""
+    """Worker management auth requires worker token; proxy auth also allows registration token."""
     app = FastAPI()
     register_handlers(app)
     app.state.token = "worker-secret-token"
@@ -1070,7 +1076,7 @@ async def test_worker_auth_rejects_arbitrary_api_keys_and_missing_credentials(
         )
         assert allowed_worker.status_code == 200
 
-        allowed_reg = await client.get(
+        reg_response = await client.get(
             "/check", headers={"X-API-Key": "registration-secret-token"}
         )
-        assert allowed_reg.status_code == 200
+        assert reg_response.status_code == registration_status

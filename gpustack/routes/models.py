@@ -14,6 +14,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -74,6 +75,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstancesPublic,
     BackendEnum,
+    member_worker_ids,
     canonical_builtin_backend_name,
     canonicalize_changed_role_backends,
     canonicalize_model_backend_names,
@@ -250,6 +252,7 @@ from gpustack.utils.lora_model_source import (
 )
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
+    SGLANG_UNKNOWN_COMMAND_ROUTER,
     is_motor_metrics_router,
     get_model_instance_workloads,
     requires_model_instance_stop_barrier,
@@ -997,25 +1000,39 @@ def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
                 )
 
 
-async def _sglang_validation_template(session, model, family, owner, stopping_only):
-    """Use the same owner-scoped catalog as ordinary SGLang placement."""
-    if (
-        stopping_only
-        or family != BackendEnum.SGLANG
-        or model.roles
-        or is_image_or_video_model(model)
-    ):
+async def _sglang_validation_template(
+    session, model, family, owner, stopping_only, *, backend_families, pd_plan
+):
+    """Read launch templates in the deployment owner's scope before validation."""
+    if stopping_only or pd_plan is not None or is_image_or_video_model(model):
         return None
 
-    from gpustack.scheduler.evaluator import _load_launch_template
+    from gpustack.scheduler.evaluator import sglang_launch_template
+    from gpustack.validation.pd.common import validation_role_model
 
     # A catalog read failure leaves the deployment's own command available.
     # Scheduling retries the lookup before choosing a placement.
     try:
-        return await _load_launch_template(session, model, owner_principal_id=owner)
-    except ValueError:
-        # The selected catalog entrypoint may not be tokenizable.
+        if model.roles:
+            return {
+                role.name: await sglang_launch_template(
+                    session,
+                    validation_role_model(model, role.name),
+                    role.name,
+                    owner_principal_id=owner,
+                )
+                for role in model.roles
+                if not role_takes_no_accelerator(model, role.name)
+                and get_backend_family(model, backend_families, role)
+                == BackendEnum.SGLANG
+            }
+        if family == BackendEnum.SGLANG:
+            return await sglang_launch_template(
+                session, model, None, owner_principal_id=owner
+            )
         return None
+    except ValueError as exc:
+        raise BadRequestException(message=f"Invalid SGLang entrypoint: {exc}") from exc
 
 
 def _sglang_validation_view(
@@ -1027,7 +1044,7 @@ def _sglang_validation_view(
 
     entrypoint = []
     command, env = model.run_command, model.env
-    if role and pd_plan and (resolved := pd_plan.roles.get(role.name)):
+    if role and pd_plan is not None and (resolved := pd_plan.roles.get(role.name)):
         # A bound role owns its command and must not inherit a newer catalog.
         entrypoint = resolved.entrypoint
         command, env = resolved.run_command, resolved.env
@@ -1040,11 +1057,14 @@ def _sglang_validation_view(
         )
         if resolved.image_source == "runner":
             model._frozen_pd_runner_image = resolved.pull_reference
+    elif role and isinstance(template, Mapping) and (launch := template.get(role.name)):
+        entrypoint = launch.entrypoint_args
+        command, env = launch.run_command, launch.render_env
     elif role:
         entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role.name)
     elif template is not None:
-        entrypoint = template.entrypoint_args
-        command, env = template.run_command, template.render_env
+        model, args = template.sglang_view(model)
+        return model, [*template.entrypoint_args, *args]
     return model, [*(entrypoint or []), *sglang_run_command_args(command, env)]
 
 
@@ -1069,7 +1089,6 @@ def _validate_sglang_smg_policy(
     try:
         if stopping_only:
             return
-        validate_sglang_smg_policy(model, backend_family=backend_family)
         for role in model.roles or [None]:
             if role and role_takes_no_accelerator(model, role.name):
                 continue
@@ -1082,6 +1101,8 @@ def _validate_sglang_smg_policy(
                 continue
             effective = validation_role_model(model, role.name) if role else model
             validation = EngineValidation.for_model(effective)
+            view = effective
+            command_prefix = []
             if is_image_or_video_model(effective):
                 validate_sglang_diffusion_version(effective, validation)
             else:
@@ -1093,6 +1114,13 @@ def _validate_sglang_smg_policy(
                     backend_family=family,
                     validation=validation,
                     command_prefix=command_prefix,
+                )
+            if role is None:
+                validate_sglang_smg_policy(
+                    view,
+                    backend_family=family,
+                    command_prefix=command_prefix,
+                    validation_warnings=validation.warnings,
                 )
             if validation_warnings is not None:
                 validation_warnings.extend(
@@ -1289,7 +1317,13 @@ async def validate_model_in(
     _validate_sglang_smg_policy(
         effective,
         launch_template=await _sglang_validation_template(
-            session, effective, family, owner, stopping_only
+            session,
+            effective,
+            family,
+            owner,
+            stopping_only,
+            backend_families=backend_families,
+            pd_plan=pd_plan,
         ),
         pd_plan=pd_plan,
         backend_family=family,
@@ -2075,6 +2109,73 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
         ext.ram_ratio = None
 
 
+def _extract_frameworks_from_raw_statuses(raw_statuses: Sequence[Any]) -> Set[str]:
+    frameworks: Set[str] = set()
+    for raw_status in raw_statuses:
+        if raw_status is None:
+            continue
+        if isinstance(raw_status, (str, bytes, bytearray)):
+            try:
+                raw_status = json.loads(raw_status)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(raw_status, dict):
+            devices = raw_status.get("gpu_devices") or []
+        else:
+            devices = getattr(raw_status, "gpu_devices", None) or []
+        if not isinstance(devices, list):
+            continue
+        for device in devices:
+            dev_type = (
+                device.get("type")
+                if isinstance(device, dict)
+                else getattr(device, "type", None)
+            )
+            if dev_type:
+                frameworks.add(dev_type)
+    return frameworks
+
+
+async def _cluster_accelerator_frameworks(
+    session: AsyncSession, cluster_id: Optional[int]
+) -> Set[str]:
+    from gpustack.server.cluster_load import (
+        resolve_worker_statuses,
+        session_dialect_name,
+    )
+
+    if session_dialect_name(session) is not None:
+        res = await session.exec(
+            select(Worker.id, Worker.updated_at)
+            .where(Worker.cluster_id == cluster_id, Worker.deleted_at.is_(None))
+            .execution_options(autoflush=False)
+        )
+        light_rows = res.all() if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(session, light_rows)
+        raw_statuses = [statuses_by_id.get(row[0]) for row in light_rows]
+        if len(raw_statuses) > 100:
+            return await asyncio.to_thread(
+                _extract_frameworks_from_raw_statuses, raw_statuses
+            )
+        return _extract_frameworks_from_raw_statuses(raw_statuses)
+
+    workers = await Worker.all_by_fields(
+        session,
+        fields={"cluster_id": cluster_id},
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    return {
+        device.type
+        for worker in workers
+        for device in (
+            worker.status.gpu_devices
+            if worker.status and worker.status.gpu_devices
+            else []
+        )
+        if device.type
+    }
+
+
 async def _validate_one_cache_declaration(
     session: AsyncSession,
     declaration: _CacheDeclaration,
@@ -2142,21 +2243,9 @@ async def _validate_one_cache_declaration(
     # pass the framework-less check above and then degrade on every
     # instance. Pre-check against the cluster's actual accelerators;
     # accelerator-less clusters are left to scheduling.
-    workers = await Worker.all_by_fields(
-        session,
-        fields={"cluster_id": cache_service.cluster_id},
-        extra_conditions=[Worker.deleted_at.is_(None)],
+    frameworks = await _cluster_accelerator_frameworks(
+        session, cache_service.cluster_id
     )
-    frameworks = {
-        device.type
-        for worker in workers
-        for device in (
-            worker.status.gpu_devices
-            if worker.status and worker.status.gpu_devices
-            else []
-        )
-        if device.type
-    }
     if frameworks and not any(
         provider.integration_for(backend, framework) for framework in frameworks
     ):
@@ -2360,7 +2449,7 @@ async def _validate_model_spec(
     plan_verified: bool = False,
     for_evaluation: bool = False,
     pd_plan: Optional[object] = None,
-) -> None:
+) -> List[str]:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
 
@@ -2375,11 +2464,13 @@ async def _validate_model_spec(
         validation["for_evaluation"] = True
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
+    warnings = []
     backend_families = await validate_model_in(
         session,
         model_in,
         owner_principal_id=target_org_id,
         backend_families=backend_families,
+        validation_warnings=warnings,
         **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
@@ -2392,6 +2483,7 @@ async def _validate_model_spec(
         model_in.cluster_id,
         backend_families=backend_families,
     )
+    return warnings
 
 
 async def _check_model_create(
@@ -2403,7 +2495,7 @@ async def _check_model_create(
     *,
     plan: Optional[PDDeploymentPlan] = None,
     for_evaluation: bool = False,
-) -> None:
+) -> List[str]:
     """Run every pre-insert check for a new model without writing anything.
 
     Mutates ``model_in`` in place, via :func:`_validate_model_spec`.
@@ -2419,7 +2511,7 @@ async def _check_model_create(
     validation = {"plan_verified": True, "pd_plan": plan} if plan is not None else {}
     if for_evaluation:
         validation["for_evaluation"] = True
-    await _validate_model_spec(session, model_in, target_org_id, **validation)
+    return await _validate_model_spec(session, model_in, target_org_id, **validation)
 
 
 async def _persist_model_create(
@@ -2577,6 +2669,13 @@ async def _create_model_route(
     )
 
 
+def _set_sglang_router_warning(
+    response: Optional[Response], warnings: List[str]
+) -> None:
+    if response is not None and SGLANG_UNKNOWN_COMMAND_ROUTER in warnings:
+        response.headers["Warning"] = f'299 GPUStack "{SGLANG_UNKNOWN_COMMAND_ROUTER}"'
+
+
 @router.post(
     "",
     response_model=ModelWriteResponse,
@@ -2586,6 +2685,7 @@ async def create_model(
     ctx: TenantContextDep,
     model_in: ModelCreate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.create", request) as audit:
         if model_in.cluster_id is None:
@@ -2626,9 +2726,10 @@ async def create_model(
                 probe=pd_probe,
             )
         plan_options = {"plan": plan} if plan is not None else {}
-        await _check_model_create(
+        warnings = await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
+        _set_sglang_router_warning(response, warnings)
 
         try:
             model = await _persist_model_create(
@@ -3752,6 +3853,7 @@ async def update_model(
     id: int,
     model_in: ModelUpdate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.update", request, id) as audit:
         pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
@@ -3778,9 +3880,14 @@ async def update_model(
                 message="Model changed after the proposal. Request a new proposal."
             )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
-        return await save_model_update(
+        warnings = []
+        if response is not None:
+            options["validation_warnings"] = warnings
+        updated = await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
         )
+        _set_sglang_router_warning(response, warnings)
+        return updated
 
 
 # The words an engine is finally started with. Under a priority mode other
@@ -3855,6 +3962,7 @@ async def save_model_update(
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -3913,12 +4021,16 @@ async def save_model_update(
                 )
             )
         )
-        planned = effective_plan is not None
-        runtime_options = (
-            {"plan_verified": True, "pd_plan": effective_plan} if planned else {}
-        )
-        if preserve_backend_names:
-            runtime_options["preserve_backend_names"] = True
+        runtime_options = {
+            **(
+                {"plan_verified": True, "pd_plan": effective_plan}
+                if effective_plan is not None
+                else {}
+            ),
+            **({"preserve_backend_names": True} if preserve_backend_names else {}),
+        }
+        if validation_warnings is not None:
+            runtime_options["validation_warnings"] = validation_warnings
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -4058,7 +4170,9 @@ async def _save_worker_metadata(
     """
     worker = getattr(user, "worker", None)
     if not is_server_token_principal(user) and (
-        worker is None or worker.cluster_id != model.cluster_id
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
     ):
         raise ForbiddenException(
             message="A bound Worker in the model's cluster must report metadata."
@@ -4068,6 +4182,15 @@ async def _save_worker_metadata(
     model._assert_immutable_update(
         {name: getattr(update, name) for name in update.model_fields_set}
     )
+    if not is_server_token_principal(user):
+        members = await ModelInstance.all_by_fields(
+            session,
+            fields={"model_id": model.id, "deleted_at": None},
+        )
+        if not any(worker.id in member_worker_ids(member) for member in members):
+            raise ForbiddenException(
+                message="The Worker has no active instance of this model."
+            )
     if not _worker_update_matches_backend(model, update):
         await session.commit()
         return model
@@ -4125,7 +4248,11 @@ async def _save_pd_worker_metadata(
     """Record observations without letting a Worker alter the desired plan."""
     worker = getattr(user, "worker", None)
     state = model.pd_revision_state
-    if worker is None or worker.cluster_id != model.cluster_id:
+    if (
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
+    ):
         raise ForbiddenException(
             message="A bound Worker must report its PD model metadata."
         )
@@ -4432,6 +4559,7 @@ async def _apply_model_update(
     preserve_backend_names: bool = False,
     plan_verified: bool = False,
     pd_plan: Optional[object] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
     await _assert_model_update_name_available(session, model, model_in)
@@ -4508,7 +4636,11 @@ async def _apply_model_update(
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(
-        session, model_in, stored=model, **validation
+        session,
+        model_in,
+        stored=model,
+        validation_warnings=validation_warnings,
+        **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.

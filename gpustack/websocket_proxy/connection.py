@@ -244,11 +244,12 @@ async def tunnel(
     default relay; see ``relay``.
     """
     if request is not None:
-        logger.trace(
-            f"[{name}] client->remote: Sending initial request data through tunnel:\n{request[:500]}..."
-        )
         try:
-            await remote_connection.write(request.encode())
+            data = request.encode()
+            logger.trace(
+                "[%s] client->remote: initial request, %d bytes", name, len(data)
+            )
+            await remote_connection.write(data)
         except Exception as e:
             logger.error(f"[{name}] Error sending initial request data: {e}")
             await remote_connection.close()

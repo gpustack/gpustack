@@ -26,6 +26,14 @@ For installations prior to v0.7, please refer to the [migration guide](../migrat
 
 Upgrade the **server** first, then upgrade the **workers**. The server is upgraded by pulling a new image (either a specific version tag or the `latest` tag), removing the old container, and starting a new one with the updated image using the **same arguments and volumes** as before.
 
+!!! note
+
+    Back up the deployment configuration and `GPUSTACK_SYSTEM_SETTINGS_KEY` separately from the database. If Docker generated the key, preserve `<data_dir>/system_settings_key` on the data volume.
+
+    During a rolling upgrade, set [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) on all Servers that support Settings. Keep the same key and deployment options across replicas. If a deployment option would override an unsuspended settings group, the new replica stops before becoming ready. Revert the conflicting option and retry. Upgrade all Servers before updating the UI and lifting the freeze.
+
+    Before rolling back to a version that only supports a Loki query URL, clear the query credential in the current UI while writes are enabled. For versions without Settings, restore the required integrations in the deployment before rollback.
+
 ## Upgrade the Server
 
 With the embedded gateway and built-in Tempo, the Server needs TCP port `30082` on loopback for Worker trace uploads. If another process is listening there, the Server refuses to start to protect Worker credentials. In that case, set `GPUSTACK_TRACE_INGEST_PORT` to a free port or set `GPUSTACK_DISABLE_TRACING=true` to disable managed tracing. Do not publish the receiver port.

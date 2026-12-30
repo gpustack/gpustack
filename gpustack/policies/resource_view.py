@@ -110,7 +110,8 @@ def compute_allocatable(
     Returns:
         What the scheduler may still place on the Worker.
     """
-    memory = worker.status.memory
+    status = worker.status
+    memory = getattr(status, "memory", None)
     reserved = worker.system_reserved or SystemReserved()
     reserved_ram, reserved_vram = reserved.ram or 0, reserved.vram or 0
 
@@ -120,7 +121,7 @@ def compute_allocatable(
         allocatable.cpu_millicores = max(cpu - allocated.cpu_millicores, 0)
 
     claimed = allocated.vram_for(gpu_type)
-    for gpu in worker.status.gpu_devices or []:
+    for gpu in getattr(status, "gpu_devices", None) or []:
         if (
             gpu.memory is None
             or gpu.memory.total is None

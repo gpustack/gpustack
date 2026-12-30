@@ -273,14 +273,16 @@ async def get_usage_requests(
     query = _build_requests_query(user, ctx, params)
     summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
 
-    items_statement = query.items_statement.offset(
-        (params.page - 1) * params.perPage
-    ).limit(params.perPage)
-    rows = await _get_rows(session, items_statement)
+    total = summary.requests
+    offset = (params.page - 1) * params.perPage
+    if offset >= total:
+        rows = []
+    else:
+        items_statement = query.items_statement.offset(offset).limit(params.perPage)
+        rows = await _get_rows(session, items_statement)
     items = [_build_request_item(row) for row in rows]
     await _RequestKeyExistence().resolve(session, items)
 
-    total = summary.requests
     return UsageRequestsResponse(
         pagination=Pagination(
             page=params.page,

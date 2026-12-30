@@ -25,6 +25,7 @@ from gpustack.api.auth import (
     gateway_token_auth,
     inference_scope,
     is_policy_rejection,
+    verify_worker_token,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
@@ -425,16 +426,13 @@ async def worker_auth(
     ] = None,
     x_api_key: Annotated[Optional[str], Depends(api_key_header_auth)] = None,
 ):
-    token: str = request.app.state.token
-    registration_token = request.app.state.config.token
     model_name = request.headers.get("X-Higress-Llm-Model")
     if model_name is None:
         logger.warning("Missing X-Higress-Llm-Model header for token authentication")
         raise credentials_exception()
-    token_value = (bearer_token.credentials if bearer_token else None) or x_api_key
-    if token_value is None:
-        raise credentials_exception()
-    if token_value != token and token_value != registration_token:
+    if not verify_worker_token(
+        request, bearer_token, x_api_key, allow_registration_token=True
+    ):
         raise credentials_exception()
     return Response(
         status_code=200,
