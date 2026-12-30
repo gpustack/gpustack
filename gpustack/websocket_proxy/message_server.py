@@ -13,6 +13,7 @@ from typing import Optional, Dict, List, Set, Tuple, Callable, Coroutine, Any, T
 from contextlib import asynccontextmanager
 
 from .patricia_trie import CIDRRegistry
+from cachetools import TTLCache
 from fastapi import WebSocket, Depends, APIRouter
 from websockets.asyncio.client import connect as ws_connect
 from .connection_manager import (
@@ -207,6 +208,7 @@ class MessageServerHandler:
         self._peer_proxies: Optional[Dict[PeerEndpoint, RemoteConnectionManager]] = None
         if peer_proxy_tokens is not None:
             self._peer_proxies = {}
+            self._peer_proxy_warnings = TTLCache(maxsize=128, ttl=60)
             for (host, port), token in peer_proxy_tokens.items():
                 if not token:
                     raise ValueError("Missing peer proxy token")
@@ -349,6 +351,15 @@ class MessageServerHandler:
             return peer
         return self.serving_peers.get(server_id)
 
+    def _warn_peer_proxy_rejection(self, server_id: uuid.UUID, reason: str) -> None:
+        # Route lookups happen on every request. Never log the advertised address.
+        key = (server_id, reason)
+        if key not in self._peer_proxy_warnings:
+            self._peer_proxy_warnings[key] = True
+            logger.warning(
+                "[Server] Rejected proxy route to peer %s: %s", server_id, reason
+            )
+
     def resolve_connection_manager_by_ip_in_cidr(
         self, target_ip: str
     ) -> Tuple[Optional[uuid.UUID], Optional[BaseConnectionManager]]:
@@ -380,9 +391,17 @@ class MessageServerHandler:
         if self._peer_proxies is not None:
             host = _peer_proxy_host(peer.listen_address)
             if host is None:
+                self._warn_peer_proxy_rejection(
+                    peer.server_id, "invalid peer proxy host"
+                )
                 return None, None
             proxy = self._peer_proxies.get((host, peer.proxy_port))
-            return (client_id, proxy) if proxy is not None else (None, None)
+            if proxy is None:
+                self._warn_peer_proxy_rejection(
+                    peer.server_id, "endpoint not listed in peer_proxy_tokens"
+                )
+                return None, None
+            return client_id, proxy
         return client_id, RemoteConnectionManager(peer.listen_address, peer.proxy_port)
 
     def get_connection_manager_by_ip_in_cidr(

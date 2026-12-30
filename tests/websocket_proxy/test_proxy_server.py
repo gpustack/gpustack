@@ -1140,7 +1140,7 @@ async def test_peer_forwarding_reaches_worker_address(address, url_host):
     assert targets == [f'tcp://{url_host}:10150']
 
 
-async def _peer_route(address, tokens, peer_host='peer'):
+async def _register_peer_route(address, tokens, peer_host):
     from gpustack.websocket_proxy.message import (
         ClientUpdateInfo,
         ClientUpdateMessage,
@@ -1155,8 +1155,13 @@ async def _peer_route(address, tokens, peer_host='peer'):
     await handler.handle_peer_client_update(
         ClientUpdateMessage(peer.server_id, [update])
     )
+    return handler, peer, update.client_id
+
+
+async def _peer_route(address, tokens, peer_host='peer'):
+    handler, _, owner = await _register_peer_route(address, tokens, peer_host)
     client_id, manager = handler.resolve_connection_manager(address)
-    assert client_id == (update.client_id if manager is not None else None)
+    assert client_id == (owner if manager is not None else None)
     if tokens is not None:
         assert handler.get_connection_manager_by_ip_in_cidr(address) is manager
     return manager
@@ -1226,6 +1231,38 @@ async def test_peer_proxy_auth_before_worker_lookup(
 @pytest.mark.parametrize('endpoint', [('other', 8080), ('peer', 8081)])
 async def test_unconfigured_peer_cannot_receive_proxy_token(endpoint):
     assert await _peer_route('10.0.0.5', {endpoint: 'secret'}) is None
+
+
+@pytest.mark.asyncio
+async def test_peer_proxy_rejections_warn_once_per_reason_without_raw_values(caplog):
+    caplog.set_level(logging.WARNING)
+    address = '10.0.0.5'
+    handler, peer, owner = await _register_peer_route(
+        address, {('peer', 8080): 'token-secret'}, '[invalid-host]'
+    )
+    for host, reason in [
+        ('[invalid-host]', 'invalid peer proxy host'),
+        ('unlisted-host', 'endpoint not listed in peer_proxy_tokens'),
+    ]:
+        caplog.clear()
+        peer.listen_address = host
+        assert handler.resolve_connection_manager(address) == (None, None)
+        assert handler.get_connection_manager_by_ip_in_cidr(address) is None
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert record.levelno == logging.WARNING
+        assert str(peer.server_id) in record.getMessage()
+        assert reason in record.getMessage()
+        assert host not in caplog.text
+        assert 'token-secret' not in caplog.text
+
+    caplog.clear()
+    peer.listen_address = 'peer'
+    client_id, manager = handler.resolve_connection_manager(address)
+    assert client_id == owner
+    assert isinstance(manager, RemoteConnectionManager)
+    assert isinstance(await _peer_route(address, None), RemoteConnectionManager)
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
