@@ -73,6 +73,7 @@ def _selector(
     backend=BackendEnum.SGLANG,
     parameters=(),
     managed_sglang=False,
+    skip_gpu_count_check=False,
     **kwargs,
 ):
     """Size a model for GPUs of which ``used[worker name][index]`` is taken."""
@@ -99,6 +100,9 @@ def _selector(
         BackendEnum.SGLANG: (SGLangResourceFitSelector, "--mem-fraction-static"),
         BackendEnum.VLLM: (VLLMResourceFitSelector, "--gpu-memory-utilization"),
     }[backend]
+    env = {"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim)}
+    if skip_gpu_count_check:
+        env["GPUSTACK_SKIP_GPU_COUNT_CHECK"] = "1"
     model = new_model(
         1,
         "model",
@@ -109,7 +113,7 @@ def _selector(
             if fraction is not None
             else list(parameters)
         ),
-        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim)},
+        env=env,
         **kwargs,
     )
     return selector_type(
@@ -700,11 +704,23 @@ async def test_auto_stops_at_first_feasible_strategy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("manual,small_width", [(False, 2), (False, 4), (True, 2)])
+@pytest.mark.parametrize(
+    "manual,small_width,skip_gpu_count_check,replicas",
+    [
+        (False, 2, False, 1),
+        (False, 4, False, 1),
+        (True, 2, False, 1),
+        (True, 2, True, 1),
+        (True, 2, True, 2),
+    ],
+)
 async def test_multi_worker_fraction_uses_only_selected_workers(
-    config, text_model, manual, small_width
+    config, text_model, manual, small_width, skip_gpu_count_check, replicas
 ):
-    workers = _workers_of({"small": (small_width, 24), "b": (2, 80), "c": (2, 80)})
+    sizes = {"small": (small_width, 24), "b": (2, 80), "c": (2, 80)}
+    if replicas == 2:
+        sizes.update({"d": (2, 80), "e": (2, 80)})
+    workers = _workers_of(sizes)
     pins = (
         GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4) if manual else None
     )
@@ -715,13 +731,17 @@ async def test_multi_worker_fraction_uses_only_selected_workers(
         100 * GIB,
         None,
         gpu_selector=pins,
+        skip_gpu_count_check=skip_gpu_count_check,
+        replicas=replicas,
         backend_version="1.0.0",
         parameters=["--tp=4", "--attn-dp-size=4", "--cuda-graph-max-bs-decode=512"],
     )
     assert len(candidates) == 1
     candidate = candidates[0]
     assert not candidate.overcommit
-    assert set(_placement(candidate)) == {"b", "c"}
+    placement = _placement(candidate)
+    assert len(placement) == 2
+    assert placement.keys() <= sizes.keys() - {"small"}
     for member in [candidate, *candidate.subordinate_workers]:
         assert member.computed_resource_claim.vram_utilization == 0.707
         assert set(member.computed_resource_claim.vram.values()) == {
