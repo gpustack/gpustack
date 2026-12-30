@@ -2567,3 +2567,99 @@ async def test_manual_fixed_tp_uses_selected_gpu_capacities_for_minimum(
         "b": _reserved(workers[1], 0.819, [0, 1]),
     }
     assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+async def test_manual_fixed_tp_prefers_wider_split_over_slight_free_vram_advantage(
+    config,
+):
+    workers = _workers_of({name: (3, 52) for name in "abcd"})
+    used = {name: [0.0, 0.01, 0.01] for name in "abcd"}
+    pins = GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4)
+
+    # Confirm the narrower 4-Worker split is also feasible with higher per-GPU budget.
+    [narrow] = await _select(
+        config,
+        workers,
+        used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--nnodes=4"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    assert len(_placement(narrow)) == 4
+    assert not narrow.overcommit
+
+    [candidate] = await _select(
+        config,
+        workers,
+        used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    placement = _placement(candidate)
+    assert len(placement) == 2
+    assert all(len(claim) == 2 for claim in placement.values())
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    assert not candidate.overcommit
+    assert candidate.usable_vram_per_gpu < narrow.usable_vram_per_gpu
+
+    # Balanced overcommit (2+2) still loses to balanced fit (1+1+1+1).
+    overcommit_used = {name: [0.49, 0.51, 0.51] for name in "abcd"}
+    [wide_overcommit] = await _select(
+        config,
+        workers,
+        overcommit_used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--nnodes=2"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    assert len(_placement(wide_overcommit)) == 2
+    assert wide_overcommit.overcommit
+
+    [fallback_narrow] = await _select(
+        config,
+        workers,
+        overcommit_used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    assert len(_placement(fallback_narrow)) == 4
+    assert not fallback_narrow.overcommit
+
+    # Unbalanced fit (2+2) still loses to balanced fit (1+1+1+1).
+    unbalanced_used = {name: [0.0, 0.15, 0.15] for name in "abcd"}
+    [wide_unbalanced] = await _select(
+        config,
+        workers,
+        unbalanced_used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--nnodes=2"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    assert len(_placement(wide_unbalanced)) == 2
+    assert not wide_unbalanced.overcommit
+
+    [balanced_narrow] = await _select(
+        config,
+        workers,
+        unbalanced_used,
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2"],
+        distributed_inference_across_workers=True,
+        gpu_selector=pins,
+    )
+    assert len(_placement(balanced_narrow)) == 4
+    assert not balanced_narrow.overcommit

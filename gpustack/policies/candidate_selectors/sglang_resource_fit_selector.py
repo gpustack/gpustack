@@ -1502,13 +1502,15 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
     def _manual_group_priority(
         self, candidate: ModelInstanceScheduleCandidate, *, whole_worker: bool = True
-    ) -> Tuple[bool, bool, bool, int]:
-        """Keep a balanced group if possible, then prefer a fit over an overcommit."""
+    ) -> Tuple[bool, bool, bool, int, int]:
+        """Keep a balanced group if possible, then prefer a fit, whole Workers,
+        wider splits, and more free VRAM per GPU."""
         return (
             self._manual_group_balanced(candidate)
             and (not candidate.overcommit or self._can_relax_estimate()),
             not candidate.overcommit,
             whole_worker,
+            0 if whole_worker else len(candidate.gpu_indexes or []),
             min(self._usable_vram_per_gpu(candidate)),
         )
 
