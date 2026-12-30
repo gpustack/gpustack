@@ -45,6 +45,7 @@ from gpustack.server.cache import get_cache_by_key_sync, set_cache_by_key_sync
 from gpustack.server.lora_model_routes import (
     cleanup_orphan_lora_routes,
     create_lora_model_routes,
+    is_primary_route,
     reconcile_lora_model_routes,
 )
 from gpustack.server.services import ModelRouteService
@@ -427,7 +428,7 @@ async def test_adapter_cleanup_notifies_plugins_for_the_removed_object(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remaining", ["base", "adapter", "other"])
+@pytest.mark.parametrize("remaining", ["base", "adapter", "other", "replacement"])
 async def test_target_delete_event_preserves_a_live_creator_binding(
     session, monkeypatch, remaining
 ):
@@ -447,11 +448,13 @@ async def test_target_delete_event_preserves_a_live_creator_binding(
         await _add_primary(session, model)
         sibling.overridden_model_name = "qwen3:extra"
         model.lora_list = [LoraListEntry(lora_name="extra")]
-    elif remaining == "other":
+    elif remaining in ("other", "replacement"):
         await _share_route(session, child)
-        # A soft-deleted sibling does not keep the creator attached.
-        sibling.deleted_at = child.created_at
-    session.add(sibling)
+        if remaining == "other":
+            # A soft-deleted sibling does not keep the creator attached.
+            sibling.deleted_at = child.created_at
+    if remaining != "replacement":
+        session.add(sibling)
     await session.commit()
 
     published = AsyncMock()
@@ -464,6 +467,10 @@ async def test_target_delete_event_preserves_a_live_creator_binding(
         if call.args[0] == ModelRouteTarget.__name__.lower()
         and call.args[1].type == controllers.EventType.DELETED
     ]
+    if remaining == "replacement":
+        # A new binding can commit while the deletion is queued.
+        session.add(sibling)
+        await session.commit()
     monkeypatch.setattr(
         controllers,
         "async_session",
@@ -667,6 +674,7 @@ async def test_startup_updates_existing_children_but_only_publishes_with_a_prima
     assert (extra is not None) == (primary_kind == "manual")
     if primary_kind == "manual":
         assert primary.created_model_id is None
+        assert not is_primary_route(model, primary)
 
 
 @pytest.mark.asyncio
