@@ -90,6 +90,7 @@ from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
     IncompatibleLocalTP,
     LocalTPStages,
     get_local_tp_stages,
+    project_sglang_command,
 )
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
@@ -175,13 +176,10 @@ from gpustack.utils.model_instance_workers import (
     bound_sglang_pd_launch,
     bound_sglang_routing_plan,
     get_model_instance_workloads,
-    is_native_sglang_version,
     model_instance_legacy_stop,
     model_requires_managed_worker_binding,
     router_cpu_rejection,
-    sglang_parallelism,
     sglang_routing_plan,
-    sglang_runner_version,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
 )
@@ -223,7 +221,6 @@ from gpustack.utils.command import (
     find_last_parameter,
     find_parameter,
     flatten_to_argv,
-    sglang_command_parallelism,
     sglang_diffusion_width,
     sglang_run_command_args,
 )
@@ -237,8 +234,6 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.name import router_recovery_workload_name
-from gpustack.utils.sglang_cuda_graph import sglang_memory_parameters
-from gpustack.utils.version import version_in_range
 from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
@@ -3624,48 +3619,6 @@ async def _sglang_placement_command(
     return model, argv, stages
 
 
-def _sglang_command_constraints(model, argv, inherited) -> List[str]:
-    """Read node and attention constraints without changing the deployment."""
-    overrides = model.backend_parameters or []
-    parameters = []
-    if any(arg.partition("=")[0] == "--enable-dp-attention" for arg in argv):
-        parameters.append("--enable-dp-attention")
-    if "--enable-prefill-cp" in argv:
-        parameters.append("--enable-prefill-cp")
-    for aliases in (
-        ("nnodes",),
-        ("attn-dp-size", "attention-data-parallel-size"),
-        ("attn-cp-size", "attention-context-parallel-size"),
-    ):
-        size = find_last_int_parameter(argv, aliases, tokenized=True)
-        if size is not None and find_last_parameter(overrides, aliases) is None:
-            parameters.append(f"--{aliases[0]}={size}")
-    # A symbolic TP can hide the outer DP count from the static weight layout.
-    # A legacy command can instead use that count for attention inside TP.
-    aliases = ("dp-size", "data-parallel-size", "dp")
-    dp = find_last_int_parameter(argv, aliases, tokenized=True)
-    if (
-        (dp or 1) > 1
-        and "dp-size" not in inherited
-        and find_last_parameter(overrides, aliases) is None
-    ):
-        attention_dp, _, attention = sglang_parallelism([*parameters, *overrides])
-        if not attention:
-            return parameters
-        version = sglang_runner_version(model, backend_family=BackendEnum.SGLANG)
-        if attention_dp > 1 or is_native_sglang_version(version):
-            parameters.append(f"--dp-size={dp}")
-        elif version and version_in_range(version, ">=0.5.22"):
-            # Do not suppress automatic TP by declaring a weight dimension.
-            parameters.append(f"--attn-dp-size={dp}")
-        elif "tp-size" in inherited or find_last_parameter(
-            overrides, ["tp", "tp-size", "tensor-parallel-size"]
-        ):
-            # With fixed TP, keep the legacy width for graph padding.
-            parameters.append(f"--dp-size={dp}")
-    return parameters
-
-
 async def _sglang_placement_model(
     session: Optional[AsyncSession],
     model: Union[Model, ModelSpec],
@@ -3699,21 +3652,8 @@ async def _sglang_placement_model(
     if stages is not None:
         model = _sglang_local_tp_pool(model, stages)
 
-    inherited = sglang_command_parallelism(argv, overrides)
-    if not inherited and not for_selection:
-        return model, stages
-    parameters = [f"--{key}={value}" for key, value in inherited.items()]
-    parameters.extend(_sglang_command_constraints(model, argv, inherited))
-    if for_selection:
-        # The PD recipe can supply the role only at launch. Explicit arguments
-        # still win in their original order: entrypoint, command, user options.
-        if role in ("prefill", "decode"):
-            parameters.append(f"--disaggregation-mode={role}")
-        parameters.extend(sglang_memory_parameters(argv))
-    if not parameters:
-        return model, stages
-    projected = model.model_copy(
-        update={"backend_parameters": [*parameters, *overrides]}
+    projected, inherited = project_sglang_command(
+        model, argv, for_selection=for_selection, role=role
     )
     if not inherited:
         return projected, stages
