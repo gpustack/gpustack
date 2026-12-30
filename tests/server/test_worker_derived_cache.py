@@ -247,3 +247,67 @@ def test_tenant_cache_scope_distinguishes_callers():
     # admin_all, sys_cluster, and None are all distinct.
     assert tenant_cache_scope(admin_org) == tenant_cache_scope(org_user)
     assert len(set(scopes)) == 4
+
+
+@pytest.mark.asyncio
+async def test_overview_worker_stats_preserves_postgresql_snapshot_transaction(
+    tmp_path, monkeypatch
+):
+    """On PostgreSQL/openGauss, _load_overview_worker_stats must not commit the
+    REPEATABLE READ snapshot opened by usage.begin_snapshot(session)."""
+    from gpustack.schemas.clusters import ClusterProvider
+    from gpustack.server import dashboard_overview
+
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    dashboard_overview.invalidate_overview_worker_stats_cache()
+    monkeypatch.setattr(dashboard_overview, "_OVERVIEW_WORKER_STATS_CACHE_THRESHOLD", 0)
+    try:
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=1,
+                )
+            )
+            s.add(
+                Worker(
+                    id=1,
+                    name="w-1",
+                    hostname="h-1",
+                    ip="10.0.0.1",
+                    port=10150,
+                    ifname="eth0",
+                    token="tok-1",
+                    worker_uuid="uuid-1",
+                    cluster_id=1,
+                    owner_principal_id=1,
+                    state=WorkerStateEnum.READY,
+                )
+            )
+            await s.commit()
+
+        async with factory() as s:
+            await s.exec(select(Cluster))
+            assert s.in_transaction() is True
+            with (
+                patch(
+                    "gpustack.server.worker_derived_cache.session_dialect_name",
+                    return_value="postgresql",
+                ),
+                patch(
+                    "gpustack.server.dashboard_overview.session_dialect_name",
+                    return_value="postgresql",
+                ),
+                patch.object(s, "commit", wraps=s.commit) as commit_spy,
+            ):
+                stats = await dashboard_overview._load_overview_worker_stats(s, None)
+
+            assert commit_spy.await_count == 0
+            assert s.in_transaction() is True
+            assert stats.worker_group.total == 1
+            assert None in dashboard_overview._OVERVIEW_WORKER_STATS_TTL_CACHE
+    finally:
+        dashboard_overview.invalidate_overview_worker_stats_cache()
+        await engine.dispose()

@@ -550,11 +550,13 @@ async def _load_overview_worker_stats(
             return stats, True
         return _aggregate_raw_overview_workers(rows), False
 
+    # Preserve the REPEATABLE READ snapshot opened by usage.begin_snapshot on
+    # PostgreSQL/openGauss rather than committing partway through get_overview.
     return await _OVERVIEW_WORKER_STATS_STORE.get_or_load(
         session,
         owner_id,
         _load,
-        allow_commit=True,
+        allow_commit=session_dialect_name(session) != "postgresql",
         singleflight=True,
     )
 
