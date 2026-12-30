@@ -840,7 +840,10 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
         poolclass=AsyncAdaptedQueuePool,
         pool_size=3,
         max_overflow=0,
-        pool_timeout=1.5,
+        # A deadlock never resolves, so the exact value only bounds how long a failure
+        # takes. Keep it well above event loop pauses (e.g. a full GC late in a large
+        # test session), which also expire waiting checkouts.
+        pool_timeout=10,
     )
     try:
         async with engine.begin() as conn:
@@ -864,7 +867,7 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
 
         # Run 5 concurrent callers over a 3-connection pool. Holding a second
         # connection per caller, or keeping one while queued on a cache-fill lock,
-        # would deadlock and hit pool_timeout=1.5s.
+        # would deadlock and hit pool_timeout.
         async def _run_cluster_load():
             async with AsyncSession(engine, expire_on_commit=False) as session:
                 await session.exec(text("SELECT 1"))

@@ -714,7 +714,9 @@ async def test_cold_cache_burst_does_not_exhaust_small_connection_pool(
         poolclass=AsyncAdaptedQueuePool,
         pool_size=3,
         max_overflow=0,
-        pool_timeout=2,
+        # Keep well above event loop pauses (e.g. a full GC late in a large test
+        # session), which also expire waiting checkouts. A deadlock never resolves.
+        pool_timeout=10,
     )
 
     @sa_event.listens_for(engine.sync_engine, "connect")
