@@ -96,7 +96,10 @@ from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
 from gpustack.server.video_model_categories import VideoCategoryReconciler
-from gpustack.server.lora_model_routes import reconcile_lora_model_routes
+from gpustack.server.lora_model_routes import (
+    LoraRouteNameConflict,
+    reconcile_lora_model_routes,
+)
 from gpustack.utils.lora_model_source import normalized_lora_list
 from gpustack.utils.file import write_credential_file
 from gpustack.server.init_db import init_db, get_query_count
@@ -1060,7 +1063,18 @@ class Server:
         all_models = await Model.all_by_fields(session, fields={"deleted_at": None})
         models_with_lora = [m for m in all_models if normalized_lora_list(m)]
         for model in models_with_lora:
-            await reconcile_lora_model_routes(session, model)
+            model_id = model.id
+            try:
+                # A name collision can surface after other adapters have
+                # been created. Roll back only this deployment's changes.
+                async with session.begin_nested():
+                    await reconcile_lora_model_routes(session, model)
+            except LoraRouteNameConflict as exc:
+                logger.warning(
+                    "Skipping LoRA route reconciliation for model id=%s: %s",
+                    model_id,
+                    exc.message,
+                )
 
         await session.commit()
         logger.info(

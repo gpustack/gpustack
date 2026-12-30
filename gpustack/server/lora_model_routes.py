@@ -137,14 +137,24 @@ def plan_lora_routes(routes: List[ModelRoute], desired: ModelSpecBase) -> LoraRo
     return LoraRoutePlan(missing, renames, dropped)
 
 
+class LoraRouteNameConflict(BadRequestException):
+    """A different route already occupies the adapter's address in its Org."""
+
+
 async def _check_lora_route_name(
-    session: AsyncSession, model: Model, route_name: str
+    session: AsyncSession,
+    model: Model,
+    route_name: str,
+    *,
+    current_route_id: Optional[int] = None,
 ) -> None:
     conflict = await ModelRoute.one_by_fields(
         session, {"name": route_name, "owner_principal_id": model.owner_principal_id}
     )
-    if conflict:
-        raise BadRequestException(
+    # A case-insensitive lookup can return the route being renamed. Other
+    # routes of the same deployment still count as conflicts.
+    if conflict is not None and conflict.id != current_route_id:
+        raise LoraRouteNameConflict(
             message=(
                 f"LoRA route name {route_name!r} conflicts with existing "
                 f"model route id={conflict.id}; choose a different "
@@ -168,15 +178,20 @@ async def _retarget_lora(
     # Only a generated, unshared name follows the deployment. An operator's
     # alias and the public address of other targets must remain stable.
     if route.name == old_name and len(route.route_targets) == 1:
-        await _check_lora_route_name(session, model, desired_name)
+        await _check_lora_route_name(
+            session, model, desired_name, current_route_id=route.id
+        )
         route_patch["name"] = desired_name
         target_patch["route_name"] = desired_name
         if target.name == f"{old_name}-deployment":
             target_patch["name"] = f"{desired_name}-deployment"
     if (route.meta or {}).get("lora_name") == old_name:
         route_patch["meta"] = {**route.meta, "lora_name": desired_name}
-    if route.description == _lora_description(old_name.rpartition(":")[0], old_name):
+    old_base, _, short_name = old_name.rpartition(":")
+    if route.description == _lora_description(old_base, old_name):
         route_patch["description"] = _lora_description(model.name, desired_name)
+    elif route.description == _lora_description(old_base, short_name):
+        route_patch["description"] = _lora_description(model.name, short_name)
 
     if route_patch:
         await route.update(session, route_patch, auto_commit=False)
@@ -221,8 +236,8 @@ async def create_lora_model_routes(
     in that Org.
 
     A retained adapter keeps its route, target and independent permissions.
-    Raises BadRequestException if the desired route name is already taken by a
-    route of the same Org belonging to a different base model.
+    Raises LoraRouteNameConflict if another route in the same Org already
+    uses the desired name.
 
     Caller commits the session; all writes use auto_commit=False.
     """

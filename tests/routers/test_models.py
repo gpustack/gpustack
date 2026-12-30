@@ -2926,6 +2926,12 @@ async def test_overwrite_preserves_route_after_deployment_rename(
             rename = ModelUpdate.model_validate({**values, "name": "rn-llm-b"})
             await models_route.update_model(session, ctx, model_id, rename)
             if with_lora:
+                stored = (
+                    await session.exec(
+                        select(Model.lora_list).where(Model.id == model_id)
+                    )
+                ).one()
+                assert stored[0].lora_name == "rn-llm-b:sql"
                 assert await _visible_user_ids(session, child_id) == [10]
                 assert (
                     await ModelRouteTarget.one_by_id(session, target_id)

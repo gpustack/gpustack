@@ -5,6 +5,8 @@ created in, listed under and checked for name collisions against the base
 model's Org, exactly as the base model's own route is.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import update
@@ -74,6 +76,8 @@ async def _deploy_with_lora(
     session: AsyncSession,
     owner_id: int,
     access_policy: AccessPolicyEnum = AccessPolicyEnum.ALLOWED_PRINCIPALS,
+    *,
+    adapter_name: str = LORA_ROUTE_NAME,
 ) -> Model:
     model = await Model.create(
         session,
@@ -84,7 +88,7 @@ async def _deploy_with_lora(
             owner_principal_id=owner_id,
             access_policy=access_policy,
             lora_list=[
-                LoraListEntry(lora_name=LORA_ROUTE_NAME, lora_repo_name="org/adapter1")
+                LoraListEntry(lora_name=adapter_name, lora_repo_name="org/adapter1")
             ],
         ),
     )
@@ -177,6 +181,29 @@ async def test_lora_route_name_taken_in_the_same_org_is_rejected(session):
     assert "conflicts with existing" in exc_info.value.message
 
 
+async def _add_primary(
+    session: AsyncSession, model: Model, name: str = "primary:v1"
+) -> ModelRoute:
+    primary = await ModelRoute.create(
+        session,
+        ModelRoute(
+            name=name,
+            created_model_id=model.id,
+            owner_principal_id=model.owner_principal_id,
+        ),
+        auto_commit=False,
+    )
+    session.add(
+        ModelRouteTarget(
+            name="primary",
+            route_id=primary.id,
+            route_name=primary.name,
+            model_id=model.id,
+        )
+    )
+    return primary
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("address", [LORA_ROUTE_NAME, "alias", "custom:alias"])
 async def test_reconcile_preserves_primary_and_adapter_across_renames(session, address):
@@ -189,20 +216,7 @@ async def test_reconcile_preserves_primary_and_adapter_across_renames(session, a
     child.description = "operator description"
     child.meta = {**child.meta, "lb_mode": "weighted"}
     child_id, target_id = child.id, target.id
-    primary = await ModelRoute.create(
-        session,
-        ModelRoute(
-            name="primary:v1", created_model_id=model.id, owner_principal_id=ORG_A_ID
-        ),
-    )
-    session.add(
-        ModelRouteTarget(
-            name="primary",
-            route_id=primary.id,
-            route_name=primary.name,
-            model_id=model.id,
-        )
-    )
+    primary = await _add_primary(session, model)
     model.name = "new:v2"
     model.lora_list = [
         LoraListEntry(lora_name="new:v2:adapter1", lora_repo_name="org/adapter1")
@@ -224,6 +238,72 @@ async def test_reconcile_preserves_primary_and_adapter_across_renames(session, a
     assert child.meta["lb_mode"] == "weighted"
     assert child.meta["lora_name"] == target.overridden_model_name == "new:v2:adapter1"
     assert target.route_name == child.name
+
+
+@pytest.mark.asyncio
+async def test_rename_preserves_short_adapter_metadata(session):
+    model = await _deploy_with_lora(session, ORG_A_ID, adapter_name="adapter1")
+    child = await _lora_route(session, model)
+    model.name = "new:v2"
+    await session.commit()
+    assert await cleanup_orphan_lora_routes(session, model)
+    await session.commit()
+    assert child.name == "new:v2:adapter1"
+    assert child.meta["lora_name"] == "adapter1"
+    assert child.description == "LoRA adapter 'adapter1' for base model new:v2"
+
+
+@pytest.mark.asyncio
+async def test_case_insensitive_lookup_allows_renaming_the_same_route(
+    session, monkeypatch
+):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    model.name = "QWEN3"
+    model.lora_list = [LoraListEntry(lora_name="QWEN3:adapter1")]
+    await session.commit()
+
+    # A case-insensitive collation matches the old spelling of this address.
+    lookup = AsyncMock(return_value=child)
+    monkeypatch.setattr(ModelRoute, "one_by_fields", lookup)
+    assert await cleanup_orphan_lora_routes(session, model)
+    await session.commit()
+    lookup.assert_awaited_once_with(
+        session, {"name": "QWEN3:adapter1", "owner_principal_id": ORG_A_ID}
+    )
+    assert child.name == "QWEN3:adapter1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_org", [ORG_A_ID, ORG_B_ID])
+async def test_startup_isolates_an_adapter_name_conflict(session, conflicting_org):
+    from gpustack.server.server import Server
+
+    for owner in (ORG_A_ID, ORG_B_ID):
+        model = await _deploy_with_lora(session, owner)
+        if owner == conflicting_org:
+            taken = await _add_primary(session, model, name="new:adapter1")
+        else:
+            await _add_primary(session, model)
+        model.name = "new"
+        # Creating the extra adapter and renaming the retained one must be
+        # atomic for each deployment, regardless of reconciliation order.
+        model.lora_list = [
+            LoraListEntry(lora_name="new:adapter1"),
+            LoraListEntry(lora_name="new:extra"),
+        ]
+    await session.commit()
+
+    await Server.__new__(Server)._reconcile_lora_model_routes(session)
+
+    for owner in (ORG_A_ID, ORG_B_ID):
+        routes = await ModelRoute.all_by_fields(session, {"owner_principal_id": owner})
+        by_name = {r.name: r.id for r in routes}
+        if owner == conflicting_org:
+            assert set(by_name) == {LORA_ROUTE_NAME, "new:adapter1"}
+            assert by_name["new:adapter1"] == taken.id
+        else:
+            assert set(by_name) == {"primary:v1", "new:adapter1", "new:extra"}
 
 
 @pytest.mark.asyncio
