@@ -1233,7 +1233,7 @@ async def validate_model_in(
     # API responses use short LoRA names; compare their stored form when
     # deciding whether a request only stops an unchanged deployment.
     if not generic_custom:
-        validate_and_normalize_lora_list(model_in)
+        validate_and_normalize_lora_list(model_in, backend_family=family)
 
     from gpustack.validation.volume_mounts import (
         has_configured_volume_mounts,
@@ -1477,6 +1477,7 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
 
 def validate_and_normalize_lora_list(
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
+    backend_family: Optional[BackendEnum] = None,
 ) -> None:
     """Normalize each lora_name to the stored "<base>:<short>" form.
 
@@ -1522,6 +1523,15 @@ def validate_and_normalize_lora_list(
                         f"':' after the base model prefix."
                     )
                 )
+        if backend_family == BackendEnum.SGLANG and "=" in short_name:
+            raise BadRequestException(
+                message=(
+                    f"lora_name '{short_name}' must not contain '='. SGLang reads "
+                    f"each --lora-paths entry as '<name>=<path>', so the engine "
+                    f"would take only the text before the '=' as the adapter name "
+                    f"and fail to load it at startup."
+                )
+            )
         entry.lora_name = lora_route_name_for(model_in.name, short_name)
         lora_list[i] = entry
         if short_name in seen:
