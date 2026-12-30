@@ -345,27 +345,28 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 break
         return vram_claims, ram_claim
 
-    def _filter_selected_gpus_in_workers(self, workers: List[Worker]):
+    def _filter_selected_gpus_in_workers(self, workers: List[Worker]) -> List[Worker]:
         """
-        Filter the selected GPUs in workers.
+        Return worker copies containing only the selected GPUs without mutating
+        the caller's worker objects.
         """
         if (
             self._model.gpu_selector is None
             or self._model.gpu_selector.gpu_ids is None
             or len(self._model.gpu_selector.gpu_ids) == 0
         ):
-            return workers, []
+            return workers
 
+        filtered: List[Worker] = []
         for worker in workers:
-            gpu_candidates = []
-            for gpu in worker.status.gpu_devices:
-                id = f"{worker.name}:{gpu.type}:{gpu.index}"
-                if id not in self._model.gpu_selector.gpu_ids:
-                    continue
-
-                gpu_candidates.append(gpu)
-
-            worker.status.gpu_devices = gpu_candidates
+            gpu_candidates = [
+                gpu
+                for gpu in (worker.status.gpu_devices or [])
+                if f"{worker.name}:{gpu.type}:{gpu.index}"
+                in self._model.gpu_selector.gpu_ids
+            ]
+            filtered.append(copy_worker_with_gpu_devices(worker, gpu_candidates))
+        return filtered
 
     def _set_workers_allocatable_resource(self, workers: List[Worker]):
         workers_allocatable, workers_allocatable_vram, workers_gpus_allocatable_vram = (
@@ -565,7 +566,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
 
         # reset the data with input workers.
         await self._set_offload_resource_claim()
-        self._filter_selected_gpus_in_workers(workers)
+        workers = self._filter_selected_gpus_in_workers(workers)
+        self._workers = workers
         self._set_workers_allocatable_resource(workers)
         self._set_model_parameters()
 

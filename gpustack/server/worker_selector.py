@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from typing import List, Optional
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -7,12 +8,22 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 logger = logging.getLogger(__name__)
 
-_PATH_PROBE_CONCURRENCY = 8
+_PATH_PROBE_CONCURRENCY = 32
+_PATH_PROBE_DEADLINE_SECONDS = 30.0
 
 
 def _order_workers_ready_first(workers: List[Worker]) -> List[Worker]:
-    ready = [w for w in workers if getattr(w, "state", None) == WorkerStateEnum.READY]
-    other = [w for w in workers if getattr(w, "state", None) != WorkerStateEnum.READY]
+    ready: List[Worker] = []
+    other: List[Worker] = []
+    for worker in workers:
+        state = getattr(worker, "state", None)
+        if (
+            state is None
+            or getattr(state, "value", state) == WorkerStateEnum.READY.value
+        ):
+            ready.append(worker)
+        else:
+            other.append(worker)
     return ready + other
 
 
@@ -81,6 +92,16 @@ class WorkerSelector:
 
         return None
 
+    async def _probe_worker_path(
+        self, worker: Worker, path: str
+    ) -> tuple[Worker, Optional[bool]]:
+        try:
+            exists_response = await self._filesystem_client.path_exists(worker, path)
+            return worker, exists_response.exists
+        except Exception as e:
+            logger.warning(f"Failed to check path {path} on worker {worker.id}: {e}")
+            return worker, None
+
     async def _find_worker_with_path_concurrent(
         self,
         workers: List[Worker],
@@ -99,37 +120,35 @@ class WorkerSelector:
         if not workers:
             raise WorkerPathCheckError("No workers are available to check the path")
 
-        async def check_worker(worker: Worker) -> tuple[Worker, Optional[bool]]:
-            """Check if a worker has the specified path."""
-            try:
-                exists_response = await self._filesystem_client.path_exists(
-                    worker, path
-                )
-                return worker, exists_response.exists
-            except Exception as e:
-                logger.warning(
-                    f"Failed to check path {path} on worker {worker.id}: {e}"
-                )
-                return worker, None
-
         ordered = _order_workers_ready_first(workers)
         worker_iter = iter(ordered)
         in_flight: set[asyncio.Task] = set()
         failed_workers: List[str] = []
+        deadline = time.monotonic() + _PATH_PROBE_DEADLINE_SECONDS
+        timed_out = False
 
         def _refill() -> None:
             while len(in_flight) < _PATH_PROBE_CONCURRENCY:
                 nxt = next(worker_iter, None)
                 if nxt is None:
                     break
-                in_flight.add(asyncio.create_task(check_worker(nxt)))
+                in_flight.add(asyncio.create_task(self._probe_worker_path(nxt, path)))
 
         try:
             _refill()
             while in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
                 done, in_flight = await asyncio.wait(
-                    in_flight, return_when=asyncio.FIRST_COMPLETED
+                    in_flight,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
+                if not done:
+                    timed_out = True
+                    break
                 for completed_task in done:
                     worker, exists = completed_task.result()
                     if exists:
@@ -139,12 +158,13 @@ class WorkerSelector:
                         failed_workers.append(worker.name)
                 _refill()
         finally:
-            # Finish outstanding probes before the caller closes its HTTP client.
-            for task in in_flight:
-                if not task.done():
-                    task.cancel()
-            if in_flight:
-                await asyncio.gather(*in_flight, return_exceptions=True)
+            await _cancel_tasks(in_flight)
+
+        if timed_out:
+            raise WorkerPathCheckError(
+                f"Timed out checking path {path} after "
+                f"{_PATH_PROBE_DEADLINE_SECONDS:g}s"
+            )
 
         if failed_workers:
             raise WorkerPathCheckError(
@@ -155,3 +175,12 @@ class WorkerSelector:
         # No worker has the path
         logger.warning(f"Path {path} not found on any worker")
         return None
+
+
+async def _cancel_tasks(tasks: set[asyncio.Task]) -> None:
+    """Cancel and drain pending probe tasks before closing the HTTP client."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -13,6 +13,10 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.policies.candidate_selectors.gguf_resource_fit_selector import (
+    GGUFResourceFitSelector,
+)
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
 )
@@ -23,6 +27,8 @@ from gpustack.routes import models as models_route
 from gpustack.scheduler import scheduler
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    GPUSelector,
     Model,
     ModelCreate,
     PlacementStrategyEnum,
@@ -33,6 +39,7 @@ from gpustack.schemas.workers import (
     CPUInfo,
     GPUCoreInfo,
     GPUDeviceStatus,
+    Maintenance,
     MemoryInfo,
     Worker,
     WorkerStateEnum,
@@ -41,7 +48,8 @@ from gpustack.schemas.workers import (
 from gpustack.server import cache as server_cache
 from gpustack.server import cluster_load, worker_request
 from gpustack.server.pd import router_membership
-from gpustack.server.worker_selector import WorkerSelector
+from gpustack.server.services import WorkerService
+from gpustack.server.worker_selector import WorkerPathCheckError, WorkerSelector
 from gpustack.validation.pd import placement as pd_placement
 
 
@@ -196,7 +204,7 @@ async def test_load_remote_eval_workers_keeps_all_for_local_path_and_caps_hub(tm
         local_model = SimpleNamespace(
             cluster_id=1,
             source=SourceEnum.LOCAL_PATH,
-            worker_selector=None,
+            worker_selector={"role": "decode"},
             model_source_index=None,
         )
         hf_model = SimpleNamespace(
@@ -206,6 +214,8 @@ async def test_load_remote_eval_workers_keeps_all_for_local_path_and_caps_hub(tm
             model_source_index=None,
         )
         async with factory() as s:
+            # Top-level worker_selector must not drop workers needed by role-level
+            # selector overrides on LOCAL_PATH models.
             local_workers = await scheduler._load_remote_eval_workers(s, local_model)
             assert len(local_workers) == 90
             assert 80 in {w.id for w in local_workers}
@@ -265,8 +275,24 @@ async def test_presample_ranking_and_full_fleet_fallback():
     async def _fake_find_candidate(_session, _cfg, _m, fleet, *_a, **_kw):
         calls.append([w.id for w in fleet])
         if 2 not in {w.id for w in fleet}:
-            return SimpleNamespace(worker=fleet[0], overcommit=True), ["overcommit"]
-        return SimpleNamespace(worker=fleet[-1], overcommit=False), []
+            return (
+                ModelInstanceScheduleCandidate(
+                    worker=fleet[0],
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(),
+                    overcommit=True,
+                ),
+                ["overcommit"],
+            )
+        return (
+            ModelInstanceScheduleCandidate(
+                worker=fleet[-1],
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(),
+                overcommit=False,
+            ),
+            [],
+        )
 
     with (
         patch.object(scheduler, "find_candidate", side_effect=_fake_find_candidate),
@@ -396,12 +422,14 @@ async def test_pd_placement_router_ips_and_model_frameworks_exclude_deleted(tmp_
 
 
 @pytest.mark.asyncio
-async def test_worker_selector_sliding_window_bounds_concurrency_and_prioritizes_ready():
+async def test_worker_selector_sliding_window_bounds_concurrency_and_prioritizes_ready(
+    monkeypatch,
+):
     workers = [
         SimpleNamespace(id=1, name="not-ready-1", state=WorkerStateEnum.NOT_READY),
         *[
             SimpleNamespace(id=i, name=f"ready-{i}", state=WorkerStateEnum.READY)
-            for i in range(2, 25)
+            for i in range(2, 55)
         ],
     ]
     active = 0
@@ -419,17 +447,32 @@ async def test_worker_selector_sliding_window_bounds_concurrency_and_prioritizes
                     await asyncio.sleep(0.3)
                     return SimpleNamespace(exists=False)
                 await asyncio.sleep(0.01)
-                return SimpleNamespace(exists=(worker.id == 15))
+                return SimpleNamespace(exists=(worker.id == 45))
             finally:
                 active -= 1
 
     selector = WorkerSelector(_FakeFS())
     found = await selector.find_worker_with_path(workers, path="/models/test")
     assert found is not None
-    assert found.id == 15
-    assert peak <= 8
+    assert found.id == 45
+    assert 8 < peak <= 32
     # READY workers are probed before NOT_READY worker.
     assert order[0].startswith("ready-")
+
+    # Overall deadline bounds total wait when workers hang.
+    monkeypatch.setattr(
+        "gpustack.server.worker_selector._PATH_PROBE_DEADLINE_SECONDS", 0.05
+    )
+
+    class _HungFS:
+        async def path_exists(self, _worker, _path):
+            await asyncio.sleep(5)
+            return SimpleNamespace(exists=False)
+
+    with pytest.raises(WorkerPathCheckError, match="Timed out"):
+        await WorkerSelector(_HungFS()).find_worker_with_path(
+            workers[:10], path="/models/hung"
+        )
 
 
 @pytest.mark.asyncio
@@ -446,3 +489,404 @@ async def test_resolve_env_proxy_skips_thread_when_no_proxy_env(monkeypatch):
             worker_request.aiohttp.ClientTimeout(total=5),
         )
         assert (proxy, auth) == (None, None)
+
+
+def test_gguf_selected_gpu_filter_does_not_mutate_shared_cached_worker():
+    cached_worker = _make_worker(1, gpu_count=8)
+    model = Model(
+        id=1,
+        name="gguf-1",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/gguf",
+        huggingface_filename="m.gguf",
+        backend="llama-box",
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+        gpu_selector=GPUSelector(gpu_ids=[f"{cached_worker.name}:cuda:0"]),
+    )
+    selector = GGUFResourceFitSelector.__new__(GGUFResourceFitSelector)
+    selector._model = model
+
+    filtered = selector._filter_selected_gpus_in_workers([cached_worker])
+    assert len(filtered) == 1
+    assert len(filtered[0].status.gpu_devices) == 1
+    assert filtered[0].status.gpu_devices[0].index == 0
+    # Shared cached worker must retain all 8 GPU devices intact.
+    assert len(cached_worker.status.gpu_devices) == 8
+
+
+@pytest.mark.asyncio
+async def test_unscoped_sample_falls_back_on_suboptimal_tier_candidates():
+    # All 200 workers report 1 GPU, but only IDs 151..200 fit full offload while
+    # IDs 1..150 only fit partial offload (e.g., smaller VRAM).
+    fleet = [_make_worker(i, gpu_count=1) for i in range(1, 201)]
+    model = Model(
+        id=1,
+        name="het-model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m1",
+        backend="llama-box",
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+    )
+
+    seen_batches = []
+
+    class _TieredSelector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        async def select_candidates(self, workers):
+            seen_batches.append(len(workers))
+            full_match = [w for w in workers if w.id >= 151]
+            if full_match:
+                return [
+                    ModelInstanceScheduleCandidate(
+                        worker=full_match[0],
+                        gpu_indexes=[0],
+                        computed_resource_claim=ComputedResourceClaim(
+                            offload_layers=32, total_layers=32
+                        ),
+                    )
+                ]
+            # Partial offload fallback tier when only smaller-VRAM workers are sampled.
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=workers[0],
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        offload_layers=16, total_layers=32
+                    ),
+                )
+            ]
+
+    messages = []
+    with (
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value=set()),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+    ):
+        candidates = await scheduler._select_candidates_for_fleet(
+            MagicMock(),
+            _TieredSelector(),
+            model,
+            fleet,
+            [],
+            False,
+            messages,
+            allow_overcommit=False,
+            placed_bands=[],
+            all_workers=fleet,
+            role=None,
+            topology=None,
+            proximity=None,
+            exclude_instance_id=None,
+            backend_family="llama-box",
+            retiring_by_worker=None,
+        )
+    # Sample of 128 small-VRAM workers yields partial offload, triggering the full
+    # 200-worker evaluation that finds the full-offload GPU worker.
+    assert seen_batches == [128, 200]
+    assert len(candidates) == 1
+    assert candidates[0].worker.id == 151
+    assert candidates[0].computed_resource_claim.offload_layers == 32
+
+    # Outer fallback: 150 CPU-only workers (first 128 pre-sampled) + 50 GPU workers.
+    # CPU-only candidate from the sample must trigger hydrating the remaining workers.
+    cpu_initial = [_make_worker(i, gpu_count=0) for i in range(1, 129)]
+    gpu_extra = [_make_worker(i, gpu_count=1) for i in range(151, 201)]
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = MagicMock()
+    mi = SimpleNamespace(id=10, role=None, group_id=None, distributed_servers=None)
+    outer_calls = []
+
+    async def _fake_outer_find(_s, _cfg, _m, workers_in, *_a, **_kw):
+        outer_calls.append(len(workers_in))
+        gpu_ws = [w for w in workers_in if w.status.gpu_devices]
+        if gpu_ws:
+            return (
+                ModelInstanceScheduleCandidate(
+                    worker=gpu_ws[0],
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        offload_layers=32, total_layers=32
+                    ),
+                ),
+                [],
+            )
+        return (
+            ModelInstanceScheduleCandidate(
+                worker=workers_in[0],
+                gpu_indexes=[],
+                computed_resource_claim=ComputedResourceClaim(
+                    offload_layers=0, total_layers=32
+                ),
+            ),
+            [],
+        )
+
+    with (
+        patch.object(scheduler, "find_candidate", side_effect=_fake_outer_find),
+        patch.object(
+            scheduler, "_validate_placements", new=AsyncMock(return_value=None)
+        ),
+        patch.object(
+            scheduler,
+            "_hydrate_workers_by_ids",
+            new=AsyncMock(return_value=gpu_extra),
+        ),
+        patch.object(scheduler, "end_read_transaction", new=AsyncMock()),
+    ):
+        cand, _ = await sched._find_and_validate_candidate(
+            MagicMock(),
+            model,
+            mi,
+            list(cpu_initial),
+            [],
+            families_by_owner={},
+            extra_context={},
+            remaining_hydrate_ids=[w.id for w in gpu_extra],
+        )
+    assert outer_calls == [128, 178]
+    assert cand is not None
+    assert cand.worker.id == 151
+    assert cand.gpu_indexes == [0]
+
+
+@pytest.mark.asyncio
+async def test_find_and_validate_candidate_full_fleet_retry_disables_inner_sampling():
+    workers_all = [_make_worker(i, gpu_count=1) for i in range(1, 501)]
+    initial = workers_all[:128]
+    remaining = workers_all[128:]
+    remaining_ids = [w.id for w in remaining]
+
+    model = Model(
+        id=1,
+        name="retry-model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m1",
+        backend="vLLM",
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+    )
+    mi = SimpleNamespace(
+        id=10, role=None, group_id=None, distributed_servers=None, worker_id=None
+    )
+
+    selector_worker_id_sets = []
+
+    class _StubSelector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        def get_messages(self):
+            return list(self._messages)
+
+        async def select_candidates(self, workers):
+            selector_worker_id_sets.append({w.id for w in workers})
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=w,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(),
+                )
+                for w in workers
+            ]
+
+    async def _reject_first_128(_s, _m, _insts, cands_map, _fleet, _families):
+        cand = next(iter(cands_map.values()))
+        if cand.worker.id <= 128:
+            return "placement validation rejected sampled worker"
+        return None
+
+    async def _score_prefer_high_id(self, cands):
+        for c in cands:
+            c.score = float(c.worker.id)
+        return cands
+
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = MagicMock()
+    sched._config.gateway_mode = None
+    sched._config.scheduler_validation = "strict"
+
+    with (
+        patch.object(
+            scheduler,
+            "_hydrate_workers_by_ids",
+            new=AsyncMock(return_value=remaining),
+        ),
+        patch.object(scheduler, "end_read_transaction", new=AsyncMock()),
+        patch.object(
+            scheduler,
+            "load_resource_view",
+            new=AsyncMock(return_value=scheduler.ResourceView([])),
+        ),
+        patch.object(
+            scheduler,
+            "scheduling_backend_context",
+            new=AsyncMock(return_value=({}, {"vLLM": "vLLM"})),
+        ),
+        patch.object(
+            scheduler,
+            "placement_worker_filters",
+            return_value=[],
+        ),
+        patch.object(
+            scheduler,
+            "_placement_models",
+            new=AsyncMock(return_value=(model, model, None, [])),
+        ),
+        patch.object(
+            scheduler,
+            "omni_whole_card_width",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            scheduler,
+            "build_candidate_selector",
+            return_value=_StubSelector(),
+        ),
+        patch.object(
+            scheduler,
+            "get_draft_model_source",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value=set()),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+        patch.object(
+            scheduler.CandidateScoreChain,
+            "score",
+            new=_score_prefer_high_id,
+        ),
+        patch.object(
+            scheduler,
+            "_validate_placements",
+            side_effect=_reject_first_128,
+        ),
+    ):
+        cand, msgs = await sched._find_and_validate_candidate(
+            MagicMock(),
+            model,
+            mi,
+            list(initial),
+            [],
+            families_by_owner={},
+            extra_context={},
+            remaining_hydrate_ids=remaining_ids,
+        )
+
+    assert len(selector_worker_id_sets) == 2
+    assert selector_worker_id_sets[0] == set(range(1, 129))
+    assert selector_worker_id_sets[1] == set(range(1, 501))
+    assert cand is not None
+    assert cand.worker.id == 500
+    assert msgs == []
+
+
+@pytest.mark.asyncio
+async def test_unscoped_sampling_always_includes_ready_main_and_draft_file_workers():
+    model = SimpleNamespace(
+        id=1,
+        placement_strategy=PlacementStrategyEnum.SPREAD,
+        model_source_index="hf:org/main",
+    )
+    draft_source = SimpleNamespace(model_source_index="hf:org/draft")
+
+    async def _fake_ready_worker_ids(_session, source):
+        if source is model:
+            return {300}
+        if source is draft_source:
+            return {400}
+        return set()
+
+    with (
+        patch.object(scheduler, "ready_worker_ids", side_effect=_fake_ready_worker_ids),
+        patch.object(
+            scheduler,
+            "get_draft_model_source",
+            new=AsyncMock(return_value=draft_source),
+        ),
+    ):
+        ready_ids = await scheduler._load_ready_model_file_worker_ids(
+            MagicMock(), model
+        )
+    assert ready_ids == {300, 400}
+
+    ids = list(range(1, 501))
+    sampled_ids, overflow_ids = scheduler._pre_rank_unscoped_worker_ids(
+        model, ids, [], sample_size=128, ready_file_worker_ids=ready_ids
+    )
+    assert len(sampled_ids) == 128
+    assert 300 in sampled_ids and 400 in sampled_ids
+    assert 300 not in overflow_ids and 400 not in overflow_ids
+
+    workers = [_make_worker(i, gpu_count=1) for i in range(1, 501)]
+    sampled_workers = scheduler._sample_unscoped_workers(
+        model, workers, [], sample_size=128, ready_file_worker_ids=ready_ids
+    )
+    sampled_worker_ids = {w.id for w in sampled_workers}
+    assert len(sampled_workers) == 128
+    assert 300 in sampled_worker_ids and 400 in sampled_worker_ids
+
+
+@pytest.mark.asyncio
+async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_path):
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            s.add(_make_worker(1))
+            await s.commit()
+
+        # Open a snapshot transaction on s1 before s2 enables maintenance on worker 1.
+        async with factory() as s1:
+            await s1.get(Cluster, 1)
+            async with factory() as s2:
+                w = await s2.get(Worker, 1)
+                w.maintenance = Maintenance(enabled=True, message="draining")
+                await s2.commit()
+            cluster_load._invalidate_cluster_load_on_worker_event(
+                SimpleNamespace(data=SimpleNamespace(cluster_id=1))
+            )
+
+            hydrated = await scheduler._hydrate_workers_by_ids(s1, [1])
+            assert len(hydrated) == 1
+            assert (
+                hydrated[0].maintenance is None or not hydrated[0].maintenance.enabled
+            )
+            # Stale row from the open snapshot must not be written into
+            # WorkerService.get_by_id cache.
+            cached = server_cache.get_cache_by_key_sync(WorkerService.get_by_id, 1)
+            assert cached is None
+    finally:
+        await server_cache.cache.clear()
+        await engine.dispose()

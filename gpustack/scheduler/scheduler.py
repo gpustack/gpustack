@@ -49,6 +49,7 @@ from gpustack.policies.scorers.topology_proximity_scorer import (
 )
 from gpustack.policies.scorers.model_file_locality_scorer import (
     ModelFileLocalityScorer,
+    ready_worker_ids,
 )
 from gpustack.policies.scorers.score_chain import CandidateScoreChain
 from gpustack.config.config import Config
@@ -999,6 +1000,8 @@ class Scheduler:
     ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
         async def _try_with(
             fleet: List[Worker],
+            *,
+            allow_unscoped_sample: bool,
         ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
             cand, msgs = await find_candidate(
                 session,
@@ -1011,6 +1014,7 @@ class Scheduler:
                 managed_sglang=get_model_instance_workloads(model_instance) is not None,
                 group_id=getattr(model_instance, "group_id", None),
                 families_by_owner=families_by_owner,
+                allow_unscoped_sample=allow_unscoped_sample,
                 **extra_context,
             )
             if cand and (
@@ -1026,16 +1030,16 @@ class Scheduler:
                 return None, [error]
             return cand, msgs
 
-        candidate, messages = await _try_with(workers)
-        if remaining_hydrate_ids and (
-            candidate is None or getattr(candidate, "overcommit", False)
-        ):
+        candidate, messages = await _try_with(
+            workers, allow_unscoped_sample=not remaining_hydrate_ids
+        )
+        if remaining_hydrate_ids and not _is_best_tier_candidate(candidate):
             extra_workers = await _hydrate_workers_by_ids(
                 session, remaining_hydrate_ids, light_by_id=light_by_id
             )
             await end_read_transaction(session)
             workers.extend(extra_workers)
-            candidate, messages = await _try_with(workers)
+            candidate, messages = await _try_with(workers, allow_unscoped_sample=False)
         return candidate, messages
 
 
@@ -1358,10 +1362,11 @@ async def _hydrate_deferred_status_chunks(
     snapshot_by_id: Mapping[int, Tuple[datetime, Any]],
     ttl: int,
     workers: List[Worker],
+    cache_version: Optional[int],
 ) -> List[int]:
     """Load worker rows without ``status`` JSON and re-attach verified snapshots."""
     from gpustack.server.cache import set_cache_by_key_sync
-    from gpustack.server.cluster_load import _cached_ts_not_older
+    from gpustack.server.cluster_load import _cached_ts_not_older, worker_cache_version
     from gpustack.server.services import WorkerService, get_worker_commit_gen
     from gpustack.server.worker_status_buffer import _detach_worker_for_cache
 
@@ -1380,7 +1385,12 @@ async def _hydrate_deferred_status_chunks(
                 continue
             set_committed_value(worker, "status", snap[1])
             cached = None
-            if get_worker_commit_gen(wid) == commit_gens_before.get(wid, 0):
+            if (
+                cache_version is not None
+                and worker_cache_version() == cache_version
+                and wid is not None
+                and get_worker_commit_gen(wid) == commit_gens_before.get(wid, 0)
+            ):
                 cached = _detach_worker_for_cache(session, worker)
                 if cached is not None:
                     set_cache_by_key_sync(
@@ -1405,8 +1415,10 @@ async def _hydrate_workers_by_ids(
     )
     from gpustack.server.cluster_load import (
         get_worker_status_snapshot,
+        prepare_worker_cache_read,
         record_worker_status_snapshot,
         session_dialect_name,
+        worker_cache_version,
     )
     from gpustack.server.services import WorkerService, get_worker_commit_gen
     from gpustack.server.worker_status_buffer import (
@@ -1451,9 +1463,16 @@ async def _hydrate_workers_by_ids(
         if is_distributed_cache_enabled()
         else _SINGLE_NODE_STATUS_CACHE_TTL_SECONDS
     )
+    cache_version = (
+        await prepare_worker_cache_read(session, allow_commit=False)
+        if has_real_session and (snapshot_by_id or missing_ids)
+        else None
+    )
     if snapshot_by_id:
         missing_ids.extend(
-            await _hydrate_deferred_status_chunks(session, snapshot_by_id, ttl, workers)
+            await _hydrate_deferred_status_chunks(
+                session, snapshot_by_id, ttl, workers, cache_version
+            )
         )
 
     for start in range(0, len(missing_ids), _WORKER_HYDRATE_CHUNK_SIZE):
@@ -1466,7 +1485,8 @@ async def _hydrate_workers_by_ids(
             wid = getattr(worker, "id", None)
             cached = None
             if (
-                has_real_session
+                cache_version is not None
+                and worker_cache_version() == cache_version
                 and wid is not None
                 and get_worker_commit_gen(wid) == commit_gens_before.get(wid, 0)
             ):
@@ -1482,15 +1502,63 @@ async def _hydrate_workers_by_ids(
     return workers
 
 
+def _is_best_tier_candidate(
+    candidate: Optional[ModelInstanceScheduleCandidate],
+) -> bool:
+    """Return True only when a sampled candidate reaches the highest placement
+    tier (non-overcommit single-worker, single-GPU, full offload). Any lower
+    tier falls back to the full fleet so a better placement outside the sample
+    is never skipped."""
+    if candidate is None or getattr(candidate, "overcommit", False):
+        return False
+    if getattr(candidate, "subordinate_workers", None):
+        return False
+    gpu_indexes = getattr(candidate, "gpu_indexes", None) or ()
+    if len(gpu_indexes) != 1:
+        return False
+    claim = getattr(candidate, "computed_resource_claim", None)
+    if claim is not None:
+        offload_layers = getattr(claim, "offload_layers", None)
+        total_layers = getattr(claim, "total_layers", None)
+        if offload_layers is not None and offload_layers <= 0:
+            return False
+        if (
+            offload_layers is not None
+            and total_layers is not None
+            and offload_layers < total_layers
+        ):
+            return False
+    return True
+
+
+async def _load_ready_model_file_worker_ids(
+    session: AsyncSession, model: Union[Model, ModelSpec]
+) -> Set[int]:
+    """Return worker IDs holding READY main or draft model files for locality."""
+    if envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE <= 0:
+        return set()
+    try:
+        ready_ids = set(await ready_worker_ids(session, model))
+        draft_source = await get_draft_model_source(session, model)
+        if draft_source is not None:
+            ready_ids.update(await ready_worker_ids(session, draft_source))
+        return ready_ids
+    except Exception as exc:
+        logger.debug("Failed to load ready model file workers for sampling: %s", exc)
+        return set()
+
+
 def _pre_rank_unscoped_worker_ids(
     model: Union[Model, ModelSpec],
     eligible_ids: Sequence[int],
     model_instances: Sequence[ModelInstance],
     sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
+    ready_file_worker_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[int], List[int]]:
     """Split large unscoped candidate IDs into a priority sample and remainder
-    using only lightweight placement counts, avoiding full ``Worker.status``
-    hydration for the rest of the fleet unless the top sample fails."""
+    using only lightweight placement counts and READY model file locality,
+    avoiding full ``Worker.status`` hydration for the rest of the fleet unless
+    the top sample fails to reach the best placement tier."""
     model_id = getattr(model, "id", None)
     current_counts: Dict[int, int] = {}
     total_counts: Dict[int, int] = {}
@@ -1509,6 +1577,15 @@ def _pre_rank_unscoped_worker_ids(
         if is_binpack:
             return (0 if tot > 0 else 1, -tot, wid)
         return (cur, tot, wid)
+
+    ready_set = set(ready_file_worker_ids or ())
+    if ready_set:
+        ready_ids = sorted((wid for wid in eligible_ids if wid in ready_set), key=_key)
+        other_ids = sorted(
+            (wid for wid in eligible_ids if wid not in ready_set), key=_key
+        )
+        fill = max(0, sample_size - len(ready_ids))
+        return ready_ids + other_ids[:fill], other_ids[fill:]
 
     ordered = sorted(eligible_ids, key=_key)
     return ordered[:sample_size], ordered[sample_size:]
@@ -1625,17 +1702,6 @@ async def _load_remote_eval_workers(
     )
     if not light_workers:
         return []
-
-    selector = getattr(model, "worker_selector", None) or {}
-    if selector:
-        matched = [
-            w
-            for w in light_workers
-            if (labels := getattr(w, "labels", None))
-            and all(labels.get(k) == v for k, v in selector.items())
-        ]
-        if matched:
-            light_workers = matched
 
     ready_file_worker_ids: Set[int] = set()
     source_index = getattr(model, "model_source_index", None)
@@ -1847,8 +1913,12 @@ async def _load_scheduling_workers(
     if _can_presample_scheduling_workers(
         model, model_instance, eligible_ids, revision_id
     ):
+        ready_file_worker_ids = await _load_ready_model_file_worker_ids(session, model)
         sampled_ids, overflow_ids = _pre_rank_unscoped_worker_ids(
-            model, eligible_ids, model_instances
+            model,
+            eligible_ids,
+            model_instances,
+            ready_file_worker_ids=ready_file_worker_ids,
         )
         eligible_set = set(eligible_ids)
         cohort_extra_ids = [wid for wid in hydrate_ids if wid not in eligible_set]
@@ -3959,9 +4029,11 @@ def _sample_unscoped_workers(
     workers: List[Worker],
     model_instances: Sequence[ModelInstance],
     sample_size: int = _UNSCOPED_CANDIDATE_SAMPLE_SIZE,
+    ready_file_worker_ids: Optional[Set[int]] = None,
 ) -> List[Worker]:
-    """Pre-rank workers cheaply according to placement strategy and return the
-    top ``sample_size`` candidates for fast-path selection on large fleets."""
+    """Pre-rank workers cheaply according to placement strategy and READY model
+    file locality, always keeping warm workers and filling up to
+    ``sample_size`` candidates for fast-path selection on large fleets."""
     model_id = getattr(model, "id", None)
     current_counts: Dict[int, int] = {}
     total_counts: Dict[int, int] = {}
@@ -3983,10 +4055,23 @@ def _sample_unscoped_workers(
             return (0 if tot > 0 else 1, -tot, -gpus, wid)
         return (cur, tot, -gpus, wid)
 
+    ready_set = set(ready_file_worker_ids or ())
+    if ready_set:
+        ready_workers = sorted(
+            (w for w in workers if getattr(w, "id", None) in ready_set), key=_rank_key
+        )
+        other_workers = sorted(
+            (w for w in workers if getattr(w, "id", None) not in ready_set),
+            key=_rank_key,
+        )
+        fill = max(0, sample_size - len(ready_workers))
+        return ready_workers + other_workers[:fill]
+
     return sorted(workers, key=_rank_key)[:sample_size]
 
 
 async def _select_candidates_for_fleet(
+    session: AsyncSession,
     candidates_selector: ScheduleCandidatesSelector,
     model: Union[Model, ModelSpec],
     workers: List[Worker],
@@ -3999,62 +4084,82 @@ async def _select_candidates_for_fleet(
     all_workers: Sequence[Worker],
     role: Optional[str],
     topology: Any,
+    proximity: Any,
+    exclude_instance_id: Optional[int],
+    backend_family: Optional[str],
+    retiring_by_worker: Optional[Mapping[int, Set[int]]],
+    allow_unscoped_sample: bool = True,
 ) -> Optional[List[ModelInstanceScheduleCandidate]]:
+    from gpustack.scheduler import port_budget
+
+    async def _run_pass(
+        fleet: List[Worker],
+        target_messages: List[str],
+    ) -> Optional[List[ModelInstanceScheduleCandidate]]:
+        candidates = await _select_candidates(
+            candidates_selector,
+            fleet,
+            managed_sglang,
+            target_messages,
+            allow_overcommit=allow_overcommit,
+            placed_bands=placed_bands,
+            all_workers=all_workers,
+            role=role,
+        )
+        if candidates is None:
+            return None
+        if proximity is not None:
+            candidates = proximity.narrow_to_tightest_internal_spread(candidates)
+        candidates, port_messages = await port_budget.filter_candidates(
+            session,
+            model,
+            role,
+            candidates,
+            workers,
+            model_instances,
+            exclude_instance_id,
+            backend_family=backend_family,
+            **(
+                {"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}
+            ),
+        )
+        target_messages.extend(port_messages)
+        return candidates
+
     use_unscoped_sample = (
-        len(workers) > _UNSCOPED_CANDIDATE_SAMPLE_SIZE
+        allow_unscoped_sample
+        and len(workers) > _UNSCOPED_CANDIDATE_SAMPLE_SIZE
         and not model.gpu_selector
         and not model.worker_selector
         and role is None
         and topology is None
         and not placed_bands
     )
-    if not use_unscoped_sample:
-        return await _select_candidates(
-            candidates_selector,
+    if use_unscoped_sample:
+        ready_file_worker_ids = await _load_ready_model_file_worker_ids(session, model)
+        sampled_workers = _sample_unscoped_workers(
+            model,
             workers,
-            managed_sglang,
-            messages,
-            allow_overcommit=allow_overcommit,
-            placed_bands=placed_bands,
-            all_workers=all_workers,
-            role=role,
+            model_instances,
+            ready_file_worker_ids=ready_file_worker_ids,
         )
+        if len(sampled_workers) < len(workers):
+            sample_messages: List[str] = []
+            candidates = await _run_pass(sampled_workers, sample_messages)
+            if candidates is None or any(
+                _is_best_tier_candidate(c) for c in candidates
+            ):
+                messages.extend(sample_messages)
+                return candidates
 
-    sampled_workers = _sample_unscoped_workers(model, workers, model_instances)
-    sample_messages: List[str] = []
-    candidates = await _select_candidates(
-        candidates_selector,
-        sampled_workers,
-        managed_sglang,
-        sample_messages,
-        allow_overcommit=allow_overcommit,
-        placed_bands=placed_bands,
-        all_workers=all_workers,
-        role=role,
-    )
-    if candidates is None or (
-        candidates and any(not getattr(c, "overcommit", False) for c in candidates)
-    ):
-        messages.extend(sample_messages)
-        return candidates
+            # Sample did not reach the best placement tier after port checks;
+            # reset selector diagnostics and evaluate the full fleet.
+            if hasattr(candidates_selector, "_messages"):
+                candidates_selector._messages = []
+            if hasattr(candidates_selector, "_event_messages"):
+                candidates_selector._event_messages = []
 
-    # Top sample yielded no non-overcommit fit; reset selector diagnostics and
-    # fall back to the full cluster so non-overcommit or multi-worker placements
-    # outside the sample still succeed.
-    if hasattr(candidates_selector, "_messages"):
-        candidates_selector._messages = []
-    if hasattr(candidates_selector, "_event_messages"):
-        candidates_selector._event_messages = []
-    return await _select_candidates(
-        candidates_selector,
-        workers,
-        managed_sglang,
-        messages,
-        allow_overcommit=allow_overcommit,
-        placed_bands=placed_bands,
-        all_workers=all_workers,
-        role=role,
-    )
+    return await _run_pass(workers, messages)
 
 
 async def _select_candidates(
@@ -4141,6 +4246,7 @@ async def find_candidate(
     release_read_tx: bool = True,
     topology_workers: Optional[List[Worker]] = None,
     metadata_workers: Optional[List[Worker]] = None,
+    allow_unscoped_sample: bool = True,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.
@@ -4338,6 +4444,7 @@ async def find_candidate(
     model = launch_model
     validation = EngineValidation.for_model(model, config=config)
     candidates = await _select_candidates_for_fleet(
+        session,
         candidates_selector,
         model,
         workers,
@@ -4349,41 +4456,15 @@ async def find_candidate(
         all_workers=all_workers,
         role=role,
         topology=topology,
+        proximity=proximity,
+        exclude_instance_id=exclude_instance_id,
+        backend_family=backend_family,
+        retiring_by_worker=retiring_by_worker,
+        allow_unscoped_sample=allow_unscoped_sample,
     )
     if candidates is None:
         return None, messages
 
-    if proximity is not None:
-        # Before scoring, and by removal rather than by weight: "do not split
-        # this member across machines more than it has to be" is the FIRST key
-        # of the ordering, and a summing chain cannot hold two strict
-        # priorities. `PairingAffinityScorer` already claims the other one and
-        # is unbounded (`max_score` per opposite sibling), so two siblings
-        # outweigh the split penalty and buy a member spread over two machines
-        # -- trading an all-reduce that runs once per layer per token for a KV
-        # transfer that runs once per request.
-        #
-        # A no-op unless the question actually arises: no topology, no group,
-        # or -- the ordinary case -- every candidate on a single machine, where
-        # they all tie at the tightest rung. It never empties the set, so a
-        # role wider than any one machine still schedules.
-        candidates = proximity.narrow_to_tightest_internal_spread(candidates)
-
-    # Score candidates.
-    from gpustack.scheduler import port_budget
-
-    candidates, port_messages = await port_budget.filter_candidates(
-        session,
-        model,
-        role,
-        candidates,
-        workers,
-        model_instances,
-        exclude_instance_id,
-        backend_family=backend_family,
-        **({"retiring_by_worker": retiring_by_worker} if retiring_by_worker else {}),
-    )
-    messages.extend(port_messages)
     candidates = _prefer_cpu_retry_candidates(candidates, instance)
     candidate_scorers = [
         PlacementScorer(
