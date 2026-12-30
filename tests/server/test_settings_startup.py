@@ -42,11 +42,12 @@ async def test_startup_suspends_only_deployment_managed_groups(
     initialize_key = AsyncMock()
     monkeypatch.setattr(server, "initialize_settings_key", initialize_key)
 
-    async def suspend(active_session, keys):
+    async def suspend(active_session, keys, *, sso_binding):
         instance._init_data.assert_awaited_once_with(active_session)
         initialize_key.assert_awaited_once_with(active_session, instance._config)
         assert active_session is session
         assert set(keys) == managed
+        assert not sso_binding
 
     suspend_rows = AsyncMock(side_effect=suspend)
     monkeypatch.setattr(service, "suspend_rows", suspend_rows)
@@ -212,7 +213,11 @@ async def test_frozen_startup_never_writes_shared_settings(
     monkeypatch.setattr(storage, "_deployment_key", Fernet.generate_key().decode())
     old = Config.model_construct(data_dir=str(tmp_path))
     new = Config.model_construct(
-        data_dir=str(tmp_path), oidc_client_secret="private-deployment-secret"
+        data_dir=str(tmp_path),
+        external_auth_type="OIDC",
+        oidc_issuer="https://idp.test",
+        oidc_client_id="console",
+        oidc_client_secret="private-deployment-secret",
     )
     token = storage.encrypt_secrets(
         "authentication", 1, {"oidc_client_secret": "private-online-secret"}
@@ -257,5 +262,6 @@ async def test_frozen_startup_never_writes_shared_settings(
     else:
         await instance._prepare_data()
     assert (row.revision, row.suspended, row.encrypted_secrets) == (1, suspended, token)
+    session.add.assert_not_called()
     session.execute.assert_not_called()
     session.commit.assert_not_called()

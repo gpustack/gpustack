@@ -170,6 +170,34 @@ def _from_config(cfg: Config) -> dict:
     return {"enabled": True, "provider": provider, **values}
 
 
+def _cas_endpoint(path: str) -> str:
+    if not re.fullmatch(r"/?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", path):
+        raise ValueError("Invalid ticket validation path")
+    return "/" + path.lstrip("/")
+
+
+def _identity(values: dict) -> dict:
+    return {k: values.get(k) for k in _IDENTITY[values["provider"]]}
+
+
+def deployment_binding(cfg: Config) -> dict:
+    """Record only the active provider's identity, never its credentials."""
+    values = _from_config(cfg)
+    provider = values.get("provider")
+    if not provider:
+        return {}
+    if provider == "cas":
+        try:
+            values["cas_validate_endpoint"] = _cas_endpoint(
+                values["cas_validate_endpoint"] or "/p3/serviceValidate"
+            )
+        except ValueError:
+            # A legacy path may include a query string. Do not persist it or
+            # trust an earlier binding for this provider.
+            return {provider: None}
+    return {provider: _identity(values)}
+
+
 def _merge(*, current: dict, changes: dict) -> dict:
     provider = changes.get("provider", current.get("provider"))
     if not changes.keys() <= _fields(provider):
@@ -347,7 +375,7 @@ async def _check_binding(session, values: dict) -> None:
     from gpustack.server.settings.service import lock_revision
 
     provider = values["provider"]
-    identity = {k: values.get(k) for k in _IDENTITY[provider]}
+    identity = _identity(values)
     bindings = values["_bindings"]
     if bindings.get(provider) == identity:
         return
@@ -388,19 +416,17 @@ def _prepare_disabled(current: dict, values: dict) -> None:
 async def _prepare(*, session, cfg: Config, current: dict, candidate: dict) -> dict:
     provider = candidate.get("provider")
     values = candidate.copy()
-    # Deployment control may have provisioned accounts from a different issuer.
-    values["_bindings"] = (
-        {} if current.get("_suspended") else dict(current.get("_bindings", {}))
-    )
+    # A suspended online identity alone cannot attest to the deployment's IdP.
+    key = "_deployment_bindings" if current.get("_suspended") else "_bindings"
+    values["_bindings"] = dict(current.get(key, {}))
     try:
         for field in _URL_FIELDS:
             if values.get(field):
                 _validate_url(values[field])
         if provider == "cas":
-            path = values.get("cas_validate_endpoint", "/p3/serviceValidate")
-            if not re.fullmatch(r"/?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", path):
-                raise ValueError("Invalid ticket validation path")
-            values["cas_validate_endpoint"] = "/" + path.lstrip("/")
+            values["cas_validate_endpoint"] = _cas_endpoint(
+                values["cas_validate_endpoint"]
+            )
         if not values["enabled"]:
             _prepare_disabled(current, values)
         elif not provider or any(
@@ -494,8 +520,7 @@ async def resolve_authentication(session, cfg: Config) -> tuple[Optional[int], C
     revision, values = record
     if values["enabled"]:
         provider = values["provider"]
-        identity = {k: values.get(k) for k in _IDENTITY[provider]}
-        if values.get("_bindings", {}).get(provider) != identity:
+        if values.get("_bindings", {}).get(provider) != _identity(values):
             raise InvalidException(message="SSO identity binding unavailable")
         if provider == "oidc" and not values.get("_openid_configuration"):
             raise InvalidException(message="SSO discovery unavailable")

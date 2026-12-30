@@ -8,6 +8,14 @@ Platform administrators configure OIDC, SAML or CAS and attribute mappings in **
 
 Before enabling or switching SSO, verify local administrator access in a separate browser session. Test the configuration, save it, then verify sign-in and sign-out. A connection check alone cannot verify a user's identity or permissions. Existing accounts can prevent a change to the identity provider or username mapping. If the deployment specifies SSO options, the entire SSO group is read-only. Removing those options does not automatically reactivate settings suspended by the deployment.
 
+## Move SSO from deployment options to Settings
+
+1. Keep the existing SSO options and start the new GPUStack version at least once **before removing them**. For a rolling upgrade, finish upgrading all Servers and lift `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` with those options still in place. GPUStack records the active provider and username mapping without copying deployment secrets.
+2. Sign in as a local administrator. Remove all SSO options from the deployment and restart the Servers. New SSO sign-ins are unavailable until you enable SSO in Settings.
+3. In **Settings > Authentication & SSO**, enter or review the same configuration, supply any missing credentials, and enable and save it. Verify sign-in with an existing account.
+
+If accounts already exist for this protocol, GPUStack rejects a different or unrecorded identity with HTTP 409. If you skipped step 1, restore the original options, restart and repeat the steps. If the deployment temporarily took over an existing Settings configuration, you can re-enable it only when its identity matches the last one used by the deployment.
+
 ## OIDC
 
 Any authentication provider that supports OIDC can be configured. The `email`, `name`, and `picture` claims are used if available. The allowed redirect URI should include `<server-url>/auth/oidc/callback`.

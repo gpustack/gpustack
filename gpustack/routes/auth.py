@@ -1521,7 +1521,8 @@ async def oidc_callback(
                 avatar_url = user_data.get("picture", None)
         except UnauthorizedException:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning("OIDC user lookup failed (%s)", type(exc).__name__)
             raise UnauthorizedException(message="OIDC user lookup failed") from None
     user = await _resolve_or_provision_external_user(
         session,

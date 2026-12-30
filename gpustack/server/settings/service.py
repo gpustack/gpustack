@@ -73,7 +73,10 @@ async def suspend_deployment_settings(session: AsyncSession, cfg: Config) -> Non
         if (fields := _locked_by(cfg, spec))
     }
     if not _read_only():
-        await suspend_rows(session, list(managed))
+        from gpustack.server.settings.authentication import deployment_binding
+
+        binding = deployment_binding(cfg) if "authentication" in managed else {}
+        await suspend_rows(session, list(managed), sso_binding=binding)
         return
 
     # A rolling upgrade must leave the shared online revision intact for

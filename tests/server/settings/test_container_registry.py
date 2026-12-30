@@ -188,7 +188,8 @@ async def test_refresh_and_retire_registry_without_mutating_startup_config(
         assert effective_registry(cfg) == REGISTRY
         session.get.side_effect = RuntimeError("database-password")
         await reader.refresh(cfg)
-        assert effective_registry(cfg) is None and not has_registry_setting(cfg)
+        assert effective_registry(cfg) == REGISTRY and has_registry_setting(cfg)
+        assert "Cannot load settings" in caplog.text
         assert "database-password" not in caplog.text
         session.get.side_effect = None
         session.get.return_value = _row(2, "stale.lan")
@@ -219,6 +220,28 @@ def server_config(monkeypatch):
         "gpustack.config.config.determine_default_registry", lambda v: v
     )
     return cfg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [REGISTRY, None])
+async def test_worker_registration_keeps_last_registry_on_timeout(
+    server_config, session, value
+):
+    server_config.system_default_container_registry = "temporary.lan"
+    cluster = Cluster(name="c", registration_token="token")
+    session.get.return_value = _row(1, value)
+    async with container_registry(server_config) as reader:
+        session.get.side_effect = TimeoutError
+        await reader.refresh(server_config)
+        assert reader.revision == 1 and has_registry_setting(server_config)
+        assert workers._build_worker_config_dict(cluster).get(KEY) == value
+        session.get.side_effect = None
+        session.get.return_value = _row(2, "recovered.lan")
+        await reader.refresh(server_config)
+        assert workers._build_worker_config_dict(cluster)[KEY] == "recovered.lan"
+        session.get.return_value = None
+        await reader.refresh(server_config)
+        assert workers._build_worker_config_dict(cluster)[KEY] == "temporary.lan"
 
 
 @pytest.mark.asyncio

@@ -125,6 +125,9 @@ class Session:
     def add(self, row):
         self.row = row
 
+    async def flush(self):
+        self.events.append("flush")
+
     async def commit(self):
         self.events.append("commit")
 
@@ -144,6 +147,11 @@ class Session:
 
     async def execute(self, statement):
         params = statement.compile().params
+        if params.get("suspended"):
+            if self.row and not self.row.suspended:
+                self.row.suspended = True
+                self.row.revision += 1
+            return
         for attr in ("revision", "value", "encrypted_secrets", "suspended"):
             setattr(self.row, attr, params[attr])
         return SimpleNamespace(rowcount=1)
@@ -230,6 +238,19 @@ def _client(db, monkeypatch):
 
 def _draft(provider, saml):
     return {"oidc": OIDC, "saml": saml, "cas": CAS}[provider]
+
+
+def _deployment(db, monkeypatch, draft):
+    cfg = db.cfg.model_copy()
+    fields = {k: v for k, v in draft.items() if k not in ("enabled", "provider")}
+    for key, value in fields.items():
+        setattr(cfg, key, value)
+    cfg._deployment_fields = frozenset(fields)
+    monkeypatch.setattr(
+        "gpustack.config.config.get_openid_configuration", lambda *a, **kw: db.discovery
+    )
+    cfg.init_auth()
+    return cfg
 
 
 @pytest.mark.asyncio
@@ -779,7 +800,87 @@ async def test_saml_can_clear_optional_sp_material_without_disabling_verificatio
 
 
 @pytest.mark.asyncio
-async def test_deployment_takeover_invalidates_online_binding_history(db):
+@pytest.mark.parametrize("provider", ["oidc", "saml", "cas"])
+async def test_adopt_deployment_identity_with_existing_accounts(
+    db, provider, saml, monkeypatch
+):
+    draft = _draft(provider, saml)
+    deployed = draft.copy()
+    if provider == "cas":
+        deployed["cas_validate_endpoint"] = "p3/serviceValidate"
+    cfg = _deployment(db, monkeypatch, deployed)
+    db.account = provider.upper()
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_deployment_key", None)
+        await service.suspend_deployment_settings(db, cfg)
+    assert not (await service.get_setting(db, cfg, "authentication")).editable
+    assert await sso.resolve_authentication(db, cfg) == (None, cfg)
+    assert await sso.resolve_authentication(db, db.cfg) == (None, db.cfg)
+    assert db.row.suspended and db.row.encrypted_secrets is None
+    assert not set(db.row.value).intersection(draft)
+    assert "client-secret" not in str(db.row.value)
+    assert "PRIVATE KEY" not in str(db.row.value)
+    assert set(db.row.value["_deployment_bindings"][provider]) == set(
+        sso._IDENTITY[provider]
+    )
+    mapping = "cas_username_attribute" if provider == "cas" else "external_auth_name"
+    with pytest.raises(ConflictException):
+        await db.save(**{**draft, mapping: "different"})
+    if provider == "oidc":
+        with monkeypatch.context() as patch:
+            patch.setitem(db.discovery, "issuer", "https://another.example")
+            with pytest.raises(ConflictException):
+                await db.save(**{**draft, "oidc_issuer": db.discovery["issuer"]})
+    view = await db.save(**draft)
+    assert "_bindings" not in view.model_dump_json()
+    assert "_deployment_bindings" not in db.row.value
+    revision, active = await sso.resolve_authentication(db, db.cfg)
+    assert revision == view.revision
+    assert active.external_auth_type == db.account
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_reenable_after_deployment_uses_last_identity(db, monkeypatch, changed):
+    await db.save(**OIDC)
+    db.account = "OIDC"
+    token = db.row.encrypted_secrets
+    deployed = _deployment(db, monkeypatch, {**OIDC, "oidc_client_secret": "rotated"})
+    await service.suspend_deployment_settings(db, deployed)
+    assert db.row.suspended and db.row.revision == 2
+    if changed:
+        deployed.external_auth_name = "other"
+    await service.suspend_deployment_settings(db, deployed)
+    assert db.row.encrypted_secrets == token
+    assert await sso.resolve_authentication(db, db.cfg) == (None, db.cfg)
+    detail = await service.get_setting(db, db.cfg, "authentication")
+    assert detail.hint == "review_required" and not detail.value["enabled"]
+    if changed:
+        with pytest.raises(ConflictException):
+            await db.save(enabled=True)
+        await db.save(enabled=True, external_auth_name="other")
+    else:
+        assert db.row.revision == 2
+        await db.save(enabled=True)
+    _, active = await sso.resolve_authentication(db, db.cfg)
+    assert active.external_auth_name == deployed.external_auth_name
+    assert active.oidc_client_secret == OIDC["oidc_client_secret"]
+
+
+@pytest.mark.asyncio
+async def test_unsafe_deployment_url_cannot_reuse_an_earlier_binding(db, monkeypatch):
+    cfg = _deployment(db, monkeypatch, CAS)
+    db.account = "CAS"
+    await service.suspend_deployment_settings(db, cfg)
+    cfg.cas_server_url = "https://user:private@identity.example/cas"
+    await service.suspend_deployment_settings(db, cfg)
+    assert "private" not in str(db.row.value)
+    with pytest.raises(ConflictException):
+        await db.save(**CAS)
+
+
+@pytest.mark.asyncio
+async def test_suspension_without_a_recorded_deployment_identity_fails_closed(db):
     await db.save(**CAS)
     db.row.suspended = True
     db.row.revision += 1
@@ -813,14 +914,7 @@ async def test_deployment_summary_is_read_only_and_does_not_return_secrets(
     db, provider, saml, monkeypatch
 ):
     draft = _draft(provider, saml)
-    for k, value in draft.items():
-        if k not in ("enabled", "provider"):
-            setattr(db.cfg, k, value)
-    db.cfg._deployment_fields = frozenset(draft)
-    monkeypatch.setattr(
-        "gpustack.config.config.get_openid_configuration", lambda *a, **kw: DISCOVERY
-    )
-    db.cfg.init_auth()
+    db.cfg = _deployment(db, monkeypatch, draft)
     assert (await sso.resolve_authentication(db, db.cfg)) == (None, db.cfg)
     view = await service.get_setting(db, db.cfg, "authentication")
     assert (
@@ -870,6 +964,29 @@ async def test_discovery_rejects_oversize_or_redirect_without_following(
         await db.save(**OIDC)
     transport.assert_awaited_once()
     assert db.row is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment", [True, False])
+async def test_oidc_lookup_logs_only_exception_type(
+    db, deployment, monkeypatch, caplog
+):
+    if deployment:
+        db.cfg = _deployment(db, monkeypatch, OIDC)
+    else:
+        await db.save(**OIDC)
+    monkeypatch.setattr(
+        auth, "get_oidc_user_data", AsyncMock(side_effect=ValueError("private-claim"))
+    )
+    async with _client(db, monkeypatch) as client:
+        login = await client.get("/auth/oidc/login")
+        state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+        response = await client.get(
+            "/auth/oidc/callback", params={"state": state, "code": "test"}
+        )
+    assert response.headers["location"] == auth.AUTH_FAILED_LOGIN_URL
+    assert "OIDC user lookup failed (ValueError)" in caplog.text
+    assert "private-claim" not in caplog.text + response.text
 
 
 @pytest.mark.asyncio

@@ -89,6 +89,7 @@ class OnlineSettingPoller(ABC, Generic[V]):
         on_change: Optional[Callable[[int, V], Awaitable[None]]] = None,
         on_stop: Optional[Callable[[], Awaitable[None]]] = None,
         on_warning: Optional[WarningHandler] = None,
+        keep_last_on_error: bool = False,
     ):
         self.key = key
         self.revision: Optional[int] = None
@@ -99,6 +100,7 @@ class OnlineSettingPoller(ABC, Generic[V]):
         self._on_change = on_change
         self._on_stop = on_stop
         self._on_warning = on_warning
+        self._keep_last_on_error = keep_last_on_error
         self._stopped = asyncio.Event()
         self._lock = asyncio.Lock()
         self._reading: Optional[asyncio.Timeout] = None
@@ -109,16 +111,20 @@ class OnlineSettingPoller(ABC, Generic[V]):
     ) -> Optional[tuple[int, Optional[V]]]:
         """Return no row, a disabled revision, or a revision with its active value."""
 
+    async def _notify_warning(self, warning: str) -> None:
+        if self._on_warning:
+            result = self._on_warning(warning)
+            if isawaitable(result):
+                await result
+
     async def _retire(self, warning: Optional[str] = None) -> None:
         active = self.value is not None
         self.value = self.revision = None
         try:
             if active and self._on_stop:
                 await self._on_stop()
-            if warning and self._on_warning:
-                result = self._on_warning(warning)
-                if isawaitable(result):
-                    await result
+            if warning:
+                await self._notify_warning(warning)
         except Exception:
             # A failed cleanup cannot safely be followed by another activation.
             self._stopped.set()
@@ -134,16 +140,19 @@ class OnlineSettingPoller(ABC, Generic[V]):
                 self._reading = None
 
     async def refresh(self, cfg: Config) -> None:
-        """Refresh once, failing closed even if a replica returns an older row."""
+        """Refresh once. An older revision cannot replace a newer snapshot."""
         async with self._lock:
             if self._stopped.is_set():
                 return
             try:
                 online = await self._load(cfg)
             except Exception:
-                await self._retire(
-                    None if self._stopped.is_set() else "Cannot load settings."
-                )
+                if self._stopped.is_set():
+                    await self._retire()
+                elif self._keep_last_on_error:
+                    await self._notify_warning("Cannot load settings.")
+                else:
+                    await self._retire("Cannot load settings.")
                 return
 
             if online is None or self._stopped.is_set():

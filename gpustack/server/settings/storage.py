@@ -265,7 +265,41 @@ async def save_values(
         raise ServiceUnavailableException(UNAVAILABLE) from None
 
 
-async def suspend_rows(session: AsyncSession, keys: list[str]) -> None:
+async def _record_deployment_binding(session: AsyncSession, binding: dict) -> None:
+    # Insert before taking any row locks. Concurrent first starts can race on
+    # the primary key, in which case the winner's row is locked below.
+    key = "authentication"
+    if await session.get(SystemSetting, key) is None:
+        session.add(
+            SystemSetting(
+                key=key,
+                format_version=1,
+                revision=1,
+                suspended=True,
+                value={"_deployment_bindings": binding},
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        try:
+            await session.flush()
+            return
+        except IntegrityError:
+            await session.rollback()
+
+    row = await session.get(
+        SystemSetting, key, with_for_update=True, populate_existing=True
+    )
+    if row is None or row.format_version != 1 or not isinstance(row.value, dict):
+        raise ConflictException(INCOMPATIBLE)
+    # Suspension advances the edit revision only once. Leave any encrypted
+    # online credentials bound to their original revision, even on a restart.
+    bindings = {**row.value.get("_deployment_bindings", {}), **binding}
+    row.value = {**row.value, "_deployment_bindings": bindings}
+
+
+async def suspend_rows(
+    session: AsyncSession, keys: list[str], *, sso_binding: Optional[dict] = None
+) -> None:
     if not keys:
         return
     statement = (
@@ -283,6 +317,8 @@ async def suspend_rows(session: AsyncSession, keys: list[str]) -> None:
         )
     )
     try:
+        if sso_binding:
+            await _record_deployment_binding(session, sso_binding)
         await session.execute(statement)
         await session.commit()
     except SQLAlchemyError as exc:

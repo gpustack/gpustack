@@ -110,6 +110,8 @@ async def container_registry(
         CONTAINER_REGISTRY,
         interval=5,
         session_factory=db.async_session,
+        # A transient read failure must not change the image source for new workers.
+        keep_last_on_error=True,
         on_warning=lambda warning: logger.warning("Default registry: %s", warning),
     )
     async with reader.running(cfg):

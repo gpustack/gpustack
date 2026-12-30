@@ -12,6 +12,14 @@ Platform yöneticileri **Ayarlar > Kimlik doğrulama ve SSO** bölümünde OIDC,
 
 SSO’yu etkinleştirmeden veya sağlayıcıyı değiştirmeden önce ayrı bir tarayıcı oturumunda yerel yönetici olarak oturum açabildiğinizi doğrulayın. Ayarları test edip kaydedin, ardından oturum açma ve kapatma işlemlerini doğrulayın. Bağlantı denetimi tek başına kimliği ve yetkileri doğrulamaz. Mevcut hesaplar sağlayıcı veya kullanıcı adı eşlemesi değişikliklerini sınırlayabilir. Dağıtımda SSO ayarları belirtilirse grubun tümü salt okunur olur. Bu seçeneklerin kaldırılması askıya alınan ayarları otomatik olarak yeniden etkinleştirmez.
 
+## SSO yapılandırmasını dağıtım seçeneklerinden Ayarlar'a taşıma { #move-sso-from-deployment-options-to-settings }
+
+1. **SSO seçeneklerini kaldırmadan önce** yeni GPUStack sürümünü mevcut seçeneklerle en az bir kez başlatın. Aşamalı yükseltmede önce tüm sunucuları yükseltin ve SSO seçeneklerini koruyarak `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` kısıtlamasını kaldırın. GPUStack, dağıtım sırlarını kopyalamadan etkin kimlik sağlayıcıyı ve kullanıcı adı eşlemesini kaydeder.
+2. Yerel yönetici olarak oturum açın. Dağıtımdaki tüm SSO seçeneklerini kaldırın ve sunucuları yeniden başlatın. Ayarlar'da SSO'yu etkinleştirene kadar SSO ile yeni oturum açılamaz.
+3. **Ayarlar > Kimlik doğrulama ve SSO** bölümünde aynı yapılandırmayı girin veya gözden geçirin, eksik kimlik bilgilerini ekleyin, SSO'yu etkinleştirip kaydedin. Mevcut bir hesapla oturum açmayı doğrulayın.
+
+Bu protokol için mevcut hesaplar varsa ve kimlik bilgileri kayıtla eşleşmiyorsa veya kayıt yoksa GPUStack HTTP 409 döndürür. İlk adımı atladıysanız önceki seçenekleri geri yükleyin, sunucuları yeniden başlatın ve adımları tekrarlayın. Dağıtım seçenekleri kaydedilen ayarları geçici olarak geçersiz kıldıysa yeniden etkinleştirmek için kimlik bilgileri dağıtımda son kullanılanlarla eşleşmelidir.
+
 ## OIDC { #oidc }
 
 OIDC'yi destekleyen herhangi bir kimlik doğrulama sağlayıcısı yapılandırılabilir. Varsa `email`, `name` ve `picture` talepleri kullanılır. İzin verilen yönlendirme URI'si `<server-url>/auth/oidc/callback` içermelidir.

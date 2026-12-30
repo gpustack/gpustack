@@ -517,6 +517,27 @@ def test_decrypted_incompatible_settings_require_review(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_first_starts_preserve_deployment_identity(session):
+    cfg = Config.model_construct(
+        external_auth_type="CAS", cas_server_url="https://sso.test/cas"
+    )
+    row = _row(
+        key="authentication",
+        suspended=True,
+        revision=1,
+        value={"_deployment_bindings": authentication.deployment_binding(cfg)},
+    )
+    session.get.side_effect = [None, row]
+    session.flush.side_effect = IntegrityError("duplicate key", {}, Exception())
+    await service.suspend_deployment_settings(session, cfg)
+    session.rollback.assert_awaited_once()
+    assert session.get.call_args.kwargs["with_for_update"]
+    assert row.value == session.add.call_args.args[0].value
+    assert row.revision == 1 and row.suspended
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["execute", "commit"])
 async def test_suspend_failure_rolls_back_without_database_details(
     session, operation, caplog
