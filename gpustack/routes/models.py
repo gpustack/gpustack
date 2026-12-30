@@ -2864,14 +2864,14 @@ def _resolve_scheduled_replicas(model_in: ModelCreate) -> Optional[str]:
     Validation replaces ``replicas`` with the count the schedule computes from
     ``baseline_replicas``, so a count that reached only ``replicas`` was
     previewed as applied and then dropped (#7806). The count is settled here,
-    before the snapshot, from whichever field the document set:
+    before the snapshot, from the two fields the document may carry:
 
-    - only ``replicas``: it becomes the baseline.
-    - only ``baseline_replicas``: it becomes the count, which is what the
-      schedule would compute anyway.
+    - only ``baseline_replicas``: it is the count, which is what the schedule
+      would compute anyway.
     - both, equal: accepted.
     - both, different: reported, because either edit would silently revert the
-      other.
+      other. ``baseline_replicas`` is required while the schedule is enabled,
+      so a document cannot keep only ``replicas``.
 
     Returns the message for a document that names two counts, else None.
     """
@@ -2881,19 +2881,32 @@ def _resolve_scheduled_replicas(model_in: ModelCreate) -> Optional[str]:
     baseline = schedule.baseline_replicas
     # ``replicas`` carries a default, so only the fields the document actually
     # set tell a count apart from an omitted one.
-    if "replicas" not in model_in.model_fields_set:
+    if "replicas" not in model_in.model_fields_set or baseline is None:
         if baseline is not None:
             model_in.replicas = baseline
-        return None
-    if baseline is None:
-        schedule.baseline_replicas = model_in.replicas
         return None
     if baseline != model_in.replicas:
         return (
             f"replicas {model_in.replicas} and scaling_schedule.baseline_replicas "
-            f"{baseline} disagree; set the same count in both or in only one"
+            f"{baseline} disagree; set them to the same count, or omit replicas"
         )
     return None
+
+
+def _settle_replica_count(
+    model_in: ModelCreate, import_in: DeploymentImportRequest
+) -> Optional[str]:
+    """Apply the caller's override and the document's own count, in that order.
+
+    Both have to run before the snapshot the diff is taken from: validation
+    replaces ``replicas`` afterwards, so anything settled later is previewed
+    but never written.
+
+    Returns the message for a document that names two counts, else None.
+    """
+    if model_in.name in import_in.replica_overrides:
+        _apply_replica_override(model_in, import_in.replica_overrides[model_in.name])
+    return _resolve_scheduled_replicas(model_in)
 
 
 async def _own_model_routes(session: AsyncSession, model: Model) -> List[ModelRoute]:
@@ -3305,15 +3318,9 @@ async def _plan_import(
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same
         # request.
-        if model_in.name in import_in.replica_overrides:
-            _apply_replica_override(
-                model_in, import_in.replica_overrides[model_in.name]
-            )
-        # The document's own count is settled for the same reason as an
-        # override: after the snapshot, validation would replace it.
-        schedule_error = _resolve_scheduled_replicas(model_in)
-        if schedule_error is not None:
-            plan.errors.append(schedule_error)
+        count_error = _settle_replica_count(model_in, import_in)
+        if count_error is not None:
+            plan.errors.append(count_error)
         backend_families = await load_model_backend_families(
             session, model_in, target_org_id, cached=False
         )

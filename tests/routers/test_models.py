@@ -2335,91 +2335,175 @@ async def test_two_clusters_of_one_name_are_never_guessed_between(
         assert (await Model.one_by_field(session, "name", "bge-m3")).cluster_id == 2
 
 
-SCHEDULED_IMPORT_ENTRY = """- name: sched-import
-  source: huggingface
-  huggingface_repo_id: org/sched-import
-{replicas}  scaling_schedule:
-    enabled: {enabled}
-    baseline_replicas: {baseline}
-    rules:
-    - start_cron: 0 3 * * *
-      duration_seconds: 3600
-      replicas: 2
-"""
-
-
-async def _scheduled_row(engine) -> Model:
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        return await Model.one_by_field(session, "name", "sched-import")
-
-
-async def _import_scheduled(
-    engine, ctx, replicas, enabled="true", baseline=0, dry_run=False
+def _scheduled_document(
+    replicas=None,
+    *,
+    enabled="true",
+    baseline=0,
+    paused=None,
+    rule_cron="0 3 * * *",
+    rule_replicas=2,
 ):
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        await _seed(
-            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID)
-        )
-        document = SCHEDULED_IMPORT_ENTRY.format(
-            replicas=f"  replicas: {replicas}\n" if replicas is not None else "",
-            enabled=enabled,
-            baseline=baseline,
-        )
-        return await _import(session, ctx, document, dry_run=dry_run)
+    """One import entry with a scaling schedule, as the file spells it."""
+    lines = [
+        "- name: sched-import",
+        "  source: huggingface",
+        "  huggingface_repo_id: org/sched-import",
+    ]
+    if replicas is not None:
+        lines.append(f"  replicas: {replicas}")
+    lines += [
+        "  scaling_schedule:",
+        f"    enabled: {enabled}",
+        f"    baseline_replicas: {baseline}",
+    ]
+    if paused is not None:
+        lines.append(f"    paused: {paused}")
+    lines += [
+        "    rules:",
+        f'    - start_cron: "{rule_cron}"',
+        "      duration_seconds: 3600",
+        f"      replicas: {rule_replicas}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+async def _seed_cluster(session):
+    await _seed(session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID))
+
+
+async def _scheduled_row(session) -> Model:
+    session.expire_all()
+    return await Model.one_by_field(session, "name", "sched-import")
 
 
 @pytest.mark.asyncio
 async def test_import_accepts_the_same_count_in_both_fields(engine, no_gpu_lookup):
     ctx = _ctx(DEFAULT_ORG_ID)
-    result = await _import_scheduled(engine, ctx, replicas=3, baseline=3)
-    assert result.valid
-
-    row = await _scheduled_row(engine)
-    assert row.scaling_schedule.baseline_replicas == 3
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        result = await _import(session, ctx, _scheduled_document(3, baseline=3))
+        assert result.valid
+        assert (await _scheduled_row(session)).scaling_schedule.baseline_replicas == 3
 
 
 @pytest.mark.asyncio
-async def test_import_uses_the_baseline_when_the_count_is_omitted(
+async def test_import_previews_and_keeps_the_baseline_when_the_count_is_omitted(
     engine, no_gpu_lookup
 ):
     # An omitted count used to be compared as its default, so an unchanged
     # export showed a change on every import.
     ctx = _ctx(DEFAULT_ORG_ID)
-    result = await _import_scheduled(engine, ctx, replicas=None, baseline=4)
-    assert result.valid
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        document = _scheduled_document(baseline=4)
 
-    row = await _scheduled_row(engine)
-    assert row.scaling_schedule.baseline_replicas == 4
+        preview = await _import(session, ctx, document, dry_run=True)
+        assert preview.valid
+        assert preview.entries[0].desired["replicas"] == 4
+
+        assert (await _import(session, ctx, document)).valid
+        assert (await _scheduled_row(session)).scaling_schedule.baseline_replicas == 4
+
+        again = await _import(session, ctx, document, dry_run=True)
+        assert [entry.action.value for entry in again.entries] == ["unchanged"]
 
 
 @pytest.mark.asyncio
-async def test_import_reports_a_document_that_names_two_counts(
-    engine, no_gpu_lookup
-):
+async def test_import_reports_a_document_that_names_two_counts(engine, no_gpu_lookup):
     # The document's count reached only `replicas`, which validation replaces
     # with the count the schedule computes, so it was dropped while the
     # preview showed it applied (#7806).
     ctx = _ctx(DEFAULT_ORG_ID)
-    result = await _import_scheduled(engine, ctx, replicas=3, baseline=0, dry_run=True)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        result = await _import(
+            session, ctx, _scheduled_document(3, baseline=0), dry_run=True
+        )
 
-    assert result.valid is False
-    errors = [error for entry in result.entries for error in entry.errors]
-    assert len(errors) == 1
-    assert "replicas 3" in errors[0]
-    assert "baseline_replicas 0" in errors[0]
+        assert result.valid is False
+        errors = [error for entry in result.entries for error in entry.errors]
+        assert len(errors) == 1
+        assert "replicas 3" in errors[0]
+        assert "baseline_replicas 0" in errors[0]
 
 
 @pytest.mark.asyncio
-async def test_import_leaves_a_paused_schedule_count_alone(engine, no_gpu_lookup):
+async def test_import_reports_a_conflicting_count_on_an_overwrite(
+    engine, no_gpu_lookup
+):
+    # The reported case: the deployment exists, stopped, and the document
+    # edits one of the two counts.
     ctx = _ctx(DEFAULT_ORG_ID)
-    result = await _import_scheduled(
-        engine, ctx, replicas=3, enabled="false", baseline=1
-    )
-    assert result.valid
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        assert (await _import(session, ctx, _scheduled_document(2, baseline=2))).valid
+        await _stop_all(session)
 
-    row = await _scheduled_row(engine)
-    assert row.replicas == 3
-    assert row.scaling_schedule.baseline_replicas == 1
+        conflicting = await _import(
+            session,
+            ctx,
+            _scheduled_document(3, baseline=2),
+            dry_run=True,
+            overwrite=["sched-import"],
+        )
+        assert conflicting.valid is False
+        assert conflicting.entries[0].action.value == "update"
+
+        accepted = await _import(
+            session, ctx, _scheduled_document(baseline=5), overwrite=["sched-import"]
+        )
+        assert accepted.valid
+        assert (await _scheduled_row(session)).scaling_schedule.baseline_replicas == 5
+
+
+@pytest.mark.asyncio
+async def test_import_checks_a_paused_schedule_the_same_way(engine, no_gpu_lookup):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        result = await _import(
+            session,
+            ctx,
+            _scheduled_document(3, baseline=1, paused="true"),
+            dry_run=True,
+        )
+        assert result.valid is False
+        assert "baseline_replicas 1" in result.entries[0].errors[0]
+
+
+@pytest.mark.asyncio
+async def test_import_keeps_the_baseline_while_a_rule_window_is_open(
+    engine, no_gpu_lookup
+):
+    # The window drives the running count; the document still sets the
+    # baseline the schedule falls back to.
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        document = _scheduled_document(
+            baseline=4, rule_cron="* * * * *", rule_replicas=3
+        )
+        assert (await _import(session, ctx, document)).valid
+
+        row = await _scheduled_row(session)
+        assert row.scaling_schedule.baseline_replicas == 4
+        assert row.replicas == 3
+
+
+@pytest.mark.asyncio
+async def test_import_leaves_a_disabled_schedule_count_alone(engine, no_gpu_lookup):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed_cluster(session)
+        result = await _import(
+            session, ctx, _scheduled_document(3, enabled="false", baseline=1)
+        )
+        assert result.valid
+
+        row = await _scheduled_row(session)
+        assert row.replicas == 3
+        assert row.scaling_schedule.baseline_replicas == 1
 
 
 @pytest.mark.asyncio
