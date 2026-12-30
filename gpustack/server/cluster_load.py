@@ -70,6 +70,11 @@ async def prepare_worker_cache_read(
       objects are loaded in ``identity_map``), then capture the version. Callers
       that cannot end their transaction (``allow_commit=False``, e.g.
       ``cluster_vendors``) read on ``session`` and skip caching.
+
+    Ending the transaction returns the connection to the pool, so a caller that
+    fills the cache under a singleflight lock must also call this before waiting
+    on the lock. Otherwise the waiters can hold every pooled connection while the
+    lock holder waits to check one out again.
     """
     if not isinstance(session, AsyncSession):
         return None
@@ -1159,6 +1164,9 @@ async def _load_cluster_worker_buckets(
         return buckets
 
     lock_key = tuple(sorted(set(uncached_ids)))
+    # Release the pooled connection before queueing on the lock: the lock holder
+    # checks one out again after its own commit, so waiters must not pin the pool.
+    await prepare_worker_cache_read(session, allow_commit=True)
     async with _cluster_load_lock(lock_key):
         now = monotonic()
         still_uncached: List[int] = []

@@ -14,7 +14,8 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.12"
+  # Match ci.yml and the Python version shipped in the image (pack.yaml).
+  PYTHON_VERSION: "3.11"
 
 jobs:
   changes:

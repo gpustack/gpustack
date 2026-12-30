@@ -827,6 +827,10 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
 
     await cache.clear()
     monkeypatch.setattr(cluster_load, "_CLUSTER_LOAD_CACHE_MIN_WORKERS", 0)
+    monkeypatch.setattr(
+        dashboard_route, "_DASHBOARD_WORKER_SUMMARY_CACHE_MIN_WORKERS", 0
+    )
+    monkeypatch.setattr(dashboard_overview, "_OVERVIEW_WORKER_STATS_CACHE_THRESHOLD", 0)
     monkeypatch.setattr(cluster_accelerators, "_CLUSTER_VENDORS_CACHE_THRESHOLD", 0)
 
     db_path = tmp_path / "small_pool.db"
@@ -857,8 +861,9 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
             session.add(_make_worker(1, cluster_id=1, vendor="NVIDIA"))
             await session.commit()
 
-        # Run 5 concurrent callers over a 3-connection pool; holding a second
-        # connection per caller would deadlock and hit pool_timeout=1.5s.
+        # Run 5 concurrent callers over a 3-connection pool. Holding a second
+        # connection per caller, or keeping one while queued on a cache-fill lock,
+        # would deadlock and hit pool_timeout=1.5s.
         async def _run_cluster_load():
             async with AsyncSession(engine, expire_on_commit=False) as session:
                 await session.exec(text("SELECT 1"))
@@ -872,6 +877,22 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
                 await cluster_load.populate_clusters_summary_and_load(session, [c1])
                 return c1._workers
 
+        async def _run_dashboard_summary():
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await session.exec(text("SELECT 1"))
+                summary = await dashboard_route._load_dashboard_worker_summary(
+                    session, cluster_id=1
+                )
+                return summary[0]
+
+        async def _run_overview_stats():
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                await session.exec(text("SELECT 1"))
+                stats = await dashboard_overview._load_overview_worker_stats(
+                    session, None
+                )
+                return stats.ready_worker_ids
+
         async def _run_vendors():
             async with AsyncSession(engine, expire_on_commit=False) as session:
                 await session.exec(text("SELECT 1"))
@@ -879,6 +900,12 @@ async def test_concurrent_cache_fills_do_not_deadlock_small_connection_pool(
 
         counts = await asyncio.gather(*[_run_cluster_load() for _ in range(5)])
         assert counts == [1] * 5
+
+        summaries = await asyncio.gather(*[_run_dashboard_summary() for _ in range(5)])
+        assert summaries == [1] * 5
+
+        ready_ids = await asyncio.gather(*[_run_overview_stats() for _ in range(5)])
+        assert [list(ids) for ids in ready_ids] == [[1]] * 5
 
         cluster_accelerators.invalidate_cluster_vendors_cache()
         vendor_sets = await asyncio.gather(*[_run_vendors() for _ in range(5)])
