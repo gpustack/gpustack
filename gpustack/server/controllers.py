@@ -122,7 +122,6 @@ from gpustack.utils.model_instance_workers import (
     managed_worker_observed_ready,
     managed_workload_serving_apis,
     model_instance_endpoints,
-    sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
@@ -133,7 +132,6 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
-    resolve_backend_family_name,
 )
 from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -2349,19 +2347,18 @@ async def _reap_managed_instances(
 
 async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
     """Converge ordinary replicas with event-driven task cleanup."""
+    from gpustack.scheduler.evaluator import ordinary_replica_launch
 
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
-        family = await resolve_backend_family_name(
-            session, get_backend(model), model.owner_principal_id
-        )
+        family, plan = await ordinary_replica_launch(session, model, cached=True)
         managed = (
             family == BackendEnum.VLLM
             and not manual_dp_enabled(model.env)
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or sglang_smg_mode(model, backend_family=family)
+        ) or (plan is not None and plan.router is not None)
         for _ in range(model.replicas - len(instances)):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
@@ -2386,8 +2383,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
+            if managed or plan is not None:
+                instance.distributed_servers = DistributedServers(
+                    workloads=[] if managed else None,
+                    sglang_routing_plan=plan,
+                )
             if managed:
-                instance.distributed_servers = DistributedServers(workloads=[])
                 instance.spec_digest = await model_spec_digest(session, model)
 
             await ModelInstanceService(session).create(instance)

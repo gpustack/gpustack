@@ -82,10 +82,11 @@ from gpustack.utils.version import version_in_range
 from gpustack.utils.model_instance_workers import (
     SGLANG_MULTI_NODE_DP_ERROR,
     SGLANG_ROUTING_PUBLISHER_NODE_ERROR,
+    bound_sglang_routing_plan,
     parse_sglang_routing,
     sglang_attention_tp_error,
-    sglang_native_router_mode,
     sglang_parallelism,
+    sglang_routing_plan,
     sglang_runner_version,
     sglang_speculative_algorithm,
     validate_sglang_dpa_version,
@@ -218,7 +219,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._requires_local_publishers = False
         if managed_sglang and model.disaggregation is None:
             _, routing = parse_sglang_routing(
-                model.backend_parameters, native=sglang_native_router_mode(model)
+                model.backend_parameters,
+                native=sglang_routing_plan(model).native_router,
             )
             self._requires_local_publishers = routing.needs_kv_events
 
@@ -2354,9 +2356,12 @@ class MemFractionStaticCalculator:
         self._role = find_last_parameter(
             self._argv, ["disaggregation-mode"], tokenized=True
         )
-        self._dp_size, _, self._enable_dp_attention = sglang_parallelism(
-            model.backend_parameters
-        )
+        if plan := bound_sglang_routing_plan(model):
+            self._dp_size, self._enable_dp_attention = plan.ranks, plan.attention
+        else:
+            self._dp_size, _, self._enable_dp_attention = sglang_parallelism(
+                model.backend_parameters
+            )
         self._speculative_algorithm = sglang_speculative_algorithm(model)
         pins = selected_gpu_indexes_by_gpu_type_and_worker.get(gpu_type, {})
         selector = model.gpu_selector

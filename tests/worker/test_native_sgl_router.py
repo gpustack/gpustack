@@ -191,10 +191,22 @@ def cache_router(pending_native_router, tmp_path, monkeypatch):
     return s
 
 
+@pytest.mark.parametrize('custom', [False, True])
 def test_cache_router_reuses_snapshot_and_releases_it_only_after_engine_stop(
-    cache_router,
+    cache_router, custom
 ):
     s = cache_router
+    if custom:
+        from gpustack.schemas.models import SGLangRoutingPlan
+
+        s.model.backend_version = s.instance.backend_version = 'release-custom'
+        s.model.backend_parameters = [
+            '--policy=cache_aware',
+            '--dp-rank-policy=least_tokens',
+        ]
+        s.instance.distributed_servers.sglang_routing_plan = SGLangRoutingPlan(
+            ranks=2, attention=True, router='native'
+        )
     _sync(s)
     _sync(s)
     assert len(s.snapshots) == 1

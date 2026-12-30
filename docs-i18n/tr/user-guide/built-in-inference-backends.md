@@ -140,6 +140,10 @@ PD ayrımı kullanmayan bir dil modelinin birden fazla DP rank'i olduğunda ağ 
 
 SGLang 1.0 ve üzeri Runner sürümlerinde tek çalışanda `--dp-size=2`, bir veya iki çalışanda Attention DP için `--tp-size=2 --attn-dp-size=2` kullanın. İki DP seçeneğinden yalnızca birini kullanın. Eski `--dp-size=N --enable-dp-attention` yerine `--attn-dp-size=N` belirtin.
 
+GPUStack, DP boyutlarını sırasıyla sürümün `entrypoint` alanından, başlatma komutundan ve arka uç parametrelerinden okur. Her seçenek için son değer geçerlidir. Modelin `run_command` alanı sürümün `run_command` alanının yerini alır. `--policy` ve `--dp-rank-policy` gibi yönlendirici seçeneklerini arka uç parametrelerinde belirtin.
+
+Özel sürümlerde GPUStack imajı Runner kataloğuyla karşılaştırır. Modelde açıkça belirtilen imaj önceliklidir. İmaj tanınmıyorsa ve birden fazla rank yalnızca komutta belirtilmişse GPUStack uyarı verir ve yönlendirmeyi motora bırakır. Bu durumda yönetilen yönlendiricinin seçenekleri ve metrikleri kullanılamaz.
+
 Uyumlu GPUStack Runner görüntülerinde `--policy` motor seçim ilkesini belirler. Eşleşme olmadığında veya birden çok rank eşit olduğunda `--dp-rank-policy` ile rank seçilir.
 
 - `--policy=session_aware`, aynı boş olmayan `x-session-id` değerini taşıyan istekleri replika içinde aynı rank'e yönlendirir. Yalnızca bu ilke `--session-id-header=session-id` gibi özel bir başlık ayarını destekler.
@@ -163,7 +167,7 @@ Yerel `cache_aware` ve `least_tokens` ilkeleri için her replika tek bir çalı�
 
 `sglang-router` `0.3.2` içeren SGLang `0.5.23`, varsayılan olarak eski `cache_aware` ilkesini kullanır. Ayrıca `random`, `power_of_two`, `round_robin` ve `manual` ilkelerini destekler. GPUStack açıkça belirtilen uyumsuz ilkeleri reddeder.
 
-Yerel yönlendiriciyi dağıtmadan önce sunucuyu ve dağıtıma katılan tüm çalışanları yükseltin.
+Önce sunucuyu ve dağıtıma katılan tüm çalışanları yükseltin. Mevcut replikalar iş yüklerini ve bağlantı noktalarını korur. Yönetilen yönlendirmeyi etkinleştirmek için **Restart Model** ile replikaları yeniden oluşturun. Yönetilen yönlendirici kullanan çok rank’lı her yeni veya yeniden oluşturulan replika, birincil çalışanda bir ek iş yükü ve 2 GiB ek RAM gerektirir.
 
 #### Çalışanlar Arasında Dağıtılmış Çıkarım (Deneysel) { #distributed-inference-across-workers-experimental_1 }
 
