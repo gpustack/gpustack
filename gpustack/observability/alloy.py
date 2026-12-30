@@ -89,7 +89,11 @@ def prepare_log_collection(cfg: Config) -> bool:
         state = Path(cfg.data_dir) / "log-collector"
         engine = [
             f"{directory}/{ENGINE_LOG_EXPORT_DIR}/archives/*/{name}{suffix}"
-            for name in ("container.log", "container.workload-*.log")
+            for name in (
+                "container.log",
+                "container.workload-*.log",
+                "component.sglang_smg.log",
+            )
             for suffix in ("", ".[0-9]*")
         ]
         higress_receiver = ""

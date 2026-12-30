@@ -124,6 +124,12 @@ SGLang Diffusion also supports image and video generation. Verified image models
 
 ### Supported Features
 
+!!! note "SGLang 1.0.0 API and tracing limits"
+
+    The native `sgl-router` returns HTTP 501 for `/v1/responses` and `/v1/conversations`. GPUStack defaults to `--no-tokenizer` for ordinary DP routing and for PD routing without KV Event Routing. This disables `/v1/tokenize` and `/v1/detokenize`. Use a non-PD deployment for `/v1/embeddings` and `/v1/rerank`. The PD Router returns HTTP 400 for both.
+
+    If you enable the Engine's embedded Rust frontend with `SGLANG_RUST_SERVER=1`, GPUStack skips automatic Engine tracing because this frontend rejects `--enable-trace`. Request logging remains available.
+
 #### Data-parallel routing
 
 For non-PD language models, GPUStack starts a CPU Router on the primary worker when the Engine has multiple DP ranks. All ranks share one Engine API.

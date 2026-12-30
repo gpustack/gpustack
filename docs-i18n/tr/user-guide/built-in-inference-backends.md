@@ -128,6 +128,12 @@ SGLang Diffusion ayrıca görüntü ve video üretimini destekler. Doğrulanmı�
 
 ### Desteklenen Özellikler { #supported-features_1 }
 
+!!! note "SGLang 1.0.0 API ve izleme sınırlamaları"
+
+    Yerel `sgl-router`, `/v1/responses` ve `/v1/conversations` için HTTP 501 döndürür. GPUStack, standart DP yönlendirmesinde ve KV Event Routing özelliğinin kapalı olduğu PD yönlendirmesinde varsayılan olarak `--no-tokenizer` kullanır. Bu durumda `/v1/tokenize` ve `/v1/detokenize` kullanılamaz. `/v1/embeddings` ve `/v1/rerank` için PD kullanmayan bir dağıtım seçin. PD yönlendiricisi her iki uç nokta için de HTTP 400 döndürür.
+
+    Motorun yerleşik Rust ön yüzünü `SGLANG_RUST_SERVER=1` ile etkinleştirdiğinizde GPUStack otomatik motor izleme ayarlarını atlar, çünkü bu ön yüz `--enable-trace` seçeneğini reddeder. İstek günlüğü kullanılabilir durumda kalır.
+
 #### Veri paralelliğinde yönlendirme { #data-parallel-routing }
 
 PD ayrımı kullanmayan dil modellerinde motor birden fazla DP rank değerine sahipse GPUStack, birincil çalışanın CPU'sunda bir yönlendirici başlatır. Tüm rank'ler aynı motor API'sini paylaşır.

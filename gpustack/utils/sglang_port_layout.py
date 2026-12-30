@@ -27,8 +27,10 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
+    is_native_sglang_version,
     sglang_parallelism,
     sglang_routing_ranks,
+    sglang_runner_version,
     sglang_smg_mode,
     uses_native_sglang_router,
 )
@@ -37,6 +39,16 @@ SGLANG_CONNECTING_BAND = '_sglang_connecting'
 SGLANG_ENGINE_API_BAND = '_sglang_engine_api'
 SGLANG_SMG_API_BAND = '_sglang_smg_api'
 SGLANG_SMG_METRICS_BAND = '_sglang_smg_metrics'
+
+
+def uses_sglang_rust_server(model: Model, env: Dict[str, str]) -> bool:
+    """Match SGLang's boolean parsing for the embedded Rust frontend."""
+    value = str(env.get('SGLANG_RUST_SERVER', '')).lower()
+    if value == 'on':
+        # 0.5.x ignores "on". Reserve the Rust slots until Auto resolves the image.
+        version = sglang_runner_version(model)
+        return version is None or is_native_sglang_version(version)
+    return value in ('1', 'true', 'yes', 'y')
 
 
 def sglang_kv_event_parallelism(
@@ -454,8 +466,7 @@ def sglang_port_layout(
         ranks=ranks,
         attention=attention
         or (engine and cp_uses_attention_tcp(model.backend_parameters, is_mla=is_mla)),
-        rust=str(env.get('SGLANG_RUST_SERVER', '')).lower()
-        in ('1', 'true', 'yes', 'y'),
+        rust=uses_sglang_rust_server(model, env),
         managed=managed,
         components=components,
         kv_events=kv_events,

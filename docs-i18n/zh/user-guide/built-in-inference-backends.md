@@ -127,6 +127,12 @@ SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括
 
 ### 支持的功能 { #supported-features_1 }
 
+!!! note "SGLang 1.0.0 的 API 和追踪限制"
+
+    原生 `sgl-router` 对 `/v1/responses` 和 `/v1/conversations` 返回 HTTP 501。对于普通 DP 路由和未启用 KV Event Routing 的 PD 路由，GPUStack 默认传入 `--no-tokenizer`，因此 `/v1/tokenize` 和 `/v1/detokenize` 不可用。请使用非 PD 部署调用 `/v1/embeddings` 和 `/v1/rerank`，PD Router 对这两个端点均返回 HTTP 400。
+
+    设置 `SGLANG_RUST_SERVER=1` 启用 Engine 内嵌的 Rust 前端后，GPUStack 会跳过自动配置 Engine 追踪，因为该前端不接受 `--enable-trace`。请求日志仍然可用。
+
 #### 数据并行路由 { #data-parallel-routing }
 
 非 PD 语言模型的 Engine 有多个 DP rank 时，GPUStack 会在主 Worker 上启动一个使用 CPU 的 Router。所有 rank 共用一个 Engine API。

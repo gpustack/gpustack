@@ -478,6 +478,53 @@ def test_vllm_rust_frontend_skips_auto_engine_tracing(
         )
 
 
+@pytest.mark.parametrize(
+    "version,rust,auto",
+    [
+        ("1.0.0", "1", False),
+        ("1.0.0", "true", False),
+        ("1.0.0", "YES", False),
+        ("1.0.0", "y", False),
+        ("1.0.0", "on", False),
+        ("1.0.0", "0", True),
+        ("0.5.23", "1", True),
+    ],
+)
+def test_sglang_rust_frontend_skips_auto_engine_tracing(tmp_path, version, rust, auto):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        version_override=version,
+        model_env={"SGLANG_RUST_SERVER": rust},
+        local_trace_proxy=True,
+    )
+    args = launch["command_args"]
+    assert "--log-requests" in args
+    assert launch["env"]["SGLANG_LOG_REQUEST_HEADERS"] == "x-request-id"
+    assert ("--enable-trace" in args) is auto
+    assert ("--otlp-traces-endpoint" in args) is auto
+    for key in (
+        "SGLANG_TRACE_LEVEL",
+        "OTEL_SERVICE_NAME",
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    ):
+        assert (key in launch["env"]) is auto
+
+
+def test_sglang_rust_frontend_preserves_explicit_tracing(tmp_path):
+    parameters = ["--enable-trace", "--otlp-traces-endpoint=custom:4317"]
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        version_override="1.0.0",
+        model_env={"SGLANG_RUST_SERVER": "1"},
+        parameters=parameters,
+    )
+    assert all(launch["command_args"].count(arg) == 1 for arg in parameters)
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+
+
 def test_vllm_rust_frontend_preserves_explicit_otlp_traces_endpoint(tmp_path, caplog):
     parameters = ["--otlp-traces-endpoint=custom:4317"]
     with caplog.at_level(logging.INFO, logger="gpustack.worker.backends.vllm"):

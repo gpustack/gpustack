@@ -127,6 +127,12 @@ SGLang Diffusion は画像生成と動画生成にも対応しています。検
 
 ### サポート対象機能 { #supported-features_1 }
 
+!!! note "SGLang 1.0.0 の API とトレースの制限"
+
+    ネイティブの `sgl-router` は `/v1/responses` と `/v1/conversations` に HTTP 501 を返します。通常の DP ルーティングと KV Event Routing を有効にしていない PD ルーティングでは、GPUStack がデフォルトで `--no-tokenizer` を指定するため、`/v1/tokenize` と `/v1/detokenize` は利用できません。`/v1/embeddings` と `/v1/rerank` には非 PD デプロイを使用してください。PD ルーターはどちらにも HTTP 400 を返します。
+
+    `SGLANG_RUST_SERVER=1` でエンジン内蔵の Rust フロントエンドを有効にすると、このフロントエンドは `--enable-trace` を受け付けないため、GPUStack はエンジンのトレースの自動設定をスキップします。リクエストログは引き続き利用できます。
+
 #### データ並列ルーティング { #data-parallel-routing }
 
 PD 分離を使用しない言語モデルでエンジンに複数の DP ランクがある場合、GPUStack はプライマリワーカー上で CPU を使用するルーターを起動します。すべてのランクが 1 つのエンジン API を共有します。

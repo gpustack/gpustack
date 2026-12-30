@@ -1650,6 +1650,102 @@ def test_native_sgl_router_scrapes_api_and_unifies_only_inference_intake():
     assert 'worker' not in raw['sgl_router_worker_inflight_requests'].samples[0].labels
 
 
+def test_native_pd_router_maps_only_router_metrics_on_its_api_port():
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role='router',
+        backend='sgl-router',
+        backend_version='0.1.0',
+        api_detected_backend_version=None,
+        port=41000,
+        ports=[41000],
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    payload = _families(
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n'
+        'sgl_router_requests_total{route="/readyz",method="GET"} 30\n'
+        'sgl_router_requests_total{route="/metrics",method="GET"} 11\n'
+        '# TYPE sgl_router_worker_requests_total counter\n'
+        'sgl_router_worker_requests_total{mode="prefill",outcome="success"} 7\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 4\n'
+        '# TYPE sgl_router_worker_health gauge\n'
+        'sgl_router_worker_health{worker_url="http://10.0.0.1:40000"} 0\n'
+        '# TYPE sgl_router_request_duration_seconds histogram\n'
+        'sgl_router_request_duration_seconds_bucket{model_id="native",le="+Inf"} 7\n'
+        'sgl_router_request_duration_seconds_count{model_id="native"} 7\n'
+        'sgl_router_request_duration_seconds_sum{model_id="native"} 1.5\n'
+        '# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs 2\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator._metrics_client.fetch_runtime_versions = Mock()
+    aggregator.aggregate()
+
+    fetch.assert_called_once_with({'10.0.0.1:41000'})
+    aggregator._metrics_client.fetch_runtime_versions.assert_not_called()
+    raw, unified = aggregator._cache['raw'], aggregator._cache['unified']
+    assert len(raw['sgl_router_requests'].samples) == 3
+    assert 'sgl_router_worker_requests' in raw
+    assert set(unified) == {
+        'gpustack:runtime_metrics_scrape_status',
+        'gpustack:pd_router_requests',
+        'gpustack:pd_router_worker_requests_active',
+        'gpustack:pd_router_worker_health',
+        'gpustack:pd_router_request_duration_seconds',
+    }
+    (intake,) = unified['gpustack:pd_router_requests'].samples
+    assert (intake.labels['endpoint'], intake.value) == ('chat', 7)
+    assert intake.labels['role'] == intake.labels['exposition_scope'] == 'router'
+    assert intake.labels['runtime'] == 'SGLang'
+    for name, value in [('worker_health', 0), ('worker_requests_active', 4)]:
+        (sample,) = unified[f'gpustack:pd_router_{name}'].samples
+        assert sample.labels['worker'] == 'http://10.0.0.1:40000'
+        assert sample.value == value
+    duration = 'gpustack:pd_router_request_duration_seconds'
+    assert {s.name: s.value for s in unified[duration].samples} == {
+        f'{duration}_bucket': 7,
+        f'{duration}_count': 7,
+        f'{duration}_sum': 1.5,
+    }
+    assert all(
+        s.labels['native_model_id'] == 'native' for s in unified[duration].samples
+    )
+
+
+@pytest.mark.parametrize('domain', ['sgl-router', 'SGLang'])
+def test_native_pd_router_uses_custom_mapping_for_discovery_and_export(domain):
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role='router', backend='sgl-router', port=41000, ports=[41000]
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    name = 'gpustack:pd_router_worker_health'
+    config = aggregator._metrics_config_cache['config']
+    config['runtime_mapping'] = {domain: {'*': {'sgl_router_worker_health': name}}}
+    payload = _families(
+        '# TYPE sgl_router_worker_health gauge\n'
+        'sgl_router_worker_health{worker_url="http://10.0.0.1:40000"} 1\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator.aggregate()
+
+    fetch.assert_called_once_with({'10.0.0.1:41000'})
+    (sample,) = aggregator._cache['unified'][name].samples
+    assert sample.value == 1
+    assert sample.labels['runtime'] == 'SGLang'
+
+
 def test_legacy_pd_mapping_and_engine_metrics_keep_their_domain():
     payload = _families(
         '# TYPE smg_router_requests_total counter\nsmg_router_requests_total 3\n'
