@@ -31,8 +31,11 @@ from gpustack.schemas.videos import (
     VIDEO_DIMENSION_MAX,
     VIDEO_JOB_EVENT_COMPLETED,
     VIDEO_JOB_EVENT_CREATED,
+    VIDEO_JOB_EVENT_DELIVERED,
     VIDEO_JOB_STATUS_CANCELLED,
+    VIDEO_JOB_STATUS_DELIVERED,
     VIDEO_JOB_STATUS_EXPIRED,
+    VIDEO_JOB_STATUS_FAILED,
     VIDEO_JOB_STATUS_METERED,
     VIDEO_JOB_STATUS_PENDING,
     VIDEO_REQUESTED_COUNT_MAX,
@@ -156,17 +159,18 @@ class ModelUsageMetrics(BaseModel):
     # Rollup-only counter populated by ``_rollups_from_details`` for successful
     # media requests whose duration could not be measured (``duration_ms IS NULL``).
     unknown_duration_requests: int = 0
-    # Async video job coordination (``POST /v1/videos`` creation plus
-    # supplementary ``completed`` signals from completed ``GET /v1/videos/{id}``
-    # responses or full non-preview ``GET /v1/videos/{id}/content`` downloads).
-    # Non-success terminal transitions (``failed`` / ``cancelled`` / ``expired``)
-    # remain owned exclusively by ``VideoUsageReconciler``; legacy plugin
-    # ``failed`` / ``cancelled`` literals remain accepted at schema validation
-    # so rolling upgrades never HTTP 422.
+    # Async video job coordination (``POST /v1/videos`` creation, supplementary
+    # ``completed`` signals from completed ``GET /v1/videos/{id}`` responses,
+    # and ``delivered`` markers from full non-preview
+    # ``GET /v1/videos/{id}/content`` downloads). Non-success terminal
+    # transitions (``failed`` / ``cancelled`` / ``expired``) remain owned
+    # exclusively by ``VideoUsageReconciler``; legacy plugin ``failed`` /
+    # ``cancelled`` literals remain accepted at schema validation so rolling
+    # upgrades never HTTP 422.
     video_job_id: Optional[str] = None
     video_origin_job_id: Optional[str] = None
     video_job_event: Optional[
-        Literal["created", "completed", "failed", "cancelled"]
+        Literal["created", "completed", "delivered", "failed", "cancelled"]
     ] = None
     model_instance_id: Optional[int] = None
     # ``completed`` is True iff the gateway saw a 2xx response reach its normal
@@ -1491,17 +1495,13 @@ async def _record_video_job_created(
         )
 
 
-async def _complete_video_job(
-    session: AsyncSession, job_key: str, metric: ModelUsageMetrics
-) -> Optional[ModelUsageMetrics]:
-    """Atomically transition a pending or expired ledger row to ``metered``.
+async def _mark_video_job_delivered(session: AsyncSession, job_key: str) -> bool:
+    """Atomically mark a ``pending`` or ``expired`` ledger row as ``delivered``.
 
-    Enforces at-most-once metering: a row marked ``expired`` represents an
-    unknown outcome (no failure row was written), so a late completion report
-    can still transition ``expired -> metered`` cleanly once. If no eligible
-    row exists (already metered, failed, cancelled, unknown, or purged after
-    retention), returns ``None`` without creating a fallback row so post-purge
-    polls can never double-meter.
+    Records that a full non-preview ``GET /v1/videos/{id}/content`` stream was
+    delivered without settling immediately, so ``VideoUsageReconciler`` can
+    still poll upstream for actual output quantities and only fall back to
+    requested parameters if the upstream job is gone/unpollable.
     """
     now = datetime.now(timezone.utc)
     result = await session.exec(
@@ -1512,10 +1512,55 @@ async def _complete_video_job(
                 (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_EXPIRED)
             ),
         )
+        .values(status=VIDEO_JOB_STATUS_DELIVERED, updated_at=now)
+    )
+    updated = (result.rowcount or 0) == 1
+    await session.commit()
+    if not updated:
+        logger.debug(
+            "Video job delivered event did not match a pending/expired row "
+            "(already metered/delivered/terminal or missing key): job_key=%s",
+            job_key,
+        )
+    return updated
+
+
+async def _complete_video_job(
+    session: AsyncSession,
+    job_key: str,
+    metric: ModelUsageMetrics,
+    *,
+    eligible_statuses: Tuple[str, ...] = (
+        VIDEO_JOB_STATUS_PENDING,
+        VIDEO_JOB_STATUS_DELIVERED,
+        VIDEO_JOB_STATUS_EXPIRED,
+    ),
+) -> Optional[ModelUsageMetrics]:
+    """Atomically transition an eligible ledger row to ``metered``.
+
+    Enforces at-most-once metering: a row marked ``delivered`` (full ``/content``
+    downloaded) or ``expired`` (unknown outcome, no failure row written) can
+    still transition cleanly to ``metered`` once. If no eligible row exists
+    (already metered, failed, cancelled, unknown, or purged after retention),
+    returns ``None`` without creating a fallback row so post-purge polls can
+    never double-meter.
+    """
+    now = datetime.now(timezone.utc)
+    result = await session.exec(
+        update(VideoUsageJob)
+        .where(
+            VideoUsageJob.job_key == job_key,
+            VideoUsageJob.status.in_(eligible_statuses),
+        )
         .values(status=VIDEO_JOB_STATUS_METERED, updated_at=now)
     )
     if (result.rowcount or 0) != 1:
         await session.commit()
+        logger.debug(
+            "Video job completion did not match an eligible row "
+            "(already metered/terminal or missing key): job_key=%s",
+            job_key,
+        )
         return None
 
     job = (
@@ -1539,13 +1584,23 @@ async def _terminate_video_job(
     terminal_status: str,
     metric: Optional[ModelUsageMetrics] = None,
 ) -> Optional[ModelUsageMetrics]:
-    """Atomically transition a pending ledger row to a failed/cancelled state."""
+    """Atomically transition an active ledger row to a failed/cancelled state.
+
+    Authoritative upstream ``failed`` may also override a ``delivered`` row so
+    an upstream that returned a non-media 2xx error body on ``/content`` is not
+    billed as a completed video; ``cancelled`` only applies to ``pending`` rows.
+    """
     now = datetime.now(timezone.utc)
+    eligible_statuses = (
+        (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
+        if terminal_status == VIDEO_JOB_STATUS_FAILED
+        else (VIDEO_JOB_STATUS_PENDING,)
+    )
     result = await session.exec(
         update(VideoUsageJob)
         .where(
             VideoUsageJob.job_key == job_key,
-            VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
+            VideoUsageJob.status.in_(eligible_statuses),
         )
         .values(status=terminal_status, updated_at=now)
     )
@@ -1605,8 +1660,8 @@ async def reconcile_video_job_expiry(
             )
             .values(status=VIDEO_JOB_STATUS_EXPIRED, updated_at=now)
         )
-        await session.commit()
         transitioned = (result.rowcount or 0) == 1
+        await session.commit()
     if transitioned:
         _expired_video_jobs_total += 1
         logger.warning(
@@ -1623,12 +1678,52 @@ async def reconcile_video_job_completion(
     job_key: str,
     metric: ModelUsageMetrics,
 ) -> Optional[ModelUsageMetrics]:
-    """Complete a pending or expired async video job from reconciliation."""
+    """Complete a pending, delivered, or expired async video job from reconciliation."""
     sanitized = metric.model_copy()
     _sanitize_media_units(sanitized)
     async with async_session() as session:
         resolved = await _complete_video_job(session, job_key, sanitized)
     if resolved is not None:
+        await accumulate_gateway_metrics([resolved])
+    return resolved
+
+
+async def reconcile_video_job_delivered_fallback(
+    job_key: str,
+    reason: str = "delivered_not_found",
+    completed_at_ms: Optional[int] = None,
+) -> Optional[ModelUsageMetrics]:
+    """Settle a ``delivered`` async video job from its requested ledger parameters.
+
+    Only matches ``status == "delivered"`` so a concurrent actual-quantity
+    completion can never be double-metered and an unconfirmed ``pending`` job
+    is never billed from requested parameters.
+    """
+    fallback_metric = ModelUsageMetrics(
+        model="",
+        completed=True,
+        completed_at=(
+            completed_at_ms
+            if completed_at_ms is not None
+            else int(datetime.now(timezone.utc).timestamp() * 1000)
+        ),
+    )
+    async with async_session() as session:
+        resolved = await _complete_video_job(
+            session,
+            job_key,
+            fallback_metric,
+            eligible_statuses=(VIDEO_JOB_STATUS_DELIVERED,),
+        )
+    if resolved is not None:
+        logger.info(
+            "Settled delivered async video job via requested-parameter fallback: "
+            "job_key=%s reason=%s media_count=%d output_duration_ms=%s",
+            job_key,
+            reason,
+            resolved.media_count,
+            resolved.output_duration_ms,
+        )
         await accumulate_gateway_metrics([resolved])
     return resolved
 
@@ -1661,11 +1756,16 @@ async def process_video_job_event(
     Supported plugin events:
     - ``"created"`` (``POST /v1/videos``): registers a ``pending`` ledger row in
       ``video_usage_jobs``.
+    - ``"delivered"`` (full non-preview ``GET /v1/videos/{id}/content``): marks
+      ``pending`` or ``expired`` -> ``delivered`` without settling immediately,
+      so ``VideoUsageReconciler`` can still poll upstream for actual output
+      quantities and only fall back to requested parameters when the job is
+      gone or unpollable.
     - ``"completed"`` (supplementary signal from completed ``GET /v1/videos/{id}``
-      or full non-preview ``GET /v1/videos/{id}/content``): atomically claims
-      ``pending`` or ``expired`` -> ``metered`` via the same conditional update
-      used by ``VideoUsageReconciler``, guaranteeing at-most-once metering even
-      when a client deletes the job between reconciler polls.
+      responses carrying actual output metadata): atomically claims
+      ``pending``, ``delivered``, or ``expired`` -> ``metered`` via the same
+      conditional update used by ``VideoUsageReconciler``, guaranteeing
+      at-most-once metering even when a client deletes the job between polls.
 
     Non-success terminal events (``"failed"`` / ``"cancelled"``) from gateway
     plugins are always ignored; those states are owned exclusively by
@@ -1685,6 +1785,13 @@ async def process_video_job_event(
     if event == VIDEO_JOB_EVENT_CREATED:
         async with async_session() as session:
             await _record_video_job_created(session, job_key, metric)
+        return None
+
+    if event == VIDEO_JOB_EVENT_DELIVERED:
+        if not metric.completed:
+            return None
+        async with async_session() as session:
+            await _mark_video_job_delivered(session, job_key)
         return None
 
     if event == VIDEO_JOB_EVENT_COMPLETED:
@@ -1715,13 +1822,18 @@ def _is_legacy_async_video_create(item: ModelUsageMetrics) -> bool:
 async def ingest_gateway_metrics(metrics: List[ModelUsageMetrics]) -> None:
     """Ingest gateway usage reports, routing async video events through the ledger."""
     to_accumulate: List[ModelUsageMetrics] = []
-    # Process async video "created" events before "completed" events within the
-    # same batch so rapid create+complete bursts land in order.
+    # Process async video events in lifecycle order within the same batch
+    # (``created`` -> ``delivered`` -> ``completed``) so rapid bursts settle
+    # deterministically and actual-quantity ``completed`` signals supersede
+    # quantity-less ``delivered`` markers.
     created_video_events: List[ModelUsageMetrics] = []
+    delivered_video_events: List[ModelUsageMetrics] = []
     other_video_events: List[ModelUsageMetrics] = []
     for item in metrics:
         if item.video_job_event == VIDEO_JOB_EVENT_CREATED:
             created_video_events.append(item)
+        elif item.video_job_event == VIDEO_JOB_EVENT_DELIVERED:
+            delivered_video_events.append(item)
         elif item.video_job_event is not None:
             other_video_events.append(item)
         elif _is_legacy_async_video_create(item):
@@ -1739,7 +1851,7 @@ async def ingest_gateway_metrics(metrics: List[ModelUsageMetrics]) -> None:
         else:
             to_accumulate.append(item)
 
-    for item in created_video_events + other_video_events:
+    for item in created_video_events + delivered_video_events + other_video_events:
         try:
             resolved = await process_video_job_event(item)
             if resolved is not None:
@@ -1773,23 +1885,25 @@ async def cleanup_expired_video_usage_jobs(
         else max(retention_days * 4, 30)
     )
     pending_cutoff = now - timedelta(days=effective_pending_days)
+    active_statuses = (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
     async with async_session() as session:
         result = await session.exec(
             delete(VideoUsageJob).where(
                 or_(
                     and_(
-                        VideoUsageJob.status != VIDEO_JOB_STATUS_PENDING,
+                        VideoUsageJob.status.notin_(active_statuses),
                         VideoUsageJob.updated_at < terminal_cutoff,
                     ),
                     and_(
-                        VideoUsageJob.status == VIDEO_JOB_STATUS_PENDING,
+                        VideoUsageJob.status.in_(active_statuses),
                         VideoUsageJob.created_at < pending_cutoff,
                     ),
                 )
             )
         )
+        deleted = int(result.rowcount or 0)
         await session.commit()
-        return int(result.rowcount or 0)
+        return deleted
 
 
 async def create_or_update_model_usage(

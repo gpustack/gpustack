@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.videos import (
     VIDEO_JOB_STATUS_CANCELLED,
+    VIDEO_JOB_STATUS_DELIVERED,
     VIDEO_JOB_STATUS_EXPIRED,
     VIDEO_JOB_STATUS_FAILED,
     VIDEO_JOB_STATUS_METERED,
@@ -51,17 +52,18 @@ class _FakeLedgerSession:
             terminal_cutoff = params.get("updated_at_1")
             pending_cutoff = params.get("created_at_1")
             self.deleted_cutoffs.append((terminal_cutoff, pending_cutoff))
+            active_statuses = (VIDEO_JOB_STATUS_PENDING, VIDEO_JOB_STATUS_DELIVERED)
             to_delete = [
                 k
                 for k, v in self.store.items()
                 if (
-                    v.status != VIDEO_JOB_STATUS_PENDING
+                    v.status not in active_statuses
                     and v.updated_at
                     and terminal_cutoff
                     and v.updated_at < terminal_cutoff
                 )
                 or (
-                    v.status == VIDEO_JOB_STATUS_PENDING
+                    v.status in active_statuses
                     and v.created_at
                     and pending_cutoff
                     and v.created_at < pending_cutoff
@@ -614,3 +616,178 @@ async def test_ingest_isolates_video_ledger_errors_from_regular_metrics(
     await metrics_collector.ingest_gateway_metrics([failing_video, regular])
     assert len(metrics_collector.gateway_details_buffer) == 1
     assert metrics_collector.gateway_details_buffer[0].model == "qwen3-4b"
+
+
+@pytest.mark.asyncio
+async def test_delivered_event_marks_ledger_without_premature_metering(ledger_store):
+    """A ``delivered`` marker from /content records delivery without settling
+    immediately so actual quantities from status/reconciler still win."""
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_event="created",
+                media_count=4,
+                output_duration_ms=40000,
+                request_id="req-create-deliv",
+            )
+        ]
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_PENDING
+
+    # /content emits delivered (quantity-less): transitions pending -> delivered,
+    # does NOT buffer usage yet.
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_event="delivered",
+                media_count=0,
+                output_duration_ms=None,
+                completed=True,
+                request_id="req-content-deliv",
+            )
+        ]
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_DELIVERED
+    assert len(metrics_collector.gateway_details_buffer) == 0
+
+    # Expiry or cancelled termination cannot overwrite a delivered row.
+    assert not await metrics_collector.reconcile_video_job_expiry("21:inst-9:vid_1")
+    assert (
+        await metrics_collector.reconcile_video_job_termination(
+            "21:inst-9:vid_1", VIDEO_JOB_STATUS_CANCELLED
+        )
+        is None
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_DELIVERED
+
+    # Reconciler (or status poll) then supplies actual quantities (2 clips x 6s)
+    # and settles delivered -> metered accurately.
+    await metrics_collector.reconcile_video_job_completion(
+        "21:inst-9:vid_1",
+        _metric(media_count=2, output_duration_ms=12000, completed=True),
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_METERED
+    assert len(metrics_collector.gateway_details_buffer) == 1
+    detail = metrics_collector.gateway_details_buffer[0]
+    assert detail.media_count == 2
+    assert detail.output_duration_ms == 12000
+    assert detail.request_id == "req-create-deliv"
+
+    # A subsequent delivered fallback or duplicate delivered event is a no-op.
+    assert (
+        await metrics_collector.reconcile_video_job_delivered_fallback(
+            "21:inst-9:vid_1"
+        )
+        is None
+    )
+    await metrics_collector.ingest_gateway_metrics(
+        [_metric(video_job_event="delivered", completed=True)]
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_METERED
+    assert len(metrics_collector.gateway_details_buffer) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivered_same_batch_ordering_and_expired_recovery(ledger_store):
+    """Within one batch, created -> delivered -> completed runs in lifecycle order;
+    an expired row receiving delivered recovers to delivered and settles once."""
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_event="completed",
+                media_count=2,
+                output_duration_ms=12000,
+                completed=True,
+                request_id="req-status",
+            ),
+            _metric(
+                video_job_event="delivered",
+                completed=True,
+                request_id="req-content",
+            ),
+            _metric(
+                video_job_event="created",
+                media_count=4,
+                output_duration_ms=40000,
+                request_id="req-create",
+            ),
+        ]
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_METERED
+    assert len(metrics_collector.gateway_details_buffer) == 1
+    assert metrics_collector.gateway_details_buffer[0].media_count == 2
+    assert metrics_collector.gateway_details_buffer[0].output_duration_ms == 12000
+
+    # Expired row transitions expired -> delivered, then fallback settles once.
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_id="21:inst-9:vid_2",
+                video_origin_job_id="vid_2",
+                video_job_event="created",
+                media_count=3,
+                output_duration_ms=15000,
+                request_id="req-create-2",
+            )
+        ]
+    )
+    assert await metrics_collector.reconcile_video_job_expiry("21:inst-9:vid_2")
+    assert ledger_store["21:inst-9:vid_2"].status == VIDEO_JOB_STATUS_EXPIRED
+
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_id="21:inst-9:vid_2",
+                video_origin_job_id="vid_2",
+                video_job_event="delivered",
+                completed=True,
+            )
+        ]
+    )
+    assert ledger_store["21:inst-9:vid_2"].status == VIDEO_JOB_STATUS_DELIVERED
+
+    settled = await metrics_collector.reconcile_video_job_delivered_fallback(
+        "21:inst-9:vid_2", reason="delivered_not_found"
+    )
+    assert settled is not None
+    assert settled.media_count == 3
+    assert settled.output_duration_ms == 15000
+    assert ledger_store["21:inst-9:vid_2"].status == VIDEO_JOB_STATUS_METERED
+
+
+@pytest.mark.asyncio
+async def test_delivered_fallback_never_meters_unconfirmed_pending_row(ledger_store):
+    await metrics_collector.ingest_gateway_metrics(
+        [
+            _metric(
+                video_job_event="created",
+                media_count=2,
+                output_duration_ms=10000,
+                request_id="req-pending-only",
+            )
+        ]
+    )
+    assert (
+        await metrics_collector.reconcile_video_job_delivered_fallback(
+            "21:inst-9:vid_1"
+        )
+        is None
+    )
+    assert ledger_store["21:inst-9:vid_1"].status == VIDEO_JOB_STATUS_PENDING
+    assert len(metrics_collector.gateway_details_buffer) == 0
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preserves_delivered_rows_like_pending(ledger_store):
+    now = datetime.now(timezone.utc)
+    mid_delivered = VideoUsageJob(
+        job_key="21:m:mid-delivered",
+        status=VIDEO_JOB_STATUS_DELIVERED,
+        model="minimax-h3",
+        created_at=now - timedelta(days=10),
+        updated_at=now - timedelta(days=10),
+    )
+    ledger_store[mid_delivered.job_key] = mid_delivered
+    deleted = await metrics_collector.cleanup_expired_video_usage_jobs(retention_days=7)
+    assert deleted == 0
+    assert "21:m:mid-delivered" in ledger_store

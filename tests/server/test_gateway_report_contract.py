@@ -197,3 +197,51 @@ async def test_plugin_sync_video_report_is_stored_as_video_generation():
     assert rollup.output_duration_ms == 10000
     assert (detail.media_width, detail.media_height) == (768, 1344)
     assert f".{OperationEnum.VIDEO_GENERATION.value}." in _make_buffer_key(rollup)
+
+
+@pytest.mark.asyncio
+async def test_async_video_delivered_event_accepted_by_ingest_contract(monkeypatch):
+    """Gateway /content ``video_job_event="delivered"`` payload passes /gateway-metrics
+    schema validation and routes through ``process_video_job_event``."""
+    seen_events = []
+
+    async def fake_process(item):
+        seen_events.append(
+            (item.video_job_event, item.video_job_id, item.video_origin_job_id)
+        )
+        return None
+
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.process_video_job_event",
+        fake_process,
+    )
+    app = FastAPI()
+    app.include_router(gateway_metrics.router)
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/gateway-metrics",
+            json=[
+                {
+                    "model": "wan2.2",
+                    "model_id": 5,
+                    "model_route_id": 21,
+                    "model_instance_id": 9,
+                    "user_id": 2,
+                    "completed": True,
+                    "status_code": 200,
+                    "request_path": "/v1/videos/vid_deliv_1/content",
+                    "request_method": "GET",
+                    "video_job_id": "21:inst-9:vid_deliv_1",
+                    "video_origin_job_id": "vid_deliv_1",
+                    "video_job_event": "delivered",
+                }
+            ],
+        )
+
+    assert response.status_code == 200
+    assert seen_events == [("delivered", "21:inst-9:vid_deliv_1", "vid_deliv_1")]
+    assert not gateway_details_buffer
