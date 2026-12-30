@@ -2260,7 +2260,14 @@ exec "$@"
         if not entrypoint:
             return entrypoint
         variables = self._template_variables()
-        return [render(part, variables, context="container entrypoint") or part for part in entrypoint]
+        rendered_parts: List[str] = []
+        for part in entrypoint:
+            rendered = render(part, variables, context="container entrypoint")
+            # Only a missing value falls back to the token as written. A
+            # placeholder that resolves to an empty string means empty, and
+            # `or part` would put the unrendered `{{name}}` back.
+            rendered_parts.append(part if rendered is None else rendered)
+        return rendered_parts
 
     def _render_frozen_run_command(
         self,

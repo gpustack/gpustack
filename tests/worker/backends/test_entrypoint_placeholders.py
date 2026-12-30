@@ -47,3 +47,15 @@ def test_entrypoint_without_placeholders_is_unchanged():
     server = _server(["vllm", "serve"])
 
     assert server._get_configured_entrypoint() == ["vllm", "serve"]
+
+
+def test_a_placeholder_that_resolves_to_nothing_does_not_come_back_as_its_token():
+    # render() answers "" for a value that is None, which means empty. Falling
+    # back to the token on a falsy result would put `{{gpu_ids}}` back into the
+    # command, which is the bug this change fixes.
+    # The token is the whole element, so a value that resolves to nothing
+    # leaves an empty argument rather than the token itself.
+    server = _server(["sglang", "serve", "{{gpu_ids}}"])
+    server._template_variables = Mock(return_value={"gpu_ids": None})
+
+    assert server._get_configured_entrypoint() == ["sglang", "serve", ""]
