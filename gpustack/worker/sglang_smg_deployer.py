@@ -1,29 +1,92 @@
 """Create one cache-aware Router attempt without replacing runtime objects."""
 
 import inspect
+import logging
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
+from urllib.parse import quote
 
 import docker.errors
+from docker.models.containers import Container as DockerContainer
 from kubernetes import client as k
 
+from gpustack_runtime import envs as runtime_envs
 from gpustack_runtime.deployer import (
     DockerDeployer,
+    DockerWorkloadStatus,
     KubernetesDeployer,
     OperationError,
     WorkloadPlan,
+    WorkloadStatus,
+    WorkloadStatusStateEnum,
 )
 
 from gpustack.worker.motor_deployer import CPUDockerDeployer, CPUKubernetesDeployer
 from gpustack.worker.tokenizer_assets import TokenizerAssetError
+
+logger = logging.getLogger(__name__)
 
 
 class SGLangSMGConflict(RuntimeError):
     """The Worker must observe the existing attempt before taking further action."""
 
 
+def _pause_marker(generation: Path, container_id: str) -> Path:
+    # Keep the immutable Docker ID outside the mounted assets across Worker restarts.
+    return generation / f'pending-pause-{quote(container_id, safe="")}'
+
+
+def _remove_pause(pause: DockerContainer) -> bool:
+    try:
+        # Docker removes the exact ID and refuses to remove a running container.
+        pause.remove()
+    except docker.errors.NotFound:
+        pass
+    except Exception:
+        logger.warning('Could not remove SGLang Router pause %s', pause.id)
+        return False
+    return True
+
+
+def unstarted_smg_pause(status: WorkloadStatus) -> Optional[DockerContainer]:
+    """Return only a lone pause from an ownership-checked Docker observation."""
+    if (
+        not isinstance(status, DockerWorkloadStatus)
+        or status.state != WorkloadStatusStateEnum.UNKNOWN
+    ):
+        return None
+    containers = getattr(status, '_d_containers', None) or []
+    if len(containers) != 1:
+        return None
+    pause = containers[0]
+    component = f'{runtime_envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component'
+    if (
+        pause.id
+        and pause.name == f'{status.name}-pause'
+        and pause.labels.get(component) == 'pause'
+        and pause.status == 'created'
+    ):
+        return pause
+    return None
+
+
+def retry_smg_pause_cleanup(generation: Path, pause: DockerContainer) -> None:
+    """Retry by ID only. Normal observation confirms absence and advances recovery."""
+    marker = _pause_marker(generation, pause.id)
+    if marker.is_symlink() or not marker.is_file():
+        return
+    if _remove_pause(pause):
+        marker.unlink(missing_ok=True)
+
+
 def _assert_smg_runtime_contract() -> None:
     """Fail before claiming an attempt if the runtime's creation hooks drift."""
+    if DockerDeployer.is_supported() and not hasattr(
+        DockerWorkloadStatus, '_d_containers'
+    ):
+        raise TokenizerAssetError(
+            'SGLang Router requires DockerWorkloadStatus._d_containers for pause cleanup'
+        )
     for cls, name, parameters in (
         (DockerDeployer, '_container_matches_spec', ('container', 'spec_hash')),
         (DockerDeployer, '_remove_stale_containers', ('self', 'name', 'desired_names')),
@@ -79,17 +142,19 @@ class _SMGDockerDeployer(CPUDockerDeployer):
         pass
 
     def discard_new_pause(self) -> None:
-        # A conflicting run container leaves our own unstarted pause behind.
-        # Only its exact ID is safe to release, never the workload name.
-        if self._new_pause is not None:
-            try:
-                self._new_pause.remove()
-            except docker.errors.NotFound:
-                pass
-            except Exception:
-                raise SGLangSMGConflict(
-                    'SGLang Router conflict left an unconfirmed pause container'
-                ) from None
+        pause = self._new_pause
+        if pause is None or _remove_pause(pause):
+            return
+        # A pause alone is reported as UNKNOWN. Only this failed cleanup
+        # authorizes a later observation to retry the removal.
+        marker = _pause_marker(self._cpu_tokenizer_directory.parent, pause.id)
+        try:
+            marker.touch(mode=0o600, exist_ok=False)
+        except OSError:
+            logger.warning('Could not record pending SGLang Router pause cleanup')
+        raise SGLangSMGConflict(
+            'SGLang Router conflict left an unconfirmed pause container'
+        ) from None
 
 
 class _CreateOnlyPodClient:
