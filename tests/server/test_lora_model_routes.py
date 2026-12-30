@@ -44,6 +44,7 @@ from gpustack.server.cache import get_cache_by_key_sync, set_cache_by_key_sync
 from gpustack.server.lora_model_routes import (
     cleanup_orphan_lora_routes,
     create_lora_model_routes,
+    reconcile_lora_model_routes,
 )
 from gpustack.server.services import ModelRouteService
 
@@ -365,16 +366,20 @@ async def test_cleanup_respects_the_mounted_adapter_behind_an_alias(session, ren
         assert await ModelRoute.all_by_fields(session) == []
 
 
-async def _share_route(session: AsyncSession, child: ModelRoute) -> ModelRouteTarget:
-    other = await Model.create(
+async def _other_model(session: AsyncSession, owner_id: int) -> Model:
+    return await Model.create(
         session,
         Model(
             name="other",
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id="org/other",
-            owner_principal_id=child.owner_principal_id,
+            owner_principal_id=owner_id,
         ),
     )
+
+
+async def _share_route(session: AsyncSession, child: ModelRoute) -> ModelRouteTarget:
+    other = await _other_model(session, child.owner_principal_id)
     return await ModelRouteTarget.create(
         session,
         ModelRouteTarget(
@@ -387,16 +392,27 @@ async def _share_route(session: AsyncSession, child: ModelRoute) -> ModelRouteTa
 
 
 @pytest.mark.asyncio
-async def test_cleanup_keeps_an_adapter_route_serving_other_targets(session):
+@pytest.mark.parametrize("startup", [False, True])
+async def test_cleanup_keeps_an_adapter_route_serving_other_targets(session, startup):
+    from gpustack.server.server import Server
+
     model = await _deploy_with_lora(session, ORG_A_ID)
     child = await _lora_route(session, model)
     other = await _share_route(session, child)
     model.lora_list = []
     await session.commit()
 
-    assert not await cleanup_orphan_lora_routes(session, model)
-    assert await ModelRoute.one_by_id(session, child.id)
-    assert await ModelRouteTarget.one_by_id(session, other.id)
+    if startup:
+        # The final mounted adapter can disappear while the server is down.
+        await Server.__new__(Server)._reconcile_lora_model_routes(session)
+    else:
+        assert await cleanup_orphan_lora_routes(session, model)
+        await session.commit()
+    route = await ModelRoute.one_by_id(session, child.id)
+    assert (route.targets, route.ready_targets) == (1, 1)
+    remaining = await ModelRouteTarget.all_by_field(session, "route_id", child.id)
+    assert [target.id for target in remaining] == [other.id]
+    assert await ModelRoutePrincipalLink.one_by_field(session, "route_id", child.id)
 
 
 @pytest.mark.asyncio
@@ -471,3 +487,193 @@ async def test_platform_owned_adapter_is_not_republished_in_the_deployment_org(s
     assert route.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
     target = await ModelRouteTarget.one_by_field(session, "model_id", model.id)
     assert target.overridden_model_name == LORA_ROUTE_NAME
+    await reconcile_lora_model_routes(session, model)
+    await session.commit()
+    (route,) = await ModelRoute.all_by_fields(session)
+    assert (route.id, route.name, route.owner_principal_id) == (
+        child_id,
+        LORA_ROUTE_NAME,
+        PLATFORM_ID,
+    )
+    assert route.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    assert target.overridden_model_name == "new:adapter1"
+    assert target.route_name == LORA_ROUTE_NAME
+
+
+@pytest.mark.asyncio
+async def test_mixed_route_serves_both_base_and_adapter(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    adapter = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
+    base = ModelRouteTarget(
+        name="base", route_id=child.id, route_name=child.name, model_id=model.id
+    )
+    session.add(base)
+    model.lora_list = [*model.lora_list, LoraListEntry(lora_name="extra")]
+    await session.commit()
+
+    await reconcile_lora_model_routes(session, model)
+    await session.commit()
+    extra = await ModelRoute.one_by_field(session, "name", "qwen3:extra")
+    assert extra
+    model.name = "new"
+    model.lora_list = [LoraListEntry(lora_name="new:adapter1")]
+    await reconcile_lora_model_routes(session, model)
+    await session.commit()
+    assert adapter.overridden_model_name == "new:adapter1"
+    assert child.name == adapter.route_name == base.route_name == LORA_ROUTE_NAME
+    assert base.overridden_model_name is None
+    model.lora_list = []
+    await reconcile_lora_model_routes(session, model)
+    await session.commit()
+    (target,) = await ModelRouteTarget.all_by_fields(session)
+    assert target.id == base.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_kind", ["missing", "manual", "unrelated"])
+async def test_startup_updates_existing_children_but_only_publishes_with_a_primary(
+    session, primary_kind
+):
+    from gpustack.server.server import Server
+
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    model.name = "new"
+    model.lora_list = [
+        LoraListEntry(lora_name="new:adapter1"),
+        LoraListEntry(lora_name="new:extra"),
+    ]
+    if primary_kind == "manual":
+        primary = await _add_primary(session, model, name=model.name)
+        primary.created_model_id = None
+    elif primary_kind == "unrelated":
+        other_model = await _other_model(session, model.owner_principal_id)
+        unrelated = await _add_primary(session, other_model, name=model.name)
+        unrelated.created_model_id = None
+    await session.commit()
+
+    await Server.__new__(Server)._reconcile_lora_model_routes(session)
+    assert child.name == "new:adapter1"
+    extra = await ModelRoute.one_by_field(session, "name", "new:extra")
+    assert (extra is not None) == (primary_kind == "manual")
+    if primary_kind == "manual":
+        assert primary.created_model_id is None
+
+
+@pytest.mark.asyncio
+async def test_startup_retires_duplicate_only_after_its_instance_stops(session):
+    from gpustack.server.server import Server
+
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    await _add_primary(session, model)
+    instance = ModelInstance(
+        name="running",
+        model_id=model.id,
+        model_name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        state=ModelInstanceStateEnum.RUNNING,
+        mounted_loras=model.lora_list,
+    )
+    session.add(instance)
+    model.name = "new"
+    model.lora_list = [LoraListEntry(lora_name="new:adapter1")]
+    current = await ModelRoute.create(
+        session,
+        ModelRoute(
+            name="new:adapter1",
+            created_model_id=model.id,
+            owner_principal_id=ORG_A_ID,
+            access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS,
+        ),
+        auto_commit=False,
+    )
+    target = ModelRouteTarget(
+        name="current",
+        route_id=current.id,
+        route_name=current.name,
+        model_id=model.id,
+        overridden_model_name=current.name,
+    )
+    grant = ModelRoutePrincipalLink(route_id=current.id, principal_id=ORG_B_ID)
+    session.add_all([target, grant])
+    await session.commit()
+
+    server = Server.__new__(Server)
+    await server._reconcile_lora_model_routes(session)
+    assert await ModelRoute.one_by_id(session, child.id)
+    instance.state = ModelInstanceStateEnum.ERROR
+    await session.commit()
+    await server._reconcile_lora_model_routes(session)
+    assert await ModelRoute.one_by_id(session, child.id) is None
+    assert await ModelRouteTarget.one_by_id(session, target.id)
+    assert await ModelRoutePrincipalLink.one_by_id(session, grant.id)
+    assert (await ModelRoute.one_by_id(session, current.id)).name == "new:adapter1"
+
+
+@pytest.mark.asyncio
+async def test_retargeted_alias_does_not_claim_the_creators_adapter(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    await _add_primary(session, model)
+    other = await _share_route(session, child)
+    own = await ModelRouteTarget.one_by_fields(
+        session, {"route_id": child.id, "model_id": model.id}
+    )
+    await own.delete(session, auto_commit=False)
+    child.name = other.route_name = "alias:adapter1"
+    await session.commit()
+    await reconcile_lora_model_routes(session, model)
+    await session.commit()
+    replacement = await _lora_route(session, model)
+    assert replacement.id != child.id
+    assert (
+        await ModelRouteTarget.one_by_id(session, other.id)
+    ).route_name == child.name
+
+
+@pytest.mark.asyncio
+async def test_deferred_rename_conflict_does_not_skip_instance_status(
+    session, monkeypatch
+):
+    from gpustack.server import controllers
+
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    child = await _lora_route(session, model)
+    model.name = "new"
+    model.lora_list = [LoraListEntry(lora_name="new:adapter1")]
+    instance = ModelInstance(
+        name="failed",
+        model_id=model.id,
+        model_name=model.name,
+        source=model.source,
+        huggingface_repo_id=model.huggingface_repo_id,
+        state=ModelInstanceStateEnum.ERROR,
+    )
+    session.add_all(
+        [instance, ModelRoute(name="new:adapter1", owner_principal_id=ORG_A_ID)]
+    )
+    await session.commit()
+    sync, notify = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(
+        controllers,
+        "async_session",
+        lambda: AsyncSession(session.bind, expire_on_commit=False),
+    )
+    monkeypatch.setattr(controllers, "sync_model_status", sync)
+    monkeypatch.setattr(controllers, "_notify_model_instance_endpoints", notify)
+    monkeypatch.setattr(
+        controllers, "requires_group_recovery_for_model", AsyncMock(return_value=False)
+    )
+    event = controllers.Event(
+        type=controllers.EventType.UPDATED,
+        data=instance,
+        changed_fields={"state": (ModelInstanceStateEnum.RUNNING, instance.state)},
+    )
+    await controllers.ModelInstanceController(None)._reconcile(event)
+    sync.assert_awaited_once()
+    notify.assert_awaited_once()
+    await session.refresh(child)
+    assert child.name == LORA_ROUTE_NAME

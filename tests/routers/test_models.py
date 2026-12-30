@@ -2877,7 +2877,13 @@ async def _visible_user_ids(session, route_id):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "with_lora, rename_kind",
-    [(False, "full"), (True, "full"), (True, "sparse"), (True, "stored")],
+    [
+        (False, "full"),
+        (True, "full"),
+        (True, "sparse"),
+        (True, "stale"),
+        (True, "stored"),
+    ],
 )
 async def test_overwrite_preserves_route_after_deployment_rename(
     engine, no_gpu_lookup, with_lora, rename_kind
@@ -2916,9 +2922,16 @@ async def test_overwrite_preserves_route_after_deployment_rename(
             )
             await session.commit()
         else:
+            if rename_kind == "stale":
+                # A sparse rename can encounter an adapter qualified with a
+                # different base name, including one containing a colon.
+                await session.exec(
+                    update(Model).where(Model.id == model_id).values(name="between:v2")
+                )
+                await session.commit()
             public = await models_route.get_model(session, ctx, model_id)
             values = public.model_dump()
-            if rename_kind == "sparse":
+            if rename_kind in ("sparse", "stale"):
                 values = {
                     "source": public.source,
                     "huggingface_repo_id": public.huggingface_repo_id,
@@ -2983,8 +2996,9 @@ async def test_overwrite_preserves_route_after_deployment_rename(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_id", [DEFAULT_ORG_ID, OTHER_ORG_ID])
+@pytest.mark.parametrize("mounted", [False, True])
 async def test_lora_rename_checks_collisions_in_own_org(
-    engine, no_gpu_lookup, owner_id
+    engine, no_gpu_lookup, owner_id, mounted
 ):
     ctx = _ctx(DEFAULT_ORG_ID)
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -2997,6 +3011,20 @@ async def test_lora_rename_checks_collisions_in_own_org(
         model_id = result.items[0].id
         child = await ModelRoute.one_by_field(session, "name", "qwen3-8b:sql")
         child_id = child.id
+        if mounted:
+            model = await Model.one_by_id(session, model_id)
+            await _seed(
+                session,
+                ModelInstance(
+                    name="running",
+                    model_id=model.id,
+                    model_name=model.name,
+                    source=model.source,
+                    huggingface_repo_id=model.huggingface_repo_id,
+                    state=ModelInstanceStateEnum.RUNNING,
+                    mounted_loras=model.lora_list,
+                ),
+            )
         rename = ModelUpdate.model_validate(
             {**result.items[0].model_dump(), "name": "new"}
         )
@@ -3017,8 +3045,60 @@ async def test_lora_rename_checks_collisions_in_own_org(
             child.name
             == target.route_name
             == target.overridden_model_name
-            == f"{expected}:sql"
+            == ("qwen3-8b:sql" if mounted else f"{expected}:sql")
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["exclusive", "shared", "retargeted", "other-org"])
+async def test_disable_routing_checks_legacy_platform_children(
+    engine, no_gpu_lookup, binding
+):
+    ctx = _ctx(CUSTOM_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(session, Cluster(id=1, name="c1", owner_principal_id=CUSTOM_ORG_ID))
+        doc = _routed_deployment(with_lora=True)
+        await _import(session, ctx, doc)
+        child = await ModelRoute.one_by_field(session, "name", "rn-llm-a:sql")
+        target = await ModelRouteTarget.one_by_field(session, "route_id", child.id)
+        target.route_name = "platform-alias"
+        owner = OTHER_ORG_ID if binding == "other-org" else DEFAULT_ORG_ID
+        await session.exec(
+            update(ModelRoute)
+            .where(ModelRoute.id == child.id)
+            .values(owner_principal_id=owner, name="platform-alias")
+        )
+        if binding == "retargeted":
+            (other,) = await _seed(session, _model_row("other"))
+            target.model_id = other.id
+            target.overridden_model_name = "other:sql"
+        if binding == "shared":
+            (other,) = await _seed(session, _model_row("other"))
+            session.add(
+                ModelRouteTarget(
+                    name="other",
+                    route_id=child.id,
+                    route_name="platform-alias",
+                    model_id=other.id,
+                )
+            )
+        await session.commit()
+
+        disabled = doc.replace("enable_model_route: true", "enable_model_route: false")
+        plan = await _import(session, ctx, disabled, dry_run=True)
+        if binding == "shared":
+            assert not plan.valid
+            error = plan.entries[0].errors[0]
+            assert "disabling the route" in error and "platform-alias" not in error
+            with pytest.raises(BadRequestException) as raised:
+                await _import(session, ctx, disabled, overwrite=["rn-llm-a"])
+            assert error in raised.value.message
+            assert await _route_names(session) == ["platform-alias", "rn-llm-a"]
+        else:
+            assert plan.valid
+            await _import(session, ctx, disabled, overwrite=["rn-llm-a"])
+            expected = [] if binding == "exclusive" else ["platform-alias"]
+            assert await _route_names(session) == expected
 
 
 @pytest.mark.asyncio

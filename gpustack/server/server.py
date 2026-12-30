@@ -18,6 +18,7 @@ import logging
 import secrets
 import tenacity
 from typing import Any, Awaitable, Callable, Optional
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
@@ -97,7 +98,7 @@ from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
 from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
-    LoraRouteNameConflict,
+    lora_route_savepoint,
     reconcile_lora_model_routes,
 )
 from gpustack.utils.lora_model_source import normalized_lora_list
@@ -1059,27 +1060,31 @@ class Server:
             await init_data_func(session)
 
     async def _reconcile_lora_model_routes(self, session: AsyncSession):
-        """Reconcile adapters for deployments with model routing enabled."""
+        """Maintain adapter routes without publishing unrouted deployments."""
         all_models = await Model.all_by_fields(session, fields={"deleted_at": None})
-        models_with_lora = [m for m in all_models if normalized_lora_list(m)]
+        # The last adapter may have been removed while still mounted. Its
+        # instance can stop before the controller starts listening.
+        bindings = await session.exec(
+            select(ModelRouteTarget.model_id)
+            .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
+            .where(
+                ModelRoute.deleted_at.is_(None),
+                ModelRouteTarget.deleted_at.is_(None),
+                ModelRouteTarget.model_id == ModelRoute.created_model_id,
+                ModelRouteTarget.overridden_model_name.is_not(None),
+            )
+            .distinct()
+        )
+        bound_ids = set(bindings.all())
+        models_with_lora = [
+            m for m in all_models if m.id in bound_ids or normalized_lora_list(m)
+        ]
         for model in models_with_lora:
-            model_id = model.id
-            try:
-                # A name collision can surface after other adapters have
-                # been created. Roll back only this deployment's changes.
-                async with session.begin_nested():
-                    await reconcile_lora_model_routes(session, model)
-            except LoraRouteNameConflict as exc:
-                logger.warning(
-                    "Skipping LoRA route reconciliation for model id=%s: %s",
-                    model_id,
-                    exc.message,
-                )
+            async with lora_route_savepoint(session, model.id):
+                await reconcile_lora_model_routes(session, model)
 
         await session.commit()
-        logger.info(
-            f"LoRA model route reconcile: {len(models_with_lora)} models with lora_list scanned"
-        )
+        logger.info("Scanned %d deployments for LoRA routes", len(models_with_lora))
 
     async def _init_platform_principal_id(self, session: AsyncSession):
         await init_platform_principal_id(session)

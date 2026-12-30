@@ -213,8 +213,9 @@ from gpustack.server.lora_model_routes import (
     create_lora_model_routes,
     has_primary_route,
     is_lora_list_stale,
+    is_primary_route,
+    load_deployment_routes as _own_model_routes,
     load_model_routes,
-    lora_names,
     plan_lora_routes,
     reconcile_lora_model_routes,
     serves_other_targets,
@@ -2813,7 +2814,7 @@ async def _route_backed_model_ids(
     return {
         route.created_model_id
         for route in routes
-        if not lora_names(route, models_by_id[route.created_model_id].name)
+        if is_primary_route(models_by_id[route.created_model_id], route)
     }
 
 
@@ -2937,11 +2938,6 @@ def _settle_replica_count(
     return _resolve_scheduled_replicas(model_in)
 
 
-async def _own_model_routes(session: AsyncSession, model: Model) -> List[ModelRoute]:
-    """The live routes and targets this deployment created in its Org."""
-    return await load_model_routes(session, [model.id], model.owner_principal_id)
-
-
 async def _overwrite_blockers(
     session: AsyncSession,
     existing: Model,
@@ -2988,7 +2984,7 @@ async def _overwrite_blockers(
             except AlreadyExistsException as e:
                 blockers.append(e.message)
         # Keeping the route still reaps the children the document drops.
-        doomed = plan_lora_routes(own_routes, model_in).dropped
+        doomed = [route for route, _ in plan_lora_routes(own_routes, model_in).removals]
         detach_before = "removing the adapter(s)"
     else:
         # Disabling it drops every route this deployment owns.
@@ -2996,10 +2992,19 @@ async def _overwrite_blockers(
 
     # Deleting these is safe only because this deployment is stopped; another
     # one attached to the same route need not be.
-    shared = sorted(route.name for route in doomed if serves_other_targets(route))
-    if shared:
+    shared = [route for route in doomed if serves_other_targets(route)]
+    # Never disclose platform route names to a deployment's Org.
+    if any(route.owner_principal_id != target_org_id for route in shared):
         blockers.append(
-            f"model route(s) {', '.join(shared)} also target other "
+            f"a shared platform route still serves this deployment; "
+            f"detach it before {detach_before}"
+        )
+    local = sorted(
+        route.name for route in shared if route.owner_principal_id == target_org_id
+    )
+    if local:
+        blockers.append(
+            f"model route(s) {', '.join(local)} also target other "
             f"deployments; detach them before {detach_before}"
         )
     return blockers
@@ -4417,9 +4422,8 @@ def _preserve_lora_on_rename(model: Model, model_in: ModelUpdate) -> None:
         and "lora_list" not in model_in.model_fields_set
         and model.lora_list
     ):
-        prefix = f"{model.name}:"
         model_in.lora_list = [
-            entry.model_copy(update={"lora_name": entry.lora_name.removeprefix(prefix)})
+            entry.model_copy(update={"lora_name": entry.lora_name.rsplit(":", 1)[-1]})
             for entry in normalized_lora_list(model)
         ]
 
