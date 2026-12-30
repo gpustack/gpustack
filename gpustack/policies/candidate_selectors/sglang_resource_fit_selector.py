@@ -325,6 +325,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if (
             local_tp_stages == "auto"
             and not self._is_diffusion
+            and not self._model.roles
             and not isinstance(self._model, RoleEffectiveModel)
             and self._local_tp_stages is None
             and self._model.run_command
@@ -1360,15 +1361,15 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int]]]:
         for width in split_widths:
             count = self._gpu_count // width
-            eligible = [
-                copy_worker_with_gpu_devices(w, list(w.status.gpu_devices))
-                for w in pool
-                if len(w.status.gpu_devices) >= width
-            ]
-            if len(eligible) < count or all(
-                len(w.status.gpu_devices) == width for w in eligible
+            eligible_workers = [w for w in pool if len(w.status.gpu_devices) >= width]
+            if len(eligible_workers) < count or all(
+                len(w.status.gpu_devices) == width for w in eligible_workers
             ):
                 continue
+            eligible = [
+                copy_worker_with_gpu_devices(w, list(w.status.gpu_devices))
+                for w in eligible_workers
+            ]
             trial_fraction = self._layout_fraction(
                 calculator, eligible, [width] * count, minimum, fraction
             )
