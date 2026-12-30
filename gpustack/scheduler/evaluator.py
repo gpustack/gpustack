@@ -148,7 +148,6 @@ from gpustack.utils.gpu import (
     find_one_gpu,
     compare_compute_capability,
 )
-from gpustack.utils.gpu_config import is_gpu_in_maintenance
 from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv, sglang_run_command_args
 from gpustack.utils.model_instance_workers import (
@@ -214,6 +213,18 @@ from gpustack.utils.profiling import time_decorator
 _EVAL_USER_SUPPLIED_BACKEND_PARAMS: ContextVar[Optional[bool]] = ContextVar(
     "_eval_user_supplied_backend_params", default=None
 )
+_EVAL_LOCAL_PATH_METADATA_FAILED: ContextVar[Optional[List[bool]]] = ContextVar(
+    "_eval_local_path_metadata_failed", default=None
+)
+
+
+def _mark_local_path_metadata_failed(model: Optional[ModelSpecBase] = None) -> None:
+    if model is not None and model.source != SourceEnum.LOCAL_PATH:
+        return
+    flag = _EVAL_LOCAL_PATH_METADATA_FAILED.get()
+    if flag is not None:
+        flag[0] = True
+
 
 logger = logging.getLogger(__name__)
 
@@ -420,6 +431,20 @@ def _has_router(model: ModelSpec) -> bool:
     return any(role_takes_no_accelerator(model, r.name) for r in (model.roles or []))
 
 
+def _has_uncacheable_local_path_failure(
+    result: ModelEvaluationResult,
+    path_checks: Mapping[Any, Optional[bool]],
+    local_path_metadata_failed: bool,
+) -> bool:
+    """Return True when an evaluation failed due to live LOCAL_PATH filesystem
+    state outside the cache key (missing/unreadable path or failed worker probe)."""
+    if result.compatible:
+        return False
+    if local_path_metadata_failed:
+        return True
+    return any(exists is not True for exists in path_checks.values())
+
+
 def _has_user_supplied_backend_parameters(model: ModelSpecBase) -> bool:
     if model.backend_parameters is not None:
         return True
@@ -481,12 +506,9 @@ def _worker_eval_digest(worker: Worker, has_router: bool) -> str:
         if has_router
         else _WORKER_EVAL_KEY_EXCLUDE_NO_ROUTER
     )
-    if hasattr(worker, "model_dump_json"):
-        dumped_json = worker.model_dump_json(exclude=exclude)
-    else:
-        dumped_json = json.dumps(
-            worker.model_dump(mode="json", exclude=exclude), sort_keys=True
-        )
+    dumped_json = json.dumps(
+        worker.model_dump(mode="json", exclude=exclude), sort_keys=True
+    )
     digest = hashlib.md5(dumped_json.encode()).hexdigest()
     if is_immutable:
         worker.__dict__[cache_attr] = digest
@@ -738,7 +760,7 @@ async def evaluate_model_with_cache(
         resource_view = ResourceView(
             model_instances, cache_resource_reservations(cache_instances)
         )
-        # Live Worker filesystem checks and port probes are outside the cache key.
+        # Live Worker port probes and retiring reservations are outside the cache key.
         cacheable = not include_placement and not retiring_by_worker
         cache_key: Optional[str] = None
         if cacheable:
@@ -800,7 +822,9 @@ async def evaluate_model_with_cache(
                 return evaluate_cache[cache_key]
 
         async with evaluate_model_limiter:
-            with reuse_path_checks():
+            path_checks: Dict[Any, Optional[bool]] = {}
+            local_path_metadata_failed = [False]
+            with reuse_path_checks(path_checks):
                 user_supplied = _has_user_supplied_backend_parameters(model)
                 prepared = model.model_copy(deep=True)
                 try:
@@ -816,6 +840,9 @@ async def evaluate_model_with_cache(
                         compatibility_messages=[redact_text(str(exc), secrets)],
                     )
                 token = _EVAL_USER_SUPPLIED_BACKEND_PARAMS.set(user_supplied)
+                local_path_token = _EVAL_LOCAL_PATH_METADATA_FAILED.set(
+                    local_path_metadata_failed
+                )
                 try:
                     result = await evaluate_model(
                         config,
@@ -839,6 +866,7 @@ async def evaluate_model_with_cache(
                         retiring_by_worker=retiring_by_worker,
                     )
                 finally:
+                    _EVAL_LOCAL_PATH_METADATA_FAILED.reset(local_path_token)
                     _EVAL_USER_SUPPLIED_BACKEND_PARAMS.reset(token)
             secrets = _evaluation_secrets(config, model, prepared)
             for messages in (
@@ -852,7 +880,9 @@ async def evaluate_model_with_cache(
                     ]
             if result.error_message:
                 result.error_message = redact_text(result.error_message, secrets)
-            if cacheable:
+            if cacheable and not _has_uncacheable_local_path_failure(
+                result, path_checks, local_path_metadata_failed[0]
+            ):
                 evaluate_cache[cache_key] = result
     except Exception as e:
         secrets = _evaluation_secrets(config, model, prepared)
@@ -2691,6 +2721,7 @@ async def evaluate_model_metadata(
                             )
                         else:
                             # Path not found on any worker
+                            _mark_local_path_metadata_failed()
                             return False, [
                                 "The model file path you specified does not exist."
                                 "Please ensure the model file is accessible from at least one node."
@@ -2753,6 +2784,7 @@ async def evaluate_model_metadata(
             # Unavailable checks must not become cached compatibility results.
             raise unavailable from None
 
+        _mark_local_path_metadata_failed(model)
         return False, [str(e)]
 
     return True, warnings
@@ -2787,31 +2819,10 @@ async def evaluate_model_input(
 def _catalog_candidate_gpus(
     model: ModelSpecBase, workers: List[Worker]
 ) -> List[GPUDeviceStatus]:
-    """Deduplicate candidate GPUs by catalog profile signature while respecting
-    per-GPU maintenance configs so large fleets avoid scanning thousands of
-    identical devices."""
+    """Deduplicate candidate GPUs by catalog profile signature so large fleets
+    avoid scanning thousands of identical devices."""
     seen: Set[Tuple[str, Optional[str], Optional[str]]] = set()
     unique: List[GPUDeviceStatus] = []
-    if not model.gpu_selector:
-        for worker in workers:
-            status = getattr(worker, "status", None)
-            devices = getattr(status, "gpu_devices", None) if status else None
-            if not devices:
-                continue
-            has_device_configs = bool(getattr(worker, "gpu_device_configs", None))
-            for gpu in devices:
-                if has_device_configs and is_gpu_in_maintenance(worker, gpu):
-                    continue
-                sig = (
-                    (getattr(gpu, "vendor", None) or "").strip().lower(),
-                    getattr(gpu, "compute_capability", None),
-                    getattr(gpu, "arch_family", None),
-                )
-                if sig not in seen:
-                    seen.add(sig)
-                    unique.append(gpu)
-        return unique
-
     for gpu in candidate_gpus(model, workers):
         sig = (
             (getattr(gpu, "vendor", None) or "").strip().lower(),

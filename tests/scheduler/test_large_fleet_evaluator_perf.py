@@ -495,3 +495,177 @@ def test_catalog_candidate_gpus_deduplicates_and_excludes_maintenance():
         ("nvidia", "8.9"),
         ("nvidia", "9.0"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_local_path_evaluation_is_not_cached_across_filesystem_changes(
+    config, tmp_path
+):
+    """Negative LOCAL_PATH verdicts caused by missing paths must not stick in the
+    evaluation cache, while a subsequent compatible result is cached normally."""
+    from gpustack.client.worker_filesystem_client import FileExistsResponse
+    from gpustack.policies.worker_filters.local_path_filter import _path_checks
+
+    model_dir = tmp_path / "local-qwen"
+    model = ModelSpec(
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(model_dir),
+        backend="vLLM",
+        categories=["llm"],
+        cluster_id=1,
+    )
+    workers = [_make_worker(1)]
+    present = evaluator.ModelEvaluationResult(compatible=True)
+    eval_calls = 0
+
+    async def run_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        compatible, msgs = await evaluator.evaluate_model_metadata(
+            config, model, workers
+        )
+        if not compatible:
+            return evaluator.ModelEvaluationResult(
+                compatible=False, compatibility_messages=msgs
+            )
+        if eval_calls == 2:
+            checks = _path_checks.get()
+            assert checks is not None
+            checks[(1, "w-0001", str(model_dir))] = False
+            return evaluator.ModelEvaluationResult(
+                compatible=False,
+                scheduling_messages=[
+                    f"The model file path '{model_dir}' does not exist"
+                ],
+            )
+        return present
+
+    with (
+        patch.object(
+            evaluator.scheduler,
+            "resolve_scheduling_backend_families",
+            new=AsyncMock(return_value={}),
+        ),
+        patch.object(
+            evaluator.scheduler,
+            "scheduling_backend_context",
+            new=AsyncMock(return_value=({}, {"vLLM": "vLLM"})),
+        ),
+        patch.object(
+            evaluator,
+            "_visible_cache_services",
+            new=AsyncMock(return_value={}),
+        ),
+        patch.object(
+            evaluator,
+            "cache_instances_in",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(
+            evaluator,
+            "evaluation_defaults_revision",
+            new=AsyncMock(return_value="rev-1"),
+        ),
+        patch.object(
+            evaluator,
+            "set_default_spec",
+            new=AsyncMock(return_value=False),
+        ),
+        patch.object(
+            evaluator.scheduler,
+            "evaluate_pretrained_config",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            evaluator.WorkerFilesystemClient,
+            "path_exists",
+            new=AsyncMock(
+                return_value=FileExistsResponse(exists=False, path=str(model_dir))
+            ),
+        ),
+        patch.object(
+            evaluator,
+            "evaluate_model",
+            new=AsyncMock(side_effect=run_eval),
+        ),
+    ):
+        # 1) Path absent on server and workers: metadata fails and is not cached.
+        first = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+        # 2) Path appears on disk, but worker LocalPathFilter probe still reports missing:
+        #    placement fails and is not cached.
+        model_dir.mkdir()
+        second = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+        # 3) Worker probe succeeds: compatible verdict is returned and cached.
+        third = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+        fourth = await evaluator.evaluate_model_with_cache(
+            config, MagicMock(), model, workers, [], cluster_id=1
+        )
+
+    assert first.compatible is False
+    assert second.compatible is False
+    assert third.compatible is True
+    assert fourth is third
+    assert eval_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_worker_eval_digest_matches_across_db_snapshot_and_dict_order(tmp_path):
+    """Digest must be identical whether a Worker is loaded directly from DB,
+    hydrated via the deferred-status snapshot path, or has differently ordered dicts."""
+    from gpustack.server.cluster_load import (
+        invalidate_worker_status_snapshot,
+        record_worker_status_snapshot,
+    )
+
+    engine, factory = await _wal_sqlite_engine(tmp_path)
+    try:
+        async with factory() as s:
+            s.add(
+                Cluster(
+                    id=1,
+                    name="c1",
+                    provider=ClusterProvider.Docker,
+                    owner_principal_id=10,
+                )
+            )
+            w = _make_worker(1, cluster_id=1)
+            w.labels = {"zone": "a", "rack": "r1", "tier": "gpu"}
+            s.add(w)
+            await s.commit()
+
+        async with factory() as s:
+            full_loaded = (await Worker.all_by_ids(s, [1]))[0]
+
+        # Hydrate via the deferred-status + in-memory snapshot path.
+        invalidate_worker_status_snapshot()
+        await server_cache.cache.clear()
+        record_worker_status_snapshot(1, full_loaded.updated_at, full_loaded.status)
+        async with factory() as s:
+            snapshot_hydrated = (await scheduler._hydrate_workers_by_ids(s, [1]))[0]
+
+        # Also check a copy whose dict keys were inserted in a different order.
+        reordered = Worker.model_validate(
+            {
+                **full_loaded.model_dump(),
+                "labels": {"tier": "gpu", "zone": "a", "rack": "r1"},
+            }
+        )
+
+        for has_router in (False, True):
+            d_full = evaluator._worker_eval_digest(full_loaded, has_router=has_router)
+            d_snap = evaluator._worker_eval_digest(
+                snapshot_hydrated, has_router=has_router
+            )
+            d_reord = evaluator._worker_eval_digest(reordered, has_router=has_router)
+            assert d_full == d_snap
+            assert d_full == d_reord
+    finally:
+        invalidate_worker_status_snapshot()
+        await server_cache.cache.clear()
+        await engine.dispose()
