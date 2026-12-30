@@ -1,0 +1,400 @@
+# GPUStack E2E Test Configuration Example
+# Copy to config.yaml and modify according to your environment
+
+# =============================================================================
+# Test Mode:
+#
+# 1. Auto mode (auto) - Default
+#    - Connect to an existing GPUStack deployment when server.url is
+#      reachable, otherwise deploy a session-shared GPUStack container via
+#      Docker (see the docker section)
+#    - The deployed container mounts docker.data_dir and is reused across
+#      runs, so its data persists
+#
+# 2. Connect mode (connect)
+#    - Connect to an existing GPUStack deployment
+#    - Configure server.url and credentials
+#    - Suitable for daily functional regression tests
+#
+# 3. Deploy mode (deploy)
+#    - Always deploy the session-shared GPUStack container via Docker,
+#      even when server.url is reachable
+#    - Requires docker section configuration
+# =============================================================================
+
+# Test mode: auto, connect or deploy
+test_mode: "auto"
+
+# Product edition: community or enterprise. enterprise runs every test;
+# community skips the enterprise-only suites (tests/enterprise,
+# tests/license). When docker.image is not set, the edition also selects
+# the deployment image: enterprise deploys
+# swr.cn-south-1.myhuaweicloud.com/gpustack/gpustack-ee:dev, community
+# deploys gpustack/gpustack:dev.
+edition: "community"
+
+# Enterprise license file (enterprise edition only): imported automatically
+# after deployment when the server under test is 2.3.1 or later, which
+# restricts most API operations until a license is activated
+license_file: ""
+
+# GPUStack Server configuration (used in connect mode; in auto mode the
+# framework connects here when the URL is reachable)
+server:
+  # Server URL
+  url: "http://localhost:80"
+  # Admin password
+  admin_password: "Admin@123"
+  # API Key (optional, takes priority over password)
+  api_key: ""
+  # Request timeout (seconds)
+  timeout: 30
+  # Verify SSL certificate
+  verify_ssl: false
+
+# SSH remote execution configuration
+# When host is set, Docker commands run on the remote host over SSH, so tests
+# can run on a machine without Docker/GPU (e.g. a laptop).
+# Requirements:
+# - SSH key-based auth to the remote host (password prompt is disabled)
+# - Docker (and NVIDIA Container Toolkit) installed on the remote host
+# - Remote port 80 reachable from this machine (containers use host network)
+# - Bind mount paths in the docker section below resolve on the remote host
+ssh:
+  # SSH target: [user@]host; empty means local execution
+  host: ""
+  # SSH port
+  port: 22
+
+# Docker deployment configuration (used in deploy/auto mode and by the
+# installation/upgrade deployment tests)
+docker:
+  # GPUStack image; leave empty to use the repository of the configured
+  # edition (gpustack/gpustack for community, the gpustack-ee repository
+  # for enterprise) tagged with version below
+  image: ""
+  # Image tag combined with the edition's repository when image is empty
+  version: "dev"
+  # Container name prefix
+  container_prefix: "gpustack-e2e"
+  # Cache directory (host path)
+  cache_dir: "/tmp/gpustack-e2e/cache"
+  # Data directory (host path) bind-mounted to /var/lib/gpustack of the
+  # session-shared server container; its data persists across test runs.
+  # Created by the executor (SSH) user without sudo, so it must be writable
+  # by that user. Remove this directory to reset the shared server to a
+  # fresh state.
+  data_dir: "/tmp/gpustack-e2e/data"
+  # GPU runtime: nvidia, or empty to disable GPU
+  runtime: "nvidia"
+  # Use sudo for docker commands
+  use_sudo: false
+  # Bootstrap password
+  bootstrap_password: "Admin@123"
+  # Wait time after deployment (seconds)
+  startup_wait: 30
+
+# External PostgreSQL configuration (used by external database deployment
+# tests; GPUStack connects to it via --database-url)
+postgres:
+  # PostgreSQL version (image tag of the postgres image)
+  version: "13.0"
+  # Host port mapped to container port 5432
+  port: 15432
+  # Superuser name
+  user: "root"
+  # Superuser password
+  password: "Root123"
+  # Database created for GPUStack
+  database: "gpustack"
+
+# External MySQL configuration (used by external database deployment tests)
+mysql:
+  # MySQL version (image tag of the mysql image)
+  version: "8.0.36"
+  # Host port mapped to container port 3306
+  port: 13306
+  # Root user name
+  user: "root"
+  # Root user password
+  password: "Root123"
+  # Database created for GPUStack
+  database: "gpustack"
+
+# External openGauss configuration (used by external database deployment
+# tests; connects through the PostgreSQL protocol)
+opengauss:
+  # openGauss version (image tag of the opengauss image)
+  version: "6.0.5"
+  # Host port mapped to container port 5432
+  port: 15432
+  # Initial database user (created with the password below)
+  user: "gaussdb"
+  # Initial user password
+  password: "Root@123"
+  # Database GPUStack connects to
+  database: "postgres"
+
+# External OceanBase configuration (used by external database deployment
+# tests; connects through the MySQL protocol)
+oceanbase:
+  # OceanBase CE version (image tag of the oceanbase/oceanbase-ce image)
+  version: "4.3.5-lts"
+  # Host port mapped to container port 2881
+  port: 2881
+  # Tenant-qualified user name
+  user: "root@sys"
+  # User password (empty for the default sys tenant)
+  password: ""
+  # Database GPUStack connects to
+  database: "oceanbase"
+  # Container deployment mode (MINI uses less memory)
+  mode: "MINI"
+
+# GPU environment configuration
+gpu:
+  # GPU type: nvidia, amd, ascend, cpu. Accepts a comma-separated mix
+  # (e.g. "nvidia,ascend") for clusters with heterogeneous GPUs. Also
+  # decides collection-time skips: platform-specific tests and backends
+  # none of the platforms support (per e2e/utils/backends.py) are skipped.
+  # Release validation instead uses e2e/release_matrix.yaml to exclude
+  # unsupported cases and to declare their hardware preflight requirements.
+  type: "nvidia"
+  # GPU count (for distributed tests)
+  count: 1
+  # Minimum VRAM requirement (GB)
+  min_memory_gb: 8
+
+# Model configuration
+models:
+  # Default test model (small model for fast testing)
+  default_model: "Qwen/Qwen2.5-0.5B-Instruct"
+  # Quantized model for quantization deployment tests
+  quantized_model: "Qwen/Qwen3-8B-FP8"
+  # Catalog model set names for catalog deployment tests
+  catalog_model: "Qwen3-0.6B"
+  catalog_embedding_model: "Qwen3-Embedding-0.6B"
+  catalog_reranker_model: "BGE-Reranker-V2-M3"
+  # Model deployment timeout (seconds)
+  deploy_timeout: 600
+  # Model inference timeout (seconds)
+  inference_timeout: 60
+
+  # Inference backend versions keyed by "<platform>_<backend>", where the
+  # platform is derived from gpu.type (nvidia -> cuda, amd -> rocm,
+  # ascend -> cann); a plain backend name applies to every platform.
+  # A missing or empty entry lets the server pick its default version.
+  # One config can hold versions for every platform at once — CI jobs for
+  # different GPUs share the file and differ only in --gpu-type. Single
+  # entries can be overridden from the command line without editing this
+  # file: --backend-version vLLM=v0.11.0 (repeatable).
+  backend_versions: {}
+  # backend_versions:
+  #   cuda_vLLM: "v0.11.0"
+  #   cuda_SGLang: "v0.5.2"
+  #   rocm_vLLM: "v0.11.0"
+  #   cann_vLLM: "v0.11.0"
+  #   cann_SGLang: "v0.5.2"
+  
+  # Multimodal test models
+  multimodal:
+    image: "Tongyi-MAI/Z-Image-Turbo"
+    tts: "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    asr: "Qwen/Qwen3-ASR-0.6B"
+    # Voice used by the TTS inference check; must be supported by the
+    # configured TTS model (Qwen3-TTS: vivian, serena, uncle_fu, dylan,
+    # eric, ryan, aiden, ono_anna, sohee)
+    tts_voice: "vivian"
+
+# Worker configuration
+worker:
+  # DigitalOcean configuration
+  digitalocean:
+    enabled: false
+    api_token: ""
+    region: "nyc1"
+    size: "g-2vcpu-8gb"
+    
+  # Kubernetes configuration
+  kubernetes:
+    enabled: false
+    kubeconfig: "~/.kube/config"
+    namespace: "gpustack"
+
+# Provider configuration (for provider tests)
+providers:
+  doubao:
+    enabled: false
+    api_key: ""
+  
+  qwen:
+    enabled: false
+    api_key: ""
+  
+  openai:
+    enabled: false
+    api_key: ""
+    endpoint: "https://api.openai.com/v1"
+
+# Upgrade test configuration
+upgrade:
+  # Version after upgrade
+  to_version: "2.3.0"
+  # New version image
+  to_image: "gpustack/gpustack:v2.3.0"
+  # Version before upgrade (single upgrade path)
+  from_version: "2.0.3"
+  # Old version image
+  from_image: "gpustack/gpustack:v2.0.3"
+  # Multiple starting versions: the upgrade tests run once per entry, so a
+  # single pytest run covers every path below. Takes precedence over the
+  # single from_version/from_image pair above.
+  from_versions: []
+  # from_versions:
+  #   - version: "2.0.3"
+  #     image: "gpustack/gpustack:v2.0.3"
+  #   - version: "2.2.0"
+  #     image: "gpustack/gpustack:v2.2.0"
+  # External database upgrade tests can use their own versions; any field
+  # left empty falls back to the shared values above. The databases map
+  # overrides the starting versions per database (postgres, mysql,
+  # opengauss, oceanbase); a database without an entry falls back to the
+  # shared external_db from_versions.
+  external_db:
+    from_versions: []
+    to_version: ""
+    to_image: ""
+    databases: {}
+  # external_db:
+  #   from_versions:
+  #     - version: "2.2.0"
+  #       image: "gpustack/gpustack:v2.2.0"
+  #   to_version: "2.3.0"
+  #   to_image: "gpustack/gpustack:v2.3.0"
+  #   databases:
+  #     postgres:
+  #       - version: "2.1.2"
+  #         image: "gpustack/gpustack:v2.1.2"
+  #     mysql:
+  #       - version: "2.0.3"
+  #         image: "gpustack/gpustack:v2.0.3"
+  # Pre-v2.0 starting versions for the legacy SQLite→PostgreSQL data
+  # migration test (GPUSTACK_DATA_MIGRATION=true), one leg per entry.
+  # Empty disables the suite; never list v2.x versions here.
+  legacy_from_versions: []
+  # legacy_from_versions:
+  #   - version: "0.7.1"
+  #     image: "gpustack/gpustack:v0.7.1"
+
+# Helm installation/upgrade suites (k3s cluster). The k3s provisioner
+# installs a disposable cluster with the official script on the SSH host
+# (traefik disabled: its LoadBalancer competes with the bundled Higress
+# gateway for 80/443) and removes it on teardown; "existing" reuses a k3s
+# already on the host and only manages the chart releases. gpu_vendors
+# must name the host's accelerator (e.g. nvidia) on a GPU-only host —
+# otherwise no worker DaemonSet schedules at all.
+helm:
+  enabled: false
+  provision: "k3s"               # k3s or existing
+  host: ""                       # e.g. user@192.168.1.102; empty = local
+  port: 22
+  chart: "oci://registry-1.docker.io/gpustack/gpustack-chart"
+  chart_version: ""              # empty = derived from upgrade.to_version
+  release: "gpustack-server"
+  namespace: "gpustack-system"
+  gpu_vendors: ""                # e.g. "nvidia"; empty = CPU worker only
+  values_file: ""
+  k3s_version: "v1.30.4+k3s1"
+  helm_version: "v3.18.4"
+  disable_traefik: true
+  install_timeout: 1800
+
+# GPU Service (gpu_instances) suite. "helm" installs the full chart stack
+# on the Helm suite's cluster and registers that cluster for GPU Service
+# through the product's registration flow (requires helm.enabled);
+# "existing" attaches to the configured server whose GPU-Service cluster
+# is already registered.
+gpu_service:
+  enabled: false
+  provision: "existing"          # helm or existing
+  server_url: ""                 # existing mode; empty = server.url
+  cluster_id: 0                  # existing mode; 0 = first GPU-Service cluster
+  instance_type: ""              # empty prefers a CPU-only type, then first
+  instance_image: "nginx:alpine"
+  create_timeout: 600
+  transition_timeout: 300
+
+# Test behavior configuration
+test:
+  # Clean up resources after tests
+  cleanup: true
+  # Retry count
+  retry_count: 2
+  # Retry interval (seconds)
+  retry_interval: 10
+  # Release manifest directory for CI and archival.
+  # Use /tmp/gpustack-e2e-artifacts to keep manifests outside the repository.
+  artifacts_dir: "./e2e-artifacts"
+  # Attach model instance logs to Allure on test failure
+  save_logs_on_failure: true
+
+# Monitoring configuration
+monitoring:
+  # Grafana URL (for dashboard verification)
+  grafana_url: ""
+  # Prometheus URL
+  prometheus_url: ""
+
+# Airgap offline-deployment sandbox (tests/installation/test_airgap.py).
+# Disabled by default; the suite skips itself when not configured.
+# The sandbox runs on a single NVIDIA GPU host over SSH and needs ~100GB
+# free on a real (ext4/xfs) filesystem at data_dir.
+airgap:
+  enabled: false
+  # SSH target of the GPU host, e.g. user@192.168.1.101
+  host: ""
+  port: 22
+  sandbox_dir: "~/airgap-sandbox"
+  data_dir: "~/airgap-data"
+  # Version under test
+  version:
+    gpustack_tag: "v2.1.1rc1"
+    cuda_version: "12.9"
+    vllm_version: "0.17.1"
+  # Optional newer triple for the version-switch (offline upgrade) test;
+  # leave gpustack_tag empty to skip it
+  upgrade_to:
+    gpustack_tag: ""
+    cuda_version: ""
+    vllm_version: ""
+  model_repo: "Qwen/Qwen3.5-0.8B"
+  model_name: "qwen35-airgap"
+  container_name: "gpustack-test"
+  bootstrap_password: "123456"
+  # Low by default: the sandbox shares the host GPU with other workloads
+  gpu_mem_util: 0.25
+  registry_port: 5000
+  ui_port: 8080
+  # Override when the SSH host name is not the routable UI address
+  server_url: ""
+  # false (default): reuse a healthy sandbox from a previous round when it
+  # already runs the configured version, so iterating on single cases is
+  # fast. true: always run the full clean round (offline fresh-install
+  # path) — set for release-regression lanes.
+  fresh_round: false
+
+# Engine soak model deployment. Empty repo_id/source/timeout inherit the
+# models settings. managed deploys from the repository; existing attaches to
+# the running deployment identified by name without modifying it.
+soak:
+  deployment:
+    mode: "managed"              # managed or existing
+    repo_id: ""
+    source: ""
+    name: ""
+    backend_parameters: []
+    env: {}
+    gpu_selector: {}
+    worker_selector: {}
+    deploy_timeout: 0
+    detector_recovery_timeout: 420

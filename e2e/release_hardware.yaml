@@ -1,0 +1,50 @@
+# Hardware routing contract for engine release validation.
+#
+# One route per physical self-hosted runner machine (or homogeneous
+# group). The planner matches a catalog coordinate's
+# (accelerator, accelerator_variant, platform) against `match` and
+# resolves the GitHub runner label plus the machine's GPU facts; a
+# coordinate with no route is planned as NO_HARDWARE instead of being
+# sent to a label that does not exist.
+#
+# A machine appears here only when a self-hosted runner with that label
+# actually exists; one physical GPU machine must host exactly one
+# runner of this workflow (see the concurrency notes in the workflow).
+routes:
+  - match:
+      accelerator: cuda
+      accelerator_variant: ""
+      platform: linux/amd64
+    runner_label: gpu-cuda-4090
+    gpu_type: nvidia
+    docker_runtime: nvidia
+    gpu_model: NVIDIA GeForce RTX 4090
+    compute_capability: "8.9"
+    # Reuse the machine-wide model cache on the /data NFS share and keep
+    # run-local data under /local_data on the root LV.
+    cache_dir: /data/gpustack_cache
+    data_dir: /local_data/gpustack-e2e
+    min_free_gb: 50
+
+  - match:
+      accelerator: rocm
+      accelerator_variant: ""
+      platform: linux/amd64
+    runner_label: gpu-rocm
+    gpu_type: amd
+    # Set to the runtime the machine actually registered (e.g. rocm).
+    docker_runtime: rocm
+    cache_dir: /data/gpustack-e2e/cache
+    data_dir: /data/gpustack-e2e/data
+    min_free_gb: 50
+
+  - match:
+      accelerator: cann
+      accelerator_variant: 910b
+      platform: linux/arm64
+    runner_label: gpu-ascend-910b
+    gpu_type: ascend
+    docker_runtime: ascend
+    cache_dir: /data/gpustack-e2e/cache
+    data_dir: /data/gpustack-e2e/data
+    min_free_gb: 50
