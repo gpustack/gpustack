@@ -1688,3 +1688,79 @@ async def test_sglang_placement_respects_instance_routing_generation(catalog):
         layout.validate_runtime_port_demand(instance, ["--dp=4"])
     with pytest.raises(ValueError, match="attention DP"):
         layout.validate_runtime_port_demand(instance, ["--attn-dp-size=2"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "widths",
+    [[3, 3], [3, 2], [3, 3, 3], [3, 3, 2]],
+    ids=["3+3", "3+2", "3+3+3", "3+3+2"],
+)
+async def test_manual_fixed_tp_in_run_command_selects_equal_subset(
+    config, monkeypatch, catalog, widths
+):
+    workers = [
+        linux_nvidia_4_4080_16gx4(),
+        linux_nvidia_4_4080_16gx4(),
+        linux_nvidia_4_4080_16gx4(),
+    ][: len(widths)]
+    for idx, (worker, width) in enumerate(zip(workers, widths), start=1):
+        worker.id = idx
+        worker.name = chr(ord("a") + idx - 1)
+        worker.system_principal_id = idx
+        worker.status.gpu_devices = worker.status.gpu_devices[:width]
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = 52 << 30
+    ids = [
+        f"{worker.name}:cuda:{gpu.index}"
+        for worker in workers
+        for gpu in worker.status.gpu_devices
+    ]
+    monkeypatch.setattr(
+        scheduler.BackendFrameworkFilter,
+        "filter",
+        AsyncMock(side_effect=lambda candidates: (candidates, [])),
+    )
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        "gpustack.scheduler.port_budget.worker_port_snapshots",
+        AsyncMock(return_value=snapshots),
+    )
+    model = Model(
+        name="fixed-tp-subset",
+        source="huggingface",
+        huggingface_repo_id="test/model",
+        categories=["llm"],
+        backend=BackendEnum.SGLANG,
+        distributed_inference_across_workers=True,
+        run_command="--model-path {{model_path}} --tp=2 --pp-size=2",
+        backend_parameters=["--mem-fraction-static=0.5"],
+        gpu_selector=GPUSelector(gpu_ids=ids, gpus_per_replica=4),
+        env={
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30),
+            "GPUSTACK_MODEL_RAM_CLAIM": str(1 << 30),
+        },
+    )
+    session = AsyncMock()
+    session.in_transaction = lambda: False
+    candidate, messages = await scheduler.find_candidate(
+        session,
+        config,
+        model,
+        workers,
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate, messages
+    members = [candidate, *(candidate.subordinate_workers or [])]
+    assert len(members) == 2
+    assert [len(m.gpu_indexes) for m in members] == [2, 2]
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    assert not candidate.overcommit
