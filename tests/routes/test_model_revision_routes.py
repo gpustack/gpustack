@@ -1121,3 +1121,23 @@ async def test_a_role_clearing_its_inherited_parameters_restarts(
     )
 
     assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+async def test_list_model_revisions_skips_row_query_for_oversized_page(setup):
+    setup.session.exec = AsyncMock(return_value=SimpleNamespace(one=lambda: 3))
+
+    result = await routes.list_model_revisions(
+        setup.session,
+        setup.ctx,
+        1,
+        page=999_999_999_999_999_999,
+        perPage=20,
+    )
+
+    assert result.items == []
+    assert result.pagination.page == 999_999_999_999_999_999
+    assert result.pagination.perPage == 20
+    assert result.pagination.total == 3
+    assert result.pagination.totalPage == 1
+    assert setup.session.exec.await_count == 1

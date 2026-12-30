@@ -822,15 +822,17 @@ async def get_usage_details(
     query = _build_details_query(user, ctx, params)
     summary = _summary_from_row(await _get_first_row(session, query.summary_statement))
 
-    items_statement = query.items_statement.offset(
-        (params.page - 1) * params.perPage
-    ).limit(params.perPage)
-    rows = await _get_rows(session, items_statement)
+    total = summary.requests
+    offset = (params.page - 1) * params.perPage
+    if offset >= total:
+        rows = []
+    else:
+        items_statement = query.items_statement.offset(offset).limit(params.perPage)
+        rows = await _get_rows(session, items_statement)
     org_info_by_id = await _org_info_for(session, rows)
     items = [_build_item(row, org_info_by_id) for row in rows]
     await _EntityExistence().resolve(session, items)
 
-    total = summary.requests
     return UsageDetailsResponse(
         pagination=Pagination(
             page=params.page,
