@@ -1361,6 +1361,8 @@ async def test_manual_pipeline_prefers_balanced_free_vram(
         ([52, 52], "a", True, {}, "ba"),
         ([52, 52], "a", True, CHECK_OFF, "ba"),
         ([80, 52, 51], "a", True, CHECK_OFF, "ba"),
+        ([52, 51, 50], "ab", True, CHECK_OFF, "ca"),
+        ([52, 51, 50], "ab", True, {**CHECK_OFF, "GPUSTACK_MAIN_WORKER": "a"}, None),
         ([52, 52], "a", True, {"GPUSTACK_MAIN_WORKER": "other"}, "ba"),
         ([52, 51], "a", True, {"GPUSTACK_MAIN_WORKER": " a "}, None),
         ([80, 52, 51], "b", True, {"GPUSTACK_MAIN_WORKER": "b"}, None),
@@ -1414,6 +1416,36 @@ async def test_manual_router_keeps_engine_only_workers_as_followers(
     assert follower.computed_resource_claim.ram == GIB
     assert candidate.computed_resource_claim.vram_utilization == 0.5
     assert follower.computed_resource_claim.vram_utilization == 0.5
+    assert not candidate.overcommit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True], ids=["no-ram", "busy-gpus"])
+async def test_manual_router_promotion_with_an_ineligible_extra_worker(config, busy):
+    workers = _workers_of({"a": (2, 52), "b": (2, 51), "c": (2, 50)})
+    workers[0].system_reserved.ram = workers[0].status.memory.total - GIB
+    if not busy:
+        workers[2].system_reserved.ram = workers[2].status.memory.total
+    selector = _selector(
+        config,
+        workers,
+        {"c": [0.9, 0.9]} if busy else {},
+        2 * GIB,
+        0.5,
+        parameters=["--attn-dp-size=2"],
+        managed_sglang=True,
+        run_command="--tp={{gpu_count}} --pp-size=2",
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+    selector._model.env.update(CHECK_OFF, GPUSTACK_MODEL_RAM_CLAIM=str(GIB))
+
+    [candidate] = await selector.select_candidates(workers)
+    [follower] = candidate.subordinate_workers
+    assert candidate.worker.name == "b"
+    assert follower.worker_name == "a"
+    assert candidate.computed_resource_claim.ram == GIB + ROUTER_DEFAULT_MEMORY
+    assert follower.computed_resource_claim.ram == GIB
     assert not candidate.overcommit
 
 
