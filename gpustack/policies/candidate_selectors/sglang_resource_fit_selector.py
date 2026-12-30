@@ -117,8 +117,8 @@ def reserve_sglang_smg_ram(
 
 
 def format_sglang_smg_ram_message(
-    candidates,
-    selector,
+    candidates: List[ModelInstanceScheduleCandidate],
+    selector: ScheduleCandidatesSelector,
     *,
     router_memory: Optional[int] = None,
 ) -> str:
@@ -149,8 +149,8 @@ def format_sglang_smg_ram_message(
         worker_name, total_ram, available_ram = entries[0]
         return (
             f"The primary Worker {worker_name} requires an additional "
-            f"{reserve_gib:g} GiB of RAM for SMG ({byte_to_gib(total_ram)} GiB total, "
-            f"but only {byte_to_gib(available_ram)} GiB is allocatable)."
+            f"{reserve_gib:g} GiB of RAM for SMG ({byte_to_gib(total_ram):g} GiB total, "
+            f"but only {byte_to_gib(available_ram):g} GiB is allocatable)."
         )
     if entries:
         max_named = 3
@@ -170,6 +170,11 @@ def format_sglang_smg_ram_message(
         f"The primary Worker requires an additional "
         f"{reserve_gib:g} GiB of RAM for SMG."
     )
+
+
+def _worker_gpu_count(worker: Worker) -> int:
+    """Return the number of reported GPU devices on a Worker, or 0 if unavailable."""
+    return len(worker.status.gpu_devices or []) if worker.status else 0
 
 
 logger = logging.getLogger(__name__)
@@ -1138,11 +1143,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             key = worker.id if worker.id is not None else worker.name
             if available_keys is not None and key not in available_keys:
                 return False
-            width = len(worker.status.gpu_devices)
-            return split_stages or len(pins.get(worker.name, [])) == width
+            width = _worker_gpu_count(worker)
+            return width > 0 and (
+                split_stages or len(pins.get(worker.name, [])) == width
+            )
 
         preferred = ((self._model.env or {}).get("GPUSTACK_MAIN_WORKER") or "").strip()
-        if preferred in self._selected_gpu_workers:
+        if (
+            preferred
+            and self._selected_gpu_workers
+            and preferred in self._selected_gpu_workers
+        ):
             for index, worker in enumerate(workers):
                 if worker.name != preferred:
                     continue
@@ -1161,14 +1172,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 return [worker, *workers[:index], *workers[index + 1 :]]
             return workers
 
-        lead_width = len(workers[0].status.gpu_devices)
+        lead_width = _worker_gpu_count(workers[0])
         exact_total = (
             self._gpu_count is not None
-            and sum(len(w.status.gpu_devices) for w in workers) == self._gpu_count
+            and sum(_worker_gpu_count(w) for w in workers) == self._gpu_count
         )
         for require_lead_width in (True, False) if exact_total else (True,):
             for index, worker in enumerate(workers):
-                if require_lead_width and len(worker.status.gpu_devices) != lead_width:
+                if require_lead_width and _worker_gpu_count(worker) != lead_width:
                     continue
                 if is_eligible(worker) and self._manual_worker_ram_fits(
                     worker, fraction, gpu_type, reserve_router=True

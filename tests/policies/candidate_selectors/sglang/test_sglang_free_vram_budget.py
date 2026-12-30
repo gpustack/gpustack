@@ -1843,10 +1843,10 @@ def test_format_sglang_smg_ram_message_multi_candidate_summary(config):
 @pytest.mark.parametrize(
     "order, ram_gib_by_name, env, expected_worker, expected_avail",
     [
-        (("a", "b"), {"a": 0, "b": 1}, {}, "a", "0.0 GiB"),
-        (("b", "a"), {"a": 0, "b": 1}, {}, "b", "1.0 GiB"),
-        (("a", "b"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0.0 GiB"),
-        (("b", "a"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0.0 GiB"),
+        (("a", "b"), {"a": 0, "b": 1}, {}, "a", "0 GiB"),
+        (("b", "a"), {"a": 0, "b": 1}, {}, "b", "1 GiB"),
+        (("a", "b"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0 GiB"),
+        (("b", "a"), {"a": 0, "b": 64}, {"GPUSTACK_MAIN_WORKER": "a"}, "a", "0 GiB"),
     ],
     ids=["no-host-ab", "no-host-ba", "pinned-a-ab", "pinned-a-ba"],
 )
@@ -1876,8 +1876,44 @@ async def test_manual_router_overcommit_fallback_rejects_when_no_worker_fits_and
     messages = " ".join(selector.get_messages())
     assert "RAM for SMG" in messages
     assert f"Worker {expected_worker}" in messages
-    assert "3.0 GiB" in messages
+    assert "3 GiB" in messages
     assert expected_avail in messages
+
+
+def test_promote_manual_router_primary_handles_missing_status_and_selection(config):
+    """Promotion handles None worker status and None _selected_gpu_workers cleanly."""
+    workers = _workers_of({"a": (2, 52), "b": (2, 52)})
+    workers[0].status = None
+    selector = _selector(
+        config,
+        workers,
+        {},
+        2 * GIB,
+        0.5,
+        parameters=["--tp=2", "--pp-size=2", "--attn-dp-size=2"],
+        managed_sglang=True,
+        distributed_inference_across_workers=True,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers[1:]), gpus_per_replica=4),
+    )
+    selector._selected_gpu_workers = None
+    selector._model.env["GPUSTACK_MAIN_WORKER"] = "a"
+
+    ranked = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked] == ["a", "b"]
+
+    selector._selected_gpu_workers = ["a", "b"]
+    selector._selected_gpu_indexes_by_gpu_type_and_worker = {"cuda": {"b": [0, 1]}}
+    ranked_pinned = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_pinned] == ["a", "b"]
+
+    selector._model.env.pop("GPUSTACK_MAIN_WORKER")
+    ranked_auto = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_auto] == ["a", "b"]
+
+    # With exact_total False -> True across remaining reported GPUs, valid Worker promotes.
+    selector._gpu_count = 2
+    ranked_exact = selector._promote_manual_router_primary(workers, 0.5, "cuda")
+    assert [w.name for w in ranked_exact] == ["b", "a"]
 
 
 @pytest.mark.asyncio
