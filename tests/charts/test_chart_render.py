@@ -1916,28 +1916,64 @@ class TestImagePullSecret:
 
 
 @pytest.mark.parametrize(
-    "override,nvidia,mthreads,denglin",
+    "override,nvidia,mthreads,denglin,ascend",
     [
-        (None, "nvidia", "mthreads", "dlrt"),
-        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
+        (None, "nvidia", "mthreads", "dlrt", "ascend"),
+        (
+            "global.manufacturers.nvidia.runtimeName=runc",
+            "runc",
+            "mthreads",
+            "dlrt",
+            "ascend",
+        ),
         (
             "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
             "nvidia",
             "mt",
             "dlrt",
+            "ascend",
         ),
-        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
-        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
-        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.denglin.runtimeName=dl",
+            "nvidia",
+            "mthreads",
+            "dl",
+            "ascend",
+        ),
+        (
+            "global.manufacturers.nvidia.runtimeName=",
+            None,
+            "mthreads",
+            "dlrt",
+            "ascend",
+        ),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt", "ascend"),
         (
             "global.manufacturers.nvidia.runtimeInjectsDriver=false",
             None,
             "mthreads",
             "dlrt",
+            "ascend",
+        ),
+        (
+            "global.manufacturers.ascend.runtimeInjectsDriver=false",
+            "nvidia",
+            "mthreads",
+            "dlrt",
+            None,
+        ),
+        (
+            "global.manufacturers.ascend.runtimeName=hpu",
+            "nvidia",
+            "mthreads",
+            "dlrt",
+            "hpu",
         ),
     ],
 )
-def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+def test_worker_runtime_classes_match_operator(
+    override, nvidia, mthreads, denglin, ascend
+):
     overrides = ["--set", override] if override else []
     docs = render(
         "--set",
@@ -1958,10 +1994,17 @@ def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, dengl
         ("nvidia", nvidia),
         ("mthreads", mthreads),
         ("denglin", denglin),
+        ("ascend", ascend),
     ):
         pod = pods[f"gpustack-worker-{vendor}"]
         if expected is None:
-            assert vendor not in classes
+            # A row that stopped justifying a RuntimeClass has none created.
+            # Ascend is the exception: its runtimeInjectsDevices field still
+            # creates the class, the worker only stops naming it.
+            if vendor == "ascend":
+                assert "ascend" in classes
+            else:
+                assert vendor not in classes
             assert "runtimeClassName" not in pod
             continue
         runtime = pod["runtimeClassName"]
@@ -1969,8 +2012,6 @@ def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, dengl
         assert classes[runtime] == expected
     assert "runtimeClassName" not in pods["gpustack-worker"]
     assert "runtimeClassName" not in pods["gpustack-worker-amd"]
-    assert "ascend" in classes
-    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
 
 
 class TestWorkerEnvironment:
@@ -2006,6 +2047,48 @@ class TestWorkerEnvironment:
         }
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
+
+    def test_the_ascend_worker_selects_device_zero_for_runtime_injection(self):
+        # The Ascend container runtime injects the driver and the 950
+        # generation's UB user-space libraries (liburma) only into a pod that
+        # names its devices, and it accepts integers and a-b ranges only:
+        # "all" aborts container creation. One id activates detection of
+        # every NPU because DCMI enumerates through the manager device, so
+        # the worker asks for device 0 instead of every device node.
+        #
+        # Mirrored deployment fills every env name this pod carries into the
+        # model pods it deploys; a device-selection variable would pin a
+        # class-carrying model pod to device 0 instead of the scheduler's
+        # allocation. The pod env replaces the image's ignore list (the
+        # ascend worker carries no NVIDIA MIG declarations, so the
+        # replacement drops nothing) and names the one variable this vendor
+        # block introduces.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia,ascend}",
+        )
+        daemonsets = {
+            doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "DaemonSet"
+        }
+        vendor = daemonsets["gpustack-worker-ascend"]["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        env = {entry["name"]: entry.get("value") for entry in vendor["env"]}
+        assert env.get("ASCEND_VISIBLE_DEVICES") == "0"
+        assert (
+            env.get("GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS")
+            == "ASCEND_VISIBLE_DEVICES"
+        )
+        for name in ("gpustack-worker", "gpustack-worker-nvidia"):
+            container = daemonsets[name]["spec"]["template"]["spec"]["containers"][0]
+            names = {entry["name"] for entry in container["env"]}
+            assert "ASCEND_VISIBLE_DEVICES" not in names
+            assert (
+                "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS"
+                not in names
+            )
 
     def test_the_denglin_worker_runs_under_the_dlrt_class(self):
         # Denglin's container runtime handler is registered as the dlrt class,
