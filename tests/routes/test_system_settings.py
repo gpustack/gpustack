@@ -538,6 +538,20 @@ async def test_concurrent_first_starts_preserve_deployment_identity(session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("locked", [None, _row(format_version=2), _row(value=[])])
+async def test_incompatible_deployment_binding_rolls_back_locked_read(session, locked):
+    session.get.side_effect = [_row(), locked]
+    with pytest.raises(ConflictException) as error:
+        await storage.suspend_rows(
+            session, ["authentication"], sso_binding={"cas": {"cas_server_url": SECRET}}
+        )
+    assert error.value.message == storage.INCOMPATIBLE
+    assert session.get.call_args.kwargs["with_for_update"]
+    session.rollback.assert_awaited_once()
+    session.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["execute", "commit"])
 async def test_suspend_failure_rolls_back_without_database_details(
     session, operation, caplog

@@ -321,6 +321,9 @@ async def suspend_rows(
             await _record_deployment_binding(session, sso_binding)
         await session.execute(statement)
         await session.commit()
+    except ConflictException:
+        await session.rollback()
+        raise
     except SQLAlchemyError as exc:
         await session.rollback()
         logger.error(

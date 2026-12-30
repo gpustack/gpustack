@@ -14,6 +14,10 @@ SSO’yu etkinleştirmeden veya sağlayıcıyı değiştirmeden önce ayrı bir 
 
 ## SSO yapılandırmasını dağıtım seçeneklerinden Ayarlar'a taşıma { #move-sso-from-deployment-options-to-settings }
 
+Taşımadan önce grup eşitlemeyi, TLS sertifikası doğrulamasını atlama seçeneğini (`--external-auth-insecure-skip-tls-verify`) veya özel `--saml-security` ayarlarını kullanıp kullanmadığınızı kontrol edin. Ayarlar bu seçenekleri desteklemez. Kimlik sağlayıcı URL'leri HTTPS kullanmalı ve sorgu parametresi içermemelidir. Bu seçeneklere, HTTP'ye veya sorgu parametrelerine ihtiyacınız varsa SSO'yu dağıtım seçenekleriyle yönetmeye devam edin.
+
+Salt okunur yükseltme sırasında kimlik sağlayıcıyı ve kullanıcı adı eşlemesini değiştirmeyin. Kayıtlı bilgilerle çakışma olursa sunucu başlatılamaz. Yükseltmeye devam etmeden önce önceki seçenekleri geri yükleyip sunucuyu yeniden başlatın.
+
 1. **SSO seçeneklerini kaldırmadan önce** yeni GPUStack sürümünü mevcut seçeneklerle en az bir kez başlatın. Aşamalı yükseltmede önce tüm sunucuları yükseltin ve SSO seçeneklerini koruyarak `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` kısıtlamasını kaldırın. GPUStack, dağıtım sırlarını kopyalamadan etkin kimlik sağlayıcıyı ve kullanıcı adı eşlemesini kaydeder.
 2. Yerel yönetici olarak oturum açın. Dağıtımdaki tüm SSO seçeneklerini kaldırın ve sunucuları yeniden başlatın. Ayarlar'da SSO'yu etkinleştirene kadar SSO ile yeni oturum açılamaz.
 3. **Ayarlar > Kimlik doğrulama ve SSO** bölümünde aynı yapılandırmayı girin veya gözden geçirin, eksik kimlik bilgilerini ekleyin, SSO'yu etkinleştirip kaydedin. Mevcut bir hesapla oturum açmayı doğrulayın.

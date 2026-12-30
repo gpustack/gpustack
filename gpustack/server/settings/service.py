@@ -67,15 +67,18 @@ def _read_only() -> bool:
 
 async def suspend_deployment_settings(session: AsyncSession, cfg: Config) -> None:
     """Call after migration, before the server starts serving requests."""
+    from gpustack.server.settings.authentication import (
+        deployment_binding,
+        deployment_binding_conflicts,
+    )
+
     managed = {
         spec.key: fields
         for spec in registered_groups().values()
         if (fields := _locked_by(cfg, spec))
     }
+    binding = deployment_binding(cfg) if "authentication" in managed else {}
     if not _read_only():
-        from gpustack.server.settings.authentication import deployment_binding
-
-        binding = deployment_binding(cfg) if "authentication" in managed else {}
         await suspend_rows(session, list(managed), sso_binding=binding)
         return
 
@@ -83,7 +86,11 @@ async def suspend_deployment_settings(session: AsyncSession, cfg: Config) -> Non
     # replicas still serving traffic, including when this replica rolls back.
     for key, fields in managed.items():
         row = await load_row(session, key)
-        if row is not None and not row.suspended:
+        if row is None:
+            continue
+        if not row.suspended or (
+            key == "authentication" and deployment_binding_conflicts(row.value, binding)
+        ):
             raise RuntimeError(
                 f"Read-only settings conflict for {key} with deployment fields "
                 f"{', '.join(fields)}. Restore the previous deployment inputs."

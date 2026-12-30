@@ -176,8 +176,31 @@ def _cas_endpoint(path: str) -> str:
     return "/" + path.lstrip("/")
 
 
+def _normalize_identity(identity: dict) -> dict:
+    # Empty attribute names use the same login defaults as omitted mappings.
+    # Keep boolean options such as oidc_skip_userinfo=False intact.
+    return {k: None if v == "" else v for k, v in identity.items()}
+
+
 def _identity(values: dict) -> dict:
-    return {k: values.get(k) for k in _IDENTITY[values["provider"]]}
+    keys = _IDENTITY[values["provider"]]
+    return _normalize_identity({k: values.get(k) for k in keys})
+
+
+def _recorded_bindings(values: dict, key: str) -> dict:
+    return {
+        provider: _normalize_identity(identity) if identity is not None else None
+        for provider, identity in values.get(key, {}).items()
+    }
+
+
+def deployment_binding_conflicts(values: dict, binding: dict) -> bool:
+    """A read-only Server cannot replace a suspended provider's recorded identity."""
+    recorded = _recorded_bindings(values, "_deployment_bindings")
+    return any(
+        recorded.get(provider) is not None and recorded[provider] != identity
+        for provider, identity in binding.items()
+    )
 
 
 def deployment_binding(cfg: Config) -> dict:
@@ -186,16 +209,25 @@ def deployment_binding(cfg: Config) -> dict:
     provider = values.get("provider")
     if not provider:
         return {}
-    if provider == "cas":
-        try:
+    try:
+        if provider == "oidc":
+            # Match ID token validation without trusting unvalidated discovery URLs.
+            discovery = cfg.openid_configuration or {}
+            issuer = discovery.get("issuer") or values["oidc_issuer"]
+            _validate_url(issuer)
+            values["oidc_issuer"] = issuer
+        elif provider == "cas":
             values["cas_validate_endpoint"] = _cas_endpoint(
                 values["cas_validate_endpoint"] or "/p3/serviceValidate"
             )
-        except ValueError:
-            # A legacy path may include a query string. Do not persist it or
-            # trust an earlier binding for this provider.
-            return {provider: None}
+    except ValueError:
+        # Never persist a sensitive URL or leave an earlier identity trusted.
+        return {provider: None}
     return {provider: _identity(values)}
+
+
+def _same_discovery_url(left: str, right: str) -> bool:
+    return left.removesuffix("/") == right.removesuffix("/")
 
 
 def _merge(*, current: dict, changes: dict) -> dict:
@@ -203,7 +235,13 @@ def _merge(*, current: dict, changes: dict) -> dict:
     if not changes.keys() <= _fields(provider):
         raise InvalidException(message="Unexpected fields for this SSO provider")
     keep = _COMMON if current.get("provider") != provider else _fields(provider)
-    return {**{k: v for k, v in current.items() if k in keep}, **changes}
+    merged = {**{k: v for k, v in current.items() if k in keep}, **changes}
+    issuer = changes.get("oidc_issuer")
+    previous = current.get("oidc_issuer")
+    # Retain the bound credential when only the discovery URL spelling changes.
+    if previous and isinstance(issuer, str) and _same_discovery_url(previous, issuer):
+        merged["oidc_issuer"] = previous
+    return merged
 
 
 def _validate_url(url: str) -> None:
@@ -289,12 +327,14 @@ async def _discover(values: dict, current: dict) -> dict:
             f"{issuer.rstrip('/')}/.well-known/openid-configuration"
         )
         doc = response.json()
-    if doc["issuer"] != issuer:
+    published = doc["issuer"]
+    _validate_url(published)
+    if not _same_discovery_url(published, issuer):
         raise ValueError("OIDC issuer mismatch")
     required = {"authorization_endpoint", "token_endpoint", "jwks_uri"}
     if not values.get("oidc_skip_userinfo"):
         required.add("userinfo_endpoint")
-    endpoints = {"issuer": issuer}
+    endpoints = {"issuer": published}
     for key in required | {"userinfo_endpoint", "end_session_endpoint"}:
         if key not in required and not doc.get(key):
             continue
@@ -418,7 +458,7 @@ async def _prepare(*, session, cfg: Config, current: dict, candidate: dict) -> d
     values = candidate.copy()
     # A suspended online identity alone cannot attest to the deployment's IdP.
     key = "_deployment_bindings" if current.get("_suspended") else "_bindings"
-    values["_bindings"] = dict(current.get(key, {}))
+    values["_bindings"] = _recorded_bindings(current, key)
     try:
         for field in _URL_FIELDS:
             if values.get(field):
@@ -436,6 +476,7 @@ async def _prepare(*, session, cfg: Config, current: dict, candidate: dict) -> d
         elif provider == "oidc":
             cfg._validate_oidc_issuer_config(values["oidc_issuer"])
             values["_openid_configuration"] = await _discover(values, current)
+            values["oidc_issuer"] = values["_openid_configuration"]["issuer"]
         elif provider == "saml":
             _validate_saml(_online_config(cfg, values))
         else:
@@ -520,7 +561,7 @@ async def resolve_authentication(session, cfg: Config) -> tuple[Optional[int], C
     revision, values = record
     if values["enabled"]:
         provider = values["provider"]
-        if values.get("_bindings", {}).get(provider) != _identity(values):
+        if _recorded_bindings(values, "_bindings").get(provider) != _identity(values):
             raise InvalidException(message="SSO identity binding unavailable")
         if provider == "oidc" and not values.get("_openid_configuration"):
             raise InvalidException(message="SSO discovery unavailable")

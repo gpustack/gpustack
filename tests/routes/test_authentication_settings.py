@@ -690,6 +690,8 @@ async def test_oidc_discovery_binding_and_credentials(db):
     "override",
     [
         {"issuer": "https://other.example"},
+        {"issuer": ISSUER + "/other"},
+        {"issuer": ISSUER + "//"},
         {"token_endpoint": "https://[::ffff:169.254.169.254]/token"},
         {"authorization_endpoint": "https://user:secret@identity.example/authorize"},
         {"jwks_uri": "http://identity.example/keys"},
@@ -837,6 +839,86 @@ async def test_adopt_deployment_identity_with_existing_accounts(
     revision, active = await sso.resolve_authentication(db, db.cfg)
     assert revision == view.revision
     assert active.external_auth_type == db.account
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published, entered", [("/", ""), ("/", "/"), ("", "/")])
+async def test_adopt_published_oidc_issuer(db, monkeypatch, published, entered):
+    db.discovery["issuer"] = ISSUER + published
+    cfg = _deployment(db, monkeypatch, OIDC)
+    db.account = "OIDC"
+    await service.suspend_deployment_settings(db, cfg)
+    assert not db.outbound
+    assert cfg.oidc_issuer == ISSUER
+    view = await db.save(**{**OIDC, "oidc_issuer": ISSUER + entered})
+    assert view.value["oidc_issuer"] == db.discovery["issuer"]
+    assert db.row.value["_bindings"]["oidc"]["oidc_issuer"] == db.discovery["issuer"]
+    _, active = await sso.resolve_authentication(db, db.cfg)
+    assert (
+        active.oidc_issuer
+        == active.openid_configuration["issuer"]
+        == db.discovery["issuer"]
+    )
+    # Re-entering the same provider URL must not require replacing its secret.
+    await db.save(oidc_issuer=ISSUER + entered)
+
+
+@pytest.mark.asyncio
+async def test_unusable_published_issuer_does_not_leave_a_trusted_binding(
+    db, monkeypatch
+):
+    cfg = _deployment(db, monkeypatch, OIDC)
+    db.account = "OIDC"
+    await service.suspend_deployment_settings(db, cfg)
+    cfg.openid_configuration = {"issuer": ISSUER + "?secret=private"}
+    await service.suspend_deployment_settings(db, cfg)
+    assert "private" not in str(db.row.value)
+    with pytest.raises(ConflictException):
+        await db.save(**OIDC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, field",
+    [
+        ("oidc", "external_auth_name"),
+        ("saml", "external_auth_name"),
+        ("saml", "saml_sp_attribute_prefix"),
+        ("cas", "cas_username_attribute"),
+    ],
+)
+async def test_empty_identity_mapping_is_unset(db, monkeypatch, saml, provider, field):
+    draft = _draft(provider, saml)
+    cfg = _deployment(db, monkeypatch, {**draft, field: ""})
+    db.account = provider.upper()
+    await service.suspend_deployment_settings(db, cfg)
+    assert db.row.value["_deployment_bindings"][provider][field] is None
+    await db.save(**{**draft, field: None})
+    # Existing records may contain an empty string on either side of the check.
+    db.row.value["_bindings"][provider][field] = ""
+    await sso.resolve_authentication(db, db.cfg)
+    await db.save(**{field: None})
+    with pytest.raises(ConflictException):
+        await db.save(**{field: "different"})
+
+
+@pytest.mark.asyncio
+async def test_frozen_deployment_rejects_changed_identity_without_writes(
+    db, monkeypatch
+):
+    db.discovery["issuer"] = ISSUER + "/"
+    cfg = _deployment(db, monkeypatch, {**OIDC, "external_auth_name": ""})
+    await service.suspend_deployment_settings(db, cfg)
+    monkeypatch.setattr(service, "_read_only", lambda: True)
+    db.events.clear()
+    cfg.oidc_issuer = db.discovery["issuer"]
+    cfg.external_auth_name = None
+    await service.suspend_deployment_settings(db, cfg)
+    cfg.external_auth_name = "private-mapping"
+    with pytest.raises(RuntimeError, match="authentication") as error:
+        await service.suspend_deployment_settings(db, cfg)
+    assert "private-mapping" not in str(error.value)
+    assert db.events == ["read", "read"]
 
 
 @pytest.mark.asyncio
