@@ -376,6 +376,12 @@ async def get_pd_execution_config(
         raise ForbiddenException(
             message="A PD execution configuration requires an assigned bound Worker"
         )
+    # The authenticated Worker is cached without its status.
+    worker = await Worker.one_by_id(session, worker.id)
+    if worker is None or worker.deleted_at is not None:
+        raise ForbiddenException(
+            message="A PD execution configuration requires an assigned bound Worker"
+        )
     if instance.pd_revision_id is None:
         raise NotFoundException(message="Model instance has no PD execution plan")
     if instance.deleted_at is not None or instance.draining_since is not None:
