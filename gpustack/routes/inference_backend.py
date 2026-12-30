@@ -2,7 +2,6 @@ import asyncio
 from dataclasses import dataclass
 import json
 import logging
-import math
 import time
 from typing import Any, List, Sequence, Set, Tuple, Optional, Dict
 
@@ -1410,7 +1409,7 @@ async def get_inference_backends(  # noqa: C901
         start_idx = (params.page - 1) * params.perPage
         end_idx = start_idx + params.perPage
         paginated_backends = filter_backends[start_idx:end_idx]
-        total_page = max(math.ceil(total / params.perPage), 1)
+        total_page = max((total + params.perPage - 1) // params.perPage, 1)
 
     pagination = Pagination(
         page=params.page,

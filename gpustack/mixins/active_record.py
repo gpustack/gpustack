@@ -344,6 +344,10 @@ def send_post_commit_events(session: Session):
 _LIKE_ESCAPE = "\\"
 
 
+# SQL LIMIT/OFFSET values are signed 64-bit integers across supported databases.
+_MAX_SQL_BIGINT = (1 << 63) - 1
+
+
 def _fuzzy_pattern(value: Any) -> str:
     """``value`` as a case-folded ``LIKE`` pattern matching it literally."""
     needle = str(value).lower()
@@ -1018,12 +1022,6 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     else desc(field_expression)
                 )
 
-        # A page size below one means "no pagination", as for page < 1.
-        sized = per_page is not None and per_page > 0
-        if page is not None and page > 0 and sized:
-            statement = statement.offset((page - 1) * per_page).limit(per_page)
-        items = (await session.exec(statement)).all()
-
         count_statement = select(func.count(cls.id))
         if fields:
             conditions = [
@@ -1038,7 +1036,23 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             count_statement = count_statement.where(and_(*extra_conditions))
 
         count = (await session.exec(count_statement)).one()
-        total_page = math.ceil(count / per_page) if sized else int(count > 0)
+
+        # A page size below one means "no pagination", as for page < 1.
+        sized = per_page is not None and per_page > 0
+        paginated = page is not None and page > 0 and sized
+        total_page = (count + per_page - 1) // per_page if sized else int(count > 0)
+
+        # Skip the row query once OFFSET reaches the total row count so an
+        # arbitrarily large page number never binds an out-of-range int64 OFFSET.
+        if paginated and (page - 1) * per_page >= count:
+            items = []
+        else:
+            if paginated:
+                statement = statement.offset((page - 1) * per_page).limit(
+                    min(per_page, _MAX_SQL_BIGINT)
+                )
+            items = (await session.exec(statement)).all()
+
         pagination = Pagination(
             page=page,
             perPage=per_page,

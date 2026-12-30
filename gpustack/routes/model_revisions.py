@@ -152,21 +152,25 @@ async def list_model_revisions(
         )
     ).one()
     # Project metadata in SQL so list requests never load configuration values.
-    rows = (
-        await session.exec(
-            select(
-                ModelRevision.id,
-                ModelRevision.model_id,
-                ModelRevision.revision,
-                ModelRevision.created_at,
-                ModelRevision.created_by,
+    offset = (page - 1) * perPage
+    if offset >= total:
+        rows = []
+    else:
+        rows = (
+            await session.exec(
+                select(
+                    ModelRevision.id,
+                    ModelRevision.model_id,
+                    ModelRevision.revision,
+                    ModelRevision.created_at,
+                    ModelRevision.created_by,
+                )
+                .where(ModelRevision.model_id == id)
+                .order_by(ModelRevision.revision.desc())
+                .offset(offset)
+                .limit(perPage)
             )
-            .where(ModelRevision.model_id == id)
-            .order_by(ModelRevision.revision.desc())
-            .offset((page - 1) * perPage)
-            .limit(perPage)
-        )
-    ).all()
+        ).all()
     result = ModelRevisionsPublic(
         items=[ModelRevisionSummary.model_validate(dict(row._mapping)) for row in rows],
         pagination=Pagination(

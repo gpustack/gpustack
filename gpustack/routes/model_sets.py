@@ -1,4 +1,3 @@
-import math
 from typing import List, Optional
 from fastapi import APIRouter, Query
 from gpustack.api.exceptions import NotFoundException
@@ -81,7 +80,7 @@ async def get_model_sets(
         return PaginatedList[ModelSetPublic](items=model_sets, pagination=pagination)
 
     # Paginate results.
-    total_page = math.ceil(count / params.perPage)
+    total_page = (count + params.perPage - 1) // params.perPage
 
     start_index = (params.page - 1) * params.perPage
     end_index = start_index + params.perPage
