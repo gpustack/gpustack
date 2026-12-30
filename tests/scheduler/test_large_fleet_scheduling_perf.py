@@ -1164,3 +1164,299 @@ async def test_hydrate_workers_by_ids_skips_cache_write_under_open_snapshot(tmp_
     finally:
         await server_cache.cache.clear()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ready_worker_fallback_when_overflow_has_better_strategy_rank():
+    # Scenario 1 (SPREAD 1->2): 150 idle 24GB workers (1..150) + 50 80GB workers
+    # (151..200). Worker 151 holds replica 1 and READY files; model needs 70GB so
+    # only workers >= 151 fit. Both outer and inner sampling must fall back to the
+    # full fleet and expose idle worker 152 instead of colocating on 151.
+    spread_model = Model(
+        id=1,
+        name="spread-70g",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m70",
+        backend="vLLM",
+        categories=["llm"],
+        replicas=2,
+        cluster_id=1,
+        placement_strategy=PlacementStrategyEnum.SPREAD,
+    )
+    existing_spread = [
+        SimpleNamespace(
+            id=100,
+            model_id=1,
+            worker_id=151,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 70 * 1024**3}),
+            distributed_servers=None,
+        )
+    ]
+    fleet_spread = [_make_worker(i, gpu_count=1) for i in range(1, 201)]
+    sampled_ids, overflow_ids = scheduler._pre_rank_unscoped_worker_ids(
+        spread_model,
+        [w.id for w in fleet_spread],
+        existing_spread,
+        sample_size=128,
+        ready_file_worker_ids={151},
+    )
+    assert 151 in sampled_ids and 152 in overflow_ids
+
+    # Outer path fallback check.
+    by_id = {w.id: w for w in fleet_spread}
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = MagicMock()
+    mi = SimpleNamespace(id=101, role=None, group_id=None, distributed_servers=None)
+    outer_seen = []
+
+    async def _fake_spread_find(_s, _cfg, _m, workers_in, *_a, **_kw):
+        outer_seen.append(len(workers_in))
+        fit = [w for w in workers_in if w.id >= 151]
+        # Prefer idle worker 152 over occupied worker 151 when both are present.
+        chosen = next((w for w in fit if w.id != 151), fit[0])
+        return (
+            ModelInstanceScheduleCandidate(
+                worker=chosen,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(),
+            ),
+            [],
+        )
+
+    with (
+        patch.object(scheduler, "find_candidate", side_effect=_fake_spread_find),
+        patch.object(
+            scheduler, "_validate_placements", new=AsyncMock(return_value=None)
+        ),
+        patch.object(
+            scheduler,
+            "_hydrate_workers_by_ids",
+            new=AsyncMock(return_value=[by_id[i] for i in overflow_ids]),
+        ),
+        patch.object(scheduler, "end_read_transaction", new=AsyncMock()),
+    ):
+        cand, _ = await sched._find_and_validate_candidate(
+            MagicMock(),
+            spread_model,
+            mi,
+            [by_id[i] for i in sampled_ids],
+            existing_spread,
+            families_by_owner={},
+            extra_context={},
+            remaining_hydrate_ids=overflow_ids,
+        )
+    assert outer_seen == [128, 200]
+    assert cand is not None
+    assert cand.worker.id == 152
+
+    # Inner path fallback check.
+    inner_spread_batches = []
+
+    class _LargeVramSelector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        async def select_candidates(self, workers):
+            inner_spread_batches.append(len(workers))
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=w,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(),
+                )
+                for w in workers
+                if w.id >= 151
+            ]
+
+    with (
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value={151}),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+    ):
+        inner_cands = await scheduler._select_candidates_for_fleet(
+            MagicMock(),
+            _LargeVramSelector(),
+            spread_model,
+            fleet_spread,
+            existing_spread,
+            False,
+            [],
+            allow_overcommit=False,
+            placed_bands=[],
+            all_workers=fleet_spread,
+            role=None,
+            topology=None,
+            proximity=None,
+            exclude_instance_id=None,
+            backend_family="vLLM",
+            retiring_by_worker=None,
+        )
+    assert inner_spread_batches == [128, 200]
+    assert 152 in {c.worker.id for c in inner_cands}
+
+    # Scenario 2 (BINPACK): 130 full workers (1..130) + 1 half-full worker (250) +
+    # 1 idle READY worker (300). Only 250 and 300 have free room; sample contains
+    # 300 + 127 full workers. Both outer and inner paths must fall back and include
+    # half-full worker 250 instead of settling for idle READY worker 300.
+    binpack_model = Model(
+        id=2,
+        name="bp-model",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/bp",
+        backend="vLLM",
+        categories=["llm"],
+        replicas=1,
+        cluster_id=1,
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+    )
+    bp_workers = (
+        [_make_worker(i, gpu_count=1) for i in range(1, 131)]
+        + [_make_worker(250, gpu_count=1)]
+        + [_make_worker(300, gpu_count=1)]
+    )
+    bp_instances = [
+        SimpleNamespace(
+            id=i,
+            model_id=9,
+            worker_id=i,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 44 * 1024**3}),
+            distributed_servers=None,
+        )
+        for i in range(1, 131)
+    ] + [
+        SimpleNamespace(
+            id=250,
+            model_id=9,
+            worker_id=250,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 20 * 1024**3}),
+            distributed_servers=None,
+        )
+    ]
+    bp_sampled_ids, bp_overflow_ids = scheduler._pre_rank_unscoped_worker_ids(
+        binpack_model,
+        [w.id for w in bp_workers],
+        bp_instances,
+        sample_size=128,
+        ready_file_worker_ids={300},
+    )
+    assert 300 in bp_sampled_ids and 250 in bp_overflow_ids
+
+    bp_by_id = {w.id: w for w in bp_workers}
+    bp_outer_seen = []
+
+    async def _fake_bp_find(_s, _cfg, _m, workers_in, *_a, **_kw):
+        bp_outer_seen.append(len(workers_in))
+        fit = [w for w in workers_in if w.id in (250, 300)]
+        chosen = next((w for w in fit if w.id == 250), fit[0])
+        return (
+            ModelInstanceScheduleCandidate(
+                worker=chosen,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(),
+            ),
+            [],
+        )
+
+    with (
+        patch.object(scheduler, "find_candidate", side_effect=_fake_bp_find),
+        patch.object(
+            scheduler, "_validate_placements", new=AsyncMock(return_value=None)
+        ),
+        patch.object(
+            scheduler,
+            "_hydrate_workers_by_ids",
+            new=AsyncMock(return_value=[bp_by_id[i] for i in bp_overflow_ids]),
+        ),
+        patch.object(scheduler, "end_read_transaction", new=AsyncMock()),
+    ):
+        bp_cand, _ = await sched._find_and_validate_candidate(
+            MagicMock(),
+            binpack_model,
+            mi,
+            [bp_by_id[i] for i in bp_sampled_ids],
+            bp_instances,
+            families_by_owner={},
+            extra_context={},
+            remaining_hydrate_ids=bp_overflow_ids,
+        )
+    assert bp_outer_seen == [128, 132]
+    assert bp_cand is not None
+    assert bp_cand.worker.id == 250
+
+    bp_inner_batches = []
+
+    class _BinpackSelector:
+        def __init__(self):
+            self._messages = []
+            self._event_messages = []
+
+        async def select_candidates(self, workers):
+            bp_inner_batches.append(len(workers))
+            return [
+                ModelInstanceScheduleCandidate(
+                    worker=w,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(),
+                )
+                for w in workers
+                if w.id in (250, 300)
+            ]
+
+    with (
+        patch.object(
+            scheduler,
+            "_load_ready_model_file_worker_ids",
+            new=AsyncMock(return_value={300}),
+        ),
+        patch(
+            "gpustack.scheduler.port_budget.filter_candidates",
+            new=AsyncMock(
+                side_effect=lambda _s, _m, _r, cands, *_a, **_kw: (cands, [])
+            ),
+        ),
+    ):
+        bp_inner_cands = await scheduler._select_candidates_for_fleet(
+            MagicMock(),
+            _BinpackSelector(),
+            binpack_model,
+            bp_workers,
+            bp_instances,
+            False,
+            [],
+            allow_overcommit=False,
+            placed_bands=[],
+            all_workers=bp_workers,
+            role=None,
+            topology=None,
+            proximity=None,
+            exclude_instance_id=None,
+            backend_family="vLLM",
+            retiring_by_worker=None,
+        )
+    assert bp_inner_batches == [128, 132]
+    assert 250 in {c.worker.id for c in bp_inner_cands}
+
+    # Idle READY worker with higher worker ID (200) must NOT trigger fallback
+    # against idle overflow workers (128..199) because worker ID is not compared.
+    assert scheduler._sample_candidates_acceptable(
+        spread_model,
+        [],
+        [
+            ModelInstanceScheduleCandidate(
+                worker=_make_worker(200, gpu_count=1),
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(),
+            )
+        ],
+        list(range(128, 200)),
+        expected_gpu_count=1,
+    )

@@ -1064,7 +1064,13 @@ class Scheduler:
                 backend_family=backend_family,
                 cpu_only=role_takes_no_accelerator(model, model_instance.role),
             )
-            if not _is_best_tier_candidate(candidate, expected_gpu_count=expected_gpus):
+            if not _sample_candidates_acceptable(
+                model,
+                model_instances,
+                [candidate],
+                remaining_hydrate_ids,
+                expected_gpu_count=expected_gpus,
+            ):
                 extra_workers = await _hydrate_workers_by_ids(
                     session, remaining_hydrate_ids, light_by_id=light_by_id
                 )
@@ -1733,6 +1739,64 @@ def _rank_unscoped_items(
 
     ordered = sorted(items, key=_sort_key)
     return ordered[:sample_size], ordered[sample_size:]
+
+
+def _sample_matches_best_strategy_rank(
+    model: Union[Model, ModelSpec],
+    model_instances: Sequence[ModelInstance],
+    candidate_worker_ids: Sequence[int],
+    overflow_worker_ids: Sequence[int],
+) -> bool:
+    """Return True if at least one selected candidate matches or beats the best
+    placement-strategy rank outside the sample (ignoring worker ID tie-breakers).
+    """
+    if not overflow_worker_ids:
+        return True
+    if not candidate_worker_ids:
+        return False
+    current_counts, total_counts, max_gpu_vram, allocated_vram, allocated_ram = (
+        _worker_placement_stats(model, model_instances)
+    )
+    strategy = getattr(model, "placement_strategy", None)
+    is_binpack = getattr(strategy, "value", strategy) == "binpack"
+
+    def _strategy_rank(wid: int) -> Tuple[int, ...]:
+        if is_binpack:
+            max_gpu = max_gpu_vram.get(wid, 0)
+            vram = allocated_vram.get(wid, 0)
+            ram = allocated_ram.get(wid, 0)
+            tot = total_counts.get(wid, 0)
+            busy = 0 if (max_gpu > 0 or vram > 0 or ram > 0 or tot > 0) else 1
+            return (busy, -max_gpu, -vram)
+        return (current_counts.get(wid, 0), total_counts.get(wid, 0))
+
+    best_candidate_rank = min(_strategy_rank(wid) for wid in candidate_worker_ids)
+    best_overflow_rank = min(_strategy_rank(wid) for wid in overflow_worker_ids)
+    return best_candidate_rank <= best_overflow_rank
+
+
+def _sample_candidates_acceptable(
+    model: Union[Model, ModelSpec],
+    model_instances: Sequence[ModelInstance],
+    candidates: Sequence[Optional[ModelInstanceScheduleCandidate]],
+    overflow_worker_ids: Sequence[int],
+    *,
+    expected_gpu_count: int = 1,
+) -> bool:
+    """Accept a sampled placement only when at least one candidate reaches both
+    the best placement tier and a placement-strategy rank no worse than the best
+    worker outside the sample."""
+    best_tier_wids = [
+        wid
+        for cand in candidates
+        if _is_best_tier_candidate(cand, expected_gpu_count=expected_gpu_count)
+        and (wid := getattr(getattr(cand, "worker", None), "id", None)) is not None
+    ]
+    if not best_tier_wids:
+        return False
+    return _sample_matches_best_strategy_rank(
+        model, model_instances, best_tier_wids, overflow_worker_ids
+    )
 
 
 def _pre_rank_unscoped_worker_ids(
@@ -4292,27 +4356,38 @@ async def _select_candidates_for_fleet(
     )
     if use_unscoped_sample:
         ready_file_worker_ids = await _load_ready_model_file_worker_ids(session, model)
-        sampled_workers = _sample_unscoped_workers(
+        sampled_workers, overflow_workers = _rank_unscoped_items(
             model,
             workers,
             model_instances,
+            key_worker_id=lambda w: getattr(w, "id", 0) or 0,
+            key_gpu_count=lambda w: len(
+                getattr(getattr(w, "status", None), "gpu_devices", None) or ()
+            ),
             ready_file_worker_ids=ready_file_worker_ids,
         )
-        if len(sampled_workers) < len(workers):
+        if overflow_workers:
             expected_gpus = _expected_best_tier_gpu_count(
                 model, backend_family=backend_family, cpu_only=cpu_only
             )
+            overflow_ids = [
+                w.id for w in overflow_workers if getattr(w, "id", None) is not None
+            ]
             sample_messages: List[str] = []
             candidates = await _run_pass(sampled_workers, sample_messages)
-            if candidates is None or any(
-                _is_best_tier_candidate(c, expected_gpu_count=expected_gpus)
-                for c in candidates
+            if candidates is None or _sample_candidates_acceptable(
+                model,
+                model_instances,
+                candidates,
+                overflow_ids,
+                expected_gpu_count=expected_gpus,
             ):
                 messages.extend(sample_messages)
                 return candidates
 
-            # Sample did not reach the best placement tier after port checks;
-            # reset selector diagnostics and evaluate the full fleet.
+            # Sample did not reach the best placement tier or strategy rank
+            # after port checks; reset selector diagnostics and evaluate the
+            # full fleet.
             if hasattr(candidates_selector, "_messages"):
                 candidates_selector._messages = []
             if hasattr(candidates_selector, "_event_messages"):
