@@ -2352,13 +2352,13 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
-        family, plan = await ordinary_replica_launch(session, model, cached=True)
+        launch = await ordinary_replica_launch(session, model, cached=True)
         managed = (
-            family == BackendEnum.VLLM
+            launch.family == BackendEnum.VLLM
             and not manual_dp_enabled(model.env)
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or (plan is not None and plan.router is not None)
+        ) or (launch.plan is not None and launch.plan.router is not None)
         for _ in range(model.replicas - len(instances)):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
@@ -2372,7 +2372,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 model_scope_model_id=model.model_scope_model_id,
                 model_scope_file_path=model.model_scope_file_path,
                 local_path=model.local_path,
-                state=ModelInstanceStateEnum.PENDING,
+                state=(
+                    ModelInstanceStateEnum.ERROR
+                    if launch.error
+                    else ModelInstanceStateEnum.PENDING
+                ),
+                state_message=launch.error,
                 cluster_id=model.cluster_id,
                 # Inherit the parent Model's tenant binding — the schema
                 # default of platform_principal_id() would otherwise
@@ -2383,10 +2388,10 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
-            if managed or plan is not None:
+            if managed or launch.plan is not None:
                 instance.distributed_servers = DistributedServers(
                     workloads=[] if managed else None,
-                    sglang_routing_plan=plan,
+                    sglang_routing_plan=launch.plan,
                 )
             if managed:
                 instance.spec_digest = await model_spec_digest(session, model)

@@ -1172,6 +1172,49 @@ async def test_sglang_create_defers_unavailable_catalog(monkeypatch):
     lookup.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_sglang_invalid_entrypoint_rejected_at_create_and_preview(monkeypatch):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={"bad-custom": {"entrypoint": "sglang serve '"}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    model = ModelCreate(
+        **_payload(["llm"]), backend="SGLang", backend_version="bad-custom"
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert "No closing quotation" in error.value.message
+    assert await evaluator.evaluate_model_input(
+        MagicMock(), model, backend_families={}
+    ) == (False, [error.value.message])
+
+
+@pytest.mark.parametrize("category", ["image", "video"])
+def test_diffusion_command_does_not_request_smg(category):
+    from gpustack.utils.model_instance_workers import validate_sglang_smg_policy
+
+    model = ModelCreate(
+        **_payload([category]),
+        backend="SGLang",
+        image_name="vendor/sglang:unknown",
+        run_command="--dp-size=2",
+    )
+    warnings = []
+    validate_sglang_smg_policy(model, validation_warnings=warnings)
+    assert not warnings
+    model.backend_parameters = ["--policy=round_robin"]
+    with pytest.raises(ValueError, match="ordinary multi-rank"):
+        validate_sglang_smg_policy(model)
+
+
 def test_sglang_pd_policy_is_outside_ordinary_component_validation():
     from types import SimpleNamespace
     from gpustack.utils.model_instance_workers import validate_sglang_smg_policy
@@ -1691,3 +1734,49 @@ async def test_sglang_create_warns_when_command_router_is_unknown(monkeypatch):
     response = Response()
     await models.create_model(session, ctx, model, response=response)
     assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image,warning",
+    [
+        ("vendor/sglang:unknown", True),
+        ("gpustack/runner:cuda13.0-sglang1.0.0", False),
+    ],
+)
+async def test_sglang_update_warns_from_merged_command(monkeypatch, image, warning):
+    from fastapi import Response
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    session = AsyncMock()
+    ctx = SimpleNamespace(current_principal_id=1, user=None)
+    stored = Model(
+        **_payload(["llm"]),
+        id=1,
+        cluster_id=1,
+        backend="SGLang",
+        image_name=image,
+        backend_parameters=["--dp-size=2"],
+    )
+    incoming = ModelUpdate(
+        **_payload(["llm"]), run_command="--dp-size=2", backend_parameters=[]
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(models, "lock_model", AsyncMock(return_value=stored))
+    monkeypatch.setattr(models, "ensure_baseline", AsyncMock(return_value=None))
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(models, "assert_model_routes_accept_contract", AsyncMock())
+    monkeypatch.setattr(
+        models.ModelRoute, "one_by_fields", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(models.ModelService, "update", AsyncMock())
+    monkeypatch.setattr(models, "revoke_model_access_cache", AsyncMock())
+    response = Response()
+    await models.update_model(session, ctx, stored.id, incoming, response=response)
+    if warning:
+        assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]
+    else:
+        assert "Warning" not in response.headers

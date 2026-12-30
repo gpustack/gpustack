@@ -1014,9 +1014,8 @@ async def _sglang_validation_template(session, model, family, owner, stopping_on
     # Scheduling retries the lookup before choosing a placement.
     try:
         return await _load_launch_template(session, model, owner_principal_id=owner)
-    except ValueError:
-        # The selected catalog entrypoint may not be tokenizable.
-        return None
+    except ValueError as exc:
+        raise BadRequestException(message=f"Invalid SGLang entrypoint: {exc}") from exc
 
 
 def _sglang_validation_view(
@@ -2589,6 +2588,13 @@ async def _create_model_route(
     )
 
 
+def _set_sglang_router_warning(
+    response: Optional[Response], warnings: List[str]
+) -> None:
+    if response is not None and SGLANG_UNKNOWN_COMMAND_ROUTER in warnings:
+        response.headers["Warning"] = f'299 GPUStack "{SGLANG_UNKNOWN_COMMAND_ROUTER}"'
+
+
 @router.post(
     "",
     response_model=ModelWriteResponse,
@@ -2642,10 +2648,7 @@ async def create_model(
         warnings = await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
-        if response is not None and SGLANG_UNKNOWN_COMMAND_ROUTER in warnings:
-            response.headers["Warning"] = (
-                f'299 GPUStack "{SGLANG_UNKNOWN_COMMAND_ROUTER}"'
-            )
+        _set_sglang_router_warning(response, warnings)
 
         try:
             model = await _persist_model_create(
@@ -3719,6 +3722,7 @@ async def update_model(
     id: int,
     model_in: ModelUpdate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.update", request, id) as audit:
         pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
@@ -3745,9 +3749,14 @@ async def update_model(
                 message="Model changed after the proposal. Request a new proposal."
             )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
-        return await save_model_update(
+        warnings = []
+        if response is not None:
+            options["validation_warnings"] = warnings
+        updated = await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
         )
+        _set_sglang_router_warning(response, warnings)
+        return updated
 
 
 # The words an engine is finally started with. Under a priority mode other
@@ -3822,6 +3831,7 @@ async def save_model_update(
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -3880,12 +3890,16 @@ async def save_model_update(
                 )
             )
         )
-        planned = effective_plan is not None
-        runtime_options = (
-            {"plan_verified": True, "pd_plan": effective_plan} if planned else {}
-        )
-        if preserve_backend_names:
-            runtime_options["preserve_backend_names"] = True
+        runtime_options = {
+            **(
+                {"plan_verified": True, "pd_plan": effective_plan}
+                if effective_plan is not None
+                else {}
+            ),
+            **({"preserve_backend_names": True} if preserve_backend_names else {}),
+        }
+        if validation_warnings is not None:
+            runtime_options["validation_warnings"] = validation_warnings
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -4399,6 +4413,7 @@ async def _apply_model_update(
     preserve_backend_names: bool = False,
     plan_verified: bool = False,
     pd_plan: Optional[object] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
     await _assert_model_update_name_available(session, model, model_in)
@@ -4475,7 +4490,11 @@ async def _apply_model_update(
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(
-        session, model_in, stored=model, **validation
+        session,
+        model_in,
+        stored=model,
+        validation_warnings=validation_warnings,
+        **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.

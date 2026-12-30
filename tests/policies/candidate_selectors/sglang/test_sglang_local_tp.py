@@ -58,6 +58,7 @@ async def _select(
     gib=2,
     distributed=True,
     gpu_gib=None,
+    bound=True,
     **options,
 ):
     workers = [
@@ -68,6 +69,7 @@ async def _select(
     if widths == [4]:
         workers = [linux_nvidia_4_4080_16gx4()]
     for worker, width in zip(workers, widths):
+        worker.system_principal_id = worker.id if bound else None
         worker.status.gpu_devices = worker.status.gpu_devices[:width]
         if gpu_gib:
             for gpu in worker.status.gpu_devices:
@@ -75,7 +77,7 @@ async def _select(
     monkeypatch.setattr(
         scheduler.BackendFrameworkFilter,
         "filter",
-        AsyncMock(return_value=(workers, [])),
+        AsyncMock(side_effect=lambda candidates: (candidates, [])),
     )
     snapshots = {
         worker.id: WorkerPortAvailability(
@@ -130,6 +132,34 @@ async def _select(
     assert model.run_command == options.get("run_command")
     assert (model.backend_parameters or []) == options.get("backend_parameters", [])
     return candidate, messages, model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image,overrides,managed",
+    [
+        ("gpustack/runner:cuda13.0-sglang1.0.0", [], True),
+        ("gpustack/runner:cuda13.0-sglang1.0.0", ["--dp=1"], False),
+        ("vendor/sglang:unknown", [], False),
+    ],
+)
+async def test_sglang_preview_requires_bound_workers_only_for_managed_routing(
+    config, monkeypatch, catalog, image, overrides, managed
+):
+    version = catalog.return_value[0].version_configs.root[VERSION]
+    version.image_name = image
+    version.run_command = "--dp-size=2"
+    candidate, messages, _ = await _select(
+        config,
+        monkeypatch,
+        [2],
+        bound=False,
+        backend_version=VERSION,
+        backend_parameters=overrides,
+    )
+    assert bool(candidate) == (not managed), messages
+    assert ("bound Worker identity" in " ".join(messages)) == managed
+    catalog.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1643,9 +1673,9 @@ async def test_sglang_placement_respects_instance_routing_generation(catalog):
     launch, _, _, errors = await placement()
     assert not errors and not sglang_port_layout(launch, None, [2]).components
 
-    _, plan = await evaluator.ordinary_replica_launch(session, model, cached=True)
+    replica = await evaluator.ordinary_replica_launch(session, model, cached=True)
     instance.distributed_servers = DistributedServers(
-        workloads=[], sglang_routing_plan=plan
+        workloads=[], sglang_routing_plan=replica.plan
     )
     launch, _, _, errors = await placement()
     layout = sglang_port_layout(launch, None, [2])

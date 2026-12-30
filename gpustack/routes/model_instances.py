@@ -2289,7 +2289,9 @@ def _validate_sglang_component_layout(
             model, backend_family=backend_family, instance=instance
         ):
             raise ValueError("Components require ordinary multi-rank SGLang DP/DPA")
-        expected_dp = sglang_routing_plan(model, instance=instance).ranks
+        expected_dp = sglang_routing_plan(
+            model, instance=instance, backend_family=backend_family
+        ).ranks
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
     for workload in workloads:

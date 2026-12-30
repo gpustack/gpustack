@@ -395,6 +395,8 @@ def expected_candidate(
 async def test_select_candidates(
     config, case_name, m, workers, expected_candidates, final_candidate_index
 ):
+    for worker in workers:
+        worker.system_principal_id = worker.id
     with (
         patch(
             'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',

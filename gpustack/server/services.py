@@ -2560,9 +2560,12 @@ class ModelInstanceService:
 
         family, plan = get_backend(model), None
         if instance.role is None:
-            family, plan = await ordinary_replica_launch(
-                self.session, model, cached=False
-            )
+            launch = await ordinary_replica_launch(self.session, model, cached=False)
+            if launch.error:
+                # Keep the stopped generation and its reservations intact until
+                # a valid launch can take ownership of them.
+                return {"state_message": launch.error}, None
+            family, plan = launch.family, launch.plan
             if servers.sglang_routing_plan and servers.sglang_routing_plan != plan:
                 source.update(port=None, ports=None, named_ports=None)
             servers.sglang_routing_plan = plan
