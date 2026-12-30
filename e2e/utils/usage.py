@@ -158,8 +158,14 @@ def drive_attributed_usage(
     except BaseException:
         # The success path hands the key to the caller, which deletes it
         # after its assertions; a failure before that handoff must not
-        # leave an orphaned key row on the server.
-        admin_client.delete_api_key(api_key["id"])
+        # leave an orphaned key row on the server. Cleanup must not mask
+        # the original failure, so its own errors only log.
+        try:
+            admin_client.delete_api_key(api_key["id"])
+        except Exception as cleanup_error:
+            logger.warning(
+                f"Failed to clean up API key {api_key['id']}: {cleanup_error}"
+            )
         raise
     return api_key, sent
 

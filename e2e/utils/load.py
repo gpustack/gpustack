@@ -910,7 +910,7 @@ class LoadDriver:
             body["max_tokens"] = "many"
         target = client
         if plan.anomaly == "client_short_timeout":
-            target = self._short_timeout_client()
+            target = self._short_timeout_client() or client
         self._guarded(record, self._send_once, target, body, record)
         record.latency_ms = round((time.time() - record.started_at) * 1000, 1)
         return record
@@ -1012,9 +1012,19 @@ class LoadDriver:
             response.status_code, body_text or response.text, self._route_cap
         )
 
-    def _short_timeout_client(self) -> httpx.Client:
+    def _short_timeout_client(self) -> Optional[httpx.Client]:
+        """The shared short-timeout client, or None past ``stop()``.
+
+        A straggler worker that draws the anomaly after ``stop()`` must
+        not recreate the client: nothing is left to close it, and the
+        leaked connection pool would outlive the driver. Such a worker
+        falls back to its own per-worker client — the run is over, so
+        the anomaly degrading to a normal request is immaterial.
+        """
         with self._short_client_lock:
             if self._short_client is None:
+                if self._stop.is_set():
+                    return None
                 self._short_client = make_http_client(
                     self.base_url, self._api_key, ANOMALY_READ_TIMEOUT
                 )

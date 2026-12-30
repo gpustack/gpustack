@@ -120,7 +120,6 @@ def airgap_round(airgap_sandbox):
         )
         try:
             if probe.health_check():
-                probe.close()
                 logger.info("airgap GPUStack healthy at %s", sandbox.ui_url)
                 break
         except Exception as e:  # noqa: BLE001 - probe until deadline

@@ -385,14 +385,15 @@ class HeldStream:
         self._thread.start()
 
     def _run(self) -> None:
-        stream = self._client.chat_completion_stream_chunks(
-            model=self.route_name,
-            messages=[{"role": "user", "content": HOLD_PROMPT}],
-            max_tokens=self._max_tokens,
-            extra_headers=self._extra_headers,
-            **self._extra_body,
-        )
+        stream = None
         try:
+            stream = self._client.chat_completion_stream_chunks(
+                model=self.route_name,
+                messages=[{"role": "user", "content": HOLD_PROMPT}],
+                max_tokens=self._max_tokens,
+                extra_headers=self._extra_headers,
+                **self._extra_body,
+            )
             for chunk in stream:
                 if not self.first_chunk.is_set():
                     self.target = chunk.get("model")
@@ -404,8 +405,11 @@ class HeldStream:
         finally:
             # Closing the generator drops the connection even mid-stream;
             # the backend then aborts the request and the gateway's
-            # finisher releases the reservation.
-            stream.close()
+            # finisher releases the reservation. The events must be set
+            # even when opening the stream itself failed, or the waiting
+            # side blocks for its full timeout with no error to report.
+            if stream is not None:
+                stream.close()
             self.first_chunk.set()
             self.done.set()
 
