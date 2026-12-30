@@ -1,52 +1,31 @@
 import asyncio
 import json
-import time
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Sequence, Set, Tuple
+from typing import Any, Optional, Sequence, Set, Tuple
 
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus, event_field
-from gpustack.server.cache import register_cache_clear_hook
-from gpustack.server.cluster_load import (
-    prepare_worker_cache_read,
-    resolve_worker_statuses,
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.utils.gpu_config import is_gpu_in_maintenance
 
 _CLUSTER_VENDORS_CACHE_TTL_SECONDS = 5.0
 _CLUSTER_VENDORS_CACHE_THRESHOLD = 100
-_CLUSTER_VENDORS_TTL_CACHE: Dict[int, Tuple[float, Set[str]]] = {}
+_CLUSTER_VENDORS_STORE: WorkerDerivedCache[int, Set[str]] = WorkerDerivedCache(
+    ttl=_CLUSTER_VENDORS_CACHE_TTL_SECONDS,
+    max_entries=None,
+    cluster_id_matcher=lambda key, cid: key == cid,
+)
+_CLUSTER_VENDORS_TTL_CACHE = _CLUSTER_VENDORS_STORE.entries
 
 
 def invalidate_cluster_vendors_cache(cluster_id: Optional[int] = None) -> None:
-    if cluster_id is None:
-        _CLUSTER_VENDORS_TTL_CACHE.clear()
-    else:
-        _CLUSTER_VENDORS_TTL_CACHE.pop(cluster_id, None)
-
-
-def _invalidate_cluster_vendors_on_worker_event(event: Any) -> None:
-    changed = getattr(event, "changed_fields", None)
-    if isinstance(changed, dict) and "cluster_id" in changed:
-        invalidate_cluster_vendors_cache(None)
-        return
-    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
-    invalidate_cluster_vendors_cache(
-        cluster_id if isinstance(cluster_id, int) else None
-    )
-
-
-register_post_commit_hook("worker", _invalidate_cluster_vendors_on_worker_event)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_cluster_vendors_on_worker_event
-)
-register_cache_clear_hook(invalidate_cluster_vendors_cache)
+    _CLUSTER_VENDORS_STORE.invalidate(cluster_id)
 
 
 def _extract_vendors_from_raw_rows(rows: Sequence[Tuple[Any, Any]]) -> Set[str]:
@@ -104,48 +83,39 @@ async def cluster_vendors(session: AsyncSession, cluster_id: Optional[int]) -> S
         return set()
 
     if session_dialect_name(session):
-        now = time.monotonic()
-        cached = _CLUSTER_VENDORS_TTL_CACHE.get(cluster_id)
-        if (
-            cached is not None
-            and (now - cached[0]) < _CLUSTER_VENDORS_CACHE_TTL_SECONDS
-        ):
-            return set(cached[1])
-        captured_version = await prepare_worker_cache_read(session, allow_commit=False)
-        res = await session.exec(
-            select(
-                Worker.id,
-                Worker.updated_at,
-                Worker.gpu_device_configs,
-            )
-            .where(
-                Worker.cluster_id == cluster_id,
-                Worker.state == WorkerStateEnum.READY,
-                Worker.deleted_at.is_(None),
-            )
-            .execution_options(autoflush=False)
-        )
-        light_rows = list(res.all()) if res is not None else []
-        statuses_by_id = await resolve_worker_statuses(
-            session, [(row[0], row[1]) for row in light_rows]
-        )
-        rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
-        if len(rows) > _CLUSTER_VENDORS_CACHE_THRESHOLD:
-            vendors = await asyncio.to_thread(_extract_vendors_from_raw_rows, rows)
-            if (
-                captured_version is not None
-                and worker_cache_version() == captured_version
-            ):
-                _CLUSTER_VENDORS_TTL_CACHE[cluster_id] = (
-                    time.monotonic(),
-                    set(vendors),
+
+        async def _load() -> Tuple[Set[str], bool]:
+            res = await session.exec(
+                select(
+                    Worker.id,
+                    Worker.updated_at,
+                    Worker.gpu_device_configs,
                 )
-            else:
-                _CLUSTER_VENDORS_TTL_CACHE.pop(cluster_id, None)
-        else:
-            vendors = _extract_vendors_from_raw_rows(rows)
-            _CLUSTER_VENDORS_TTL_CACHE.pop(cluster_id, None)
-        return vendors
+                .where(
+                    Worker.cluster_id == cluster_id,
+                    Worker.state == WorkerStateEnum.READY,
+                    Worker.deleted_at.is_(None),
+                )
+                .execution_options(autoflush=False)
+            )
+            light_rows = list(res.all()) if res is not None else []
+            statuses_by_id = await resolve_worker_statuses(
+                session, [(row[0], row[1]) for row in light_rows]
+            )
+            rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
+            if len(rows) > _CLUSTER_VENDORS_CACHE_THRESHOLD:
+                vendors = await asyncio.to_thread(_extract_vendors_from_raw_rows, rows)
+                return set(vendors), True
+            return _extract_vendors_from_raw_rows(rows), False
+
+        vendors = await _CLUSTER_VENDORS_STORE.get_or_load(
+            session,
+            cluster_id,
+            _load,
+            allow_commit=False,
+            singleflight=False,
+        )
+        return set(vendors)
 
     # Ready only. A worker that has gone NOT_READY or ERROR keeps the GPU
     # telemetry it last reported, so counting it would keep a vendor

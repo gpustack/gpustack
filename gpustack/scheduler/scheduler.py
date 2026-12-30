@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import queue
-import time
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -186,9 +185,8 @@ from gpustack.utils.model_instance_workers import (
     worker_supports_model_instance_workloads,
 )
 
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event, EventType, event_bus
-from gpustack.server.cache import register_cache_clear_hook
+from gpustack.server.bus import Event, EventType
+from gpustack.server.worker_derived_cache import WorkerDerivedCache
 from gpustack.server.db import async_session
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
@@ -1839,25 +1837,18 @@ def _can_presample_scheduling_workers(
 _EVENT_EVALUATION_CONCURRENCY = 8
 _REMOTE_EVAL_WORKER_HYDRATE_LIMIT = 64
 _LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS = 1.5
-_LIGHT_WORKER_SUMMARY_CACHE: Dict[
-    Tuple[int, Optional[int]], Tuple[float, List[Any]]
-] = {}
+_LIGHT_WORKER_SUMMARY_STORE: WorkerDerivedCache[
+    Tuple[int, Optional[int]], List[Any]
+] = WorkerDerivedCache(
+    ttl=_LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS,
+    max_entries=32,
+)
+_LIGHT_WORKER_SUMMARY_CACHE = _LIGHT_WORKER_SUMMARY_STORE.entries
 
 
 def clear_light_worker_summary_cache() -> None:
     """Clear the short-lived scheduler worker metadata snapshot cache."""
-    _LIGHT_WORKER_SUMMARY_CACHE.clear()
-
-
-def _invalidate_light_worker_summary_cache_on_commit(_event: Any) -> None:
-    _LIGHT_WORKER_SUMMARY_CACHE.clear()
-
-
-register_post_commit_hook("worker", _invalidate_light_worker_summary_cache_on_commit)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_light_worker_summary_cache_on_commit
-)
-register_cache_clear_hook(clear_light_worker_summary_cache)
+    _LIGHT_WORKER_SUMMARY_STORE.invalidate()
 
 
 def _light_worker_summary_cache_key(
@@ -2019,11 +2010,9 @@ async def _load_light_worker_summaries(
     JSON/Pydantic column decoding, falling back to ``Worker.all_by_fields`` for
     mocked sessions."""
     from gpustack.server.cluster_load import (
-        prepare_worker_cache_read,
         raw_worker_labels_text_column,
         raw_worker_maintenance_text_column,
         session_dialect_name,
-        worker_cache_version,
     )
 
     if session_dialect_name(session) is None:
@@ -2034,55 +2023,50 @@ async def _load_light_worker_summaries(
             options=[defer(Worker.status)],
         )
 
+    async def _query_summaries() -> List[Any]:
+        stmt = select(
+            Worker.id,
+            Worker.name,
+            Worker.cluster_id,
+            Worker.state,
+            raw_worker_labels_text_column(),
+            Worker.unreachable,
+            raw_worker_maintenance_text_column(),
+            Worker.worker_version,
+            Worker.updated_at,
+            Worker.deleted_at,
+            Worker.system_principal_id,
+            Worker.owner_principal_id,
+            Worker.provider,
+        )
+        for key, value in (fields or {}).items():
+            col_attr = getattr(Worker, key)
+            stmt = stmt.where(
+                col_attr.is_(None) if value is None else col_attr == value
+            )
+        for cond in extra_conditions or ():
+            stmt = stmt.where(cond)
+
+        conn = await session.connection()
+        rows = (await conn.execute(stmt)).fetchall()
+        if len(rows) > 100:
+            return await asyncio.to_thread(_build_light_worker_summaries, rows)
+        return _build_light_worker_summaries(rows)
+
     cache_key = _light_worker_summary_cache_key(session, fields, extra_conditions)
-    if cache_key is not None:
-        cached = _LIGHT_WORKER_SUMMARY_CACHE.get(cache_key)
-        if (
-            cached is not None
-            and (time.monotonic() - cached[0]) < _LIGHT_WORKER_SUMMARY_CACHE_TTL_SECONDS
-        ):
-            return list(cached[1])
+    if cache_key is None:
+        return list(await _query_summaries())
 
-    cache_version = (
-        await prepare_worker_cache_read(session, allow_commit=False)
-        if cache_key is not None
-        else None
-    )
-    stmt = select(
-        Worker.id,
-        Worker.name,
-        Worker.cluster_id,
-        Worker.state,
-        raw_worker_labels_text_column(),
-        Worker.unreachable,
-        raw_worker_maintenance_text_column(),
-        Worker.worker_version,
-        Worker.updated_at,
-        Worker.deleted_at,
-        Worker.system_principal_id,
-        Worker.owner_principal_id,
-        Worker.provider,
-    )
-    for key, value in (fields or {}).items():
-        col_attr = getattr(Worker, key)
-        stmt = stmt.where(col_attr.is_(None) if value is None else col_attr == value)
-    for cond in extra_conditions or ():
-        stmt = stmt.where(cond)
+    async def _load() -> Tuple[List[Any], bool]:
+        return await _query_summaries(), True
 
-    conn = await session.connection()
-    rows = (await conn.execute(stmt)).fetchall()
-    if len(rows) > 100:
-        summaries = await asyncio.to_thread(_build_light_worker_summaries, rows)
-    else:
-        summaries = _build_light_worker_summaries(rows)
-    if (
-        cache_key is not None
-        and cache_version is not None
-        and worker_cache_version() == cache_version
-    ):
-        if len(_LIGHT_WORKER_SUMMARY_CACHE) >= 32:
-            _LIGHT_WORKER_SUMMARY_CACHE.clear()
-        _LIGHT_WORKER_SUMMARY_CACHE[cache_key] = (time.monotonic(), summaries)
+    summaries = await _LIGHT_WORKER_SUMMARY_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=False,
+        singleflight=False,
+    )
     return list(summaries)
 
 

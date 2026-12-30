@@ -25,13 +25,19 @@ from gpustack.schemas.workers import (
     WorkerStateEnum,
     WorkerStatus,
 )
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus, event_field
 from gpustack.server.cache import (
     get_cache_by_key_sync,
     has_cached_instance_of,
     is_distributed_cache_enabled,
     register_cache_clear_hook,
+)
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
+    bump_worker_cache_version,
+    prepare_worker_cache_read,
+    release_clean_read_transaction,
+    session_dialect_name,
+    worker_cache_version,
 )
 from gpustack.utils.hardware_metrics import is_gpu_partition
 
@@ -41,93 +47,6 @@ _CLUSTER_LOAD_CACHE_TTL_SECONDS = 5.0
 _CLUSTER_LOAD_LARGE_CACHE_TTL_SECONDS = 10.0
 _CLUSTER_LOAD_LARGE_MIN_WORKERS = 500
 _CLUSTER_LOAD_CACHE_MIN_WORKERS = 100
-_CLUSTER_WORKER_BUCKET_CACHE: Dict[int, Tuple[float, Dict[str, Any]]] = {}
-_CLUSTER_LOAD_LOCKS: Dict[Tuple[int, Tuple[int, ...]], asyncio.Lock] = {}
-_worker_cache_version = 0
-
-
-def worker_cache_version() -> int:
-    """Return a monotonically increasing version bumped on worker ORM/remote events."""
-    return _worker_cache_version
-
-
-async def release_clean_read_transaction(session: Any) -> bool:
-    """End an open clean read transaction on any dialect so its pooled DB
-    connection is returned before waiting on a singleflight lock or invoking a
-    helper that acquires its own session."""
-    if not isinstance(session, AsyncSession):
-        return False
-    if session.new or session.dirty or session.deleted:
-        return False
-    if not session.in_transaction():
-        return True
-    sync_session = getattr(session, "sync_session", session)
-    if not getattr(sync_session, "expire_on_commit", True) or not session.identity_map:
-        await session.commit()
-        return True
-    return False
-
-
-async def prepare_worker_cache_read(
-    session: Any,
-    *,
-    allow_commit: bool = False,
-) -> Optional[int]:
-    """Return a ``worker_cache_version()`` safe to guard a TTL cache fill on
-    ``session``, or ``None`` if the caller must skip writing to the cache.
-
-    Always reuses ``session`` (never checking out a second connection from the
-    shared DB pool, which would deadlock under concurrency when the pool is full):
-    - PostgreSQL / openGauss run at READ COMMITTED by default, so a clean
-      session observes committed worker rows without ending its transaction.
-    - MySQL / OceanBase (REPEATABLE READ) and SQLite snapshot transactions keep
-      the snapshot from an earlier query until that transaction ends. Clean
-      read-only callers with ``allow_commit=True`` end the prior transaction via
-      ``await session.commit()`` when ``expire_on_commit`` is False (or no ORM
-      objects are loaded in ``identity_map``), then capture the version. Callers
-      that cannot end their transaction (``allow_commit=False``, e.g.
-      ``cluster_vendors``) read on ``session`` and skip caching.
-
-    Ending the transaction returns the connection to the pool, so a caller that
-    fills the cache under a singleflight lock must also call this before waiting
-    on the lock. Otherwise the waiters can hold every pooled connection while the
-    lock holder waits to check one out again.
-    """
-    if not isinstance(session, AsyncSession):
-        return None
-    if session.new or session.dirty or session.deleted:
-        return None
-    dialect = session_dialect_name(session)
-    if dialect == "postgresql":
-        return worker_cache_version()
-    if dialect in ("mysql", "sqlite"):
-        if not session.in_transaction():
-            return worker_cache_version()
-        sync_session = getattr(session, "sync_session", session)
-        if allow_commit and (
-            not getattr(sync_session, "expire_on_commit", True)
-            or not session.identity_map
-        ):
-            await session.commit()
-            return worker_cache_version()
-        return None
-    return None
-
-
-def _cluster_load_lock(key: Tuple[int, ...]) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), key)
-    lock = _CLUSTER_LOAD_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_CLUSTER_LOAD_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _CLUSTER_LOAD_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _CLUSTER_LOAD_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _CLUSTER_LOAD_LOCKS[loop_key] = lock
-    return lock
 
 
 def _cluster_bucket_ttl(bucket: Dict[str, Any]) -> float:
@@ -136,28 +55,24 @@ def _cluster_bucket_ttl(bucket: Dict[str, Any]) -> float:
     return _CLUSTER_LOAD_CACHE_TTL_SECONDS
 
 
+_CLUSTER_WORKER_BUCKET_STORE: WorkerDerivedCache[int, Dict[str, Any]] = (
+    WorkerDerivedCache(
+        ttl=_cluster_bucket_ttl,
+        max_entries=None,
+        cluster_id_matcher=lambda key, cid: key == cid,
+    )
+)
+_CLUSTER_WORKER_BUCKET_CACHE = _CLUSTER_WORKER_BUCKET_STORE.entries
+
+
 def invalidate_cluster_load_cache(cluster_id: Optional[int] = None) -> None:
     """Clear cached raw worker aggregations for one or all clusters."""
-    if cluster_id is None:
-        _CLUSTER_WORKER_BUCKET_CACHE.clear()
-    else:
-        _CLUSTER_WORKER_BUCKET_CACHE.pop(cluster_id, None)
+    _CLUSTER_WORKER_BUCKET_STORE.invalidate(cluster_id)
 
 
 def _invalidate_cluster_load_on_worker_event(event: Any) -> None:
-    global _worker_cache_version
-    _worker_cache_version += 1
-    changed = getattr(event, "changed_fields", None)
-    if isinstance(changed, dict) and "cluster_id" in changed:
-        invalidate_cluster_load_cache(None)
-        return
-    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
-    invalidate_cluster_load_cache(cluster_id if isinstance(cluster_id, int) else None)
-
-
-register_post_commit_hook("worker", _invalidate_cluster_load_on_worker_event)
-event_bus.add_remote_event_listener("worker", _invalidate_cluster_load_on_worker_event)
-register_cache_clear_hook(invalidate_cluster_load_cache)
+    bump_worker_cache_version(event)
+    _CLUSTER_WORKER_BUCKET_STORE._on_event(event)
 
 
 def raw_worker_status_text_column():
@@ -440,24 +355,6 @@ async def resolve_worker_statuses(
     return statuses
 
 
-def session_dialect_name(session: Any) -> Optional[str]:
-    """Return the SQLAlchemy dialect name for a real DB session, or None for mocks."""
-    if session is None or not isinstance(session, AsyncSession):
-        return None
-    bind = getattr(session, "bind", None)
-    if bind is None:
-        get_bind = getattr(session, "get_bind", None)
-        if callable(get_bind):
-            try:
-                bind = get_bind()
-            except Exception:
-                bind = None
-    name = getattr(getattr(bind, "dialect", None), "name", None)
-    if isinstance(name, str) and name in ("postgresql", "mysql", "sqlite"):
-        return name
-    return None
-
-
 def raw_gpu_device_count(raw_status: Any) -> int:
     """Count gpu_devices entries from a raw JSON status column without
     hydrating ``WorkerStatus``."""
@@ -517,11 +414,8 @@ async def load_cluster_summary_counts(
     warm worker caches or lightweight column projections instead of eager-loading
     full Worker/Model ORM rows.
     """
-    cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cluster_id) if use_cache else None
-    if cached is not None and (monotonic() - cached[0]) < _cluster_bucket_ttl(
-        cached[1]
-    ):
-        bucket = cached[1]
+    bucket = _CLUSTER_WORKER_BUCKET_STORE.get(cluster_id) if use_cache else None
+    if bucket is not None:
         total_workers = bucket["workers"]
         ready_workers = bucket["ready_workers"]
         total_gpus = bucket["gpus"]
@@ -1171,9 +1065,9 @@ async def _load_cluster_worker_buckets(
     buckets: Dict[int, Dict[str, Any]] = {}
     uncached_ids: List[int] = []
     for cid in cluster_ids:
-        cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cid)
-        if cached is not None and (now - cached[0]) < _cluster_bucket_ttl(cached[1]):
-            buckets[cid] = cached[1]
+        cached = _CLUSTER_WORKER_BUCKET_STORE.get(cid, now=now)
+        if cached is not None:
+            buckets[cid] = cached
         else:
             uncached_ids.append(cid)
 
@@ -1181,40 +1075,41 @@ async def _load_cluster_worker_buckets(
         return buckets
 
     lock_key = tuple(sorted(set(uncached_ids)))
-    # Release the pooled connection before queueing on the lock: the lock holder
-    # checks one out again after its own commit, so waiters must not pin the pool.
-    await prepare_worker_cache_read(session, allow_commit=True)
-    async with _cluster_load_lock(lock_key):
+    # Release the pooled connection on all dialects before queueing on the lock
+    # so concurrent cold-cache bursts do not exhaust the DB pool.
+    await release_clean_read_transaction(session)
+    async with _CLUSTER_WORKER_BUCKET_STORE.lock(lock_key):
         now = monotonic()
         still_uncached: List[int] = []
         for cid in uncached_ids:
-            cached = _CLUSTER_WORKER_BUCKET_CACHE.get(cid)
-            if cached is not None and (now - cached[0]) < _cluster_bucket_ttl(
-                cached[1]
-            ):
-                buckets[cid] = cached[1]
+            cached = _CLUSTER_WORKER_BUCKET_STORE.get(cid, now=now)
+            if cached is not None:
+                buckets[cid] = cached
             else:
                 still_uncached.append(cid)
         if not still_uncached:
             return buckets
 
+        local_version = _CLUSTER_WORKER_BUCKET_STORE.version
         captured_version = await prepare_worker_cache_read(session, allow_commit=True)
         fetched = await _fetch_uncached_cluster_buckets(session, still_uncached)
 
         fill_ts = monotonic()
         can_store = (
-            captured_version is not None and worker_cache_version() == captured_version
+            captured_version is not None
+            and worker_cache_version() == captured_version
+            and _CLUSTER_WORKER_BUCKET_STORE.version == local_version
         )
         for cid in still_uncached:
             bucket = fetched.get(cid)
             if bucket is not None:
                 buckets[cid] = bucket
                 if can_store and bucket["workers"] > _CLUSTER_LOAD_CACHE_MIN_WORKERS:
-                    _CLUSTER_WORKER_BUCKET_CACHE[cid] = (fill_ts, bucket)
+                    _CLUSTER_WORKER_BUCKET_STORE.set(cid, bucket, now=fill_ts)
                 else:
-                    _CLUSTER_WORKER_BUCKET_CACHE.pop(cid, None)
+                    _CLUSTER_WORKER_BUCKET_STORE.pop(cid)
             else:
-                _CLUSTER_WORKER_BUCKET_CACHE.pop(cid, None)
+                _CLUSTER_WORKER_BUCKET_STORE.pop(cid)
     return buckets
 
 

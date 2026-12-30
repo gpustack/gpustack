@@ -24,7 +24,6 @@ import re
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import date
-from time import monotonic
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
@@ -80,18 +79,11 @@ from gpustack.server.catalog import (
 )
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
-from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import event_bus, event_field
-from gpustack.server.cache import (
-    evaluation_defaults_revision,
-    register_cache_clear_hook,
-)
-from gpustack.server.cluster_load import (
-    prepare_worker_cache_read,
-    release_clean_read_transaction,
-    resolve_worker_statuses,
+from gpustack.server.cache import evaluation_defaults_revision
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.utils.gpu_config import get_gpu_device_config
 from gpustack.utils.inference_backend import version_config_supports_framework
@@ -1771,63 +1763,23 @@ _EXCLUDED_RECIPE_WORKER_STATES = (
     WorkerStateEnum.DELETING,
     WorkerStateEnum.ERROR,
 )
-_CLUSTER_HARDWARE_SUMMARY_CACHE: Dict[
-    Optional[int], Tuple[float, "_ClusterHardwareSummary"]
-] = {}
-_CLUSTER_HARDWARE_SUMMARY_LOCKS: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
-
-
-def _recipe_summary_lock(cluster_id: Optional[int]) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), cluster_id)
-    lock = _CLUSTER_HARDWARE_SUMMARY_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_CLUSTER_HARDWARE_SUMMARY_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _CLUSTER_HARDWARE_SUMMARY_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _CLUSTER_HARDWARE_SUMMARY_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _CLUSTER_HARDWARE_SUMMARY_LOCKS[loop_key] = lock
-    return lock
+_CLUSTER_HARDWARE_SUMMARY_STORE: WorkerDerivedCache[
+    Optional[int], "_ClusterHardwareSummary"
+] = WorkerDerivedCache(
+    ttl=_RECIPE_SUMMARY_CACHE_TTL_SECONDS,
+    cluster_id_matcher=lambda key, cid: key == cid,
+)
+_CLUSTER_HARDWARE_SUMMARY_CACHE = _CLUSTER_HARDWARE_SUMMARY_STORE.entries
 
 
 def invalidate_recipe_hardware_cache(cluster_id: Optional[int] = None) -> None:
-    if cluster_id is None:
-        _CLUSTER_HARDWARE_SUMMARY_CACHE.clear()
-    else:
-        _CLUSTER_HARDWARE_SUMMARY_CACHE.pop(cluster_id, None)
-
-
-def _invalidate_recipe_hardware_on_worker_event(event: Any) -> None:
-    changed = getattr(event, "changed_fields", None)
-    if isinstance(changed, dict) and "cluster_id" in changed:
-        invalidate_recipe_hardware_cache(None)
-        return
-    cluster_id = event_field(getattr(event, "data", None), "cluster_id")
-    invalidate_recipe_hardware_cache(
-        cluster_id if isinstance(cluster_id, int) else None
-    )
-
-
-register_post_commit_hook("worker", _invalidate_recipe_hardware_on_worker_event)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_recipe_hardware_on_worker_event
-)
-register_cache_clear_hook(invalidate_recipe_hardware_cache)
+    _CLUSTER_HARDWARE_SUMMARY_STORE.invalidate(cluster_id)
 
 
 def get_cached_cluster_hardware_summary(
     cluster_id: Optional[int],
 ) -> Optional["_ClusterHardwareSummary"]:
-    entry = _CLUSTER_HARDWARE_SUMMARY_CACHE.get(cluster_id)
-    if (
-        entry is not None
-        and (monotonic() - entry[0]) < _RECIPE_SUMMARY_CACHE_TTL_SECONDS
-    ):
-        return entry[1]
-    return None
+    return _CLUSTER_HARDWARE_SUMMARY_STORE.get(cluster_id)
 
 
 @dataclass
@@ -1917,20 +1869,8 @@ async def load_cluster_hardware_summary(
     without hydrating full ``Worker`` ORM rows."""
     if not session_dialect_name(session):
         return None
-    cached = get_cached_cluster_hardware_summary(cluster_id)
-    if cached is not None:
-        return cached
 
-    # Release any prior read transaction on all dialects before waiting on the
-    # singleflight lock so concurrent cold-cache bursts do not exhaust the DB
-    # connection pool.
-    await release_clean_read_transaction(session)
-    async with _recipe_summary_lock(cluster_id):
-        cached = get_cached_cluster_hardware_summary(cluster_id)
-        if cached is not None:
-            return cached
-
-        cache_version = await prepare_worker_cache_read(session, allow_commit=True)
+    async def _load() -> Tuple[_ClusterHardwareSummary, bool]:
         stmt = select(Worker.id, Worker.updated_at).where(
             Worker.deleted_at.is_(None),
             ~(Worker.state.in_(list(_EXCLUDED_RECIPE_WORKER_STATES))),
@@ -1950,19 +1890,19 @@ async def load_cluster_hardware_summary(
             )
         else:
             summary = _build_cluster_hardware_summary_from_raw_statuses(raw_statuses)
-        if (
+        should_cache = (
             cluster_id is not None
             and len(light_rows) > _RECIPE_SUMMARY_CACHE_MIN_WORKERS
-            and cache_version is not None
-            and worker_cache_version() == cache_version
-        ):
-            _CLUSTER_HARDWARE_SUMMARY_CACHE[cluster_id] = (monotonic(), summary)
-        elif (
-            cluster_id is not None
-            and len(light_rows) <= _RECIPE_SUMMARY_CACHE_MIN_WORKERS
-        ):
-            _CLUSTER_HARDWARE_SUMMARY_CACHE.pop(cluster_id, None)
-        return summary
+        )
+        return summary, should_cache
+
+    return await _CLUSTER_HARDWARE_SUMMARY_STORE.get_or_load(
+        session,
+        cluster_id,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
 
 
 def _worker_scheduling_profile_key_from_dedup(

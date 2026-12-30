@@ -439,7 +439,7 @@ async def test_cluster_vendors_raw_projection_respects_maintenance_and_cache(
             assert vendors == {"nvidia"}
             assert 1 in cluster_accelerators._CLUSTER_VENDORS_TTL_CACHE
 
-        cluster_accelerators._invalidate_cluster_vendors_on_worker_event(
+        cluster_accelerators._CLUSTER_VENDORS_STORE._on_event(
             Event(
                 type=EventType.UPDATED,
                 id=1,

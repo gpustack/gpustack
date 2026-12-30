@@ -176,7 +176,7 @@ async def test_light_worker_summary_cache_respects_wal_snapshot_and_invalidation
             assert sorted(w.id for w in fresh) == [1, 3]
             assert scheduler._LIGHT_WORKER_SUMMARY_CACHE
 
-        scheduler._invalidate_light_worker_summary_cache_on_commit(None)
+        scheduler._LIGHT_WORKER_SUMMARY_STORE._on_event(None)
         assert not scheduler._LIGHT_WORKER_SUMMARY_CACHE
     finally:
         await server_cache.cache.clear()

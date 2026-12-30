@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -44,16 +43,14 @@ from gpustack.schemas.models import (
     ModelStateEnum,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server import dashboard_usage as usage
-from gpustack.server.bus import event_bus
-from gpustack.server.cache import register_cache_clear_hook
 from gpustack.server.cluster_load import (
     _instance_worker_ids,
-    prepare_worker_cache_read,
     resolve_worker_statuses,
+)
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
     session_dialect_name,
-    worker_cache_version,
 )
 from gpustack.utils.rollup_tz import resolve_rollup_tz
 
@@ -348,32 +345,12 @@ _OVERVIEW_WORKER_STATS_CACHE_TTL_SECONDS = 5.0
 _OVERVIEW_WORKER_STATS_LARGE_FLEET_TTL_SECONDS = 10.0
 _OVERVIEW_WORKER_STATS_LARGE_FLEET_THRESHOLD = 500
 _OVERVIEW_WORKER_STATS_CACHE_THRESHOLD = 100
-_OVERVIEW_WORKER_STATS_TTL_CACHE: Dict[
-    Optional[int], Tuple[float, "_OverviewWorkerStats"]
-] = {}
-_OVERVIEW_WORKER_STATS_LOCKS: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
 
 
 def _overview_stats_ttl(stats: "_OverviewWorkerStats") -> float:
     if stats.worker_group.total >= _OVERVIEW_WORKER_STATS_LARGE_FLEET_THRESHOLD:
         return _OVERVIEW_WORKER_STATS_LARGE_FLEET_TTL_SECONDS
     return _OVERVIEW_WORKER_STATS_CACHE_TTL_SECONDS
-
-
-def _overview_stats_lock(owner_id: Optional[int]) -> asyncio.Lock:
-    loop_key = (id(asyncio.get_running_loop()), owner_id)
-    lock = _OVERVIEW_WORKER_STATS_LOCKS.get(loop_key)
-    if lock is None:
-        if len(_OVERVIEW_WORKER_STATS_LOCKS) >= 64:
-            for stale_key in [
-                k
-                for k, existing in _OVERVIEW_WORKER_STATS_LOCKS.items()
-                if not existing.locked()
-            ]:
-                _OVERVIEW_WORKER_STATS_LOCKS.pop(stale_key, None)
-        lock = asyncio.Lock()
-        _OVERVIEW_WORKER_STATS_LOCKS[loop_key] = lock
-    return lock
 
 
 @dataclass
@@ -388,22 +365,17 @@ class _OverviewWorkerStats:
     ready_worker_id_set: frozenset[int] = frozenset()
 
 
+_OVERVIEW_WORKER_STATS_STORE: WorkerDerivedCache[
+    Optional[int], _OverviewWorkerStats
+] = WorkerDerivedCache(ttl=_overview_stats_ttl)
+_OVERVIEW_WORKER_STATS_TTL_CACHE = _OVERVIEW_WORKER_STATS_STORE.entries
+
+
 def invalidate_overview_worker_stats_cache(owner_id: Optional[int] = None) -> None:
     if owner_id is None:
-        _OVERVIEW_WORKER_STATS_TTL_CACHE.clear()
+        _OVERVIEW_WORKER_STATS_STORE.invalidate()
     else:
-        _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
-
-
-def _invalidate_overview_worker_stats_on_worker_event(_event: Any) -> None:
-    invalidate_overview_worker_stats_cache()
-
-
-register_post_commit_hook("worker", _invalidate_overview_worker_stats_on_worker_event)
-event_bus.add_remote_event_listener(
-    "worker", _invalidate_overview_worker_stats_on_worker_event
-)
-register_cache_clear_hook(invalidate_overview_worker_stats_cache)
+        _OVERVIEW_WORKER_STATS_STORE.pop(owner_id)
 
 
 def _decode_overview_gpu_devices(raw_status: Any) -> List[Any]:
@@ -554,20 +526,7 @@ async def _load_overview_worker_stats(
     session: AsyncSession,
     owner_id: Optional[int],
 ) -> _OverviewWorkerStats:
-    now = time.monotonic()
-    cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
-    if cached is not None and (now - cached[0]) < _overview_stats_ttl(cached[1]):
-        return cached[1]
-
-    # Release the pooled connection before queueing on the lock: the lock holder
-    # checks one out again after its own commit, so waiters must not pin the pool.
-    await prepare_worker_cache_read(session, allow_commit=True)
-    async with _overview_stats_lock(owner_id):
-        now = time.monotonic()
-        cached = _OVERVIEW_WORKER_STATS_TTL_CACHE.get(owner_id)
-        if cached is not None and (now - cached[0]) < _overview_stats_ttl(cached[1]):
-            return cached[1]
-
+    async def _load() -> Tuple[_OverviewWorkerStats, bool]:
         stmt = select(
             Worker.id,
             Worker.updated_at,
@@ -577,7 +536,6 @@ async def _load_overview_worker_stats(
         ).where(Worker.deleted_at.is_(None))
         if owner_id is not None:
             stmt = stmt.where(Worker.owner_principal_id == owner_id)
-        captured_version = await prepare_worker_cache_read(session, allow_commit=True)
         res = await session.exec(stmt.execution_options(autoflush=False))
         light_rows = list(res.all()) if res is not None else []
         statuses_by_id = await resolve_worker_statuses(
@@ -589,17 +547,16 @@ async def _load_overview_worker_stats(
         ]
         if len(rows) > _OVERVIEW_WORKER_STATS_CACHE_THRESHOLD:
             stats = await asyncio.to_thread(_aggregate_raw_overview_workers, rows)
-            if (
-                captured_version is not None
-                and worker_cache_version() == captured_version
-            ):
-                _OVERVIEW_WORKER_STATS_TTL_CACHE[owner_id] = (time.monotonic(), stats)
-            else:
-                _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
-        else:
-            stats = _aggregate_raw_overview_workers(rows)
-            _OVERVIEW_WORKER_STATS_TTL_CACHE.pop(owner_id, None)
-        return stats
+            return stats, True
+        return _aggregate_raw_overview_workers(rows), False
+
+    return await _OVERVIEW_WORKER_STATS_STORE.get_or_load(
+        session,
+        owner_id,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
 
 
 async def get_resource_summary(
