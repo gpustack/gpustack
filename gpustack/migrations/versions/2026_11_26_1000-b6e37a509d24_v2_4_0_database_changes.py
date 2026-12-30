@@ -117,11 +117,12 @@ Bundles the pre-release schema changes for v2.4.0:
 
 13. ``revoked_sessions``: server-side denylist of session identifiers recorded
     on logout until their expiration time.
-14. Platform system settings, one versioned row per configured group.
-    Deployment settings stay with the deployment and are never imported.
 
 14. ``metrics_configs``: shared custom metrics mapping configuration stored as
     a singleton row so every Server instance reads and writes the same values.
+
+15. ``system_settings``: one versioned row per configured group.
+    Deployment settings stay with the deployment and are never imported.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65

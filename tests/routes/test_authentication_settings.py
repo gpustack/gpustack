@@ -429,6 +429,7 @@ async def test_draft_save_login_mapping_logout_and_disable(
             "type": provider.upper(),
             "login_url": f"/auth/{provider}/login",
             "display_name": "Company",
+            **({"requires_https": True} if provider in ("saml", "cas") else {}),
         }
         assert set(public) == {
             "is_oidc",
@@ -727,12 +728,16 @@ async def test_cas_endpoint_must_be_relative_path(db, endpoint):
 
 @pytest.mark.asyncio
 async def test_old_deployment_and_local_login_survive_unavailable_settings(
-    db, monkeypatch
+    db, monkeypatch, caplog
 ):
     db.cfg.cas_server_url = ISSUER + "/cas"
     db.cfg._deployment_fields = frozenset({"cas_server_url"})
     db.cfg.init_auth()
     async with _client(db, monkeypatch) as client:
+        assert (
+            "requires_https"
+            not in (await client.get("/auth/config")).json()["external_auth"]
+        )
         result = await client.get("/auth/cas/login")
         assert parse_qs(urlsplit(result.headers["location"]).query)["service"] == [
             BASE + "/auth/cas/callback"
@@ -745,6 +750,8 @@ async def test_old_deployment_and_local_login_survive_unavailable_settings(
             service, "read_online", AsyncMock(side_effect=RuntimeError("private"))
         )
         assert (await client.get("/auth/cas/login")).status_code == 503
+        assert "Failed to resolve SSO settings (RuntimeError)" in caplog.text
+        assert "private" not in caplog.text
         monkeypatch.setattr(
             auth,
             "authenticate_user",

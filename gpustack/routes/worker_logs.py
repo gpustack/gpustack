@@ -40,6 +40,7 @@ _LOG_FIELDS = {
     "decode_endpoint",
 }
 _INVALID = "Invalid Worker log identity"
+_MALFORMED = "Malformed Worker log record"
 
 
 def _number(value, *, zero: bool = False) -> int:
@@ -52,9 +53,9 @@ def _number(value, *, zero: bool = False) -> int:
     elif kind == "string_value" and re.fullmatch(r"[0-9]{1,10}", value.string_value):
         number = int(value.string_value)
     else:
-        raise ForbiddenException(message=_INVALID)
+        raise HTTPException(400, _MALFORMED)
     if not (0 if zero else 1) <= number <= 2**31 - 1:
-        raise ForbiddenException(message=_INVALID)
+        raise HTTPException(400, _MALFORMED)
     return number
 
 
@@ -62,7 +63,7 @@ def _attributes(items, worker: Worker) -> dict:
     attrs = {}
     for attr in items:
         if attr.key in attrs:
-            raise ForbiddenException(message=_INVALID)
+            raise HTTPException(400, _MALFORMED)
         attrs[attr.key] = attr.value
     for key, expected in (("worker_id", worker.id), ("cluster_id", worker.cluster_id)):
         if key in attrs and _number(attrs[key]) != expected:
@@ -74,16 +75,18 @@ def _attributes(items, worker: Worker) -> dict:
 
 def _normalize_record(record, worker, engine: bool) -> Optional[tuple]:
     attrs = _attributes(record.attributes, worker)
-    if _SERVICE in attrs or record.body.WhichOneof("value") != "string_value":
+    if _SERVICE in attrs:
         raise ForbiddenException(message=_INVALID)
+    if record.body.WhichOneof("value") != "string_value":
+        raise HTTPException(400, _MALFORMED)
     workload = None
     if engine or {"model_id", "model_instance_id", "restart_count"}.intersection(attrs):
         # Worker proxy diagnostics can identify the target instance alone.
         # Engine archive paths always carry the full workload identity.
         if "model_instance_id" not in attrs:
-            raise ForbiddenException(message=_INVALID)
+            raise HTTPException(400, _MALFORMED)
         if engine and ("model_id" not in attrs or "restart_count" not in attrs):
-            raise ForbiddenException(message=_INVALID)
+            raise HTTPException(400, _MALFORMED)
         workload = (
             _number(attrs["model_id"]) if "model_id" in attrs else None,
             _number(attrs["model_instance_id"]),
@@ -199,8 +202,6 @@ def _encode_logs(batch: ExportLogsServiceRequest, targets: list, stale: set) -> 
                     accepted.scope_logs.add().log_records.extend(records)
             if not accepted.scope_logs:
                 del filtered.resource_logs[-1]
-        if not filtered.resource_logs:
-            raise ForbiddenException(message=_INVALID)
         batch = filtered
     result = batch.SerializeToString()
     if len(result) > _MAX_BYTES:
@@ -246,7 +247,9 @@ async def ingest_worker_logs(
             batch, targets = await _trace_cpu_work(_decode_logs, bytes(body), worker)
             stale = await _stale_targets(worker, set(targets))
             payload = await _trace_cpu_work(_encode_logs, batch, targets, stale)
-            if not await managed_export.ingest_worker_logs(
+            # An empty filtered protobuf batch only contains stale records.
+            # Acknowledge it locally without contacting the Collector.
+            if payload and not await managed_export.ingest_worker_logs(
                 cfg, payload, destination=destination
             ):
                 raise ServiceUnavailableException(

@@ -9,7 +9,7 @@ import stat
 from tempfile import NamedTemporaryFile
 from typing import Optional
 
-from cryptography.fernet import Fernet, MultiFernet
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import select
@@ -148,12 +148,16 @@ def decrypt_secrets(key: str, revision: int, token: Optional[str]) -> dict:
     if token is None:
         return {}
     try:
-        group, version, values = json.loads(_cipher().decrypt(token))
+        plaintext = _cipher().decrypt(token)
+    except InvalidToken:
+        raise _key_unavailable() from None
+    try:
+        group, version, values = json.loads(plaintext)
         if group != key or version != revision or not isinstance(values, dict):
             raise ValueError
         return values
-    except Exception:
-        raise _key_unavailable() from None
+    except (TypeError, ValueError):
+        raise ConflictException(INCOMPATIBLE) from None
 
 
 async def load_row(session: AsyncSession, key: str) -> Optional[SystemSetting]:
@@ -264,7 +268,7 @@ async def save_values(
 async def suspend_rows(session: AsyncSession, keys: list[str]) -> None:
     if not keys:
         return
-    await session.execute(
+    statement = (
         update(SystemSetting)
         .where(
             SystemSetting.key.in_(keys),
@@ -278,4 +282,12 @@ async def suspend_rows(session: AsyncSession, keys: list[str]) -> None:
             updated_at=datetime.now(timezone.utc),
         )
     )
-    await session.commit()
+    try:
+        await session.execute(statement)
+        await session.commit()
+    except SQLAlchemyError as exc:
+        await session.rollback()
+        logger.error(
+            "Failed to suspend deployment-managed settings (%s)", type(exc).__name__
+        )
+        raise ServiceUnavailableException(UNAVAILABLE) from None

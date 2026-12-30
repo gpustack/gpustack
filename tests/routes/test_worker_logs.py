@@ -241,7 +241,7 @@ def test_worker_proxy_diagnostic_has_only_instance_id(api):
     batch = _batch(model_instance_id="9")
     assert api.post(batch).status_code == 200
     api.instance.worker_id = 99
-    assert api.post(batch).status_code == 403
+    assert api.post(batch).status_code == 200
     api.forward.assert_awaited_once()
 
 
@@ -273,6 +273,10 @@ def test_stale_engine_records_do_not_discard_current_worker_logs(api, reason):
         api.instance.worker_id = 22
     else:
         api.instance.restart_count = 2
+    response = api.post(_engine())
+    assert response.status_code == 200 and response.content == b""
+    assert response.headers["content-type"] == _HEADERS["Content-Type"]
+    api.forward.assert_not_awaited()
     batch = _batch(logger="worker")
     batch.resource_logs.extend(_engine().resource_logs)
     assert api.post(batch).status_code == 200
@@ -322,10 +326,7 @@ def test_route_rejects_unbound_identities(api, kind):
         _batch("unknown"),
         _batch(worker_id=99),
         _batch(cluster_id=9.0),
-        _batch(worker_id=7.5),
-        _batch(model_id=3),
         _batch(**{"service.name": "higress"}),
-        _batch("gpustack.engine"),
         _engine(model_id="12"),
         _engine(restart_count="2"),
     ],
@@ -337,8 +338,29 @@ def test_forged_record_rejects_whole_mixed_batch(api, invalid):
     api.forward.assert_not_awaited()
 
 
-@pytest.mark.parametrize("level", ["record", "resource"])
-def test_duplicate_or_mismatched_identity_rejected(api, level):
+@pytest.mark.parametrize(
+    "batch",
+    [
+        _batch(worker_id=7.5),
+        _batch(model_id=3),
+        _batch("gpustack.engine"),
+        _engine(restart_count="x"),
+    ],
+)
+def test_malformed_log_fields_are_bad_requests(api, batch):
+    assert api.post(batch).status_code == 400
+    api.forward.assert_not_awaited()
+
+
+def test_non_string_body_is_a_bad_request(api):
+    batch = _batch()
+    batch.resource_logs[0].scope_logs[0].log_records[0].body.int_value = 42
+    assert api.post(batch).status_code == 400
+    api.forward.assert_not_awaited()
+
+
+@pytest.mark.parametrize("level,status", [("record", 400), ("resource", 403)])
+def test_duplicate_or_mismatched_identity_rejected(api, level, status):
     batch = _engine()
     group = batch.resource_logs[0]
     if level == "resource":
@@ -347,21 +369,7 @@ def test_duplicate_or_mismatched_identity_rejected(api, level):
         group.scope_logs[0].log_records[0].attributes.add(
             key="worker_id"
         ).value.int_value = 7
-    assert api.post(batch).status_code == 403
-    api.forward.assert_not_awaited()
-
-
-@pytest.mark.parametrize("reason", ["missing", "cluster", "deleted", "unassigned"])
-def test_inactive_or_foreign_instance_is_never_forwarded(api, reason):
-    if reason == "missing":
-        api.lookup.return_value = []
-    elif reason == "cluster":
-        api.instance.cluster_id = 4
-    elif reason == "deleted":
-        api.instance.deleted_at = object()
-    else:
-        api.instance.worker_id = 22
-    assert api.post(_engine()).status_code == 403
+    assert api.post(batch).status_code == status
     api.forward.assert_not_awaited()
 
 

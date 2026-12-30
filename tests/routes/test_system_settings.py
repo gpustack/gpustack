@@ -496,6 +496,38 @@ def test_secret_encryption_binding_rotation_and_clear(
     )
 
 
+@pytest.mark.parametrize("problem", ["revision", "group", "json", "fields"])
+def test_decrypted_incompatible_settings_require_review(
+    client, session, caplog, problem
+):
+    if problem == "json":
+        token = storage._cipher().encrypt(b"not json").decode()
+    else:
+        token = storage.encrypt_secrets(
+            "other" if problem == "group" else "probe",
+            8 if problem == "revision" else 7,
+            [SECRET] if problem == "fields" else {"password": SECRET},
+        )
+    session.get.return_value = _row(encrypted_secrets=token)
+    response = client.get(BASE + "/probe")
+    assert response.status_code == 409
+    assert response.json()["message"] == storage.INCOMPATIBLE
+    assert SECRET not in response.text + caplog.text
+    assert token not in response.text + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["execute", "commit"])
+async def test_suspend_failure_rolls_back_without_database_details(
+    session, operation, caplog
+):
+    getattr(session, operation).side_effect = SQLAlchemyError(SECRET)
+    with pytest.raises(ServiceUnavailableException) as error:
+        await storage.suspend_rows(session, ["authentication"])
+    session.rollback.assert_awaited_once()
+    assert SECRET not in error.value.message + caplog.text
+
+
 def test_missing_key_and_callback_errors_are_safe(
     client, monkeypatch, session, groups, caplog
 ):

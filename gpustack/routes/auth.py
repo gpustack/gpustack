@@ -743,8 +743,10 @@ async def _auth_snapshot(
             # lock and recheck this revision before looking up the account.
             await session.rollback()
         return revision, config
-    except Exception:
+    except Exception as exc:
         # A broken online record must never reactivate another provider.
+        # Driver and validation messages may contain credentials.
+        logger.error("Failed to resolve SSO settings (%s)", type(exc).__name__)
         raise ServiceUnavailableException(
             message="SSO configuration unavailable"
         ) from None
@@ -2069,7 +2071,7 @@ _EXTERNAL_AUTH_PROVIDERS = (
 async def get_auth_config(
     request: Request, session: SessionDep, snapshot: AuthDep = None
 ):
-    _, config = snapshot or (None, request.app.state.server_config)
+    revision, config = snapshot or (None, request.app.state.server_config)
 
     external_auth = None
     auth_type = config.external_auth_type
@@ -2085,6 +2087,13 @@ async def get_auth_config(
             # "" / "   " would otherwise render a nameless button.
             "display_name": (config.external_auth_provider_name or "").strip() or None,
         }
+        # Check the browser's scheme in the console. A TLS-terminating proxy
+        # may connect to the Server over HTTP even for a secure login.
+        if revision is not None and auth_type in (
+            AuthProviderEnum.SAML,
+            AuthProviderEnum.CAS,
+        ):
+            external_auth["requires_https"] = True
 
     req_dict = {
         "external_auth": external_auth,
