@@ -50,7 +50,7 @@ AUDITED_PUBLIC_SECRET_LIKE_FIELDS: FrozenSet[Tuple[str, str]] = frozenset(
         ("gpustack.schemas.clusters.ClusterRegistrationTokenPublic", "token"),
         # Container for ImageCredentialPublic (whose password field is SecretStr).
         ("gpustack.schemas.clusters.K8sOptionsPublic", "image_credentials"),
-        # Helm values map on Cluster k8s_options (audited in cluster credential tests).
+        # Helm values map on Cluster k8s_options (stripped for non-managers by cluster projection).
         ("gpustack.schemas.clusters.K8sOptionsPublic", "helm_values"),
         # S3 PV-type public model secret_key (redacted by route/model projection).
         (

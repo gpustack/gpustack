@@ -14,13 +14,13 @@ OIDC の構成には、次の CLI フラグを使用できます。
 
 | <div style="width:180px">フラグ</div> | 説明 |
 | --- | --- |
-| `--oidc-issuer` | OIDC 発行者 URL。`<issuer>/.well-known/openid-configuration` で OIDC 構成を検出します。 |
+| `--oidc-issuer` | テナント固有の OIDC 発行者 URL（Microsoft Entra ID の場合は `https://login.microsoftonline.com/<tenant-id>/v2.0` など）。`<issuer>/.well-known/openid-configuration` で OIDC 構成を検出します。`{tenantid}` テンプレートを含むマルチテナント発行者（`/common/` など）は拒否されます。 |
 | `--oidc-client-id` | OIDC クライアント ID。 |
 | `--oidc-client-secret` | OIDC クライアントシークレット。 |
 | `--oidc-redirect-uri` | OIDC アプリケーションに設定したリダイレクト URI。`<server-url>/auth/oidc/callback` に設定する必要があります。 |
 | `--oidc-pkce`（任意） | プロバイダーが PKCE を要求する場合は、`S256` 方式の PKCE を有効にします。互換性のため、デフォルトでは無効です。クライアントシークレットの設定はそのままにしてください。 |
 | `--external-auth-provider-name`（任意） | ログインページの SSO ボタンに表示する ID プロバイダー名（`Okta` など）。未設定時は `OIDC` です。 |
-| `--external-auth-name`（任意） | OIDC ユーザー情報からユーザー名へのマッピング（`preferred_username` など）。既定では、存在する場合は `email` クレームを使用します。 |
+| `--external-auth-name`（任意） | OIDC ユーザー情報からユーザー名へのマッピング（`preferred_username` など）。既定では、存在する場合は `email` クレームを使用します（ない場合は `sub` にフォールバックします）。`email` をユーザー名として使用する場合、プロバイダーが未検証の `email_verified` または `xms_edov` クレームを返すとログインは拒否されます。 |
 | `--external-auth-full-name`（任意） | OIDC ユーザー情報から氏名へのマッピング。`name` や `firstName+lastName` のように複数の要素を組み合わせられます。既定では `name` クレームを使用します。 |
 | `--external-auth-avatar-url`（任意） | OIDC ユーザー情報からアバター URL へのマッピング。既定では、存在する場合は `picture` クレームを使用します。 |
 | `--external-auth-default-inactive`（任意） | 新しい SSO ユーザーが既定で有効になることを防ぎます。 |

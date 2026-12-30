@@ -1027,7 +1027,6 @@ async def _cache_service_targets(
         metrics = provider.metrics_for(service.provider_version) if provider else None
         if metrics is None:
             continue
-        provider_path = _normalize_metrics_path(metrics.path)
 
         # Only the component that exposes the declared exposition is
         # scraped, on the port it names for it (a master, say, whose
@@ -1048,7 +1047,6 @@ async def _cache_service_targets(
                 ],
                 workers_by_id,
                 is_proxy,
-                provider_path,
                 cluster_names,
             )
         )
@@ -1126,14 +1124,13 @@ def _managed_cache_service_groups(
     instances: List[Tuple[CacheServiceInstance, str]],
     workers_by_id: dict,
     is_proxy: bool,
-    provider_path: str,
     cluster_names: dict,
 ) -> List[dict]:
     """One target group per running instance with an allocated metrics
-    port, each paired with the name of the port its component serves the
-    exposition on. Each group carries worker_name and
-    cache_service_instance_id labels so per-instance series stay
-    distinguishable."""
+    port, scraped through the worker exporter's read-only loopback relay
+    so cache-service HTTP frontends never need to listen beyond loopback.
+    Each group carries worker_name and cache_service_instance_id labels
+    so per-instance series stay distinguishable."""
     groups = []
     for instance, metrics_port_name in instances:
         metrics_port = (instance.ports or {}).get(metrics_port_name)
@@ -1144,18 +1141,19 @@ def _managed_cache_service_groups(
             continue
         if is_proxy != (worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL):
             continue
+        if not worker.metrics_port or worker.metrics_port <= 0:
+            continue
         address = worker.advertise_address if not is_proxy else worker.ip
-        if not _is_valid_scrape_target(address, metrics_port):
+        if not _is_valid_scrape_target(address, worker.metrics_port):
             continue
         labels = _cache_service_labels(service, cluster_names)
         labels["worker_name"] = worker.name
         labels["cache_service_instance_id"] = str(instance.id)
-        if provider_path != DEFAULT_METRICS_PATH:
-            labels["__metrics_path__"] = provider_path
+        labels["__metrics_path__"] = f"/cache-service-metrics/{instance.id}"
         groups.append(
             {
                 "labels": labels,
-                "targets": [f"{address}:{metrics_port}"],
+                "targets": [f"{address}:{worker.metrics_port}"],
             }
         )
     return groups

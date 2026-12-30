@@ -207,42 +207,49 @@ _GOOGLE_ISSUER = "https://accounts.google.com"
 _GOOGLE_ISSUER_HOST = "accounts.google.com"
 
 
+def _is_templated_oidc_issuer(issuer: Optional[str]) -> bool:
+    """Return True if an OIDC issuer uses a multi-tenant ``{tenantid}`` template."""
+    return isinstance(issuer, str) and "{tenantid}" in issuer.lower()
+
+
 def _validate_issuer(claims: Dict, issuer: str, key: Dict) -> None:
     """
     Check that ``iss`` equals the expected issuer exactly, as OpenID Connect
-    Core 1.0 section 3.1.3.7 requires, apart from two provider exceptions:
+    Core 1.0 section 3.1.3.7 requires, apart from Google's bare host
+    ``accounts.google.com`` for its issuer URL.
 
-    - Microsoft Entra ID tenant-independent metadata advertises a templated
-      issuer, and the token names its tenant in ``tid``, which replaces
-      ``{tenantid}``. When the signing key names an ``issuer`` of its own,
-      templated or for one tenant, ``iss`` must match it the same way.
-    - Google's bare host ``accounts.google.com`` is accepted for its issuer
-      URL.
+    Templated multi-tenant issuers containing ``{tenantid}`` are rejected so
+    tokens from arbitrary external tenants cannot be accepted. When the
+    signing JWK specifies its own ``issuer``, ``iss`` must match it as well.
 
     Args:
         claims: Verified claims of the ID token
         issuer: Issuer from the provider's discovery document
         key: The JWK that verified the token's signature
     Raises:
-        jwt.InvalidIssuerError: ``iss`` does not match
+        jwt.InvalidIssuerError: ``iss`` does not match or the issuer is templated
     """
+    if _is_templated_oidc_issuer(issuer):
+        raise jwt.InvalidIssuerError(
+            "Multi-tenant OIDC issuer templates containing '{tenantid}' "
+            "are not supported"
+        )
     iss = claims.get("iss")
-    tenant_id = claims.get("tid")
-    if "{tenantid}" in issuer and isinstance(tenant_id, str):
-        issuer = issuer.replace("{tenantid}", tenant_id)
-        key_issuer = key.get("issuer")
-        if (
-            isinstance(key_issuer, str)
-            and key_issuer.replace("{tenantid}", tenant_id) != iss
-        ):
-            raise jwt.InvalidIssuerError(
-                f"Issuer {iss!r} does not match {key_issuer!r} of its signing key"
-            )
     accepted = {issuer}
     if issuer == _GOOGLE_ISSUER:
         accepted.add(_GOOGLE_ISSUER_HOST)
     if not isinstance(iss, str) or iss not in accepted:
         raise jwt.InvalidIssuerError(f"Issuer {iss!r} does not match {issuer!r}")
+    key_issuer = key.get("issuer")
+    if isinstance(key_issuer, str):
+        expected_key_issuer = key_issuer
+        tenant_id = claims.get("tid")
+        if "{tenantid}" in expected_key_issuer and isinstance(tenant_id, str):
+            expected_key_issuer = expected_key_issuer.replace("{tenantid}", tenant_id)
+        if expected_key_issuer != iss:
+            raise jwt.InvalidIssuerError(
+                f"Issuer {iss!r} does not match {key_issuer!r} of its signing key"
+            )
 
 
 def _decode_id_token(
@@ -360,6 +367,20 @@ async def get_oidc_user_data(
     user_data = None
     if not isinstance(token_res, Dict):
         raise InvalidException(message="Invalid token response")
+
+    openid_config = getattr(config, "openid_configuration", None)
+    discovered_issuer = (
+        openid_config.get("issuer") if isinstance(openid_config, dict) else None
+    )
+    if _is_templated_oidc_issuer(
+        getattr(config, "oidc_issuer", None)
+    ) or _is_templated_oidc_issuer(discovered_issuer):
+        raise UnauthorizedException(
+            message=(
+                "Multi-tenant OIDC issuer templates containing '{tenantid}' "
+                "are not supported"
+            )
+        )
 
     if config.oidc_skip_userinfo:
         user_data = await _get_user_data_from_tokens(client, token_res, config)
@@ -1183,6 +1204,91 @@ async def _exchange_oidc_code(
     return json.loads(token_res.text)
 
 
+def _is_verified_email_claim(value) -> bool:
+    """Return True when an OIDC ``email_verified`` claim explicitly confirms verification."""
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def _is_verified_entra_email_claim(value) -> bool:
+    """Return True when a Microsoft Entra ``xms_edov`` claim explicitly confirms verification."""
+    if value is True:
+        return True
+    if type(value) is int and value == 1:
+        return True
+    return isinstance(value, str) and value.strip().lower() in ("true", "1")
+
+
+def _validate_oidc_email_verification(user_data: Dict) -> None:
+    """Reject explicitly unverified OIDC email claims.
+
+    When ``email`` is used to identify an account, an explicitly unverified
+    ``email_verified`` or Entra ``xms_edov`` claim must not bind to an existing
+    user. Omitted claims remain accepted for single-tenant IdPs that do not
+    emit them.
+    """
+    if "email_verified" in user_data and not _is_verified_email_claim(
+        user_data["email_verified"]
+    ):
+        raise UnauthorizedException(message="OIDC email claim is not verified")
+    if "xms_edov" in user_data and not _is_verified_entra_email_claim(
+        user_data["xms_edov"]
+    ):
+        raise UnauthorizedException(message="OIDC email claim is not verified")
+
+
+def _extract_jwt_payload_claims(token: Optional[str]) -> Optional[Dict]:
+    """Decode the payload JSON of a compact JWS returned by the token endpoint.
+
+    Used strictly as an additional deny check for unverified email claims on
+    the back-channel ``id_token`` without requiring JWKS verification in
+    default ``userinfo_endpoint`` mode. Returns ``None`` for missing,
+    malformed, or encrypted (JWE) tokens.
+    """
+    if not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded))
+    except (ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _extract_oidc_username(
+    user_data: Dict, config: Config, id_token: Optional[str] = None
+) -> str:
+    """Resolve the GPUStack username from OIDC claims."""
+    if config.external_auth_name:
+        claim_name = config.external_auth_name
+        username = user_data.get(claim_name)
+    else:
+        # Try common OIDC fields for username if external_auth_name is not set.
+        # Ref: https://openid.net/specs/openid-connect-core-1_0.html#rfc.section.18.1.1
+        for claim_name in ("email", "sub"):
+            candidate = user_data.get(claim_name)
+            if isinstance(candidate, str) and candidate.strip():
+                username = candidate
+                break
+        else:
+            raise UnauthorizedException(message="No valid username found in user data")
+
+    if not isinstance(username, str) or not username.strip():
+        raise UnauthorizedException(message="No valid username found in user data")
+
+    if claim_name == "email":
+        _validate_oidc_email_verification(user_data)
+        id_token_claims = _extract_jwt_payload_claims(id_token)
+        if id_token_claims is not None:
+            _validate_oidc_email_verification(id_token_claims)
+
+    return username
+
+
 @oidc_router.get("/oidc/callback")
 @_sso_callback_errors_to_redirect
 async def oidc_callback(request: Request, session: SessionDep):
@@ -1221,21 +1327,9 @@ async def oidc_callback(request: Request, session: SessionDep):
         try:
             # Get user data from token or userinfo endpoint
             user_data = await get_oidc_user_data(client, res_data, config)
-
-            if config.external_auth_name:
-                # If external_auth_name is set, use it as username.
-                username = user_data.get(config.external_auth_name)
-            else:
-                # Try common OIDC fields for username if external_auth_name is not set.
-                # Ref: https://openid.net/specs/openid-connect-core-1_0.html#rfc.section.18.1.1
-                for key in ["email", "sub"]:
-                    if key in user_data:
-                        username = user_data[key]
-                        break
-                else:
-                    raise UnauthorizedException(
-                        message="No valid username found in user data"
-                    )
+            username = _extract_oidc_username(
+                user_data, config, id_token=res_data.get("id_token")
+            )
 
             if (
                 config.external_auth_full_name
@@ -1257,8 +1351,9 @@ async def oidc_callback(request: Request, session: SessionDep):
             else:
                 avatar_url = user_data.get("picture", None)
         except Exception as e:
-            logger.error(f"Get OIDC user info error: {str(e)}")
-            raise UnauthorizedException(message=str(e))
+            detail = getattr(e, "message", None) or str(e)
+            logger.error(f"Get OIDC user info error: {detail}")
+            raise UnauthorizedException(message=detail)
     user = await _resolve_or_provision_external_user(
         session,
         username,

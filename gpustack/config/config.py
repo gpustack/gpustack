@@ -48,6 +48,7 @@ from gpustack.schemas.workers import (
 )
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.schemas.config import (
+    GatewayWatchIsolationEnum,
     ModelInstanceProxyModeEnum,
     PredefinedConfig,
     PredefinedConfigNoDefaults,
@@ -210,6 +211,7 @@ class Config(WorkerConfig, BaseSettings):
         service_discovery_name: Name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.
         gateway_mode: Gateway deployment mode. Options are 'auto', 'embedded', 'incluster', 'external', 'disabled'. Default is 'auto'.
         gateway_kubeconfig: Path to the kubeconfig file for gateway. Only used when gateway_mode is 'external'.
+        gateway_watch_isolation: Keep the server's /v2 API route out of the inference Wasm filters. Options are 'auto' (default: on when the gateway is Higress >= 2.2.8), 'on', 'off'.
         gateway_concurrency: Number of concurrent connections for the embedded gateway. Default is 16.
         gateway_namespace: The namespace where the gateway component is deployed.
         namespace: Kubernetes namespace for GPUStack to deploy gateway routing rules and model instances.
@@ -386,6 +388,10 @@ class Config(WorkerConfig, BaseSettings):
     gateway_concurrency: int = 16
     gateway_plugin_server_url: Optional[str] = None
     gateway_ingress_class: str = "higress"
+    # Server only: the /v2 API route's isolation from the inference Wasm
+    # filters (see gpustack.gateway.ensure_watch_isolation_resources). A
+    # Worker gateway never carries that route.
+    gateway_watch_isolation: GatewayWatchIsolationEnum = GatewayWatchIsolationEnum.auto
     # CIDR networks of the proxies deployed in front of the gateway.
     # ``client_ip_getter`` walks X-Forwarded-For from the right and skips
     # entries inside these networks (addresses trusted proxies appended);
@@ -1103,6 +1109,7 @@ class Config(WorkerConfig, BaseSettings):
 
     def init_auth(self):
         if self.oidc_issuer:
+            self._validate_oidc_issuer_config(self.oidc_issuer)
             self.external_auth_type = AuthProviderEnum.OIDC
             self.openid_configuration = get_openid_configuration(
                 self.oidc_issuer,
@@ -1117,11 +1124,33 @@ class Config(WorkerConfig, BaseSettings):
                     or bool(self.insecure_tls)
                 ),
             )
+            discovered_issuer = (
+                self.openid_configuration.get("issuer")
+                if isinstance(self.openid_configuration, dict)
+                else None
+            )
+            self._validate_oidc_issuer_config(discovered_issuer)
         elif self.saml_idp_server_url:
             self.external_auth_type = AuthProviderEnum.SAML
         elif self.cas_server_url:
             self.external_auth_type = AuthProviderEnum.CAS
             self._validate_cas_callback_config()
+
+    def _validate_oidc_issuer_config(self, issuer: Optional[str]) -> None:
+        """Reject tenant-independent templated OIDC issuers.
+
+        Endpoints such as Microsoft Entra ID ``/common/`` advertise an issuer
+        template containing ``{tenantid}`` that accepts tokens from arbitrary
+        external tenants when the IdP app is multi-tenant. Require a concrete
+        single-tenant issuer URL instead.
+        """
+        if isinstance(issuer, str) and "{tenantid}" in issuer.lower():
+            raise ValueError(
+                "Multi-tenant OIDC issuer templates containing '{tenantid}' "
+                "are not supported. Configure a tenant-specific '--oidc-issuer' "
+                "URL (for example, "
+                "'https://login.microsoftonline.com/<tenant-id>/v2.0')."
+            )
 
     def _validate_cas_callback_config(self) -> None:
         """Require an operator-configured CAS callback or external URL.

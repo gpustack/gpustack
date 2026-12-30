@@ -7111,6 +7111,46 @@ def test_sglang_single_node_template_cp_requires_reserved_ports(version_template
         backend._build_command_args(40000, False, True)
 
 
+@pytest.mark.parametrize(
+    'entrypoint,command,parameters,expected',
+    [
+        ([], '--tp=2', [], '0.638'),
+        ([], "--chat-template 'text --mem-fraction-static=0.5'", [], '0.638'),
+        (['--mem-fraction-static=0.75'], '--tp=2', [], '0.75'),
+        ([], '--mem-fraction-static 0.75', [], '0.75'),
+        ([], '--tp=2', ['--mem-fraction-static=0.75'], '0.75'),
+    ],
+)
+def test_sglang_injects_only_implicit_memory_fraction(
+    entrypoint, command, parameters, expected
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+    from gpustack.utils.command import find_last_parameter
+
+    backend = _sglang_command_contract_backend(command, parameters)
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram_utilization=0.638
+    )
+    argv, _ = backend._build_command_args(40000, True, True, entrypoint=entrypoint)
+    argv = [*entrypoint, *argv]
+    assert sum(arg.partition('=')[0] == '--mem-fraction-static' for arg in argv) == 1
+    assert (
+        find_last_parameter(argv, ['mem-fraction-static'], tokenized=True) == expected
+    )
+
+
+@pytest.mark.parametrize('fraction', [None, 0.0, -0.521])
+def test_sglang_skips_unusable_claim_fraction(fraction):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    backend = _sglang_command_contract_backend('--tp=2')
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram_utilization=fraction
+    )
+    argv, _ = backend._build_command_args(40000, True, True)
+    assert not any(arg.partition('=')[0] == '--mem-fraction-static' for arg in argv)
+
+
 def test_sglang_run_command_accepts_rendered_tp_template():
     from gpustack.utils.command import find_last_parameter
 
@@ -7321,6 +7361,27 @@ def test_sglang_rendered_dpa_accepts_sufficient_reserved_band(version_template):
     backend._model.env = {'DPA_SIZE': '2'}
     argv, _ = backend._build_command_args(40000, True, True)
     assert '--dp=2' in argv
+
+
+@pytest.mark.parametrize('count', [None, 1, 2])
+def test_sglang_kv_events_rechecks_entrypoint_against_published_ports(count):
+    backend = _sglang_command_contract_backend(None)
+    model, mi = backend._model, backend._model_instance
+    mi.distributed_servers = None
+    mi.gpu_indexes = [0, 1]
+    entrypoint = ['sglang', 'serve', '--attention-data-parallel-size=2']
+    model._frozen_pd_entrypoints = {'prefill': entrypoint}
+    model._frozen_pd_mode = types.SimpleNamespace(
+        router=types.SimpleNamespace(sglang_kv_events=True)
+    )
+    if count:
+        mi.named_ports['kv_events'] = PortBand(base=40016, count=count)
+    if count == 2:
+        argv, _ = backend._build_command_args(40000, False, True, entrypoint)
+        assert '--dist-init-addr' in argv
+    else:
+        with pytest.raises(ValueError, match='KV Events.*2 consecutive'):
+            backend._build_command_args(40000, False, True, entrypoint)
 
 
 def test_sglang_version_template_parallelism_can_be_overridden_by_explicit_parameters():

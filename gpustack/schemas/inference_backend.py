@@ -466,7 +466,15 @@ class InferenceBackendResponse(BaseModel):
 
 # CRUD API Models
 class InferenceBackendCreate(InferenceBackendBase):
-    pass
+    @field_validator("owner_principal_id", mode="before")
+    @classmethod
+    def validate_owner_principal_id(cls, value):
+        # bool is a subclass of int, and Pydantic lax mode coerces "1"/true to 1.
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            raise ValueError("owner_principal_id must be an integer or null")
+        return value
 
 
 class InferenceBackendUpdate(InferenceBackendCreate):

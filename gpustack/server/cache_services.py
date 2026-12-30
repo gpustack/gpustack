@@ -116,7 +116,11 @@ async def _resolve_managed_endpoint(
         )
     return (
         CacheServiceEndpoint(
-            host=service_worker.ip,
+            host=(
+                "127.0.0.1"
+                if node_local and provider.attach_locality == "node_local"
+                else service_worker.ip
+            ),
             port=target.port,
             params={"locality": "node_local" if node_local else "remote"},
         ),

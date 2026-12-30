@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 from typing import Any, List, Set, Tuple, Optional, Dict
 
 import yaml
@@ -1717,8 +1718,6 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
         return backend
 
-    except yaml.YAMLError as e:
-        raise BadRequestException(message=f"Invalid YAML format: {e}")
     except ValidationError as e:
         raise BadRequestException(message=_format_yaml_validation_error(e))
     except HTTPException:
@@ -1816,8 +1815,6 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         return backend
 
-    except yaml.YAMLError as e:
-        raise BadRequestException(message=f"Invalid YAML format: {e}")
     except ValidationError as e:
         raise BadRequestException(message=_format_yaml_validation_error(e))
     except HTTPException:
@@ -1827,6 +1824,33 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         raise InternalServerErrorException(
             message="Failed to update inference backend from YAML"
         )
+
+
+# PyYAML quotes the submitted name after these words in its messages.
+_YAML_QUOTED_NAME = re.compile(r"\b(alias|anchor|tag handle|tag) ['\"].*", re.DOTALL)
+
+
+def _format_yaml_syntax_error(exc: yaml.YAMLError) -> str:
+    """Format a YAML syntax error with its reason and position.
+
+    ``str(exc)`` prints the offending source lines, which can hold environment
+    values, so only the parser's own wording and the marks are used.
+    """
+    if not isinstance(exc, yaml.MarkedYAMLError):
+        # A ReaderError names a character code and its position, not the text.
+        return f"Invalid YAML format: {exc}"
+    parts = []
+    for text, mark in (
+        (exc.context, exc.context_mark),
+        (exc.problem, exc.problem_mark),
+    ):
+        if not text:
+            continue
+        text = _YAML_QUOTED_NAME.sub(r"\1", text)
+        if mark is not None:
+            text += f" at line {mark.line + 1}, column {mark.column + 1}"
+        parts.append(text)
+    return f"Invalid YAML format: {': '.join(parts)}"
 
 
 def _format_yaml_validation_error(
@@ -1856,7 +1880,23 @@ def _load_yaml_mapping(payload: dict) -> dict:
     yaml_content = payload["content"]
     if not isinstance(yaml_content, str):
         raise BadRequestException(message="'content' field must be a string")
-    parsed = yaml.safe_load(yaml_content)
+    try:
+        parsed = yaml.safe_load(yaml_content)
+    except yaml.YAMLError as e:
+        raise BadRequestException(message=_format_yaml_syntax_error(e))
+    except RecursionError:
+        raise BadRequestException(
+            message="Invalid YAML format: the content is nested too deeply"
+        )
+    except Exception:
+        # PyYAML lets the errors of the conversions it runs (int(), datetime(),
+        # chr(), ...) through as they are. Their text can hold the value.
+        raise BadRequestException(
+            message=(
+                "Invalid YAML format: a date, number or explicitly tagged value "
+                "is not valid. Put it in quotes if it is meant to be text."
+            )
+        )
     if not isinstance(parsed, dict):
         raise BadRequestException(message="YAML content must be a mapping")
     return parsed

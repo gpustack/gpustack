@@ -31,6 +31,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, 
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.schemas.models import (
+    BackendEnum,
     ModelInstance,
     RoleEffectiveModel,
     _ROLE_OVERRIDE_FIELDS,
@@ -1357,6 +1358,7 @@ class GroupCapacity:
 
     async def _eligible_for(self, role: str) -> Dict[int, Worker]:
         from gpustack.scheduler.scheduler import (
+            _sglang_placement_model,
             omni_whole_card_width,
             placement_worker_filters,
         )
@@ -1374,6 +1376,11 @@ class GroupCapacity:
         family = get_backend_family(
             self._model, self._families, find_role(self._model, role)
         )
+        # Count offers with the same role-specific memory budget as placement.
+        if family == BackendEnum.SGLANG and not cpu_only:
+            model, _ = await _sglang_placement_model(
+                None, model, family, role, for_selection=True
+            )
         self._projected[role] = _RoleProjection(
             model,
             cpu_only,

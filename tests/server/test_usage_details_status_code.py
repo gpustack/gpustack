@@ -21,7 +21,7 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
-from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_ERROR,
     USAGE_STATUS_OK,
@@ -123,20 +123,53 @@ async def session(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reported,completed,expected",
+    "reported,completed,expected_status,expected_completed",
     [
-        (None, True, USAGE_STATUS_OK),
-        (None, False, USAGE_STATUS_ERROR),
-        (200, False, USAGE_STATUS_OK),
-        (404, True, 404),
-        (503, False, 503),
+        (None, True, USAGE_STATUS_OK, True),
+        (None, False, USAGE_STATUS_ERROR, False),
+        (200, True, USAGE_STATUS_OK, True),
+        (200, False, USAGE_STATUS_OK, False),
+        (204, True, USAGE_STATUS_OK, True),
+        (404, True, 404, False),
+        (500, True, 500, False),
+        (503, False, 503, False),
+        (302, True, USAGE_STATUS_ERROR, False),
     ],
 )
 async def test_status_code_lands_on_the_audit_row(
-    session, reported, completed, expected
+    session, reported, completed, expected_status, expected_completed
 ):
     await store_usage_metrics([], [_metric(status_code=reported, completed=completed)])
 
     (row,) = (await session.exec(select(ModelUsageDetails))).all()
-    assert row.status_code == expected
-    assert row.completed is completed
+    assert row.status_code == expected_status
+    assert row.completed is expected_completed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", list(OperationEnum))
+async def test_failed_upstream_reports_are_incomplete_for_every_operation(
+    session, operation
+):
+    # Gateway plugins classify failures differently by operation (e.g. image
+    # generation reports completed=false while token operations report it as
+    # true on an upstream 500). Ingest enforces one outcome for all of them.
+    await store_usage_metrics(
+        [],
+        [
+            _metric(
+                status_code=500,
+                completed=True,
+                operation=operation,
+                request_id=f"failed-{operation.value}",
+            )
+        ],
+    )
+
+    (row,) = (await session.exec(select(ModelUsageDetails))).all()
+    assert row.operation == operation
+    assert row.status_code == 500
+    assert row.completed is False
+    assert row.prompt_token_count == 0
+    assert row.completion_token_count == 0
+    assert row.image_count == 0

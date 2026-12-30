@@ -40,6 +40,7 @@ from gpustack.schemas.models import (
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
+    SGLANG_WEIGHT_OPTIONS,
     backend_version_in_range,
     find_bool_parameter,
     find_last_parameter,
@@ -738,23 +739,6 @@ class SGLangServer(InferenceServer):
         hicache_arguments = self._get_hicache_arguments()
         arguments.extend(hicache_arguments)
 
-        if (
-            self._model_instance.computed_resource_claim
-            and self._model_instance.computed_resource_claim.vram_utilization
-        ):
-            input_utilization = find_parameter(
-                self._model.backend_parameters, ["mem-fraction-static"]
-            )
-            if not input_utilization:
-                arguments.extend(
-                    [
-                        "--mem-fraction-static",
-                        str(
-                            self._model_instance.computed_resource_claim.vram_utilization
-                        ),
-                    ]
-                )
-
         extend_sglang_mounted_lora_arguments(
             arguments,
             self._model_instance.mounted_loras,
@@ -796,6 +780,19 @@ class SGLangServer(InferenceServer):
             user_backend_parameters, _ = split_sglang_smg_parameters(
                 user_backend_parameters, self._smg_router_version, tokenized=True
             )
+        # A command or entrypoint can already set the fraction used for placement.
+        claim = self._model_instance.computed_resource_claim
+        if (
+            claim
+            and (claim.vram_utilization or 0) > 0
+            and find_last_parameter(
+                [*(entrypoint or []), *arguments, *user_backend_parameters],
+                ["mem-fraction-static"],
+                tokenized=True,
+            )
+            is None
+        ):
+            arguments.extend(["--mem-fraction-static", str(claim.vram_utilization)])
         if (
             env is not None
             and entrypoint == ["sglang", "serve"]
@@ -821,8 +818,10 @@ class SGLangServer(InferenceServer):
             else:
                 arguments.extend(["--served-model-name", name])
 
-        self._port_layout(arguments).validate_runtime_port_demand(
-            self._model_instance, arguments
+        layout = self._port_layout(arguments)
+        layout.validate_runtime_port_demand(
+            self._model_instance,
+            [*(entrypoint or []), *arguments] if layout.kv_events else arguments,
         )
         if port_bindings.enforce_parameters:
             port_bindings.validate_parameters(arguments)
@@ -1230,21 +1229,7 @@ def get_auto_parallelism_arguments(
 
     arguments = []
 
-    parallelism = find_parameter(
-        backend_parameters,
-        [
-            "tensor-parallel-size",
-            "tp-size",
-            "tp",
-            "pipeline-parallel-size",
-            "pp-size",
-            "data-parallel-size",
-            "dp-size",
-            "dp",
-        ],
-    )
-
-    if parallelism is not None:
+    if find_parameter(backend_parameters, SGLANG_WEIGHT_OPTIONS) is not None:
         return []
 
     # A command declaring only DPA still needs TP inferred from the allocation.

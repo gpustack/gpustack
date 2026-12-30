@@ -4,7 +4,7 @@ import time
 from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlmodel import or_
@@ -193,6 +193,15 @@ class ModelUsageMetrics(BaseModel):
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _completed_requires_success(self):
+        # A non-2xx response is a finished failure regardless of how an
+        # individual gateway plugin classified it. Enforce the invariant here
+        # at the ingest boundary so every operation's audit row agrees.
+        if self.status_code is not None and not (200 <= self.status_code < 300):
+            self.completed = False
+        return self
 
     @field_validator("started_at", "completed_at")
     @classmethod

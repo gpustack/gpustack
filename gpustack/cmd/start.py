@@ -21,6 +21,7 @@ from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
 from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
+from gpustack.schemas.config import GatewayWatchIsolationEnum
 from gpustack.server.server import Server
 from gpustack.gateway import initialize_gateway
 
@@ -391,6 +392,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=int,
         help="Number of concurrent connections for the embedded gateway. The default is 16.",
         default=get_gpustack_env("GATEWAY_CONCURRENCY"),
+    )
+    server_group.add_argument(
+        "--gateway-watch-isolation",
+        type=str,
+        choices=[mode.value for mode in GatewayWatchIsolationEnum],
+        help="Keep the /v2 API route out of the inference Wasm filters so long-lived Watch streams stop pinning old Wasm VMs. Options: auto (default: on when the gateway is Higress >= 2.2.8), on, off.",
+        default=get_gpustack_env("GATEWAY_WATCH_ISOLATION"),
     )
     server_group.add_argument(
         "--gateway-plugin-server-url",
@@ -1239,6 +1247,7 @@ def set_server_options(args, config_data: dict):
         "gateway_concurrency",
         "gateway_plugin_server_url",
         "gateway_ingress_class",
+        "gateway_watch_isolation",
         "shuihua_api_base_url",
         "disable_builtin_observability",
         "builtin_prometheus_port",

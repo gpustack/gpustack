@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import re
 import logging
 import copy
@@ -23,7 +24,7 @@ from typing import (
     Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlmodel import col, select
 from starlette.datastructures import Headers
@@ -83,6 +84,7 @@ from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
     maintenance_inference_path_unavailable,
+    model_instance_assigned_worker_ids,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -108,8 +110,11 @@ from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
 from gpustack.envs import GATEWAY_MIRROR_INGRESS_NAME
+from gpustack.api import auth as api_auth, tenant as api_tenant
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.schemas.principals import PrincipalType
 from gpustack.websocket_proxy.message import ServerInfo, RegisteredClientInfo
+from gpustack.websocket_proxy.proxy_server import ProxyTarget
 
 logger = logging.getLogger(__name__)
 
@@ -2620,6 +2625,10 @@ class AnchorIngressSettings:
     hostname: Optional[str] = None
     tls: Optional[List[V1IngressTLS]] = None
     tls_protocol_annotations: Dict[str, str] = dataclass_field(default_factory=dict)
+    # One entry per rule of the anchor, None for a rule without a host: the
+    # exact set of hosts (and host-less rules) a sibling Ingress has to serve
+    # to shadow the anchor on one path without widening what the anchor exposes.
+    hosts: List[Optional[str]] = dataclass_field(default_factory=list)
 
 
 async def mirror_from_anchor_ingress(
@@ -2661,10 +2670,11 @@ async def mirror_from_anchor_ingress(
     spec = getattr(ingress, 'spec', None)
     tls = getattr(spec, 'tls', None)
     hostname = None
+    hosts: List[Optional[str]] = []
     for rule in getattr(spec, 'rules', None) or []:
-        if rule.host:
+        hosts.append(getattr(rule, 'host', None))
+        if rule.host and hostname is None:
             hostname = rule.host
-            break
     anchor_annotations = getattr(metadata, 'annotations', None) or {}
     tls_protocol_annotations = {
         key: anchor_annotations[key]
@@ -2675,6 +2685,148 @@ async def mirror_from_anchor_ingress(
         hostname=hostname,
         tls=tls,
         tls_protocol_annotations=tls_protocol_annotations,
+        hosts=hosts,
+    )
+
+
+# The server's /v2 API route: a sibling of the anchor Ingress on one path, so
+# the gateway builds that route's filter chain without the inference Wasm
+# plugins.
+#
+# Every Worker watch stream to the server rides the anchor's ``/`` route, and
+# Envoy creates a context per request in every Wasm plugin in the chain. A
+# context pins the VM generation it was created in, and Higress' proactive
+# rebuild refuses to reclaim a generation that still has a live context -- so
+# for as long as the stream stays open, that worker thread's old VMs pile up.
+# A route-level ``FilterConfig{disabled: true}`` keeps a plugin out of the
+# chain entirely: no context, nothing pinned. Higress 2.2.8 (Envoy 1.36) is
+# the first release whose gateway honors it; older builds carry the field but
+# were never verified to act on it.
+API_ROUTE_PATH = "/v2"
+API_INGRESS_SUFFIX = "-api"
+API_ENVOYFILTER_SUFFIX = "-disable-wasm"
+MINIMUM_HIGRESS_VERSION = (2, 2, 8)
+# The label the Higress chart stamps on everything it deploys.
+HIGRESS_VERSION_LABEL = "app.kubernetes.io/version"
+# The plugins the /v2 route keeps. ext-auth answers for the gateway token and
+# API keys, and the header transformer strips the identity headers a client
+# must never be able to assert. The MCP provider is kept too: its source is
+# not in this repository, so "inert on /v2" could not be verified here, and
+# one more context is the cheaper mistake. Every other plugin the server
+# publishes is inert on /v2 (it matches model-route paths) and costs a context
+# per request for nothing. Literals, because ext_auth imports this module;
+# tests pin the two to the names the plugin builders return.
+WATCH_ISOLATION_RETAINED_PLUGINS = frozenset(
+    {"gpustack-llm-ext-auth", "gpustack-header-transformer", "gpustack-mcp-provider"}
+)
+
+
+def api_ingress_name() -> str:
+    return f"{GATEWAY_MIRROR_INGRESS_NAME}{API_INGRESS_SUFFIX}"
+
+
+def api_envoyfilter_name() -> str:
+    return f"{api_ingress_name()}{API_ENVOYFILTER_SUFFIX}"
+
+
+def api_route_name(cfg: Config) -> str:
+    """The Istio route name of the /v2 Ingress: namespaced when the Ingress
+    lives outside the gateway's namespace, bare otherwise (Higress qualifies
+    an Ingress name with its namespace only in the former case)."""
+    if cfg.get_namespace() == cfg.gateway_namespace:
+        return api_ingress_name()
+    return f"{cfg.get_namespace()}/{api_ingress_name()}"
+
+
+def disableable_watch_isolation_plugins(plugin_names: Iterable[str]) -> List[str]:
+    """The published WasmPlugin resource names the /v2 route turns off.
+
+    ``plugin_names`` are the resource names the server publishes (not the
+    manifest names), so the mapping from one to the other -- ext-auth and the
+    router are published under different names than their modules -- has
+    already happened. Sorted, so the EnvoyFilter spec is the same whatever
+    order the publication pass produced.
+    """
+    return sorted(
+        {name for name in plugin_names if name not in WATCH_ISOLATION_RETAINED_PLUGINS}
+    )
+
+
+def parse_higress_version(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """``2.2.8`` or ``v2.2.8`` as ``(2, 2, 8)``; None for anything else.
+
+    A pre-release or build suffix (``2.2.8-rc.1``) is accepted and ignored.
+    """
+    if not value:
+        return None
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def higress_supports_watch_isolation(version: str) -> bool:
+    parsed = parse_higress_version(version)
+    return parsed is not None and parsed >= MINIMUM_HIGRESS_VERSION
+
+
+def generate_api_ingress(
+    name: str,
+    namespace: str,
+    registry: McpBridgeRegistry,
+    ingress_class_name: str,
+    hosts: List[Optional[str]],
+    tls: Optional[List[V1IngressTLS]],
+    tls_protocol_annotations: Mapping[str, str],
+) -> k8s_client.V1Ingress:
+    """The /v2 Ingress: one ``Prefix`` rule per rule of the anchor.
+
+    Higress turns ``pathType: Prefix`` on a path other than ``/`` into an exact
+    match on the path plus a prefix match on ``<path>/``, so ``/v2`` covers
+    ``/v2`` and ``/v2/...`` and leaves ``/v2x`` to the anchor. Being longer,
+    it wins over the anchor's ``/`` route.
+
+    The backend and the ``higress.io/destination`` annotation are the anchor's
+    own McpBridge route, so both Ingresses deliver to the same place and differ
+    only in the filter chain. Hosts, TLS and the TLS protocol bounds are the
+    anchor's, read off it by the caller: the two share a listener.
+    """
+    if not hosts:
+        raise ValueError("hosts must not be empty")
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **tls_protocol_annotations,
+    }
+    rules = [
+        k8s_client.V1IngressRule(
+            host=host,
+            http=k8s_client.V1HTTPIngressRuleValue(
+                paths=[
+                    k8s_client.V1HTTPIngressPath(
+                        path=API_ROUTE_PATH,
+                        path_type="Prefix",
+                        backend=k8s_client.V1IngressBackend(
+                            resource=get_default_mcpbridge_ref()
+                        ),
+                    )
+                ]
+            ),
+        )
+        for host in hosts
+    ]
+    return k8s_client.V1Ingress(
+        metadata=k8s_client.V1ObjectMeta(
+            name=name,
+            namespace=namespace,
+            annotations=annotations,
+            labels=managed_labels,
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=ingress_class_name,
+            rules=rules,
+            tls=tls,
+        ),
     )
 
 
@@ -3797,10 +3949,8 @@ async def resolve_instance_address_from_model_header(
     destination = Headers(headers).get(router_header_key)
     if not destination or not destination.startswith("model-"):
         return None, 0
-    from gpustack.api.auth import authenticate_worker_by_request_headers
-    from gpustack.schemas.principals import PrincipalType
 
-    principal = await authenticate_worker_by_request_headers(headers)
+    principal = await api_auth.authenticate_worker_by_request_headers(headers)
     if principal is None or principal.kind != PrincipalType.SYSTEM:
         raise HTTPException(
             status_code=403, detail="Model routing requires internal credentials"
@@ -3852,13 +4002,12 @@ async def _assert_rank_destination_visible(
     session, principal, instance, unavailable_status
 ):
     """Check tenant visibility before resolving endpoints or Worker state."""
-    from fastapi import Request
-    from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
-
     request = Request({"type": "http", "headers": []})
     try:
-        ctx = await resolve_tenant_context(request, principal, session=session)
-        assert_resource_visible(
+        ctx = await api_tenant.resolve_tenant_context(
+            request, principal, session=session
+        )
+        api_tenant.assert_resource_visible(
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
@@ -3869,18 +4018,233 @@ async def _assert_rank_destination_visible(
 
 async def _assert_rank_destination_binding(session, principal, instance, worker):
     """Fence model routing to the current internal principal binding."""
-    if principal.worker is not None and (
-        principal.worker.id != worker.id or worker.system_principal_id != principal.id
-    ):
-        raise HTTPException(
-            status_code=403, detail="Destination belongs to another Worker"
-        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != worker.id
+            or worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
     if principal.cluster is not None:
         cluster = await Cluster.one_by_id(session, instance.cluster_id, refresh=True)
         if cluster is None or cluster.system_principal_id != principal.id:
             raise HTTPException(
                 status_code=403, detail="Cluster credential binding changed"
             )
+        return
+    if not api_auth.is_server_token_principal(principal):
+        raise HTTPException(
+            status_code=403, detail="System principal has no worker or cluster binding"
+        )
+
+
+def _same_ip_address(candidate: str, expected: Optional[str]) -> bool:
+    """Compare two IP strings by parsed address, rejecting non-IP values."""
+    if not candidate or not expected:
+        return False
+    try:
+        return ipaddress.ip_address(candidate) == ipaddress.ip_address(expected)
+    except ValueError:
+        return False
+
+
+def _matches_worker_address(host: str, worker: Worker) -> bool:
+    """Whether ``host`` matches one of ``worker``'s registered IP addresses."""
+    return any(
+        _same_ip_address(host, address)
+        for address in (worker.ip, worker.advertise_address)
+        if address
+    )
+
+
+def _distributed_worker_ports(distributed, worker_id: int) -> Set[int]:
+    """Return subordinate and managed-workload ports assigned to ``worker_id``."""
+    ports: Set[int] = set()
+    if distributed is None:
+        return ports
+    for subordinate in distributed.subordinate_workers or []:
+        if subordinate.worker_id == worker_id:
+            ports.update(subordinate.ports or [])
+    for workload in distributed.workloads or []:
+        if workload.worker_id != worker_id:
+            continue
+        component = workload.component
+        if component is not None:
+            ports.update(
+                p for p in (component.api_port, component.metrics_port) if p is not None
+            )
+        ports.update(
+            p.api_port
+            for p in (workload.dp_rank_placements or [])
+            if p.api_port is not None
+        )
+    return ports
+
+
+def _instance_worker_ports(instance: ModelInstance, worker_id: int) -> Set[int]:
+    """Return every serving or control port allocated to ``worker_id`` on ``instance``."""
+    ports: Set[int] = set()
+    if worker_id not in model_instance_assigned_worker_ids(instance):
+        return ports
+    if instance.worker_id == worker_id:
+        if instance.port is not None:
+            ports.add(instance.port)
+        ports.update(instance.ports or [])
+    for band in (instance.named_ports or {}).values():
+        base = getattr(band, "base", None)
+        if base is not None:
+            count = max(getattr(band, "count", 1) or 1, 1)
+            ports.update(range(base, base + count))
+    ports.update(_distributed_worker_ports(instance.distributed_servers, worker_id))
+    return ports
+
+
+async def _allowed_worker_proxy_ports(session, worker: Worker) -> Set[int]:
+    """Return all ports reachable on ``worker`` via a Worker-authenticated proxy hop."""
+    allowed: Set[int] = set()
+    if worker.port is not None:
+        allowed.add(worker.port)
+    stmt = select(ModelInstance).where(
+        ModelInstance.cluster_id == worker.cluster_id,
+        col(ModelInstance.deleted_at).is_(None),
+    )
+    instances = (await session.exec(stmt)).all()
+    for instance in instances:
+        allowed.update(_instance_worker_ports(instance, worker.id))
+    return allowed
+
+
+async def _authorize_model_routed_tunnel(session, principal, target: ProxyTarget):
+    """Verify the tunnel client matched for a model-routed destination belongs to the caller."""
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+        # Leave disconnected tunnels to the proxy's 502 Bad Gateway response.
+        return
+    target_worker = (
+        await session.exec(
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(target.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+        )
+    ).first()
+    if target_worker is None or not _matches_worker_address(target.host, target_worker):
+        raise HTTPException(
+            status_code=403, detail="Tunnel target does not match destination Worker"
+        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != target_worker.id
+            or target_worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
+    if principal.cluster is not None:
+        cluster = await Cluster.one_by_id(
+            session, target_worker.cluster_id, refresh=True
+        )
+        if (
+            cluster is None
+            or cluster.id != principal.cluster.id
+            or cluster.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Cluster"
+            )
+        return
+    raise HTTPException(
+        status_code=403, detail="System principal has no worker or cluster binding"
+    )
+
+
+async def _authorize_worker_uri_target(session, principal, target: ProxyTarget):
+    """Bind non-model URI-routed requests to the Worker's own tunnel and allowed ports."""
+    if principal.worker is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Non-model proxy routing requires a Worker credential",
+        )
+    worker = await Worker.one_by_field(session, "system_principal_id", principal.id)
+    if (
+        worker is None
+        or worker.deleted_at is not None
+        or worker.id != principal.worker.id
+    ):
+        raise HTTPException(
+            status_code=403, detail="Worker credential binding is no longer active"
+        )
+    if not _matches_worker_address(target.host, worker):
+        raise HTTPException(
+            status_code=403, detail="Destination belongs to another Worker"
+        )
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+    elif str(target.client_id) != worker.worker_uuid:
+        raise HTTPException(
+            status_code=403, detail="Tunnel target belongs to another Worker"
+        )
+    if worker.port is not None and target.port == worker.port:
+        return
+    allowed_ports = await _allowed_worker_proxy_ports(session, worker)
+    if target.port not in allowed_ports:
+        raise HTTPException(
+            status_code=403, detail="Target port is not allowed for this Worker"
+        )
+
+
+async def authorize_proxy_request_target(
+    auth_context: Any, target: ProxyTarget
+) -> None:
+    """Enforce caller-to-tunnel binding and port restrictions on forward-proxy requests.
+
+    * The derived gateway token may reach any tunnel target over HTTP (used by
+      the built-in Prometheus scraper).
+    * Model-routed requests (``X-GPUStack-Model-Instance``) have already passed
+      tenant visibility and model/worker binding checks; the matched tunnel
+      client is additionally verified against the caller's worker or cluster.
+    * Non-model HTTP requests require a Worker SYSTEM principal and may only
+      reach that exact Worker's tunnel on its management port or a port
+      allocated to an active ModelInstance on that Worker. Cluster registration
+      tokens are rejected on non-model paths.
+    * ``CONNECT`` is rejected for all non-gateway principals even if enabled.
+    """
+    if not isinstance(auth_context, api_auth.ProxyAuthContext):
+        raise HTTPException(status_code=403, detail="Proxy target authorization failed")
+    if auth_context.is_gateway:
+        if target.routed_by_header:
+            raise HTTPException(
+                status_code=403, detail="Model routing requires internal credentials"
+            )
+        return
+    principal = auth_context.principal
+    if principal is None or principal.kind != PrincipalType.SYSTEM:
+        raise HTTPException(
+            status_code=403, detail="Proxy target requires internal credentials"
+        )
+    if target.method == "CONNECT":
+        raise HTTPException(
+            status_code=403,
+            detail="CONNECT tunneling is not allowed for this credential",
+        )
+    async with async_session() as session:
+        if target.routed_by_header:
+            await _authorize_model_routed_tunnel(session, principal, target)
+            return
+        await _authorize_worker_uri_target(session, principal, target)
 
 
 async def worker_websocket_connect_callback(

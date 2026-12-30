@@ -167,14 +167,14 @@ async def test_resolve_injects_for_running_managed_instance():
     assert snapshot.provider_name == "LMCache"
     assert snapshot.provider_version == "v0.5.2"
     assert snapshot.endpoint == CacheServiceEndpoint(
-        host="10.0.0.5", port=9000, params={"locality": "node_local"}
+        host="127.0.0.1", port=9000, params={"locality": "node_local"}
     )
     # A pinned hash seed keeps chunk keys consistent across engine
     # processes on the builtin-hash fallback path — without it,
     # cross-instance sharing silently never hits.
     assert snapshot.env == {"PYTHONHASHSEED": "0"}
     assert snapshot.args[0] == "--kv-transfer-config"
-    assert '"lmcache.mp.host":"tcp://10.0.0.5"' in snapshot.args[1]
+    assert '"lmcache.mp.host":"tcp://127.0.0.1"' in snapshot.args[1]
     assert '"lmcache.mp.port":9000' in snapshot.args[1]
 
 
@@ -203,7 +203,7 @@ async def test_resolve_injects_cann_vllm_with_grpc_and_legacy_ipc():
         "kv_connector": "LMCacheMPConnector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
-            "lmcache.mp.host": "grpc://10.0.0.5",
+            "lmcache.mp.host": "grpc://127.0.0.1",
             "lmcache.mp.port": 9000,
             "lmcache.mp.mp_transfer_mode": "auto",
             "lmcache.mp.use_vmm_api": False,
@@ -350,7 +350,7 @@ async def test_resolve_managed_ignores_lagging_aggregate_state():
 
     assert snapshot.injected is True
     assert snapshot.endpoint == CacheServiceEndpoint(
-        host="10.0.0.5", port=9000, params={"locality": "node_local"}
+        host="127.0.0.1", port=9000, params={"locality": "node_local"}
     )
 
 
@@ -403,7 +403,7 @@ async def test_resolve_prefers_instance_on_model_worker():
 
     assert snapshot.injected is True
     assert snapshot.endpoint == CacheServiceEndpoint(
-        host="10.0.0.6", port=9001, params={"locality": "node_local"}
+        host="127.0.0.1", port=9001, params={"locality": "node_local"}
     )
     # Same-node attach may negotiate the CUDA-IPC zero-copy path.
     assert any('"lmcache.mp.mp_transfer_mode":"auto"' in arg for arg in snapshot.args)

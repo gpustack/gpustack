@@ -18,13 +18,13 @@ GPUStack 支持 OIDC、SAML 和 CAS 等单点登录（SSO）认证方式，让�
 
 | <div style="width:180px">参数</div> | 描述 |
 | --- | --- |
-| `--oidc-issuer` | OIDC 签发者 URL。将通过 `<issuer>/.well-known/openid-configuration` 下的 OIDC 发现机制获取 OIDC 配置。 |
+| `--oidc-issuer` | 特定租户的 OIDC 签发者 URL（例如 Microsoft Entra ID 的 `https://login.microsoftonline.com/<tenant-id>/v2.0`）。将通过 `<issuer>/.well-known/openid-configuration` 获取 OIDC 配置；不支持包含 `{tenantid}` 模板的多租户签发者（如 `/common/`）。 |
 | `--oidc-client-id` | OIDC 客户端 ID。 |
 | `--oidc-client-secret` | OIDC 客户端密钥。 |
 | `--oidc-redirect-uri` | OIDC 应用中配置的重定向 URI，必须设置为 `<server-url>/auth/oidc/callback`。 |
 | `--oidc-pkce`（可选） | 如果提供商要求使用 PKCE，请启用此选项以使用 `S256`。为兼容旧版提供商，默认关闭。请保留客户端密钥配置。 |
 | `--external-auth-provider-name`（可选） | 登录页 SSO 按钮上显示的身份提供商名称，例如 `Okta`。未设置时默认为 `OIDC`。 |
-| `--external-auth-name`（可选） | OIDC 用户信息到用户名的映射，例如 `preferred_username`。默认使用 `email` 声明（如果可用）。 |
+| `--external-auth-name`（可选） | OIDC 用户信息到用户名的映射，例如 `preferred_username`。默认优先使用 `email` 声明（否则回退到 `sub`）。当使用 `email` 作为用户名时，如果提供商返回的 `email_verified` 或 `xms_edov` 声明为未验证，将拒绝登录。 |
 | `--external-auth-full-name`（可选） | OIDC 用户信息到用户全名的映射。可组合多个元素，例如 `name` 或 `firstName+lastName`。默认使用 `name` 声明。 |
 | `--external-auth-avatar-url`（可选） | OIDC 用户信息到用户头像 URL 的映射。默认使用 `picture` 声明（如果可用）。 |
 | `--external-auth-default-inactive`（可选） | 阻止新 SSO 用户默认激活。 |

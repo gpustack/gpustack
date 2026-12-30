@@ -168,6 +168,17 @@ class Worker:
             on_identity_update=self._on_worker_identity_update,
         )
 
+        port_reservations = WorkerPortReservations()
+        self._cache_provider_manager = CacheProviderManager(self.clientset)
+        self._cache_service_manager = CacheServiceManager(
+            worker_id_getter=self.worker_id,
+            worker_ip_getter=self.worker_ip,
+            clientset_getter=self.clientset,
+            cfg=self._config,
+            provider_catalog=self._cache_provider_manager,
+            port_reservations=port_reservations,
+        )
+
         self._exporter = MetricExporter(
             cfg=cfg,
             collector=self._status_collector,
@@ -177,9 +188,11 @@ class Worker:
             clientset_getter=self.clientset,
             cache=self._runtime_metrics_cache,
             worker_uuid_getter=self.worker_uuid,
+            cache_service_metrics_target_getter=(
+                self._cache_service_manager.get_metrics_scrape_target
+            ),
         )
 
-        port_reservations = WorkerPortReservations()
         self._serve_manager = ServeManager(
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
@@ -191,16 +204,6 @@ class Worker:
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
             cfg=self._config,
-        )
-
-        self._cache_provider_manager = CacheProviderManager(self.clientset)
-        self._cache_service_manager = CacheServiceManager(
-            worker_id_getter=self.worker_id,
-            worker_ip_getter=self.worker_ip,
-            clientset_getter=self.clientset,
-            cfg=self._config,
-            provider_catalog=self._cache_provider_manager,
-            port_reservations=port_reservations,
         )
 
         self._workload_cleaner = WorkloadCleaner(

@@ -39,6 +39,7 @@ Key             | Modes / roles                 | Width
 kv_side_channel | vLLM NIXL, P and D            | D
 bootstrap       | vLLM Mooncake, P              | 1; D for External-LB
 bootstrap       | SGLang Mooncake/NIXL, P       | 1
+kv_events       | SGLang KV Event Routing, P    | D
 kv_port         | vLLM-Ascend Mooncake, P and D | G
 prometheus      | Built-in PD Router            | 1
 

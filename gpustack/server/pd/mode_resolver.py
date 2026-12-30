@@ -96,6 +96,7 @@ from gpustack.schemas.pd_mode_resolution import (
     PD_EXECUTION_SCHEMA_VERSION,
 )
 from gpustack.server.pd.role_resolution import (
+    configure_sglang_event_routing,
     connector_dependencies_confirmed,
     finalize_vllm_event_prefill,
     observed_router_flags,
@@ -535,12 +536,17 @@ def _apply_feature_when_conditions(
     }
     if upstream is not None:
         role_versions['router'] = upstream
+    router_flags = observed_router_flags(roles['router'])
     updated_mode, changed_roles = apply_pd_recipe_feature_conditions(
         recipe,
         features,
-        router_flags=observed_router_flags(roles['router']),
+        router_flags=router_flags,
         role_versions=role_versions,
     )
+    if 'kv_event_routing' in features and configure_sglang_event_routing(
+        updated_mode, roles['prefill'], router_role, roles['router'], router_flags
+    ):
+        changed_roles.add('router')
     if not changed_roles:
         return recipe
     recipe = recipe.model_copy(update={'mode_spec': updated_mode})
