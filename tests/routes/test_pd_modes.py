@@ -1080,9 +1080,11 @@ async def test_list_pd_modes_uses_default_recipe_policy_and_keeps_legacy_mode():
             listed[mode_name].router.membership_update
             == PDRouterMembershipUpdateEnum.RESTART
         )
-        # Legacy deployments without a saved plan still read get_pd_mode() at runtime.
+        assert not listed[mode_name].router_variants
+        mode = get_pd_mode(mode_name)
+        assert mode.router.membership_update == PDRouterMembershipUpdateEnum.RESTART
         assert (
-            get_pd_mode(mode_name).router.membership_update
+            mode.router_for_version("0.5.23").membership_update
             == PDRouterMembershipUpdateEnum.DYNAMIC
         )
 
@@ -1295,6 +1297,8 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
 ):
     from contextlib import asynccontextmanager
     from datetime import datetime, timezone
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
     from sqlalchemy import event
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlmodel import SQLModel
@@ -1313,7 +1317,11 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
         SourceEnum,
     )
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
-    from gpustack.server.model_revisions import list_pd_revision_summaries
+    from gpustack.server.deps import get_session, get_tenant_context
+    from gpustack.server.model_revisions import (
+        list_pd_revision_summaries,
+        model_pd_membership_update,
+    )
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
     from gpustack.server.pd.router_membership import membership_policy
     from gpustack.worker.pd_execution import project_pd_execution_model
@@ -1444,6 +1452,7 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                 source=SourceEnum.LOCAL_PATH,
                 local_path="/model",
                 backend="SGLang",
+                backend_version="0.5.23",
                 replicas=1,
                 disaggregation=DisaggregationSpec(
                     mode="sglang-mooncake", topology="pd"
@@ -1553,6 +1562,26 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                 pd_revision_state=PDRevisionState(running_revision_id=80),
             )
             stale_rev1_spec = stale_rev1_draft.model_dump(mode="json")
+            native_planless = [
+                Model(
+                    id=model_id,
+                    name=name,
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/model",
+                    backend="SGLang",
+                    backend_version=version,
+                    replicas=1,
+                    disaggregation=DisaggregationSpec(
+                        mode="sglang-mooncake", topology="pd"
+                    ),
+                    roles=sglang_roles,
+                    pd_revision_state=None,
+                )
+                for model_id, name, version in (
+                    (9, "sglang-native-pinned", "1.0.0"),
+                    (10, "sglang-native-unpinned", None),
+                )
+            ]
             all_models = [
                 bound,
                 starting,
@@ -1562,6 +1591,7 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                 corrupt,
                 plain,
                 stale_running,
+                *native_planless,
             ]
             session.add_all(
                 [
@@ -1738,6 +1768,32 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
             corrupt_detail = await model_routes.get_model(session, ctx, 6)
             plain_detail = await model_routes.get_model(session, ctx, 7)
             stale_detail = await model_routes.get_model(session, ctx, 8)
+
+            app = FastAPI()
+            app.include_router(model_routes.router, prefix="/v2/models")
+            app.dependency_overrides[get_tenant_context] = lambda: ctx
+            app.dependency_overrides[get_session] = lambda: session
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.get("/v2/models?include_pd_status=true")
+                assert response.status_code == 200
+                policies = {
+                    row["id"]: row["pd_membership_update"]
+                    for row in response.json()["items"]
+                }
+                for model in [legacy, *native_planless]:
+                    expected = (
+                        PDRouterMembershipUpdateEnum.DYNAMIC
+                        if model is legacy
+                        else PDRouterMembershipUpdateEnum.RESTART
+                    )
+                    assert model_pd_membership_update(model) == expected
+                    assert policies[model.id] == expected.value
+                    detail = await client.get(f"/v2/models/{model.id}")
+                    assert detail.status_code == 200
+                    assert detail.json()["pd_membership_update"] == expected.value
+
             stale_runtime = membership_policy(
                 project_pd_execution_model(
                     ModelPublic.model_validate(stale_running),

@@ -1423,6 +1423,76 @@ async def test_static_router_creation_records_expected_peers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sglang-mooncake", "sglang-nixl"])
+@pytest.mark.parametrize("change", ["replace", "scale-out"])
+async def test_upgraded_sglang_router_rebuilds_and_launches_with_current_peers(
+    mode, change
+):
+    from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
+    from gpustack.server import controllers
+    from gpustack.server.pd import membership as pd_membership
+    from gpustack.server.pd.mode_catalog import pd_mode_for_model
+    from gpustack.server.pd.router_membership import membership_policy
+    from gpustack.worker.pd_router import group_peer_addresses, render_router
+
+    model, members = await _static_group(
+        mode, prefill=2 if change == "scale-out" else 1
+    )
+    model.backend = BackendEnum.SGLANG
+    model.backend_version = "1.0.0"
+    assert model.pd_revision_state is None
+    assert all(member.pd_revision_id is None for member in members)
+
+    prefill = _instance(4, "prefill", "g", CURRENT)
+    prefill.worker_id, prefill.worker_ip, prefill.port = 1, "10.0.0.1", 8004
+    if change == "replace":
+        members[0] = prefill
+    else:
+        members.insert(1, prefill)
+
+    assert membership_policy(model) == PDRouterMembershipUpdateEnum.RESTART
+    result = await _run(model, members)
+    assert result.deleted == [members[-1]]
+    assert not result.created
+
+    workers = AsyncMock(return_value=[SimpleNamespace(id=1, ip="10.0.0.1")])
+    pd_membership.forget(model.id)
+    try:
+        with (
+            patch("gpustack.schemas.workers.Worker.all_by_field", workers),
+            patch.object(pd_membership, "reconcile", AsyncMock()) as reconcile,
+        ):
+            await controllers._reconcile_router_membership(_pass(), model, members)
+        reconcile.assert_not_awaited()
+        outcome = pd_membership.outcome_for(model.id)
+        assert not outcome.ok
+        assert "rebuilding router" in outcome.reason
+    finally:
+        pd_membership.forget(model.id)
+
+    result = await _run(model, members[:-1])
+    [replacement] = result.created
+    assert replacement.role == "router"
+    assert replacement.pd_revision_id is None
+    assert {p["id"] for p in replacement.router_peer_snapshot} == {
+        member.id for member in members[:-1]
+    }
+    plan = render_router(
+        pd_mode_for_model(model),
+        {
+            "worker_ip": "10.0.0.1",
+            "port": 8010,
+            "model_name": model.name,
+            "runner_image": "gpustack/runner:cuda13.0-sglang1.0.0",
+        },
+        group_peer_addresses(members[:-1], replacement.group_id, {1: "10.0.0.1"}),
+    )
+    assert plan.command[0] == "sgl-router"
+    assert plan.health_path == "/readyz"
+    assert "http://10.0.0.1:8004" in plan.command
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['custom', 'vllm-nixl'])
 @pytest.mark.parametrize('uses_peers', [True, False])
 async def test_role_command_controls_router_recreation(mode, uses_peers):

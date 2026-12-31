@@ -36,6 +36,7 @@ def model_for(mode, command):
         source=SourceEnum.LOCAL_PATH,
         local_path="/models/model",
         backend="SGLang" if mode.startswith("sglang-") else "vLLM",
+        backend_version="0.5.23" if mode.startswith("sglang-") else None,
         roles=[
             RoleSpec(name="prefill"),
             RoleSpec(name="decode"),

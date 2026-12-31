@@ -24,7 +24,11 @@ from gpustack.schemas.models import (
     role_backend_field,
     role_effective_model,
 )
-from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_mode_catalog
+from gpustack.server.pd.mode_catalog import (
+    get_pd_mode,
+    load_pd_mode_catalog,
+    pd_mode_for_model,
+)
 from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 from gpustack.utils.pd_router_command import (
     IGW_POLICY_MODES,
@@ -100,13 +104,12 @@ def validate_roles(  # noqa: C901
             )
         )
 
-    mode = get_pd_mode(disaggregation.mode.value) if disaggregation else None
-    managed_router = bool(
-        mode
-        and mode.router
-        and mode.router.protocol != PDRouterProtocolEnum.USER_PROVIDED
-    )
     effective = effective_model_spec(model_in, stored)
+    mode = pd_mode_for_model(effective)
+    router = mode.router if mode else None
+    managed_router = bool(
+        router and router.protocol != PDRouterProtocolEnum.USER_PROVIDED
+    )
     from gpustack.utils.pd_router_launch import resolve_router_launch
 
     launch = resolve_router_launch(effective)
@@ -134,9 +137,7 @@ def validate_roles(  # noqa: C901
                 effective,
                 {
                     **(
-                        mode.router.env
-                        if mode and mode.router and not launch.uses_backend_command
-                        else {}
+                        router.env if router and not launch.uses_backend_command else {}
                     ),
                     **launch.env,
                 },
@@ -637,7 +638,7 @@ def _submitted_igw_stage_policies(model) -> dict:
             None,
         )
     else:
-        mode = get_pd_mode(mode_name)
+        mode = pd_mode_for_model(model)
     if mode is None or mode.router is None:
         return {}
     command = resolve_router_launch(model).command

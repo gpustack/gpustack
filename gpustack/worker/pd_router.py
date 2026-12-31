@@ -464,6 +464,9 @@ def render_router(
     overrides = argument_groups(parameters or [])
     suppressed = suppressed or set()
     replaced = suppressed | {name for name, _ in overrides if name}
+    native_sglang = router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+    if native_sglang and any(name == "--tokenizer-path" for name, _ in overrides):
+        replaced.add("--no-tokenizer")
 
     if router.peers.json_args:
         # Both representations must use the same endpoints and ordering.
@@ -471,11 +474,9 @@ def render_router(
             role: _unique_peer_addresses(role, peers.get(role) or [])
             for role in router.peers.required_roles
         }
-    if router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
-        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
-
+    if native_sglang:
         peer_args = (
-            [] if "--worker-urls" in replaced else render_sglang_worker_urls(peers)
+            [] if "--worker-urls" in replaced else _native_sglang_peer_args(peers)
         )
     else:
         peer_args = _router_peer_args(router, peers, "prefill", replaced)
@@ -529,6 +530,18 @@ def render_router(
         metrics=router.capabilities.metrics,
         models_endpoint=router.capabilities.models_endpoint,
     )
+
+
+def _native_sglang_peer_args(peers: PeerMap) -> List[str]:
+    from gpustack.worker.sglang_pd_router import (
+        SGLangPeerNotReady,
+        render_sglang_worker_urls,
+    )
+
+    try:
+        return render_sglang_worker_urls(peers)
+    except SGLangPeerNotReady as exc:
+        raise RouterPeersUnavailable(str(exc)) from exc
 
 
 def _require_peer_addresses(peers: PeerMap, role: str) -> Sequence[PeerAddress]:
@@ -594,9 +607,7 @@ def _render_router_override(
 
     lists = {}
     if flag == "--worker-urls" and "worker_urls" in requested:
-        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
-
-        lists["{{worker_urls}}"] = render_sglang_worker_urls(peers)[1:]
+        lists["{{worker_urls}}"] = _native_sglang_peer_args(peers)[1:]
 
     for role in ("prefill", "decode"):
         spec = getattr(router.peers, role) or {}

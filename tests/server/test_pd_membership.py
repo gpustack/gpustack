@@ -39,6 +39,16 @@ def _model():
     )
 
 
+def _legacy_sglang_mode(name="sglang-mooncake"):
+    from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+    return pd_mode_for_model(
+        SimpleNamespace(
+            disaggregation=SimpleNamespace(mode=name), backend_version="0.5.23"
+        )
+    )
+
+
 def test_only_running_gpu_roles_are_registered():
     """The router is not its own upstream, and a member that is not RUNNING has
     nothing listening — upstream probes a peer before admitting it and drops it
@@ -151,6 +161,14 @@ def test_every_running_router_is_reconciled():
         _instance("decode", 40011),
     ]
     assert router_addresses(instances) == ["10.0.0.1:40012", "10.0.0.1:40013"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_accepts_a_mode_without_a_router():
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    mode = get_pd_mode("vllm-nixl").model_copy(update={"router": None})
+    assert (await pd_membership.reconcile(_model(), mode, [], None)).ok
 
 
 @pytest.mark.asyncio
@@ -613,8 +631,6 @@ def test_sglang_bootstrap_port_change_invalidates_settled_membership():
 async def test_router_replaces_stale_peer_metadata_and_checks_readback(
     monkeypatch, stale, corrected
 ):
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 0)
     peer_url = "http://10.0.0.1:40010"
     expected = {
@@ -655,7 +671,7 @@ async def test_router_replaces_stale_peer_metadata_and_checks_readback(
 
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [_prefill_with_bootstrap()],
         "2001:db8::2:40012",
         client=Client(),
@@ -669,9 +685,7 @@ def test_a_bootstrap_port_reaches_the_body_as_a_number():
     """A string here is refused with `invalid type: string "9001", expected
     u16` and the member never registers — the group then has a prefill the
     router does not know about, which reads like a scheduling problem."""
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
-    api = get_pd_mode("sglang-mooncake").router.membership_api
+    api = _legacy_sglang_mode().router.membership_api
     ports = pd_membership.desired_member_ports([_prefill_with_bootstrap()])
     body = pd_membership._body(
         api, "http://10.0.0.1:40010", "prefill", "pd", ports["http://10.0.0.1:40010"]
@@ -687,9 +701,7 @@ def test_a_role_without_the_band_simply_omits_the_key():
     """Decode has no bootstrap service, so the key is absent rather than null:
     a null would be a claim about a port, and one `body` has to describe both
     roles without growing a per-role section."""
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
-    api = get_pd_mode("sglang-mooncake").router.membership_api
+    api = _legacy_sglang_mode().router.membership_api
     body = pd_membership._body(api, "http://10.0.0.1:40011", "decode", "pd", {})
 
     assert "bootstrap_port" not in body, body
@@ -712,8 +724,6 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
     in that position. Taking the id off the probe is right whichever way the
     router names a member, and needs no version check against the image.
     """
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     seen = []
     uuid = "cd144cb9-2026-4854-9478-7b67c10de9ca"
     encoder = {
@@ -767,7 +777,7 @@ async def test_a_member_is_removed_by_the_id_the_registry_reports():
     # The registry holds a member the group no longer has, so it must go.
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [_instance(RoleNameEnum.ROUTER.value, 40012), _prefill_with_bootstrap()],
         "10.0.0.1:40012",
         client=_Client(),
@@ -789,7 +799,6 @@ async def test_a_router_without_the_route_is_not_a_failed_registration():
     its peers from the command line and serves fine. Reading its 404 as an
     unreadable registry would park a healthy group in PARTIAL and then spend
     the restart budget on a route that cannot appear."""
-    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     class _Response:
         status = 404
@@ -815,7 +824,7 @@ async def test_a_router_without_the_route_is_not_a_failed_registration():
 
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [_instance(RoleNameEnum.ROUTER.value, 40012), _prefill_with_bootstrap()],
         "10.0.0.1:40012",
         client=_Client(),
@@ -830,10 +839,8 @@ def test_the_sglang_recipes_need_no_flag_to_make_membership_usable():
     """The difference from the vLLM fork, stated where a reader will hit it:
     there is no `--enable-igw` equivalent here, so `usable` follows from
     `available` alone."""
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     for name in ("sglang-mooncake", "sglang-nixl"):
-        mode = get_pd_mode(name)
+        mode = _legacy_sglang_mode(name)
         assert mode.router.membership_api.requires_args == [], name
         assert mode.router.membership_api.available is True, name
         assert mode.router.membership_api_usable is True, name
@@ -1812,8 +1819,6 @@ async def test_hybrid_pd_epoch_refresh_replaces_changed_side_and_keeps_healthy_p
 async def test_refresh_preserves_unrelated_stale_peer_until_after_add_missing(
     monkeypatch,
 ):
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 0)
     monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 0)
     p_refresh = _prefill_with_bootstrap(port=40010, bootstrap=9001)
@@ -1865,7 +1870,7 @@ async def test_refresh_preserves_unrelated_stale_peer_until_after_add_missing(
 
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [p_refresh, p_new],
         "10.0.0.1:40012",
         client=_Client(),
@@ -1900,11 +1905,60 @@ class _MockRegistryResponse:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sglang-mooncake", "sglang-nixl"])
+async def test_planless_sglang_05_controller_registers_prefill_in_workers(
+    monkeypatch, mode
+):
+    from unittest.mock import AsyncMock
+
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+    from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
+    from gpustack.server import controllers
+    from gpustack.server.pd.router_membership import membership_policy
+
+    model = _model()
+    model.disaggregation = DisaggregationSpec(mode=mode)
+    model.backend_version = "0.5.23"
+    model.roles = [RoleSpec(name=role) for role in ("prefill", "decode", "router")]
+    prefill = _prefill_with_bootstrap()
+    router = _instance("router", 40012)
+    prefill.group_id = router.group_id = "g"
+    router.id, router.worker_id = 3, 1
+    registrations = []
+    requests = []
+
+    class Client:
+        def request(self, method, url, **kwargs):
+            requests.append((method, url))
+            if method == "POST":
+                registrations.append({"id": "prefill", **kwargs["json"]})
+            return _MockRegistryResponse(registrations)
+
+    reconcile = pd_membership.reconcile
+
+    async def reconcile_with_client(*args, **kwargs):
+        return await reconcile(*args, **kwargs, client=Client())
+
+    monkeypatch.setattr(pd_membership, "reconcile", reconcile_with_client)
+    monkeypatch.setattr(
+        controllers, "_router_dial", AsyncMock(return_value=("10.0.0.1", None, None))
+    )
+    pd_membership.forget(model.id)
+    try:
+        assert membership_policy(model) == PDRouterMembershipUpdateEnum.DYNAMIC
+        await controllers._reconcile_router_membership(None, model, [prefill, router])
+        url = "http://10.0.0.1:40012/workers"
+        assert requests == [("GET", url), ("POST", url), ("GET", url)]
+        assert registrations[0]["bootstrap_port"] == 9001
+        assert pd_membership.outcome_for(model.id).ok
+    finally:
+        pd_membership.forget(model.id)
+
+
+@pytest.mark.asyncio
 async def test_refresh_polls_until_async_202_delete_clears_and_readds_in_same_cycle(
     monkeypatch,
 ):
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 2.0)
     monkeypatch.setattr(pd_membership, "_REMOVAL_POLL_SECONDS", 0.01)
     monkeypatch.setattr(pd_membership, "_ADMISSION_WINDOW_SECONDS", 2.0)
@@ -1939,7 +1993,7 @@ async def test_refresh_polls_until_async_202_delete_clears_and_readds_in_same_cy
 
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [_prefill_with_bootstrap(port=40010, bootstrap=9001)],
         "10.0.0.1:40012",
         client=_Client(),
@@ -1955,8 +2009,6 @@ async def test_refresh_polls_until_async_202_delete_clears_and_readds_in_same_cy
 async def test_stuck_refresh_still_adds_unrelated_new_peers_while_returning_not_ok(
     monkeypatch,
 ):
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
     monkeypatch.setattr(pd_membership, "_REMOVAL_WINDOW_SECONDS", 0)
     p_refresh = _prefill_with_bootstrap(port=40010, bootstrap=9001)
     p_new = _prefill_with_bootstrap(port=40030, bootstrap=9003)
@@ -2006,7 +2058,7 @@ async def test_stuck_refresh_still_adds_unrelated_new_peers_while_returning_not_
 
     outcome = await pd_membership.reconcile(
         _model(),
-        get_pd_mode("sglang-mooncake"),
+        _legacy_sglang_mode(),
         [p_refresh, p_new],
         "10.0.0.1:40012",
         client=_Client(),
@@ -2021,9 +2073,7 @@ async def test_stuck_refresh_still_adds_unrelated_new_peers_while_returning_not_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw_port,expected_port", [(True, 1), (False, 0)])
 async def test_boolean_bootstrap_port_in_registry_is_rejected(raw_port, expected_port):
-    from gpustack.server.pd.mode_catalog import get_pd_mode
-
-    api = get_pd_mode("sglang-mooncake").router.membership_api
+    api = _legacy_sglang_mode().router.membership_api
     peer_url = "http://10.0.0.1:40010"
 
     class _Response:

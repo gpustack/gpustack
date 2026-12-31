@@ -3,7 +3,17 @@
 import pytest
 
 from gpustack.api.exceptions import BadRequestException
-from gpustack.schemas.models import DisaggregationSpec, PDModeEnum, RoleSpec
+from gpustack.schemas.models import (
+    DisaggregationSpec,
+    Model,
+    ModelCreate,
+    ModelUpdate,
+    PDModeEnum,
+    RoleSpec,
+    SourceEnum,
+)
+from gpustack.server.pd import mode_catalog
+from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.roles import validate_roles
 
 
@@ -30,17 +40,71 @@ def test_router_defaults_are_editable(parameters):
     validate_roles(_policy_model(PDModeEnum.VLLM_NIXL, parameters))
 
 
-def _policy_model(mode, parameters):
-    from gpustack.schemas.models import ModelCreate, SourceEnum
-
+def _policy_model(mode, parameters, *, backend="vLLM", **launch):
     return ModelCreate(
         name="policy",
         source=SourceEnum.LOCAL_PATH,
         local_path="/models/policy",
-        backend="vLLM",
+        backend=backend,
         disaggregation=DisaggregationSpec(mode=mode),
         roles=_roles(parameters),
+        **launch,
     )
+
+
+@pytest.mark.parametrize("mode", [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL])
+@pytest.mark.parametrize(
+    "launch,prefill_version,expected",
+    [
+        ({"backend_version": "1.0.0"}, None, "NATIVE_ROUTER"),
+        ({"backend_version": "0.5.23"}, None, "LEGACY_ROUTER"),
+        ({}, None, "NATIVE_ROUTER"),
+        ({"image_name": "test/runner:cuda13.0-sglang1.0.0"}, None, "NATIVE_ROUTER"),
+        ({"image_name": "test/runner:cuda12.8-sglang0.5.23"}, None, "LEGACY_ROUTER"),
+        ({}, "0.5.23", "LEGACY_ROUTER"),
+    ],
+)
+def test_planless_sglang_router_validation_uses_selected_environment(
+    monkeypatch, mode, launch, prefill_version, expected
+):
+    catalog_mode = mode_catalog.get_pd_mode(mode.value).model_copy(deep=True)
+    catalog_mode.router_for_version("1.0.0").env["NATIVE_ROUTER"] = "native"
+    catalog_mode.router_for_version("0.5.23").env["LEGACY_ROUTER"] = "legacy"
+    monkeypatch.setattr(mode_catalog, "get_pd_mode", lambda _: catalog_mode)
+
+    model = _policy_model(mode, None, backend="SGLang", **launch)
+    model.roles[0].backend_version = prefill_version
+    model.roles[-1].run_command = "router --tag {{" + expected + "}}"
+    validate_roles(model)
+
+    stored = Model.model_validate(model.model_dump())
+    update = ModelUpdate(
+        name=model.name,
+        source=model.source,
+        local_path=model.local_path,
+        replicas=0,
+    )
+    validate_roles(update, stored=stored)
+
+    wrong = "NATIVE_ROUTER" if expected == "LEGACY_ROUTER" else "LEGACY_ROUTER"
+    model.roles[-1].run_command = "router --tag {{" + wrong + "}}"
+    with pytest.raises(BadRequestException) as error:
+        validate_roles(model)
+    assert f"Unknown Router template value '{wrong}'" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL])
+@pytest.mark.parametrize("version", [None, "1.0.0", "0.5.23"])
+async def test_planless_sglang_admission_accepts_automatic_router(mode, version):
+    model = _policy_model(
+        mode,
+        None,
+        backend="SGLang",
+        backend_version=version,
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+    )
+    await validate_pd_config(None, model)
 
 
 @pytest.mark.parametrize(
@@ -60,8 +124,6 @@ def test_new_igw_models_reject_ineffective_stage_policies(mode, parameters):
 
 
 def test_existing_igw_stage_policies_survive_updates_until_changed():
-    from gpustack.schemas.models import Model
-
     original = _policy_model(PDModeEnum.VLLM_NIXL, ["--decode-policy=round_robin"])
     stored = Model.model_validate(original.model_dump())
     unchanged = _policy_model(PDModeEnum.VLLM_NIXL, ["--decode-policy", "round_robin"])

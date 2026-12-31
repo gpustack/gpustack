@@ -17,6 +17,7 @@ from gpustack.schemas.pd_modes import (
     PDModeCatalog,
     PDNetDevicePlaneEnum,
     PDPairingToggle,
+    PDPeerStyleEnum,
     PDRecipe,
     PDTransferMetrics,
     PDRouterProtocolEnum,
@@ -175,8 +176,6 @@ def _parse_recipe_entry(mode: PDMode, entry: dict) -> dict:
 
     build = build or 'base'
     if build == 'sglang_epd':
-        if (data.get('router') == 'sgl-router') != (router_override is not None):
-            raise ValueError('SGLang E/P/D requires a matching Router declaration')
         spec = _sglang_epd_spec(mode, data)
         data['mode_spec'] = _sglang_router_spec(spec, data, router_override)
         return data
@@ -221,14 +220,23 @@ def _sglang_epd_spec(mode: PDMode, recipe: dict) -> PDMode:
 
 
 def _sglang_router_spec(mode: PDMode, recipe: dict, router: Optional[dict]) -> PDMode:
-    if router is None:
+    peer_styles = {
+        'SGLang Model Gateway': PDPeerStyleEnum.REPEATED_FLAG,
+        'sgl-router': PDPeerStyleEnum.SGLANG_WORKER_URLS,
+    }
+    router_name = recipe.get('router')
+    if mode.name not in ('sglang-mooncake', 'sglang-nixl'):
+        if router is not None:
+            raise ValueError('router_spec only applies to an SGLang Router recipe')
         return mode
-    if recipe.get('router') != 'sgl-router' or mode.name not in (
-        'sglang-mooncake',
-        'sglang-nixl',
-    ):
-        raise ValueError('router_spec only applies to a native SGLang Router recipe')
-    return PDMode.model_validate({**mode.model_dump(), 'router': router})
+    if router is None:
+        raise ValueError('SGLang recipe requires an explicit router_spec')
+    spec = PDMode.model_validate(
+        {**mode.model_dump(), 'router': router, 'router_variants': []}
+    )
+    if not spec.router.peers or spec.router.peers.style != peer_styles.get(router_name):
+        raise ValueError('SGLang recipe requires a matching Router declaration')
+    return spec
 
 
 def _validate_version_requirements(
@@ -262,6 +270,8 @@ def _validate_recipe(recipe: PDRecipe, mode: PDMode) -> None:
     )
     roles = engines | {'router'}
     spec = recipe.mode_spec
+    if spec.router_variants:
+        raise ValueError('recipe must declare a single Router configuration')
     for field in ('name', 'backends', 'gpu_filters', 'transport'):
         if getattr(spec, field) != getattr(mode, field):
             raise ValueError(f'recipe cannot change mode {field}')
@@ -597,19 +607,16 @@ def _parse_transfer_metrics(
 # Router blocks that are meant to stay the same, and what each pair is allowed
 # to differ in. Two recipes on one engine reach their router the same way --
 # the same image, the same peer flags, the same membership API -- and the
-# duplication is real: `sglang-mooncake` and `sglang-nixl` declare byte-for-byte
-# identical routers today, and the two vLLM recipes share eight of their ten
-# keys.
+# duplication is real: `sglang-mooncake` and `sglang-nixl` share both their
+# default and versioned routers, and the two vLLM recipes share their router
+# invocation apart from connector and tuning settings.
 #
 # Asserted rather than factored out, and deliberately in that order. The two
 # keys most likely to drift are `membership_api` and `connection_args`, and
 # what makes drift dangerous is that it is silent: a router started with one
 # recipe's peer flags and another's membership API fails at registration, far
-# from the edit. An assertion names the pair and the key at start-up. A shared
-# template would too, but it would also add a second way to read this file,
-# and five entries do not pay for one -- when the catalog grows, `kv_lease`'s
-# named indirection is the shape to copy, not YAML anchors, which leave
-# nothing behind to assert on.
+# from the edit. An assertion names the pair and the key at start-up,
+# including when one sibling replaces a shared declaration.
 _ROUTERS_THAT_MUST_AGREE: List[Tuple[str, str, Set[str]]] = [
     (
         PDModeEnum.SGLANG_MOONCAKE.value,
@@ -644,8 +651,14 @@ def _assert_shared_routers_have_not_drifted(modes: List[PDMode]) -> None:
     derived = {"command"}
     for left_name, right_name, allowed in _ROUTERS_THAT_MUST_AGREE:
         left, right = by_name.get(left_name), by_name.get(right_name)
-        if left is None or right is None or not left.router or not right.router:
+        if left is None or right is None:
             # A pair this catalog no longer ships says nothing about drift.
+            continue
+        if left.router_variants != right.router_variants:
+            drifted.append(
+                f"'{left_name}' and '{right_name}' differ in router_variants"
+            )
+        if not left.router or not right.router:
             continue
         left_block = left.router.model_dump(mode="json")
         right_block = right.router.model_dump(mode="json")
@@ -715,22 +728,20 @@ def _assert_router_invocation_is_classified(modes: List[PDMode]) -> None:
     """
     problems = []
     for mode in modes:
-        router = mode.router
-        if router is None:
-            continue
-        if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
-            continue
-        if not router.entrypoint:
-            problems.append(
-                f"'{mode.name}': router declares no entrypoint — say which "
-                f"executable inside the image runs"
-            )
-        if not router.connection_args:
-            problems.append(
-                f"'{mode.name}': router declares no connection_args — the "
-                f"flags a deployment may not override are read from there, so "
-                f"an empty list silently permits all of them"
-            )
+        for scope, router in mode.all_routers():
+            if router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
+                continue
+            if not router.entrypoint:
+                problems.append(
+                    f"'{mode.name}' ({scope}): router declares no entrypoint — "
+                    "say which executable inside the image runs"
+                )
+            if not router.connection_args:
+                problems.append(
+                    f"'{mode.name}' ({scope}): router declares no connection_args — "
+                    "the flags a deployment may not override are read from there, "
+                    "so an empty list silently permits all of them"
+                )
     if problems:
         raise PDModeCatalogError("; ".join(problems))
 
@@ -754,12 +765,14 @@ def _assert_net_device_plane_is_read_somewhere(modes: List[PDMode]) -> None:
     for mode in modes:
         if mode.net_device_plane is not PDNetDevicePlaneEnum.CONTROL:
             continue
-        referenced = any(
-            occurrence == "{{net_device}}" for occurrence in iter_placeholders(mode)
-        )
-        if not referenced:
+        if "{{net_device}}" in iter_placeholders(mode.roles):
+            continue
+        routers = list(mode.all_routers()) or [("router", None)]
+        for scope, router in routers:
+            if "{{net_device}}" in iter_placeholders(router):
+                continue
             problems.append(
-                f"'{mode.name}' declares net_device_plane "
+                f"'{mode.name}' ({scope}) declares net_device_plane "
                 f"'{mode.net_device_plane.value}' but injects no "
                 "{{net_device}} anywhere, so the declaration changes nothing"
             )
@@ -787,9 +800,9 @@ def _assert_gpu_filters_declared(modes: List[PDMode]) -> None:
     """
     problems = []
     for mode in modes:
-        injects = bool(mode.roles) or (
-            mode.router is not None
-            and mode.router.protocol is not PDRouterProtocolEnum.USER_PROVIDED
+        injects = bool(mode.roles) or any(
+            router.protocol is not PDRouterProtocolEnum.USER_PROVIDED
+            for _, router in mode.all_routers()
         )
         declared = mode.gpu_filters is not None and bool(mode.gpu_filters.vendor)
         if injects and not declared:
@@ -825,16 +838,15 @@ def _assert_expired_metric_agrees(modes: List[PDMode]) -> None:
     counter, and a mode claiming otherwise would poll for a metric that
     never appears."""
     for mode in modes:
-        if mode.router is None:
-            continue
-        claimed = mode.router.capabilities.kv_expired_metric
         available = mode.kv_lease is not None and bool(mode.kv_lease.expired_metric)
-        if claimed != available:
-            declared = mode.kv_lease.expired_metric if mode.kv_lease else None
-            raise PDModeCatalogError(
-                f"mode '{mode.name}' claims kv_expired_metric={claimed} but its "
-                f"kv_lease declares expired_metric={declared}"
-            )
+        for scope, router in mode.all_routers():
+            claimed = router.capabilities.kv_expired_metric
+            if claimed != available:
+                declared = mode.kv_lease.expired_metric if mode.kv_lease else None
+                raise PDModeCatalogError(
+                    f"mode '{mode.name}' ({scope}) claims kv_expired_metric={claimed} "
+                    f"but its kv_lease declares expired_metric={declared}"
+                )
 
 
 def load_pd_modes(reload: bool = False) -> List[PDMode]:
@@ -867,21 +879,29 @@ def get_pd_mode(name: str) -> Optional[PDMode]:
 
 
 def pd_mode_for_model(model) -> Optional[PDMode]:
-    """Read the launch recipe for a bound deployment or a legacy mode."""
+    """Read the frozen recipe or resolve the active router for a PD mode."""
     frozen = getattr(model, "_frozen_pd_mode", None)
     if frozen is not None:
         return frozen
     disaggregation = getattr(model, "disaggregation", None)
     if disaggregation is None:
         return None
-    mode = (
+    mode_name = (
         disaggregation.get("mode")
         if isinstance(disaggregation, dict)
         else getattr(disaggregation, "mode", None)
     )
+    if mode_name is None:
+        return None
+    mode = get_pd_mode(
+        mode_name.value if hasattr(mode_name, "value") else str(mode_name)
+    )
     if mode is None:
         return None
-    return get_pd_mode(mode.value if hasattr(mode, "value") else str(mode))
+    router = mode.router_for_model(model)
+    if router is mode.router:
+        return mode
+    return mode.model_copy(update={"router": router, "router_variants": []})
 
 
 def get_kv_leases() -> Dict[str, PDKVLease]:

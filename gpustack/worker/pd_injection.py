@@ -122,8 +122,9 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
     if not mode_name or not role:
         return []
 
+    frozen = getattr(model, "_frozen_pd_mode", None)
     try:
-        mode = getattr(model, "_frozen_pd_mode", None) or get_pd_mode(str(mode_name))
+        mode = frozen or get_pd_mode(str(mode_name))
     except Exception as e:
         # A broken catalog fails the server at start-up. Here it must not take
         # down an otherwise startable instance, nor scheduling on its way past.
@@ -145,7 +146,10 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
 
     # A router's declaration lives on `mode.router`, not in `mode.roles` -- it
     # is a command line, not an engine.
-    holder = mode.router if role == RoleNameEnum.ROUTER.value else mode.role(role)
+    if role == RoleNameEnum.ROUTER.value:
+        holder = frozen.router if frozen is not None else mode.router_for_model(model)
+    else:
+        holder = mode.role(role)
     specs = list(getattr(holder, "ports", None) or [])
     if getattr(disaggregation, "topology", None) == "epd" and mode.name != "custom":
         # NIXL offsets by DP rank. ECMooncake also binds one listener per TP

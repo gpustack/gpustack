@@ -5287,6 +5287,7 @@ def test_managed_router_records_the_same_peers_it_renders(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
         disaggregation=DisaggregationSpec(mode=catalog_mode),
+        backend_version="0.5.23" if catalog_mode == "sglang-nixl" else None,
         run_command="engine --model /model",
         roles=[
             RoleSpec(

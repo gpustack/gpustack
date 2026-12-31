@@ -27,7 +27,11 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_modes
+from gpustack.server.pd.mode_catalog import (
+    get_pd_mode,
+    load_pd_modes,
+    pd_mode_for_model,
+)
 from gpustack.schemas.pd_modes import (
     PDMode,
     PDRouter,
@@ -58,6 +62,11 @@ PEERS = {
     ],
     "decode": [PeerAddress("10.0.0.3", 40028)],
 }
+
+
+def _legacy_router_mode(name: str) -> PDMode:
+    mode = get_pd_mode(name)
+    return mode.model_copy(update={"router": mode.router_for_version("0.5.23")})
 
 
 def _parallel_lists_mode() -> PDMode:
@@ -109,7 +118,7 @@ def test_prefill_reuses_prefixes_and_decode_rotates_workers(mode):
         "prefill": [PeerAddress("10.0.0.1", 40027, {"bootstrap": 40000})],
         "decode": [PeerAddress("10.0.0.2", 40028)],
     }
-    command = render_router(get_pd_mode(mode), VARIABLES, peers).command
+    command = render_router(_legacy_router_mode(mode), VARIABLES, peers).command
 
     assert command[command.index("--prefill-policy") + 1] == "cache_aware"
     assert command[command.index("--decode-policy") + 1] == "round_robin"
@@ -180,7 +189,7 @@ def test_the_breaker_is_what_carries_fast_failure_detection(mode):
     `--retry-max-retries` is separate: retries are bounded work on the request
     path and have no latching state to get stuck in.
     """
-    command = render_router(get_pd_mode(mode), VARIABLES, PEERS).command
+    command = render_router(_legacy_router_mode(mode), VARIABLES, PEERS).command
 
     assert command[command.index("--cb-failure-threshold") + 1] == "10"
     assert command[command.index("--retry-max-retries") + 1] == "3"
@@ -972,6 +981,8 @@ def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
     )
     model = _pd_model(router)
     model.backend = "SGLang" if mode.startswith("sglang-") else "vLLM"
+    if model.backend == "SGLang":
+        model.backend_version = "0.5.23"
     model.disaggregation = DisaggregationSpec(mode=mode)
     validate_roles(model)
     assert is_managed_router(model, "router")
@@ -997,8 +1008,8 @@ def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
     assert "--decode http://10.0.0.12:42001" in launch.run_command
     assert managed_router_health_path(model, "router") == "/health"
     assert (
-        membership_update_policy(model, get_pd_mode(mode))
-        == get_pd_mode(mode).router.membership_update
+        membership_update_policy(model, pd_mode_for_model(model))
+        == pd_mode_for_model(model).router.membership_update
     )
     assert router.run_command is None
 
@@ -1050,7 +1061,9 @@ def test_each_prefill_peer_carries_its_own_bootstrap_port():
         "decode": [PeerAddress("10.0.0.3", 40102)],
     }
 
-    command = render_router(get_pd_mode("sglang-mooncake"), VARIABLES, peers).command
+    command = render_router(
+        _legacy_router_mode("sglang-mooncake"), VARIABLES, peers
+    ).command
 
     # Separate argv tokens, not one string: the router parses the pair
     # positionally.
@@ -1071,7 +1084,7 @@ def test_a_peer_port_never_resolves_from_the_deployment_scope():
     }
 
     for mode in ("sglang-mooncake", "sglang-nixl"):
-        command = render_router(get_pd_mode(mode), VARIABLES, peers).command
+        command = render_router(_legacy_router_mode(mode), VARIABLES, peers).command
         unresolved = [c for c in command if "{{" in str(c)]
         assert not unresolved, f"{mode} left {unresolved}"
 
@@ -1082,7 +1095,9 @@ def test_a_decode_peer_needs_no_band_and_renders_without_one():
         "decode": [PeerAddress("10.0.0.3", 40102)],
     }
 
-    command = render_router(get_pd_mode("sglang-mooncake"), VARIABLES, peers).command
+    command = render_router(
+        _legacy_router_mode("sglang-mooncake"), VARIABLES, peers
+    ).command
 
     i = command.index("--decode")
     assert command[i : i + 2] == ["--decode", "http://10.0.0.3:40102"]
