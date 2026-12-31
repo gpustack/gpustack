@@ -10,6 +10,7 @@ import pytest
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     ModelInstanceLifecycleRequest,
+    ModelInstanceLifecycleResult,
     ModelInstanceSleepStatus,
     ModelInstanceStateEnum,
     SleepPhaseEnum,
@@ -379,6 +380,40 @@ def test_a_sleeping_engine_cannot_be_woken_while_it_is_inspected(manager, monkey
     manager._sync_sleeping_instance(manager.instance)
 
     assert held == [True]
+
+
+def test_a_late_wake_leaves_the_running_replica_available_to_its_local_proxy(manager):
+    replica = manager.instance
+    replica.state = ModelInstanceStateEnum.RUNNING
+    replica.ports = [replica.port]
+    manager._model_instance_by_instance_id[replica.id] = replica
+    manager._clientset.model_instances.get_cached.return_value = replica
+    endpoint = manager.get_instance_endpoint_by_model_instance_id(replica.id)
+    assert endpoint is not None
+
+    assert (
+        manager.change_sleep(replica, ModelInstanceLifecycleRequest(action="WAKE"))
+        is None
+    )
+    assert manager.get_instance_endpoint_by_model_instance_id(replica.id) == endpoint
+    assert manager.control.calls == []
+
+
+@pytest.mark.parametrize("action", ["SLEEP", "WAKE"])
+def test_a_refused_lifecycle_request_restores_its_previous_local_fence(
+    manager, monkeypatch, action
+):
+    replica = manager.instance
+    previous = (replica.name, 1)
+    manager._sleeping_locally = {replica.id: previous}
+    refused = ModelInstanceLifecycleResult(outcome="refused")
+    monkeypatch.setattr(manager, "_change_sleep", lambda *_: refused)
+
+    assert (
+        manager.change_sleep(replica, ModelInstanceLifecycleRequest(action=action))
+        is refused
+    )
+    assert manager._sleeping_locally == {replica.id: previous}
 
 
 class NativeHTTP:

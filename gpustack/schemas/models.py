@@ -2543,6 +2543,9 @@ class ComputedResourceClaim(BaseModel):
     gpu_uuids: Optional[Dict[int, str]] = Field(default=None)
     """The GPUs by index, where the replica must get exactly these. The Worker
     checks them and their free memory. None leaves it at the indexes."""
+    operator_gpu_allowlist: Optional[Dict[int, str]] = Field(default=None)
+    """GPUs the operator may choose from for a GPU-type placement, keyed by index.
+    An empty UUID uses the corresponding index for strict placement."""
     pool_sleep: Optional[bool] = Field(default=None)
     """Whether the replica is to be started so that it can sleep when its
     resource pool gives the GPU to another deployment."""

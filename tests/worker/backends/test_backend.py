@@ -8084,13 +8084,19 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
     monkeypatch.setattr(
         base_module, 'transform_workload_plan', lambda config, plan, registry: plan
     )
+    asked = []
+    monkeypatch.setattr(
+        _StubServer, '_leave_unless_wanted', lambda self: asked.append(1)
+    )
     cpu = WorkloadPlan(name='smg', containers=[])
     engine = WorkloadPlan(name='engine', containers=[])
     assert (
         backend._transform_workload_plan(cpu, accelerator_free=True).instance_type
         is None
     )
+    assert asked == [], 'only what takes a GPU has to be wanted still'
     assert backend._transform_workload_plan(engine).instance_type == 'gpu-instance-type'
+    assert asked == [1]
 
 
 @pytest.mark.parametrize(

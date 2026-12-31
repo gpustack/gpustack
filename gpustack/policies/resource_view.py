@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
@@ -265,6 +265,21 @@ class ResourceView:
         claim = self._reservations.get(worker_id)
         return bool(
             claim and (claim.ram or claim.cpu_millicores or any(claim.vram.values()))
+        )
+
+    def fully_reserved_gpu_indexes(self, worker: Worker) -> FrozenSet[int]:
+        """Devices withheld by external reservations, independent of model usage."""
+        claim = self._reservations.get(worker.id)
+        if not claim or not claim.vram:
+            return frozenset()
+        capacities = {
+            gpu.index: getattr(gpu.memory, "total", None)
+            for gpu in getattr(worker.status, "gpu_devices", None) or []
+        }
+        return frozenset(
+            index
+            for index, amount in claim.vram.items()
+            if amount > 0 and (not capacities.get(index) or amount >= capacities[index])
         )
 
     def reservation_key(self) -> Dict[int, dict]:
