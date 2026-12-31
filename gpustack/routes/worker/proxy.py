@@ -11,7 +11,7 @@ from typing import (
     Tuple,
     TypeVar,
 )
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response, StreamingResponse, JSONResponse
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -37,7 +37,7 @@ from gpustack.utils.asgi import get_route_path
 from gpustack.utils.http_headers import filter_proxy_request_headers
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.stall import stall_error_sse
-from gpustack.gateway.utils import router_header_key
+from gpustack.gateway.utils import router_header_key, unavailable_instance_status
 from gpustack.utils.model_instance_workers import parse_model_instance_target
 
 router = APIRouter(dependencies=[Depends(worker_proxy_auth)])
@@ -509,7 +509,12 @@ def localhost_fallback() -> str:
     return "127.0.0.1"
 
 
-def _resolve_model_instance_endpoint(app: Any, raw_target: str):
+def _resolve_model_instance_endpoint(
+    app: Any,
+    raw_target: str,
+    method: str = "POST",
+    path: str = "",
+):
     try:
         target = parse_model_instance_target(raw_target)
     except ValueError as exc:
@@ -522,9 +527,13 @@ def _resolve_model_instance_endpoint(app: Any, raw_target: str):
         worker_id=target.worker_id,
     )
     if endpoint is None:
-        raise NotFoundException(
-            message=f"No running model instance found for model name: {model_instance_id}",
-        )
+        message = f"No running model instance found for model name: {model_instance_id}"
+        if (
+            unavailable_instance_status(method, path)
+            == status.HTTP_503_SERVICE_UNAVAILABLE
+        ):
+            raise ServiceUnavailableException(message=message)
+        raise NotFoundException(message=message)
     logger.debug(
         f"Found port {endpoint.port} from model instance id {model_instance_id}"
     )
@@ -545,15 +554,19 @@ class WorkerProxyRoutingMiddleware:
         if model_name is None:
             await self.app(scope, receive, send)
             return
+        route_path = get_route_path(scope)
         try:
             endpoint, model_instance_id = _resolve_model_instance_endpoint(
-                scope["app"], model_name
+                scope["app"],
+                model_name,
+                method=scope["method"],
+                path=route_path,
             )
             state = scope.setdefault("state", {})
             state["model_instance_endpoint"] = endpoint
             state["x_target_port"] = str(endpoint.port)
             state["x_target_instance_id"] = model_instance_id
-            scope["path"] = f"/proxy{get_route_path(scope)}"
+            scope["path"] = f"/proxy{route_path}"
         except (NotFoundException, ServiceUnavailableException) as e:
             logger.debug("failed to find model instance for proxying: %s", e.message)
             response = JSONResponse(

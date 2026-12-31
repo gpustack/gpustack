@@ -280,7 +280,7 @@ async def test_failed_worker_routes_cannot_poison_trace_batch(
         for target, credentials, expected in [
             (None, auth_headers, 404),
             ("invalid", auth_headers, 404),
-            ("model-42-7.static", auth_headers, 404),
+            ("model-42-7.static", auth_headers, 503),
             ("model-42-7.static", auth_headers, 503),
             ("model-42-7.static", {}, 401),
             ("model-42-7.static", {"Authorization": "Bearer wrong-token"}, 401),

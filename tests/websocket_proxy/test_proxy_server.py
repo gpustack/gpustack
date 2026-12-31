@@ -1967,3 +1967,152 @@ async def test_target_authorizer_fails_closed_when_getter_returns_tunnel_without
 
     forward.assert_not_awaited()
     assert connection.send_error.call_args.args[0] == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('routed_by_header', 'expected_status'),
+    [
+        (True, 503),
+        (False, 502),
+    ],
+)
+async def test_missing_connection_manager_status_depends_on_model_routing(
+    monkeypatch, routed_by_header, expected_status
+):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b'POST http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+        b'Host: 10.0.0.99:40001\r\n\r\n'
+    )
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+    )
+    header_router = AsyncMock(
+        return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+    )
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_resolver=MagicMock(return_value=(None, None)),
+        header_router=header_router,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    assert connection.send_error.call_args.args[0] == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('routed_by_header', 'expected_status'),
+    [
+        (True, 503),
+        (False, 502),
+    ],
+)
+async def test_connect_and_initial_send_errors_status_depends_on_model_routing(
+    monkeypatch, routed_by_header, expected_status
+):
+    async def _run(manager):
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b'POST http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+            b'Host: 10.0.0.99:40001\r\n\r\n'
+        )
+        reader.feed_eof()
+        connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+        monkeypatch.setattr(
+            proxy_server_module, 'AsyncIOConnection', lambda **kwargs: connection
+        )
+        header_router = AsyncMock(
+            return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+        )
+        proxy = HTTPSProxyServer(
+            '127.0.0.1',
+            0,
+            connection_manager_resolver=MagicMock(return_value=(uuid.uuid4(), manager)),
+            header_router=header_router,
+            allow_connect=False,
+        )
+        await proxy._handle_client(reader, MagicMock())
+        return connection.send_error.call_args.args[0]
+
+    connect_fail_manager = MagicMock(
+        connect=AsyncMock(side_effect=ConnectionError('WebSocket closed'))
+    )
+    assert await _run(connect_fail_manager) == expected_status
+
+    broken_tunnel_conn = MagicMock(
+        write=AsyncMock(side_effect=RuntimeError('socket closed')),
+        close=AsyncMock(),
+    )
+    initial_send_fail_manager = MagicMock(
+        connect=AsyncMock(return_value=broken_tunnel_conn)
+    )
+    assert await _run(initial_send_fail_manager) == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'routed_by_header'),
+    [
+        ('POST', True),
+        ('HEAD', True),
+        ('POST', False),
+    ],
+)
+async def test_upstream_eof_before_headers_returns_503_for_model_routed_requests(
+    monkeypatch, method, routed_by_header
+):
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        f'{method} http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+        f'Host: 10.0.0.99:40001\r\n\r\n'.encode()
+    )
+    reader.feed_eof()
+    written = bytearray()
+
+    async def _write(data: bytes) -> None:
+        written.extend(data)
+
+    client_conn = MagicMock(
+        read=AsyncMock(return_value=b''),
+        write=AsyncMock(side_effect=_write),
+        send_error=AsyncMock(),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        proxy_server_module, 'AsyncIOConnection', lambda **kwargs: client_conn
+    )
+    remote_conn = MagicMock(
+        write=AsyncMock(),
+        read=AsyncMock(return_value=b''),
+        close=AsyncMock(),
+    )
+    manager = MagicMock(connect=AsyncMock(return_value=remote_conn))
+    header_router = AsyncMock(
+        return_value=('10.0.0.99', 40001) if routed_by_header else (None, 0)
+    )
+    proxy = HTTPSProxyServer(
+        '127.0.0.1',
+        0,
+        connection_manager_resolver=MagicMock(return_value=(uuid.uuid4(), manager)),
+        header_router=header_router,
+        allow_connect=False,
+    )
+    await proxy._handle_client(reader, MagicMock())
+
+    if routed_by_header:
+        raw = bytes(written)
+        assert raw.startswith(b'HTTP/1.1 503 Service Unavailable\r\n')
+        head, body = raw.split(b'\r\n\r\n', 1)
+        assert head
+        if method == 'HEAD':
+            assert body == b''
+        else:
+            assert body != b''
+    else:
+        assert bytes(written) == b''
