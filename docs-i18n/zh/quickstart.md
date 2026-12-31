@@ -22,9 +22,9 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
-??? Note "替代方案：使用 Quay 容器镜像仓库"
+??? Note "通过南京大学的 Quay 镜像站安装"
 
-    如果无法从 Docker Hub 拉取镜像，或者下载速度很慢，可以将镜像仓库改为 `quay.io`，使用我们提供的 Quay 容器镜像仓库：
+    如果在中国大陆访问 Docker Hub 较慢或无法拉取，可以通过[南京大学的 Quay 镜像站](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm)拉取 Server 镜像。
 
     ```bash
     sudo docker run -d --name gpustack \
@@ -32,9 +32,12 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.io/gpustack/gpustack \
-        --system-default-container-registry quay.io
+        quay.nju.edu.cn/gpustack/gpustack
     ```
+
+    后续拉取 GPUStack 默认镜像时，GPUStack 依次检查 Docker Hub、`quay.nju.edu.cn` 和 `quay.io`，选择第一个可用的仓库并缓存结果一小时。下载镜像失败不会触发重新选源。
+
+    如需固定使用南大镜像站，请在镜像名后加上 `--system-default-container-registry quay.nju.edu.cn`。如需直连 Quay，请将镜像名和参数中的仓库域名都改为 `quay.io`。
 
 查看 GPUStack 启动日志：
 

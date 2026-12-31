@@ -22,9 +22,9 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
-??? Note "Alternative: Use Quay Container Registry Mirror"
+??? Note "Install from a Quay mirror"
 
-    If you cannot pull images from Docker Hub or the download is very slow, you can use our Quay Container Registry mirror by pointing your registry to `quay.io`:
+    If Docker Hub is slow or unavailable in mainland China, you can pull the server image through [Nanjing University's Quay mirror](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm).
 
     ```bash
     sudo docker run -d --name gpustack \
@@ -32,9 +32,12 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.io/gpustack/gpustack \
-        --system-default-container-registry quay.io
+        quay.nju.edu.cn/gpustack/gpustack
     ```
+
+    For subsequent pulls of default GPUStack images, GPUStack checks Docker Hub, `quay.nju.edu.cn`, and `quay.io` in that order. It caches the first reachable registry for one hour. A failed image download does not trigger another registry check.
+
+    To pin a registry, append `--system-default-container-registry quay.nju.edu.cn` to the command. To use Quay directly, use `quay.io` in both the image reference and the flag.
 
 Check the GPUStack startup logs:
 

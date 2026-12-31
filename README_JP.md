@@ -104,9 +104,9 @@ sudo docker run -d --name gpustack \
 ```
 
 <details>
-<summary>代替案：Quay コンテナレジストリミラーの使用</summary>
+<summary>Quay ミラーからのインストール</summary>
 
-`Docker Hub` からイメージをプルできない場合やダウンロードが非常に遅い場合は、`quay.io` を指定することで当社のミラーを使用できます：
+中国本土から Docker Hub に接続できない場合やダウンロードが遅い場合は、[南京大学の Quay ミラー](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm)からサーバーイメージを取得できます。
 
 ```bash
 sudo docker run -d --name gpustack \
@@ -114,9 +114,10 @@ sudo docker run -d --name gpustack \
     --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
-    quay.io/gpustack/gpustack \
-    --system-default-container-registry quay.io
+    quay.nju.edu.cn/gpustack/gpustack
 ```
+
+以降、GPUStack はデフォルトのイメージを取得する際に、Docker Hub、`quay.nju.edu.cn`、`quay.io` の順に接続を確認します。最初に接続できたレジストリを 1 時間キャッシュします。イメージのダウンロードに失敗しても、レジストリの再選択は行いません。Quay に直接接続する場合は、コマンドのホスト名を `quay.io` に変更し、イメージ名の後に `--system-default-container-registry quay.io` を追加します。
 </details>
 
 GPUStack の起動ログを確認します：

@@ -642,20 +642,14 @@ def is_heartbeat_offline(
 
 
 def check_registry_reachable(address: str) -> bool:
-    """
-    Check if the registry is reachable.
-    To avoid frequent checks, cache the result for a short period via global lock.
-
-    Returns:
-        bool: True if the registry is reachable, False otherwise.
-    """
-    url = f"{address}/v2/"
+    """Accept a successful registry ping or a Registry V2 auth challenge."""
     try:
-        resp = requests.get(url, timeout=3)
-        reachable = resp.status_code < 500
-    except Exception:
-        reachable = False
-    return reachable
+        resp = requests.get(f"{address}/v2/", timeout=3)
+    except requests.RequestException:
+        return False
+    return resp.status_code == 200 or (
+        resp.status_code == 401 and bool(resp.headers.get("WWW-Authenticate"))
+    )
 
 
 @lru_cache(maxsize=1)

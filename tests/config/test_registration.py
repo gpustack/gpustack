@@ -1,3 +1,8 @@
+from unittest.mock import Mock, call
+
+import pytest
+import requests
+
 from gpustack.config import registration
 
 
@@ -76,3 +81,58 @@ def test_standard_api_key_is_unchanged(monkeypatch, tmp_path):
     client = _registration_client(monkeypatch, tmp_path, token)
 
     assert client.api_key == token
+
+
+@pytest.fixture
+def registry_get(monkeypatch):
+    get = Mock()
+    monkeypatch.setattr("gpustack.utils.network.requests.get", get)
+    registration.determine_default_registry.cache_clear()
+    yield get
+    registration.determine_default_registry.cache_clear()
+
+
+def _registry_response(status):
+    if isinstance(status, requests.RequestException):
+        return status
+    response = requests.Response()
+    response.status_code = status
+    if status == 401:
+        response.headers["WWW-Authenticate"] = 'Bearer realm="https://auth.example.com"'
+    return response
+
+
+@pytest.mark.parametrize(
+    "override, responses, expected",
+    [
+        ("registry.example.com/team", [], "registry.example.com/team"),
+        ("quay.io", [], "quay.io"),
+        (None, [200], None),
+        (None, [401], None),
+        (None, [requests.Timeout(), 200], "quay.nju.edu.cn"),
+        ("", [403, 200], "quay.nju.edu.cn"),
+        (None, [429, 403, 401], "quay.io"),
+        (None, [503, 429, 200], "quay.io"),
+        (None, [503, requests.ConnectionError(), 401], "quay.io"),
+        (None, [503, 404, 502], None),
+    ],
+)
+def test_default_registry_priority(registry_get, override, responses, expected):
+    registry_get.side_effect = [_registry_response(status) for status in responses]
+
+    assert registration.determine_default_registry(override) == expected
+    assert registration.determine_default_registry(override) == expected
+    hosts = ["registry-1.docker.io", "quay.nju.edu.cn", "quay.io"]
+    assert registry_get.call_args_list == [
+        call(f"https://{host}/v2/", timeout=3) for host in hosts[: len(responses)]
+    ]
+
+
+def test_registry_without_auth_challenge_is_skipped(registry_get):
+    registry_get.side_effect = [
+        requests.Timeout(),
+        Mock(status_code=401, headers={}),
+        Mock(status_code=200),
+    ]
+
+    assert registration.determine_default_registry() == "quay.io"

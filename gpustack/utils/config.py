@@ -85,9 +85,8 @@ def apply_registry_override_to_image(
        prefix the image with the system default registry in config.
     3) If the image does not have an explicit registry and no system default registry is configured,
        using docker.io as default if image without "gpustack" prefix.
-    4) If the image does not have an explicit registry and no system default registry is configured,
-       and with "gpustack" prefix, using docker.io as default if docker.io is reachable.
-       Otherwise, using quay.io.
+    4) For default gpustack images, use the fallback selected by
+       determine_default_registry, if any.
     """
     registry_cfg = (_config.system_default_container_registry or "").strip()
 
@@ -119,8 +118,5 @@ def apply_registry_override_to_image(
         )
         return image
 
-    # 4) Otherwise, use fallback registry if configured.
-    #    The fallback registry is Docker Hub or Quay.io depending on reachability.
-    #    If both are not reachable, use docker.io as default.
     prefix = fallback_registry + "/" if fallback_registry else ""
     return f"{prefix}{image}"
