@@ -11,6 +11,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -126,6 +127,7 @@ from gpustack.scheduler.metadata_errors import (
     VLLMBackendUnavailable,
     transient_metadata_error,
 )
+from gpustack.scheduler.policy import RankedQueue, ScheduleHolds, SchedulingPolicy
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -252,15 +254,28 @@ UNSUPPORTED_MODEL_REMEDY = (
 
 
 class Scheduler:
-    def __init__(self, cfg: Config, check_interval: int = 180):
+    _policy: Optional[SchedulingPolicy] = None
+
+    def __init__(
+        self,
+        cfg: Config,
+        check_interval: int = 180,
+        policy: Optional[SchedulingPolicy] = None,
+    ):
         """
         Init the scheduler with queue and interval.
+        Args:
+            policy: Ranks the waiting instances and withholds resources. Without
+                one they are served in arrival order.
         """
 
         self._id = "model-instance-scheduler"
         self._config = cfg
         self._check_interval = check_interval
-        self._queue = AsyncUniqueQueue()
+        self._policy = policy
+        self._queue = (
+            AsyncUniqueQueue() if policy is None else RankedQueue(policy.prioritize)
+        )
         self._evaluation_locks: WeakValueDictionary[int, asyncio.Lock] = (
             WeakValueDictionary()
         )
@@ -281,6 +296,9 @@ class Scheduler:
         start is started by the next call, and a repeated call otherwise only
         redoes the bootstrap scan and the event subscription.
         """
+
+        if self._policy is not None:
+            self._policy.attach(self._schedule_now)
 
         if self._schedule_cycle_task is None:
             # scheduler queue.
@@ -358,9 +376,10 @@ class Scheduler:
                 ]
 
             if pending:
+                options = {"taking_over": True} if taking_over else {}
                 tasks = [
-                    asyncio.create_task(self._evaluate(instance))
-                    for instance in pending
+                    asyncio.create_task(self._evaluate(instance, **options))
+                    for instance in self._announce(pending, reset_retry=False)
                 ]
                 await asyncio.gather(*tasks)
         except Exception as e:
@@ -373,21 +392,68 @@ class Scheduler:
             return
         try:
             if self._should_schedule(instance):
-                await self._evaluate(instance)
+                for announced in self._announce([instance]):
+                    await self._evaluate(announced)
         except Exception as e:
             logger.error(f"Failed to evaluate instance {instance.id} from event: {e}")
 
-    async def _evaluate(self, instance: ModelInstance):
+    async def _schedule_now(self, instance_ids: Iterable[int]) -> None:
+        """Have pending instances placed without waiting for the next scan."""
+        ids = set(instance_ids)
+        if not ids:
+            return
+        if self._policy is not None:
+            self._queue.reset_admission_retry(ids)
+        async with async_session() as session:
+            instances = await ModelInstance.all_by_fields(
+                session, extra_conditions=[ModelInstance.id.in_(ids)]
+            )
+        due = [i for i in instances if self._should_schedule(i, retry_now=True)]
+        announced = self._announce(due, reset_retry=False)
+        results = await asyncio.gather(
+            *(self._evaluate(i, retry_now=True) for i in announced),
+            return_exceptions=True,
+        )
+        for instance, result in zip(announced, results, strict=True):
+            if isinstance(result, Exception):
+                logger.error(
+                    "Failed to evaluate instance %s from wake: %s", instance.id, result
+                )
+
+    def _announce(
+        self, instances: List[ModelInstance], *, reset_retry: bool = True
+    ) -> List[ModelInstance]:
+        """Let a ranked queue know what may follow, dropping what it has."""
+        if self._policy is None:
+            return instances
+        return self._queue.announce(instances, reset_retry=reset_retry)
+
+    async def _evaluate(
+        self,
+        instance: ModelInstance,
+        retry_now: bool = False,
+        taking_over: bool = False,
+    ):
+        try:
+            await self._evaluate_in_turn(instance, retry_now, taking_over)
+        finally:
+            if self._policy is not None:
+                self._queue.evaluated(instance.id)
+
+    async def _evaluate_in_turn(
+        self, instance: ModelInstance, retry_now: bool, taking_over: bool = False
+    ):
         """Serialize PD members' shared model metadata reads and writes."""
+        options = {"taking_over": True} if taking_over else {}
         if getattr(instance, "role", None) not in ("prefill", "decode"):
-            await self._evaluate_instance(instance)
+            await self._evaluate_instance(instance, retry_now, **options)
             return
         lock = self._evaluation_locks.get(instance.model_id)
         if lock is None:
             lock = asyncio.Lock()
             self._evaluation_locks[instance.model_id] = lock
         async with lock:
-            await self._evaluate_instance(instance)
+            await self._evaluate_instance(instance, retry_now, **options)
 
     async def _evaluate_instance(  # noqa: C901
         self,
@@ -614,7 +680,7 @@ class Scheduler:
         Check if the model instance should be scheduled.
         Args:
             instance: ModelInstance to check.
-            retry_now: Whether a pending instance may skip its retry delay.
+            retry_now: Whether an unplaced instance may skip its retry delay.
             taking_over: The scheduler has just started. An instance left in
                 ANALYZING was being placed by a scheduler that is gone -- a
                 Server that restarted, or a leader that lost its lease -- and
@@ -640,6 +706,7 @@ class Scheduler:
                 and instance.state == ModelInstanceStateEnum.PENDING
                 and (
                     newly_created
+                    or retry_now
                     or _router_cpu_retry_pending(instance)
                     or update_delta > timedelta(seconds=90)
                 )
@@ -648,7 +715,7 @@ class Scheduler:
                 # Reschedule while it stays in analyzing state for too long,
                 # maybe the server restarted or a bound evaluation did not commit.
                 instance.state == ModelInstanceStateEnum.ANALYZING
-                and (taking_over or update_delta > timedelta(minutes=3))
+                and (retry_now or taking_over or update_delta > timedelta(minutes=3))
             )
             or (
                 # Reschedule while it stays in scheduled state for too long,
@@ -684,6 +751,7 @@ class Scheduler:
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         topology_workers: Optional[Sequence[Worker]] = None,
         metadata_workers: Optional[List[Worker]] = None,
+        holds: Optional[ScheduleHolds] = None,
     ) -> bool:
         """Place the whole group if this instance is the one that forms it.
 
@@ -751,6 +819,7 @@ class Scheduler:
                     if topology_workers is not None
                     else {}
                 ),
+                withheld=holds.resources if holds is not None else None,
             )
             messages = admission_messages + messages
         if by_instance and (
@@ -772,6 +841,7 @@ class Scheduler:
                 group_instances,
                 by_instance,
                 instances=model_instances,
+                holds=holds,
                 reasons=reasons,
             )
             locked = list(admission.values()) if admission is not None else None
@@ -1111,6 +1181,28 @@ class Scheduler:
                     workers, allow_unscoped_sample=False
                 )
         return candidate, messages
+
+    async def _retry_superseded(
+        self, instance: ModelInstance, holds: Optional[ScheduleHolds]
+    ) -> None:
+        """Decide again when what is withheld changed during the decision."""
+        if holds is not None and holds.stale:
+            await self._queue.put(instance)
+
+
+async def _held_resource_view(
+    session: AsyncSession,
+    model: Model,
+    model_instances: List[ModelInstance],
+    holds: Optional[ScheduleHolds],
+) -> Optional[ResourceView]:
+    """The accounting view including what is withheld, None for the usual one."""
+    if holds is None or not holds.resources:
+        return None
+    view = await load_resource_view(
+        session, model_instances, cluster_id=model.cluster_id
+    )
+    return view.with_reservations(holds.resources)
 
 
 _WORKER_HYDRATE_CHUNK_SIZE = 200
@@ -2984,6 +3076,11 @@ async def _lock_scheduling_admission(  # noqa: C901
             )
             await session.rollback()
             return None
+    if holds is not None and not await holds.admit(session, rows, indexed):
+        _reject_admission(reasons, "what the scheduling policy withholds has changed")
+        await session.rollback()
+        holds.stale = True
+        return None
     for candidate in candidates.values():
         candidate.worker = indexed[candidate.worker.id]
         for subordinate in candidate.subordinate_workers or []:
@@ -3139,6 +3236,7 @@ async def apply_candidate_to_instance(
     backend_families: Optional[Mapping[str, str]] = None,
     commit: bool = True,
     admission: Optional[Dict[int, ModelInstance]] = None,
+    holds: Optional[ScheduleHolds] = None,
 ) -> bool:
     """Write a chosen candidate onto its instance row.
 
@@ -3154,7 +3252,11 @@ async def apply_candidate_to_instance(
     """
     if admission is None:
         admission = await _lock_scheduling_admission(
-            session, model, [model_instance], {model_instance.id: candidate}
+            session,
+            model,
+            [model_instance],
+            {model_instance.id: candidate},
+            holds=holds,
         )
         if admission is None:
             return False

@@ -350,6 +350,16 @@ class Coordinator(ABC):
         """Check if this instance is the current leader."""
         return self._is_leader
 
+    async def leader_epoch(self, session: Any, for_write: bool = True) -> Optional[int]:
+        """The number of the term this server leads in, None if it does not lead.
+
+        A coordinator with a lease checks it as part of ``session``'s
+        transaction, and counts a new term with every change of leader. It keeps
+        the lease from changing until that ends, unless ``for_write`` is False.
+        This default is for those without: they only know what they last heard.
+        """
+        return 0 if self.is_leader() else None
+
     def _set_leader(self, is_leader: bool):
         """Internal method to set leadership status."""
         was_leader = self._is_leader

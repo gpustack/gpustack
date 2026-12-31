@@ -1527,3 +1527,19 @@ def test_sglang_actual_worker_topology_is_checked_before_gpu_count_waiver(
     assert not selector._fits_parallelism(distributed)
     assert reason in selector.get_messages()[0]
     assert not distributed.validation_warnings
+
+
+@pytest.mark.parametrize(
+    "messages, text",
+    [
+        ([], ""),
+        (["one"], "one"),
+        (
+            ["The GPUs are full.", "- GPU 5: 25 GiB"],
+            "The GPUs are full.\n- GPU 5: 25 GiB",
+        ),
+        (["- filtered\n", "- too small\n"], "- filtered\n- too small"),
+    ],
+)
+def test_each_message_of_a_waiting_replica_starts_on_its_own_line(messages, text):
+    assert scheduler._join_messages(messages) == text
