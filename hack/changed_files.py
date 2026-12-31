@@ -37,6 +37,10 @@ SPECIAL_TEST_MAP = {
         "tests/routes/test_tenant_isolation_matrix.py",
     ],
     "gpustack/mixins": ["tests/mixins"],
+    "gpustack/server/worker_derived_cache.py": [
+        "tests/server/test_worker_derived_cache.py",
+        "tests/server/test_scale_perf_invariants.py",
+    ],
     "charts": ["tests/charts", "tests/k8s"],
     "pack": ["tests/pack"],
     "hack": ["tests/hack"],

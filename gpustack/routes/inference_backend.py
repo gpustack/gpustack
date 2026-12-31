@@ -1268,7 +1268,7 @@ async def get_inference_backends(  # noqa: C901
         if inventory is not None:
             framework_list = set(inventory.raw_gpu_types)
         else:
-            workers = await Worker.all(session)
+            workers = await Worker.all(session)  # noperf: mock-session fallback
             framework_list = set()
             for worker in workers:
                 if worker.status and worker.status.gpu_devices:
