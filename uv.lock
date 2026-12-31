@@ -1181,7 +1181,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=2.34.0,<3" },
     { name = "gpustack-higress-plugins", specifier = "==0.7.6" },
     { name = "gpustack-runner", specifier = "==0.1.35.post2" },
-    { name = "gpustack-runtime", specifier = "==0.2.14.post2" },
+    { name = "gpustack-runtime", specifier = "==0.2.14.post3" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httptools", specifier = ">=0.6.4" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
@@ -1308,7 +1308,7 @@ wheels = [
 
 [[package]]
 name = "gpustack-runtime"
-version = "0.2.14.post2"
+version = "0.2.14.post3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1323,9 +1323,9 @@ dependencies = [
     { name = "pyzes" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c7/cc/4104cb372a983f8d5107471fe203a59aaf70bfc489bb476d420d1f4803e3/gpustack_runtime-0.2.14.post2.tar.gz", hash = "sha256:89829ec1ae2348d4986a8b3521e1a06ae497645f640c5a46cede699cfa2893bf", size = 1827606, upload-time = "2026-12-30T12:48:27.6Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/13/3d/5d95011f9438fc01431c9718c7ec401e84b161471f627517103e9b7014af/gpustack_runtime-0.2.14.post3.tar.gz", hash = "sha256:03f8d577b9ec16fa9c25d3cf4368d1234b9f4a5904402a8e56606664939cfd3a", size = 1829909, upload-time = "2026-12-31T08:08:09.866Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/59/91/d0ec7bdfe43541b1a5449b3518e296cfa7de13195465560d669d0ef08735/gpustack_runtime-0.2.14.post2-py3-none-any.whl", hash = "sha256:f3ac477e77347dab45d4a1e908de04eef2e80d9eda01835e5635901ea322d80d", size = 1582332, upload-time = "2026-12-30T12:48:26.456Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/77/ff8f179c1513ee51ddb38cc67c8baa7be95efb532cf00f29571ff0bd39a2/gpustack_runtime-0.2.14.post3-py3-none-any.whl", hash = "sha256:a92b19b4a6eceb057858ff99201f7016f4c595bc53cfb0abebf11bb0818b6b80", size = 1583112, upload-time = "2026-12-31T08:08:08.491Z" },
 ]
 
 [[package]]

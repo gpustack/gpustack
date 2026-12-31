@@ -3208,6 +3208,15 @@ exec "$@"
         uuids = (claim.gpu_uuids if claim else None) or {}
         annotations = dict(plan.annotations or {})
         allowed = getattr(claim, "operator_gpu_allowlist", None)
+        if (
+            pool_claim is None
+            and allowed is None
+            and getattr(self._model, "gpu_type_selector", None) is not None
+        ):
+            # A restarted gpu_type_selector Pod on an unpooled node should let
+            # the operator pick any free GPU of the requested type instead of
+            # refusing when another Pod took its previous card.
+            return
         if pool_claim is None and allowed is not None:
             if indexes:
                 uuids = {

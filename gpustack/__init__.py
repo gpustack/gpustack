@@ -14,7 +14,7 @@ __git_commit__ = 'HEAD'
 # stop reason the detail page has no text for.
 # Completed-count exclusions require producer evidence in the report.
 __benchmark_runner_version__ = 'v0.0.14'
-__operator_version__ = 'v0.13.4'
+__operator_version__ = 'v0.14.0-rc3'
 # The Higress bundled into the container image. Keep in sync with
 # HIGRESS_VERSION in pack/Dockerfile; the image list and the embedded
 # gateway's capability checks both read it from here.
