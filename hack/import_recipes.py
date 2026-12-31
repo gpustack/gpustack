@@ -1,12 +1,14 @@
-"""Import deployment recipes from vLLM recipes and the SGLang cookbook.
+"""Import deployment recipes from vLLM recipes, the SGLang cookbook and the
+Hygon inference cookbook.
 
 Writes ``gpustack/assets/model-recipes.yaml``, the packaged recipe document the
 server serves. Upstream configurations are reused as rendered: vLLM recipes'
 JSON API already expands every hardware x strategy x checkpoint into a launch
-command, and the SGLang cookbook exports the command each of its cells renders
-for `sglang serve`. The same build adds GPUStack profiles and standalone
-models from ``recipes/``. Use ``--build-only`` to refresh
-those profiles offline. For upstream configurations:
+command, the SGLang cookbook exports the command each of its cells renders for
+`sglang serve`, and the Hygon cookbook documents verified `vllm serve` and
+`sglang serve` launches for Hygon DCU hardware. The same build adds GPUStack
+profiles and standalone models from ``recipes/``. Use ``--build-only`` to
+refresh those profiles offline. For upstream configurations:
 
 - the upstream hardware id becomes the GPU match in ``recipes/hardware.yaml``;
 - the flags GPUStack sets itself (model, host, port, rendezvous) are dropped;
@@ -138,6 +140,7 @@ PROVIDER_ICONS = "providers"
 VLLM_API = "https://recipes.vllm.ai"
 SGLANG_REPO_URL = "https://github.com/sgl-project/sglang"
 SGLANG_COOKBOOK_URL = "https://docs.sglang.io/cookbook/intro"
+HYGON_REPO_URL = "https://github.com/HYGON-AI/inference-cookbook-das"
 HF_ENDPOINT = "https://huggingface.co"
 MODELSCOPE_ENDPOINT = "https://modelscope.cn"
 
@@ -146,6 +149,7 @@ SCHEMA_VERSION = 1
 SOURCE_VLLM = "vllm-recipes"
 SOURCE_VLLM_OMNI = "vllm-omni"
 SOURCE_SGLANG = "sgl-cookbook"
+SOURCE_HYGON = "hygon-cookbook"
 
 VERIFIED = "upstream-verified"
 SUPPORTED = "upstream-supported"
@@ -376,7 +380,7 @@ class Fetcher:
         for attempt in range(4):
             try:
                 response = self._client.get(url, headers=headers)
-                if response.status_code in (401, 403, 404):
+                if response.status_code in (401, 403, 404, 422):
                     break
                 response.raise_for_status()
                 body = response.content
@@ -439,24 +443,53 @@ class HubInfo:
     licenses: List[str] = field(default_factory=list)
     parameters: Optional[int] = None
     base_repo_id: Optional[str] = None
+    on_modelscope_only: bool = False
 
 
 def fetch_hub_info(
     fetcher: Fetcher, repo_id: str, on_modelscope: bool = False
 ) -> HubInfo:
     """What the hub says of ``repo_id``. A checkpoint deployed from ModelScope
-    has its files read there where Hugging Face does not serve them, its id
-    being a ModelScope one; a config naming no quantization is read with the
-    ModelSlim description beside it, if any."""
-    info = _hub_metadata(fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}"))
-    files = f"{HF_ENDPOINT}/{repo_id}/resolve/main"
-    config = fetcher.get_json(f"{files}/config.json")
+    has its metadata and files read there where Hugging Face does not serve
+    them, its id being a ModelScope one; a config naming no quantization is
+    read with the ModelSlim description beside it, if any."""
+    if on_modelscope and repo_id.lower().startswith("hygon/"):
+        info = HubInfo()
+        config = None
+    else:
+        info = _hub_metadata(fetcher.get_json(f"{HF_ENDPOINT}/api/models/{repo_id}"))
+        files = f"{HF_ENDPOINT}/{repo_id}/resolve/main"
+        config = fetcher.get_json(f"{files}/config.json")
     if not isinstance(config, dict) and on_modelscope:
         files = f"{MODELSCOPE_ENDPOINT}/models/{repo_id}/resolve/master"
         config = fetcher.get_json(f"{files}/config.json")
+        if isinstance(config, dict):
+            info.on_modelscope_only = info.created_at is None
+            if info.created_at is None:
+                _fill_modelscope_metadata(info, fetcher, repo_id)
     if isinstance(config, dict):
         _read_checkpoint(info, config, fetcher, files)
     return info
+
+
+def _fill_modelscope_metadata(info: HubInfo, fetcher: Fetcher, repo_id: str) -> None:
+    """Populate creation date, license and size from ModelScope when Hugging
+    Face does not host ``repo_id``."""
+    found = fetcher.get_json(f"{MODELSCOPE_ENDPOINT}/api/v1/models/{repo_id}")
+    data = found.get("Data") if isinstance(found, dict) else None
+    if not isinstance(data, dict) or data.get("IsAccessible") != 1:
+        return
+    if data.get("CreatedTime"):
+        info.created_at = datetime.datetime.fromtimestamp(
+            int(data["CreatedTime"]), datetime.timezone.utc
+        ).date()
+    if not info.licenses and data.get("License"):
+        info.licenses = [str(data["License"])]
+    if info.parameters is None:
+        tensors = (data.get("ModelInfos") or {}).get("safetensor") or {}
+        count = str(tensors.get("model_size", ""))
+        if count.isdecimal() and int(count):
+            info.parameters = int(count)
 
 
 def _hub_metadata(meta: Optional[dict]) -> HubInfo:
@@ -562,6 +595,9 @@ def mark_modelscope_checkpoints(draft: "RecipeDraft") -> Set[str]:
     link to and download from there; the repositories they name, lower-cased."""
     repos = set()
     for i, variant in enumerate(draft.variants):
+        if variant.get("source") == "model_scope":
+            repos.add(variant["repo_id"].lower())
+            continue
         if not deploys_from_modelscope(variant):
             continue
         marked: Dict[str, Any] = {}
@@ -1029,15 +1065,31 @@ class VLLMImporter:
         by_hardware = ((document or {}).get("recommended_command") or {}).get(
             "by_hardware"
         ) or {}
-        for hardware_id, verification in declared.items():
-            path = by_hardware.get(hardware_id)
-            if not path:
-                continue
-            rendered = self._get(path)
+        hw_targets = [
+            (hardware_id, verification, by_hardware[hardware_id])
+            for hardware_id, verification in declared.items()
+            if by_hardware.get(hardware_id)
+        ]
+        if not hw_targets:
+            return
+        with ThreadPoolExecutor(8) as pool:
+            primary_docs = list(pool.map(lambda t: self._get(t[2]), hw_targets))
+            alt_paths = [
+                p
+                for doc in primary_docs
+                if isinstance(doc, dict)
+                for p in (doc.get("alternatives") or {}).values()
+            ]
+            alt_docs = (
+                dict(zip(alt_paths, pool.map(self._get, alt_paths)))
+                if alt_paths
+                else {}
+            )
+        for (hardware_id, verification, _), rendered in zip(hw_targets, primary_docs):
             if not isinstance(rendered, dict):
                 continue
             renderings = [rendered] + [
-                self._get(p) for p in (rendered.get("alternatives") or {}).values()
+                alt_docs.get(p) for p in (rendered.get("alternatives") or {}).values()
             ]
             renderings = [r for r in renderings if isinstance(r, dict)]
             spans_nodes = self._needs_nodes(rendered, renderings, variant, hardware_id)
@@ -1871,6 +1923,735 @@ class SGLangImporter:
         }
 
 
+# --- Hygon inference cookbook ------------------------------------------------
+
+HYGON_DOCS = Path("docs") / "model-deployment"
+HYGON_DOCKER_IMAGES = HYGON_DOCS / "docker_images.md"
+
+HYGON_HARDWARE = {
+    "k100_ai": "k100_ai",
+    "bw100": "bw100",
+    "bw1000": "bw1000",
+    "bw1100": "bw1100",
+}
+
+# Host- and device-specific environment variables that GPUStack manages or that
+# tie a launch to one machine's NICs, visible device indices or profiler path.
+HYGON_STRIP_ENV = PLATFORM_ENV | {
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "MC_ALLOWED_IBV_DEVICES",
+    "ROCSHMEM_ALLOWED_IBV_DEVICES",
+    "NCCL_IB_HCA",
+    "UCX_NET_DEVICES",
+    "SGLANG_HOST_IP",
+    "SGLANG_TORCH_PROFILER_DIR",
+    "VLLM_TORCH_PROFILER_DIR",
+    *MODELSCOPE_ENV,
+}
+
+_HYGON_BASE_IMAGES = {
+    "vLLM": re.compile(
+        r"harbor\.sourcefind\.cn:\d+/hcu/admin/base/vllm:"
+        r"(?P<version>\d+\.\d+\.\d+)-ubuntu[\d.]+-dtk[\d.]+-py[\d.]+$"
+    ),
+    "SGLang": re.compile(
+        r"harbor\.sourcefind\.cn:\d+/hcu/admin/base/sglang:"
+        r"(?P<version>\d+\.\d+\.\d+)(?:rc\d+)?-ubuntu[\d.]+-dtk[\d.]+-py[\d.]+$"
+    ),
+}
+
+_HYGON_MODEL_LINK = re.compile(
+    r"\[([^\]]+)\]\((https://(?:www\.)?"
+    r"(modelscope\.cn/models|huggingface\.co)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))/?\)"
+)
+_HYGON_VERSION_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_HYGON_ANCHOR_LINK = re.compile(r"\(#([^)]+)\)")
+_HYGON_LOCAL_PATH = re.compile(
+    r"^(?:\.{0,2}/|configs/|docs/|/workspace/|~/?)"
+    r"|^(?!\{).*\.(?:config|json|ya?ml)$",
+    re.IGNORECASE,
+)
+_HYGON_IGNORED_PREAMBLE = ("sysctl ", "ulimit ", "unset ", "rm -rf ~/")
+
+_HYGON_SHORT_FLAGS = {
+    "vLLM": {
+        "-tp": "--tensor-parallel-size",
+        "--tp": "--tensor-parallel-size",
+        "-pp": "--pipeline-parallel-size",
+        "--pp": "--pipeline-parallel-size",
+        "-dp": "--data-parallel-size",
+        "--dp": "--data-parallel-size",
+    },
+    "SGLang": {
+        "-tp": "--tp-size",
+        "--tp": "--tp-size",
+        "-pp": "--pp-size",
+        "--pp": "--pp-size",
+        "-dp": "--dp-size",
+        "--dp": "--dp-size",
+        "-ep": "--ep-size",
+        "--ep": "--ep-size",
+    },
+}
+
+
+def _github_anchor(heading: str) -> str:
+    """GitHub Markdown heading anchor slug."""
+    slug = heading.strip().lower()
+    slug = re.sub(r"[^\w\-\s]", "", slug)
+    return re.sub(r" ", "-", slug)
+
+
+def _hygon_quantization(raw: str) -> Optional[str]:
+    """Normalize a cookbook precision column to the vocabulary recipes use."""
+    text = raw.strip().lower()
+    if not text:
+        return None
+    for needle, canonical in (
+        ("bf16", "bf16"),
+        ("fp16", "fp16"),
+        ("fp4", "fp4"),
+        ("fp8", "fp8"),
+        ("int4", "int4"),
+        ("w4a", "int4"),
+        ("int8", "int8"),
+        ("w8a8", "int8"),
+    ):
+        if needle in text:
+            return canonical
+    return text
+
+
+def _hygon_category(path: Path, repo_id: str) -> str:
+    haystack = f"{path.stem} {repo_id}".lower()
+    if "reranker" in haystack:
+        return "reranker"
+    if "-asr" in haystack or "forcedaligner" in haystack:
+        return "speech_to_text"
+    if "-tts" in haystack:
+        return "text_to_speech"
+    return "llm"
+
+
+def _strip_export_line(line: str) -> Optional[Tuple[str, str]]:
+    """Parse ``export KEY=VALUE`` (ignoring trailing comments)."""
+    body = line[len("export ") :].strip()
+    if "=" not in body:
+        return None
+    key, _, raw = body.partition("=")
+    key = key.strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        return None
+    try:
+        tokens = shlex.split(raw, comments=True)
+    except ValueError:
+        return None
+    if len(tokens) != 1:
+        return None
+    return key, tokens[0]
+
+
+def _extract_serve_tokens(
+    backend: str, block: str
+) -> Tuple[Optional[Dict[str, str]], Optional[List[str]], Optional[str]]:
+    """Split a bash block into env vars and serve arguments, or an error reason."""
+    lines = block.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    env: Dict[str, str] = {}
+    serve_start: Optional[int] = None
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            key = line[len("export ") :].partition("=")[0].strip()
+            if key in HYGON_STRIP_ENV:
+                continue
+            parsed = _strip_export_line(line)
+            if parsed is None:
+                return None, None, "unparseable export line"
+            env[parsed[0]] = parsed[1]
+            continue
+        if line.startswith(_HYGON_IGNORED_PREAMBLE):
+            continue
+        if (
+            line.startswith("vllm serve")
+            or line.startswith("sglang serve")
+            or re.match(r"^python3?\s+-m\s+sglang\.launch_server\b", line)
+        ):
+            serve_start = idx
+            break
+        return None, None, "command requires shell setup"
+
+    if serve_start is None:
+        return None, None, "no serve command in code block"
+
+    command = "\n".join(lines[serve_start:])
+    command = re.sub(r"\\\n", " ", command)
+    try:
+        tokens = shlex.split(command, comments=True)
+    except ValueError:
+        return None, None, "unparseable serve command"
+
+    if backend == "vLLM":
+        if tokens[:2] != ["vllm", "serve"] or len(tokens) < 3:
+            return None, None, "not a vllm serve command"
+        return env, tokens[3:], None
+
+    if tokens[:2] == ["sglang", "serve"]:
+        return env, tokens[2:], None
+    if len(tokens) >= 3 and tokens[1:3] == ["-m", "sglang.launch_server"]:
+        return env, tokens[3:], None
+    return None, None, "not an sglang serve command"
+
+
+def _clean_hygon_params(
+    backend: str, tokens: List[str]
+) -> Tuple[List[str], Optional[int], Optional[str]]:
+    """Normalize flags, strip machine-specific topology flags and validate."""
+    short = _HYGON_SHORT_FLAGS[backend]
+    cleaned: List[str] = []
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--numa-node" or token.startswith("--numa-node="):
+            i += 1
+            while i < len(tokens) and not _is_flag(tokens[i]):
+                i += 1
+            continue
+        if token in short:
+            token = short[token]
+        cleaned.append(token)
+        i += 1
+
+    normalized = normalize_params(cleaned)
+    nnodes: Optional[int] = None
+    deduped: List[str] = []
+    seen: Set[str] = set()
+    for param in normalized:
+        name, sep, value = param.partition("=")
+        if name == "--nnodes" and value.isdigit():
+            nnodes = int(value)
+        if name in ("--kv-transfer-config", "--disaggregation-mode"):
+            return [], None, "PD disaggregation not supported"
+        if param not in seen:
+            seen.add(param)
+            deduped.append(param)
+
+    params = strip_platform_params(backend, deduped)
+    for param in params:
+        _, _, value = param.partition("=")
+        if "$" in param or "<" in param or PLACEHOLDER_PATH in param:
+            return [], None, "parameter left to the operator"
+        if value and _HYGON_LOCAL_PATH.search(value):
+            return [], None, "references local config file"
+    return params, nnodes, None
+
+
+def _hygon_strategy(
+    backend: str, params: List[str], gpus: int, workers: int
+) -> Dict[str, str]:
+    info = maintained_strategy(backend, params, gpus)
+    if workers > 1 and info["strategy"].startswith("single_node_"):
+        info["strategy"] = "multi_node_" + info["strategy"][len("single_node_") :]
+    return info
+
+
+@dataclass
+class HygonGroup:
+    """One model family's checkpoints from the Hygon cookbook."""
+
+    name: str
+    categories: Set[str] = field(default_factory=set)
+    launches: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+
+
+class HygonImporter:
+    """The Hygon inference cookbook, read from a checkout of
+    ``HYGON-AI/inference-cookbook-das``.
+
+    Each Markdown page under ``docs/model-deployment/{vllm,sglang}`` lists
+    verified configurations in a table linking to ``###`` command sections.
+    Only standard base images from ``docker_images.md`` on mapped Hygon cards
+    are imported, keeping the highest standard version per
+    ``(checkpoint, backend, hardware)``.
+    """
+
+    def __init__(
+        self,
+        checkout: Path,
+        hardware: Dict[str, Dict[str, Any]],
+        report: Report,
+    ):
+        self._checkout = checkout
+        self._hardware = hardware
+        self._report = report
+        self.ref = self._git_head()
+        self._release_versions = self._load_release_versions()
+
+    def _git_head(self) -> Optional[str]:
+        try:
+            return subprocess.run(
+                ["git", "-C", str(self._checkout), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    def _load_release_versions(self) -> Dict[Tuple[str, str], str]:
+        """Standard ``(backend, table_version) -> semver`` from docker_images.md."""
+        path = self._checkout / HYGON_DOCKER_IMAGES
+        if not path.exists():
+            return {}
+        versions: Dict[Tuple[str, str], str] = {}
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            row = line.strip()
+            if not row.startswith("|"):
+                continue
+            cols = [c.strip() for c in row.strip("|").split("|")]
+            if len(cols) < 5 or cols[0] not in _HYGON_BASE_IMAGES:
+                continue
+            backend, label, _, nic, image_col = cols[:5]
+            if "mlx" not in nic.lower():
+                continue
+            image = image_col.strip("`").split()[-1]
+            match = _HYGON_BASE_IMAGES[backend].search(image)
+            if not match:
+                continue
+            semver = match.group("version")
+            versions[(backend, label)] = semver
+            versions[(backend, semver)] = semver
+        return versions
+
+    def _parse_sections(self, text: str) -> Dict[str, Tuple[str, str]]:
+        """Map GitHub heading anchors to ``(heading, section_body)``."""
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        matches = list(re.finditer(r"^###\s+(.+?)\s*$", normalized, re.MULTILINE))
+        sections: Dict[str, Tuple[str, str]] = {}
+        counts: Dict[str, int] = {}
+        for idx, match in enumerate(matches):
+            heading = match.group(1).strip()
+            start = match.end()
+            end = (
+                matches[idx + 1].start() if idx + 1 < len(matches) else len(normalized)
+            )
+            body = normalized[start:end]
+            h2 = re.search(r"^##\s+", body, re.MULTILINE)
+            if h2:
+                body = body[: h2.start()]
+            base = _github_anchor(heading)
+            seen = counts.get(base, 0)
+            counts[base] = seen + 1
+            anchor = base if seen == 0 else f"{base}-{seen}"
+            sections[anchor] = (heading, body)
+        return sections
+
+    def _parse_doc(self, path: Path, backend: str) -> List[Dict[str, Any]]:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        sections = self._parse_sections(text)
+        rel_path = path.relative_to(self._checkout).as_posix()
+        entries: List[Dict[str, Any]] = []
+        in_table = False
+        current_repo: Optional[str] = None
+        current_source: str = "model_scope"
+
+        for raw_line in text.replace("\r\n", "\n").splitlines():
+            line = raw_line.strip()
+            if re.match(r"^\|\s*模型\s*\|", line):
+                in_table = True
+                continue
+            if not in_table:
+                continue
+            if not line.startswith("|"):
+                in_table = False
+                continue
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            if len(cols) >= 3 and all(c and set(c) <= set("-: ") for c in cols[:3]):
+                continue
+            if len(cols) < 9:
+                continue
+            link = _HYGON_MODEL_LINK.search(cols[0])
+            if link:
+                current_repo = link.group(4)
+                current_source = (
+                    "model_scope"
+                    if "modelscope" in link.group(3).lower()
+                    else "huggingface"
+                )
+            if not current_repo:
+                continue
+            launch = self._parse_row(
+                path,
+                rel_path,
+                backend,
+                current_repo,
+                current_source,
+                cols,
+                sections,
+            )
+            if launch is not None:
+                entries.append(launch)
+        return entries
+
+    def _parse_row(  # noqa: C901
+        self,
+        path: Path,
+        rel_path: str,
+        backend: str,
+        repo_id: str,
+        source: str,
+        cols: List[str],
+        sections: Dict[str, Tuple[str, str]],
+    ) -> Optional[Dict[str, Any]]:
+        quant_raw, ver_col, hw_raw, mem_raw, gpus_raw, deploy, nic, cmd_col = cols[1:9]
+        key = f"hygon:{backend}:{repo_id}:{hw_raw}:{ver_col}:{deploy}"
+
+        hw_id = HYGON_HARDWARE.get(hw_raw.strip().lower())
+        if not hw_id or hw_id not in self._hardware:
+            self._report.skip(key, "hardware not mapped")
+            return None
+        if nic and ("mlx" not in nic.lower() or "shca" in nic.lower()):
+            self._report.skip(key, "unsupported NIC variant")
+            return None
+        if "+" in deploy or "pd" in deploy.lower():
+            self._report.skip(key, "PD disaggregation not supported")
+            return None
+
+        ver_match = _HYGON_VERSION_LINK.search(ver_col)
+        ver_label = ver_match.group(1).strip() if ver_match else ver_col.strip()
+        if ver_match and "custom_docker_images" in ver_match.group(2):
+            self._report.skip(key, "custom docker image")
+            return None
+        semver = self._release_versions.get((backend, ver_label))
+        if not semver:
+            self._report.skip(key, f"non-release version {ver_label}")
+            return None
+
+        anchor_match = _HYGON_ANCHOR_LINK.search(cmd_col)
+        if not anchor_match:
+            self._report.skip(key, "no command anchor")
+            return None
+        anchor = anchor_match.group(1).lower()
+        section = sections.get(anchor)
+        if section is None:
+            self._report.skip(key, "command anchor not found")
+            return None
+
+        _, body = section
+        if re.search(r"^####\s*(?:prefill|decode|router)\b", body, re.I | re.M):
+            self._report.skip(key, "PD disaggregation not supported")
+            return None
+        blocks = re.findall(r"```(?:bash|sh)?\s*\n(.*?)```", body, re.DOTALL)
+        if not blocks:
+            self._report.skip(key, "no code block in command section")
+            return None
+
+        env, tokens, err = _extract_serve_tokens(backend, blocks[0])
+        if err or env is None or tokens is None:
+            self._report.skip(key, err or "unparseable command")
+            return None
+        params, nnodes, err = _clean_hygon_params(backend, tokens)
+        if err:
+            self._report.skip(key, err)
+            return None
+
+        clean_env = public_env(
+            {
+                k: v
+                for k, v in env.items()
+                if k not in HYGON_STRIP_ENV
+                and "$" not in v
+                and "<" not in v
+                and "/workspace/" not in v
+            }
+        )
+
+        gpu_match = re.match(r"^(\d+)", gpus_raw.strip())
+        if not gpu_match:
+            self._report.skip(key, "unparseable GPU count")
+            return None
+        table_gpus = int(gpu_match.group(1))
+        gpus = required_gpus(backend, params)
+        if gpus != table_gpus:
+            self._report.skip(key, "parallelism disagrees with table card count")
+            return None
+
+        node_headers = re.findall(r"^####\s*(?:node|rank)\s+\d+", body, re.I | re.M)
+        workers = nnodes or (len(node_headers) if len(node_headers) > 1 else 1)
+        if workers < 1 or gpus % workers:
+            self._report.skip(key, f"{gpus} GPUs do not split over {workers} nodes")
+            return None
+
+        mem_match = re.match(r"^(\d+)", mem_raw.strip())
+        return {
+            "backend": backend,
+            "repo_id": repo_id,
+            "source": source,
+            "category": _hygon_category(path, repo_id),
+            "version": semver,
+            "hardware_id": hw_id,
+            "raw_hardware": hw_raw.strip(),
+            "memory_gb": int(mem_match.group(1)) if mem_match else None,
+            "gpus_per_worker": gpus // workers,
+            "workers": workers,
+            "deploy_mode": deploy.strip(),
+            "quantization": _hygon_quantization(quant_raw),
+            "raw_quant": quant_raw.strip(),
+            "params": params,
+            "env": clean_env,
+            "url": f"{HYGON_REPO_URL}/blob/{self.ref or 'main'}/{rel_path}#{anchor}",
+            "page_url": f"{HYGON_REPO_URL}/blob/{self.ref or 'main'}/{rel_path}",
+        }
+
+    def _select_launches(
+        self, raw_launches: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Keep only the highest standard version per (repo, backend, hardware)
+        and collapse identical card layouts across memory tiers (e.g. BW1100
+        96G vs 144G with the same card count)."""
+        from packaging.version import Version
+
+        by_slot: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for launch in raw_launches:
+            slot = (
+                launch["repo_id"].lower(),
+                launch["backend"],
+                launch["hardware_id"],
+            )
+            by_slot.setdefault(slot, []).append(launch)
+
+        selected: List[Dict[str, Any]] = []
+        for entries in by_slot.values():
+            newest = max(entries, key=lambda e: Version(e["version"]))["version"]
+            latest = [e for e in entries if e["version"] == newest]
+            by_layout: Dict[Tuple[int, int, str], Dict[str, Any]] = {}
+            for entry in latest:
+                strategy = _hygon_strategy(
+                    entry["backend"],
+                    entry["params"],
+                    entry["gpus_per_worker"] * entry["workers"],
+                    entry["workers"],
+                )["strategy"]
+                layout = (entry["gpus_per_worker"], entry["workers"], strategy)
+                existing = by_layout.get(layout)
+                if existing is None or (entry["memory_gb"] or 9999) < (
+                    existing["memory_gb"] or 9999
+                ):
+                    by_layout[layout] = entry
+            selected.extend(by_layout.values())
+        return selected
+
+    def groups(self, excluded: Set[str]) -> List[HygonGroup]:
+        """All importable launches grouped by model stem, with non-hygon
+        official checkpoints ordered ahead of ``hygon/*`` quantizations."""
+        raw: List[Dict[str, Any]] = []
+        for subdir, backend in (("vllm", "vLLM"), ("sglang", "SGLang")):
+            directory = self._checkout / HYGON_DOCS / subdir
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.md")):
+                raw.extend(self._parse_doc(path, backend))
+
+        selected = self._select_launches(raw)
+        by_stem: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        categories: Dict[str, Set[str]] = {}
+        for launch in selected:
+            repo_id = launch["repo_id"]
+            if repo_id.lower() in excluded:
+                self._report.skip(repo_id, "excluded checkpoint")
+                continue
+            stem = model_stem(repo_id)
+            by_stem.setdefault(stem, {}).setdefault(repo_id, []).append(launch)
+            categories.setdefault(stem, set()).add(launch["category"])
+
+        groups: List[HygonGroup] = []
+        for stem, by_repo in sorted(by_stem.items()):
+            repos = sorted(
+                by_repo,
+                key=lambda r: (
+                    r.lower().startswith("hygon/"),
+                    r.split("/")[-1].lower() != stem,
+                    len(r),
+                    r,
+                ),
+            )
+            groups.append(
+                HygonGroup(
+                    name=repos[0],
+                    categories=categories[stem],
+                    launches={r: by_repo[r] for r in repos},
+                )
+            )
+        return groups
+
+    @staticmethod
+    def _features(backend: str, launches: List[List[str]]) -> List[Dict[str, Any]]:
+        """Extract consistent parser flags as toggleable recipe features."""
+        features = []
+        specs = [
+            (
+                "tool_calling",
+                "--tool-call-parser",
+                "Parse tool calls out of responses with the {} parser.",
+                ["--enable-auto-tool-choice"] if backend == "vLLM" else [],
+            ),
+            (
+                "reasoning",
+                "--reasoning-parser",
+                "Return the reasoning in its own field, parsed by the {} parser.",
+                [],
+            ),
+        ]
+        for name, flag, description, extra in specs:
+            values = {
+                p.split("=", 1)[1]
+                for params in launches
+                for p in params
+                if flag_name(p) == flag and "=" in p
+            }
+            if len(values) != 1:
+                continue
+            (value,) = values
+            args = [f"{flag}={value}"] + [
+                a for a in extra if any(a in p for p in launches)
+            ]
+            features.append(
+                {
+                    "name": name,
+                    "backend": backend,
+                    "description": description.format(value),
+                    "default": True,
+                    "args": args,
+                    "env": {},
+                    "modes": [],
+                    "default_mode": None,
+                    "requires_hf_access": False,
+                }
+            )
+        return features
+
+    def build(
+        self,
+        group: HygonGroup,
+        draft: RecipeDraft,
+        canonical_repos: Optional[Dict[str, str]] = None,
+    ) -> None:
+        canonical_repos = canonical_repos or {}
+        for category in sorted(group.categories):
+            if category not in draft.categories:
+                draft.categories.append(category)
+
+        all_launches = [
+            entry for entries in group.launches.values() for entry in entries
+        ]
+        known_urls = {u["url"] for u in draft.upstream}
+        for page in sorted({e["page_url"] for e in all_launches}):
+            if page not in known_urls:
+                draft.upstream.append({"source": SOURCE_HYGON, "url": page})
+
+        declared = {(f["name"], f["backend"]): f for f in draft.features}
+        features_by_backend: Dict[str, List[Dict[str, Any]]] = {}
+        for backend in ("vLLM", "SGLang"):
+            backend_params = [
+                e["params"] for e in all_launches if e["backend"] == backend
+            ]
+            if not backend_params:
+                continue
+            usable = []
+            for feature in self._features(backend, backend_params):
+                existing = declared.get((feature["name"], backend))
+                if existing is None:
+                    draft.features.append(feature)
+                    declared[(feature["name"], backend)] = feature
+                    usable.append(feature)
+                elif set(existing["args"]) == set(feature["args"]):
+                    usable.append(existing)
+            features_by_backend[backend] = usable
+
+        taken = {v["name"] for v in draft.variants}
+        for entry in all_launches:
+            repo_id = canonical_repos.get(entry["repo_id"].lower(), entry["repo_id"])
+            source = (
+                "huggingface"
+                if entry["repo_id"].lower() in canonical_repos
+                else entry["source"]
+            )
+            variant = self._variant(
+                entry,
+                repo_id,
+                source,
+                features_by_backend.get(entry["backend"], []),
+            )
+            base, n = variant["name"], 2
+            while variant["name"] in taken:
+                variant["name"], n = f"{base}-{n}", n + 1
+            taken.add(variant["name"])
+            draft.variants.append(variant)
+            draft.add_repo(repo_id)
+
+    def _variant(
+        self,
+        entry: Dict[str, Any],
+        repo_id: str,
+        source: str,
+        features: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        params, env, on, _ = split_features(entry["params"], entry["env"], features)
+        hardware = hardware_entry(
+            self._hardware,
+            entry["hardware_id"],
+            entry["gpus_per_worker"],
+            entry["workers"],
+        )
+        strategy_info = _hygon_strategy(
+            entry["backend"],
+            entry["params"],
+            entry["gpus_per_worker"] * entry["workers"],
+            entry["workers"],
+        )
+        checkpoint = repo_id.split("/")[-1].lower()
+        variant: Dict[str, Any] = {
+            "name": (
+                f"hygon:{entry['backend'].lower()}:{checkpoint}:"
+                f"{entry['hardware_id']}:{strategy_info['strategy']}"
+            ),
+            "backend": entry["backend"],
+            "backend_version": f">={entry['version']}",
+            "repo_id": repo_id,
+        }
+        if source == "model_scope":
+            variant["source"] = "model_scope"
+        variant.update(
+            {
+                "quantization": entry["quantization"],
+                "label": repo_id.split("/")[-1],
+                "description": "",
+                "mode": None,
+                **strategy_info,
+                "hardware": hardware,
+                "backend_parameters": params,
+                "env": env,
+                "features": [f["name"] for f in features],
+                "default_features": on,
+                "default_modes": {},
+                "requires_hf_access": references_external_repo(params),
+                "verification": VERIFIED,
+                "origin": {
+                    "source": SOURCE_HYGON,
+                    "url": entry["url"],
+                    "ref": self.ref,
+                    "hardware": entry["raw_hardware"],
+                    "strategy": entry["deploy_mode"],
+                    "variant": entry["raw_quant"],
+                },
+            }
+        )
+        return variant
+
+
 # --- assembling -------------------------------------------------------------------------
 
 
@@ -2251,9 +3032,14 @@ def card_fields(
         for task in draft.card.get("tasks") or []
         if OMNI_TASK_CATEGORIES.get(task) in ("image", "video")
     ]
+    home = (
+        f"{MODELSCOPE_ENDPOINT}/models/{draft.name}"
+        if primary.on_modelscope_only
+        else f"{HF_ENDPOINT}/{draft.name}"
+    )
     return {
         "icon": icon,
-        "home": f"{HF_ENDPOINT}/{draft.name}",
+        "home": home,
         "licenses": primary.licenses,
         "size": size[0] if size else None,
         "activated_size": active[0] if active and active != size else None,
@@ -2308,10 +3094,23 @@ def finish(
 
 
 SOURCE_BACKENDS = {
-    SOURCE_VLLM: "vLLM",
-    SOURCE_VLLM_OMNI: "vLLM",
-    SOURCE_SGLANG: "SGLang",
+    SOURCE_VLLM: ("vLLM",),
+    SOURCE_VLLM_OMNI: ("vLLM",),
+    SOURCE_SGLANG: ("SGLang",),
+    SOURCE_HYGON: ("vLLM", "SGLang"),
 }
+
+
+def _bare_maintained_checkpoints(directory: Path = MAINTAINED_DIR) -> Set[str]:
+    """Checkpoints referenced by bare-list profile files under ``recipes/``."""
+    if not directory.is_dir():
+        return set()
+    bare: Set[str] = set()
+    for path in _profile_files(directory):
+        data = yaml.safe_load(path.read_text())
+        if isinstance(data, list):
+            bare.add(path.relative_to(directory).with_suffix("").as_posix())
+    return bare
 
 
 def keep_unsynced_sources(draft: RecipeDraft, previous: Dict[str, Any]) -> None:
@@ -2321,7 +3120,7 @@ def keep_unsynced_sources(draft: RecipeDraft, previous: Dict[str, Any]) -> None:
     synced = {u["source"] for u in draft.upstream} | {
         v["origin"]["source"] for v in draft.variants
     }
-    for source, backend in SOURCE_BACKENDS.items():
+    for source, backends in SOURCE_BACKENDS.items():
         if source in synced:
             continue
         variants = [
@@ -2336,7 +3135,7 @@ def keep_unsynced_sources(draft: RecipeDraft, previous: Dict[str, Any]) -> None:
         draft.features.extend(
             f
             for f in previous.get("features") or []
-            if f["backend"] == backend and (f["name"], f["backend"]) not in declared
+            if f["backend"] in backends and (f["name"], f["backend"]) not in declared
         )
         draft.upstream.extend(
             u for u in previous.get("upstream") or [] if u["source"] == source
@@ -2389,6 +3188,117 @@ def load_catalog_repos(paths: List[Path]) -> Set[str]:
     return repos
 
 
+def _reverse_modelscope_orgs(path: Path = MODELSCOPE_FILE) -> Dict[str, str]:
+    """Map ModelScope organization names back to their canonical Hugging Face
+    organization names from ``hack/recipes/modelscope.yaml``."""
+    if not path.exists():
+        return {}
+    document = yaml.safe_load(path.read_text()) or {}
+    reverse: Dict[str, str] = {}
+    for hf_org, ms_orgs in (document.get("organizations") or {}).items():
+        for ms_org in [ms_orgs] if isinstance(ms_orgs, str) else ms_orgs:
+            reverse.setdefault(str(ms_org).lower(), str(hf_org))
+    return reverse
+
+
+def _canonicalize_org(repo_id: str, reverse_orgs: Dict[str, str]) -> str:
+    org, sep, name = repo_id.partition("/")
+    if not sep:
+        return repo_id
+    mapped = reverse_orgs.get(org.lower())
+    return f"{mapped}/{name}" if mapped else repo_id
+
+
+def _merge_hygon_groups(  # noqa: C901
+    hygon: HygonImporter,
+    excluded: Set[str],
+    drafts: Dict[str, RecipeDraft],
+    existing: Dict[str, Dict[str, Any]],
+) -> None:
+    """Merge Hygon cookbook launches into existing or newly created drafts,
+    attaching ``hygon/*`` quantizations to their base model's recipe."""
+    reverse_orgs = _reverse_modelscope_orgs()
+    owners: Dict[str, str] = {}
+    for key, draft in drafts.items():
+        for repo in draft.repo_ids:
+            owners.setdefault(repo.lower(), key)
+            owners.setdefault(model_stem(repo), key)
+    for key, prev in existing.items():
+        for model in prev.get("models") or []:
+            repo = model["repo_id"]
+            owners.setdefault(repo.lower(), key)
+            owners.setdefault(model_stem(repo), key)
+
+    for group in hygon.groups(excluded):
+        primary_name = _canonicalize_org(group.name, reverse_orgs)
+        key = next(
+            (
+                owners[name]
+                for repo in group.launches
+                for cand in (repo, _canonicalize_org(repo, reverse_orgs))
+                for name in (cand.lower(), model_stem(cand))
+                if name in owners
+            ),
+            recipe_key(primary_name),
+        )
+        if key not in drafts:
+            if key in existing:
+                prev = existing[key]
+                drafts[key] = RecipeDraft(
+                    name=prev["name"],
+                    title=prev["title"],
+                    provider=prev.get("provider") or "",
+                    description=prev.get("description") or "",
+                    categories=list(prev.get("categories") or []),
+                )
+            else:
+                drafts[key] = RecipeDraft(
+                    name=primary_name, title=primary_name.split("/")[-1]
+                )
+        draft = drafts[key]
+        hf_repos = list(draft.repo_ids)
+        if key in existing:
+            prev_ms = {
+                v["repo_id"].lower()
+                for v in existing[key].get("variants") or []
+                if v.get("source") == "model_scope"
+            }
+            for model in existing[key].get("models") or []:
+                repo = model["repo_id"]
+                if repo.lower() not in prev_ms and repo not in hf_repos:
+                    hf_repos.append(repo)
+        by_id = {r.lower(): r for r in hf_repos}
+        by_name: Dict[str, str] = {}
+        for r in hf_repos:
+            by_name.setdefault(r.split("/")[-1].lower(), r)
+        canonical: Dict[str, str] = {}
+        for repo in group.launches:
+            if repo.lower().startswith("hygon/"):
+                continue
+            mapped = _canonicalize_org(repo, reverse_orgs)
+            if mapped.lower() in by_id:
+                canonical[repo.lower()] = by_id[mapped.lower()]
+            elif mapped.split("/")[-1].lower() in by_name:
+                canonical[repo.lower()] = by_name[mapped.split("/")[-1].lower()]
+            elif mapped != repo:
+                canonical[repo.lower()] = mapped
+        hygon.build(group, draft, canonical)
+        for repo in draft.repo_ids:
+            owners.setdefault(repo.lower(), key)
+            owners.setdefault(model_stem(repo), key)
+
+
+def _draft_primary_on_modelscope(draft: RecipeDraft) -> bool:
+    """Whether ``draft``'s primary checkpoint may need ModelScope fallback."""
+    primary_variants = [
+        v for v in draft.variants if v["repo_id"].lower() == draft.name.lower()
+    ]
+    return bool(primary_variants) and all(
+        v.get("source") == "model_scope" or deploys_from_modelscope(v)
+        for v in primary_variants
+    )
+
+
 def import_recipes(  # noqa: C901
     fetcher: Fetcher,
     output: Path,
@@ -2401,6 +3311,7 @@ def import_recipes(  # noqa: C901
     sglang_release: Optional[str] = None,
     modelscope: Optional[ModelScopeIds] = None,
     omni_window_days: Optional[int] = None,
+    hygon_checkout: Optional[Path] = None,
 ) -> Tuple[Dict[str, Any], Report]:
     report = Report()
     catalog_repos = catalog_repos or set()
@@ -2449,17 +3360,28 @@ def import_recipes(  # noqa: C901
                 )
             sglang.build(group, drafts[key])
 
+    hygon = HygonImporter(hygon_checkout, hardware, report) if hygon_checkout else None
+    if hygon:
+        _merge_hygon_groups(hygon, excluded, drafts, existing)
+
     candidates = sorted(drafts)
+    primary_ms = {
+        key for key in candidates if _draft_primary_on_modelscope(drafts[key])
+    }
     with ThreadPoolExecutor(8) as pool:
         primary = dict(
             zip(
                 candidates,
                 pool.map(
-                    lambda key: fetch_hub_info(fetcher, drafts[key].name), candidates
+                    lambda key: fetch_hub_info(
+                        fetcher, drafts[key].name, key in primary_ms
+                    ),
+                    candidates,
                 ),
             )
         )
 
+    bare_maintained = _bare_maintained_checkpoints()
     built: Dict[str, RecipeDraft] = {}
     for key in candidates:
         draft = drafts[key]
@@ -2485,6 +3407,9 @@ def import_recipes(  # noqa: C901
             continue
         if key in existing:
             keep_unsynced_sources(draft, existing[key])
+            for model in existing[key].get("models") or []:
+                if model["repo_id"].lower() in bare_maintained:
+                    draft.add_repo(model["repo_id"])
         if not draft.variants:
             report.skip(key, "no importable configuration")
             continue
@@ -2506,6 +3431,20 @@ def import_recipes(  # noqa: C901
             )
         )
     hub.update(primary)
+
+    # A non-hygon checkpoint linked via ModelScope in the Hygon cookbook that
+    # is also hosted publicly on Hugging Face stays on the default hub so both
+    # Hugging Face and ModelScope catalogs can deploy it.
+    for draft in built.values():
+        for variant in draft.variants:
+            if (
+                variant.get("origin", {}).get("source") == SOURCE_HYGON
+                and variant.get("source") == "model_scope"
+                and not variant["repo_id"].lower().startswith("hygon/")
+            ):
+                info = hub.get(variant["repo_id"].lower())
+                if info and not info.on_modelscope_only and info.fingerprint:
+                    variant.pop("source", None)
 
     recipes: Dict[str, Dict[str, Any]] = {}
     for key, draft in built.items():
@@ -2538,6 +3477,12 @@ def import_recipes(  # noqa: C901
             "url": SGLANG_COOKBOOK_URL,
             "repository": SGLANG_REPO_URL,
             "ref": sglang.ref,
+        }
+    if hygon:
+        sources[SOURCE_HYGON] = {
+            "url": HYGON_REPO_URL,
+            "repository": f"{HYGON_REPO_URL}.git",
+            "ref": hygon.ref,
         }
     document = {
         "schema_version": SCHEMA_VERSION,
@@ -3016,7 +3961,12 @@ def inspect_model(
         source=source,
         category=category,
         first_synced_at=today,
-        **vars(info),
+        created_at=info.created_at,
+        fingerprint=info.fingerprint,
+        quantization_key=info.quantization_key,
+        licenses=info.licenses,
+        parameters=info.parameters,
+        base_repo_id=info.base_repo_id,
     )
 
 
@@ -3400,7 +4350,8 @@ def add_maintained(
 HEADER = """\
 # Generated by hack/import_recipes.py (make sync-recipes). Do not edit by hand:
 # a rerun rewrites it. Upstream: vLLM recipes (https://recipes.vllm.ai) and the
-# SGLang cookbook (https://docs.sglang.io/cookbook), Apache-2.0.
+# SGLang cookbook (https://docs.sglang.io/cookbook), Apache-2.0; Hygon
+# inference cookbook (https://github.com/HYGON-AI/inference-cookbook-das), MIT.
 """
 
 
@@ -3486,6 +4437,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--sglang-release",
         help="the newest SGLang release, which an image tagged latest stands for",
+    )
+    parser.add_argument(
+        "--hygon-cookbook",
+        type=Path,
+        help="a checkout of HYGON-AI/inference-cookbook-das",
     )
     parser.add_argument("--vllm-api", default=VLLM_API)
     parser.add_argument(
@@ -3577,6 +4533,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.sglang_release,
         modelscope,
         args.omni_window_days,
+        args.hygon_cookbook,
     )
     add_maintained(document, icon_dir=args.icon_dir or ICON_DIR)
     write_document(document, args.output)

@@ -1512,3 +1512,605 @@ def test_an_omni_model_may_be_given_a_window_of_its_own(
     )
 
     assert bool(document["recipes"]) is added
+
+
+# --- Hygon inference cookbook ------------------------------------------------
+
+
+def _hygon_docker_images():
+    base = "harbor.sourcefind.cn:5443/hcu/admin/base"
+    rows = [
+        (
+            "vLLM",
+            "0.18",
+            "BW1100 / BW1000 / K100_AI",
+            "mlx",
+            f"`docker pull {base}/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10`",
+        ),
+        (
+            "vLLM",
+            "0.18-hotfix",
+            "BW1100 / BW1000 / K100_AI",
+            "mlx",
+            f"`docker pull {base}/custom:vllm0.18.1-hotfix-ubuntu22.04-dtk2604-py3.10`",
+        ),
+        (
+            "vLLM",
+            "0.28.1",
+            "BW1100 / BW1000 / BW100 / K100_AI",
+            "mlx / shca",
+            f"`docker pull {base}/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12`",
+        ),
+        (
+            "vLLM",
+            "0.28.1",
+            "BW1000",
+            "shca(sf_b075)",
+            f"`docker pull {base}/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12-sf_b075`",
+        ),
+        (
+            "SGLang",
+            "0.5.18",
+            "BW1100 / BW1000 / BW100 / K100_AI",
+            "mlx",
+            f"`docker pull {base}/sglang:0.5.18-ubuntu22.04-dtk26041-py3.10`",
+        ),
+    ]
+    header = "| 框架 | 版本号 | 适用硬件 | 网卡类型 | 推荐镜像 |\n| --- | --- | --- | --- | --- |\n"
+    return header + "".join(f"| {' | '.join(r)} |\n" for r in rows)
+
+
+def _hygon_table(rows):
+    header = (
+        "| 模型 | 量化方式 | 框架版本 | 硬件型号 | 显存容量 | 卡数 | 部署方式 | 网卡型号 | 启动命令 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+    )
+    return header + "".join(f"| {' | '.join(r)} |\n" for r in rows)
+
+
+def _ms_link(repo_id):
+    return f"[{repo_id}](https://www.modelscope.cn/models/{repo_id})"
+
+
+def _ver_link(ver, target="../docker_images.md"):
+    return f"[{ver}]({target})"
+
+
+def _cmd_link(anchor):
+    return f"[**`>_`**](#{anchor})"
+
+
+def write_hygon_checkout(root, vllm_docs=None, sglang_docs=None):
+    docs = root / "docs" / "model-deployment"
+    docs.mkdir(parents=True, exist_ok=True)
+    (docs / "docker_images.md").write_text(_hygon_docker_images(), encoding="utf-8")
+    for subdir, mapping in (("vllm", vllm_docs or {}), ("sglang", sglang_docs or {})):
+        if not mapping:
+            continue
+        target = docs / subdir
+        target.mkdir(parents=True, exist_ok=True)
+        for name, content in mapping.items():
+            (target / name).write_text(content, encoding="utf-8")
+    return root
+
+
+def test_hygon_cookbook_merges_quantized_models_and_selects_latest_version(tmp_path):
+    vllm_table = _hygon_table(
+        [
+            (
+                _ms_link("org/New-8B"),
+                "BF16",
+                _ver_link("0.28.1"),
+                "BW1100",
+                "96G",
+                "1",
+                "TP1",
+                "mlx",
+                _cmd_link("new-8b-bf16-vllm-0281-bw1100-96g"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.28.1"),
+                "BW1100",
+                "144G",
+                "1",
+                "TP1",
+                "mlx",
+                _cmd_link("new-8b-bf16-vllm-0281-bw1100-144g"),
+            ),
+            (
+                "",
+                "BF16",
+                "0.18",
+                "BW1100",
+                "144G",
+                "1",
+                "TP1",
+                "mlx",
+                _cmd_link("new-8b-bf16-vllm-018-bw1100"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.18-hotfix"),
+                "BW1000",
+                "64G",
+                "1",
+                "TP1",
+                "mlx",
+                _cmd_link("new-8b-bf16-vllm-018-bw1100"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.28.1"),
+                "BW1000",
+                "64G",
+                "1",
+                "TP1",
+                "shca(sf_b075)",
+                _cmd_link("new-8b-bf16-vllm-0281-bw1100-96g"),
+            ),
+            (
+                _ms_link("hygon/New-8B-Channel-INT8-w8a8"),
+                "INT8 W8A8",
+                _ver_link("0.28.1"),
+                "K100_AI",
+                "64G",
+                "2",
+                "TP2",
+                "mlx",
+                _cmd_link("new-8b-w8a8-k100"),
+            ),
+        ]
+    )
+    vllm_md = (
+        "# New-8B on vLLM\n\n## 模型列表\n\n"
+        + vllm_table
+        + """
+## 启动命令
+
+### New-8B BF16 vLLM 0.28.1 BW1100 96G
+
+```bash
+export VLLM_KV_CACHE_LAYOUT=HND
+export VLLM_USE_MODELSCOPE=1
+export HIP_VISIBLE_DEVICES=0
+
+vllm serve org/New-8B \\
+  --trust-remote-code \\
+  --tensor-parallel-size 1 \\
+  --enable-auto-tool-choice \\
+  --tool-call-parser new \\
+  --host 0.0.0.0 \\
+  --port 8000
+```
+
+### New-8B BF16 vLLM 0.28.1 BW1100 144G
+
+```bash
+export VLLM_KV_CACHE_LAYOUT=HND
+
+vllm serve org/New-8B \\
+  --trust-remote-code \\
+  --tensor-parallel-size 1
+```
+
+### New-8B BF16 vLLM 0.18 BW1100
+
+```bash
+export VLLM_HCU_USE_FLASH_ATTN=1
+
+vllm serve org/New-8B --tensor-parallel-size 1
+```
+
+### New-8B w8a8 K100
+
+```bash
+export VLLM_HCU_USE_CUSTOM_OPS=0
+
+vllm serve hygon/New-8B-Channel-INT8-w8a8 \\
+  --trust-remote-code \\
+  --tensor-parallel-size 2 \\
+  --enable-auto-tool-choice \\
+  --tool-call-parser new
+```
+"""
+    )
+    sglang_table = _hygon_table(
+        [
+            (
+                _ms_link("hygon/New-8B-Channel-INT8-w8a8"),
+                "INT8 W8A8",
+                _ver_link("0.5.18"),
+                "BW100",
+                "64G",
+                "2",
+                "TP2",
+                "mlx",
+                _cmd_link("new-8b-sglang-bw100"),
+            )
+        ]
+    )
+    sglang_md = (
+        "# New-8B on SGLang\n\n## 模型列表\n\n"
+        + sglang_table
+        + """
+## 启动命令
+
+### New-8B SGLang BW100
+
+```bash
+export HIP_VISIBLE_DEVICES=0,1
+export SGLANG_USE_LIGHTOP=1
+export SGLANG_TORCH_PROFILER_DIR=/workspace/prof
+export SGLANG_HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+sysctl -w kernel.numa_balancing=0
+unset NCCL_TOPO_FILE
+
+sglang serve \\
+  --model-path hygon/New-8B-Channel-INT8-w8a8 \\
+  --trust-remote-code \\
+  --trust-remote-code \\
+  --tp-size 2 \\
+  --numa-node 3 1 \\
+  --quantization w8a8_int8
+```
+"""
+    )
+    hygon_dir = write_hygon_checkout(
+        tmp_path / "hygon",
+        vllm_docs={"new-8b.md": vllm_md},
+        sglang_docs={"new-8b.md": sglang_md},
+    )
+    documents = {
+        **upstream(),
+        f"{MS}/models/hygon/New-8B-Channel-INT8-w8a8/resolve/master/config.json": {
+            **CONFIG,
+            "quantization_config": {"quant_method": "w8a8_int8"},
+        },
+    }
+
+    document, report = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        hygon_checkout=hygon_dir,
+    )
+
+    (recipe,) = document["recipes"]
+    assert recipe["name"] == "org/New-8B"
+    hygon_variants = [
+        v for v in recipe["variants"] if v["origin"]["source"] == importer.SOURCE_HYGON
+    ]
+    assert len(hygon_variants) == 3
+
+    by_hw = {(v["backend"], v["hardware"]["id"]): v for v in hygon_variants}
+    bw1100 = by_hw[("vLLM", "bw1100")]
+    assert bw1100["repo_id"] == "org/New-8B"
+    assert "source" not in bw1100
+    assert bw1100["backend_version"] == ">=0.28.1"
+    assert bw1100["env"] == {"VLLM_KV_CACHE_LAYOUT": "HND"}
+    assert "tool_calling" in bw1100["default_features"]
+    assert "--host=0.0.0.0" not in bw1100["backend_parameters"]
+
+    k100 = by_hw[("vLLM", "k100_ai")]
+    assert k100["repo_id"] == "hygon/New-8B-Channel-INT8-w8a8"
+    assert k100["source"] == "model_scope"
+    assert k100["quantization"] == "int8"
+    assert k100["hardware"]["gpu_count"] == 2
+
+    bw100 = by_hw[("SGLang", "bw100")]
+    assert bw100["backend_version"] == ">=0.5.18"
+    assert bw100["source"] == "model_scope"
+    assert bw100["env"] == {"SGLANG_USE_LIGHTOP": "1"}
+    assert bw100["backend_parameters"] == [
+        "--trust-remote-code",
+        "--tp-size=2",
+        "--quantization=w8a8_int8",
+    ]
+    assert importer.SOURCE_HYGON in document["sources"]
+    assert "non-release version 0.18-hotfix" in report.skipped.values()
+    assert "unsupported NIC variant" in report.skipped.values()
+
+
+def test_hygon_cookbook_multi_node_and_skips(tmp_path):
+    table = _hygon_table(
+        [
+            (
+                _ms_link("org/New-8B"),
+                "BF16",
+                _ver_link("0.5.18"),
+                "BW1000",
+                "64G",
+                "16",
+                "PP2TP8",
+                "mlx",
+                _cmd_link("multi-node"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.5.18"),
+                "BW1000",
+                "64G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("local-cfg"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.5.18"),
+                "BW1000",
+                "64G",
+                "16",
+                "TP8+TP8",
+                "mlx",
+                _cmd_link("pd-case"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.5.18", "../sglang_custom_docker_images.md"),
+                "BW1100",
+                "144G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("multi-node"),
+            ),
+            (
+                "",
+                "BF16",
+                _ver_link("0.5.18"),
+                "scaleX40-3G",
+                "144G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("multi-node"),
+            ),
+        ]
+    )
+    sglang_md = (
+        "# Multi on SGLang\n\n## 模型列表\n\n"
+        + table
+        + """
+## 启动命令
+
+### Multi Node
+
+#### Node 0
+
+```bash
+export GLOO_SOCKET_IFNAME=ens47f0np0
+export SGLANG_USE_LIGHTOP=1
+
+sglang serve \\
+  --model-path org/New-8B \\
+  --dist-init-addr '<node0_ip>:5000' \\
+  --nnodes 2 \\
+  --node-rank 0 \\
+  --host '<node0_ip>' \\
+  --tp-size 8 \\
+  --pp-size 2
+```
+
+#### Node 1
+
+```bash
+sglang serve --model-path org/New-8B --nnodes 2 --node-rank 1 --tp-size 8 --pp-size 2
+```
+
+### Local Cfg
+
+```bash
+sglang serve --model-path org/New-8B --tp-size 8 --ep-config configs/ep.json
+```
+
+### PD Case
+
+```bash
+sglang serve --model-path org/New-8B --tp-size 8 --disaggregation-mode prefill
+```
+"""
+    )
+    hygon_dir = write_hygon_checkout(
+        tmp_path / "hygon", sglang_docs={"multi.md": sglang_md}
+    )
+    document, report = importer.import_recipes(
+        FakeFetcher(upstream()),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        hygon_checkout=hygon_dir,
+    )
+
+    (recipe,) = document["recipes"]
+    hygon_variants = [
+        v for v in recipe["variants"] if v["origin"]["source"] == importer.SOURCE_HYGON
+    ]
+    assert len(hygon_variants) == 1
+    multi = hygon_variants[0]
+    assert multi["hardware"]["gpu_count"] == 8
+    assert multi["hardware"]["worker_count"] == 2
+    assert multi["strategy"] == "multi_node_tp_pp"
+    assert multi["env"] == {"SGLANG_USE_LIGHTOP": "1"}
+    assert multi["backend_parameters"] == ["--tp-size=8", "--pp-size=2"]
+    reasons = set(report.skipped.values())
+    assert {
+        "references local config file",
+        "PD disaggregation not supported",
+        "custom docker image",
+        "hardware not mapped",
+    } <= reasons
+
+
+@pytest.mark.parametrize(
+    "created_date, has_config, expected_added",
+    [
+        # Recent public ModelScope model within the 90-day window.
+        ((2026, 11, 1), True, True),
+        # Older than the 90-day window.
+        ((2025, 1, 1), True, False),
+        # Missing public config.json.
+        ((2026, 11, 1), False, False),
+    ],
+)
+def test_hygon_only_modelscope_model_follows_window_and_public_config_rules(
+    tmp_path, created_date, has_config, expected_added
+):
+    created_ts = int(
+        datetime.datetime(*created_date, tzinfo=datetime.timezone.utc).timestamp()
+    )
+    table = _hygon_table(
+        [
+            (
+                _ms_link("hygon/HygonOnly-7B"),
+                "BF16",
+                _ver_link("0.28.1"),
+                "BW1000",
+                "64G",
+                "1",
+                "TP1",
+                "mlx",
+                _cmd_link("hygononly"),
+            )
+        ]
+    )
+    vllm_md = (
+        "# HygonOnly on vLLM\n\n## 模型列表\n\n"
+        + table
+        + """
+## 启动命令
+
+### HygonOnly
+
+```bash
+vllm serve hygon/HygonOnly-7B --tensor-parallel-size 1
+```
+"""
+    )
+    hygon_dir = write_hygon_checkout(
+        tmp_path / "hygon", vllm_docs={"hygononly.md": vllm_md}
+    )
+    documents = {
+        f"{API}/models.json": [],
+        f"{API}/taxonomy.json": {"hardware_profiles": {}},
+        f"{API}/strategies.json": {},
+        f"{MS}/api/v1/models/hygon/HygonOnly-7B": {
+            "Code": 200,
+            "Data": {
+                "Path": "hygon",
+                "Name": "HygonOnly-7B",
+                "IsAccessible": 1,
+                "CreatedTime": created_ts,
+                "License": "Apache License 2.0",
+            },
+        },
+    }
+    if has_config:
+        documents[f"{MS}/models/hygon/HygonOnly-7B/resolve/master/config.json"] = CONFIG
+
+    document, _ = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        hygon_checkout=hygon_dir,
+    )
+
+    assert bool(document["recipes"]) is expected_added
+    if expected_added:
+        (recipe,) = document["recipes"]
+        assert recipe["name"] == "hygon/HygonOnly-7B"
+        assert recipe["home"] == f"{MS}/models/hygon/HygonOnly-7B"
+        assert recipe["variants"][0]["source"] == "model_scope"
+
+
+def test_hygon_modelscope_org_alias_canonicalizes_to_hf_org(tmp_path):
+    table = _hygon_table(
+        [
+            (
+                _ms_link("ZhipuAI/GLM-5"),
+                "BF16",
+                _ver_link("0.28.1"),
+                "BW1100",
+                "144G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("glm5-bf16"),
+            ),
+            (
+                _ms_link("hygon/GLM-5-Mixed-w4a8"),
+                "INT4 W4A8",
+                _ver_link("0.28.1"),
+                "BW1000",
+                "64G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("glm5-w4a8"),
+            ),
+        ]
+    )
+    vllm_md = (
+        "# GLM-5 on vLLM\n\n## 模型列表\n\n"
+        + table
+        + """
+## 启动命令
+
+### GLM5 BF16
+
+```bash
+vllm serve ZhipuAI/GLM-5 --tensor-parallel-size 8
+```
+
+### GLM5 W4A8
+
+```bash
+vllm serve hygon/GLM-5-Mixed-w4a8 --tensor-parallel-size 8
+```
+"""
+    )
+    hygon_dir = write_hygon_checkout(
+        tmp_path / "hygon", vllm_docs={"glm-5.md": vllm_md}
+    )
+    documents = {
+        f"{API}/models.json": [],
+        f"{API}/taxonomy.json": {"hardware_profiles": {}},
+        f"{API}/strategies.json": {},
+        f"{HF}/api/models/zai-org/GLM-5": {"createdAt": "2026-10-01T00:00:00.000Z"},
+        f"{HF}/zai-org/GLM-5/resolve/main/config.json": CONFIG,
+        f"{MS}/models/hygon/GLM-5-Mixed-w4a8/resolve/master/config.json": {
+            **CONFIG,
+            "quantization_config": {"quant_method": "w4a8"},
+        },
+    }
+    document, _ = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        hygon_checkout=hygon_dir,
+    )
+
+    (recipe,) = document["recipes"]
+    assert recipe["name"] == "zai-org/GLM-5"
+    assert recipe["home"] == f"{HF}/zai-org/GLM-5"
+    by_repo = {v["repo_id"]: v for v in recipe["variants"]}
+    assert "source" not in by_repo["zai-org/GLM-5"]
+    assert by_repo["hygon/GLM-5-Mixed-w4a8"]["source"] == "model_scope"
