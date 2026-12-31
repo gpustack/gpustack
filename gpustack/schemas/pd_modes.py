@@ -1271,6 +1271,7 @@ class PDMode(BaseModel):
                         variant.backend_versions,
                         self.name,
                     )
+                    break
         return self.router
 
     def router_for_model(
