@@ -6678,6 +6678,31 @@ async def calculate_model_destinations(
     )
 
 
+WORKER_UNREACHABLE_MESSAGE = "Worker is unreachable from the server"
+# A replica on its way to RUNNING, whose progress only its Worker reports.
+_COMING_UP_STATES = (
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.INITIALIZING,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.STARTING,
+)
+
+
+async def _worker_still_unreachable(session, worker: Worker) -> bool:
+    """False only when the Worker an unreachable event names is back.
+
+    Each instance update commits and releases the row, so it is read again
+    before every write. A row that is gone or moved leaves the event to apply.
+    """
+    current = await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
+    if not isinstance(current, Worker) or current.deleted_at is not None:
+        return True
+    return current.unreachable or current.state in (
+        WorkerStateEnum.UNREACHABLE,
+        WorkerStateEnum.NOT_READY,
+    )
+
+
 class WorkerController:
     _PARENT_NOTIFY_DEBOUNCE_SECONDS = 1.0
     _PARENT_NOTIFY_MAX_RETRIES = 3
@@ -6860,6 +6885,7 @@ class WorkerController:
                     continue
                 try:
                     await self._reconcile(event)
+                    await self._announce_unreachable_instances(event)
                     await self._provisioning._reconcile(event)
                     await self._notify_relatives(event, defer_parents=True)
                 except Exception as e:
@@ -6967,7 +6993,11 @@ class WorkerController:
                                 instance.restart_count or 0,
                                 allow_restart=False,
                             )
-                    elif reconcile_legacy:
+                    elif reconcile_legacy or (
+                        match.is_main_worker
+                        and instance.state in _COMING_UP_STATES
+                        and instance.state_message == WORKER_UNREACHABLE_MESSAGE
+                    ):
                         matched_instances.append((instance, match))
             if not matched_instances:
                 return
@@ -6986,6 +7016,61 @@ class WorkerController:
             await self.update_impacted_instance_states_to_unreachable(
                 session, matched_instances, worker
             )
+
+    @staticmethod
+    async def _announce_unreachable_instances(event: Event) -> None:
+        """Send out the replicas still unreachable on a Worker that is back.
+
+        Only the Worker can tell whether they serve, and it looks at those that
+        its copy of them does not call running. That copy follows the events,
+        so one lost on the way would leave a replica unreachable for good. The
+        rows are not changed: the Worker's report is what brings a replica
+        back, under the checks every report passes.
+
+        A new leader is told of every Worker as it starts, which covers one
+        that returned while nobody led.
+        """
+        worker = event.data
+        if (
+            event.type not in (EventType.CREATED, EventType.UPDATED)
+            or worker.unreachable
+            or worker.state not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            or (
+                event.type == EventType.UPDATED
+                and not event_changed(event, "state", "unreachable")
+            )
+        ):
+            return
+
+        def is_waiting(instance: Optional[ModelInstance]) -> bool:
+            return (
+                instance is not None
+                and instance.state == ModelInstanceStateEnum.UNREACHABLE
+                and model_instance_legacy_stop(instance) is None
+                # The Worker reads these from the Server on every pass.
+                and get_model_instance_workloads(instance) is None
+                and get_model_instance_worker_match(
+                    instance, worker_name=worker.name, worker_id=worker.id
+                ).matched
+            )
+
+        async with async_session() as session:
+            unreachable = await ModelInstance.all_by_fields(
+                session,
+                {
+                    "cluster_id": worker.cluster_id,
+                    "state": ModelInstanceStateEnum.UNREACHABLE,
+                },
+            )
+            for instance_id in [i.id for i in unreachable if is_waiting(i)]:
+                # The lock orders this event among those of other writers, so
+                # it cannot arrive after the news that the replica is back.
+                current = await ModelInstance.one_by_id(
+                    session, instance_id, for_update=True, refresh=True
+                )
+                if is_waiting(current):
+                    ModelInstance.publish_unchanged(session, current)
+                await session.commit()
 
     @staticmethod
     def _managed_worker_unavailable(worker: Optional[Worker]) -> bool:
@@ -7140,6 +7225,21 @@ class WorkerController:
         )
         await _sync_cache_instances_worker_states(session, instances, [worker])
 
+    @staticmethod
+    async def _clear_unreachable_messages(
+        session: AsyncSession, instances: List[ModelInstance]
+    ) -> None:
+        """Take back the note left on replicas still coming up on a Worker
+        that was unreachable, now that it is back."""
+        for instance in instances:
+            if (
+                instance.state in _COMING_UP_STATES
+                and instance.state_message == WORKER_UNREACHABLE_MESSAGE
+            ):
+                await ModelInstanceService(session).update(
+                    instance, {"state_message": ""}
+                )
+
     async def update_impacted_instance_states_to_unreachable(
         self,
         session,
@@ -7181,6 +7281,11 @@ class WorkerController:
                     or get_model_instance_workloads(instance) is not None
                 ):
                     continue
+            elif not await _worker_still_unreachable(session, worker):
+                # Events queue up behind a busy controller: one handled after
+                # its Worker reconnected would mark replicas that serve again
+                # unreachable, and nothing reports them back as running.
+                break
             patch = {}
             distributed_servers_changed = False
             if (
@@ -7188,7 +7293,17 @@ class WorkerController:
                 and instance.state == ModelInstanceStateEnum.RUNNING
             ):
                 patch["state"] = ModelInstanceStateEnum.UNREACHABLE
-                patch["state_message"] = "Worker is unreachable from the server"
+                patch["state_message"] = WORKER_UNREACHABLE_MESSAGE
+                instance_names.add(instance.name)
+            elif (
+                match.is_main_worker
+                and not maintenance
+                and instance.state in _COMING_UP_STATES
+                and instance.state_message != WORKER_UNREACHABLE_MESSAGE
+            ):
+                # Its state is the last its Worker reported and stays; the
+                # message says why it does not move.
+                patch["state_message"] = WORKER_UNREACHABLE_MESSAGE
                 instance_names.add(instance.name)
 
             for index in match.subordinate_worker_indexes:

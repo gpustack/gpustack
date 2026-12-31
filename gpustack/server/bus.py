@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from sqlalchemy import inspect
 
 from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
+from gpustack.server.cache import evict_cached_all
 
 # Re-export from coordinator.base for backward compatibility
 from gpustack.server.coordinator.base import (
@@ -453,7 +454,7 @@ class EventBus:
         if self._coordinator:
             # Register ourselves as a subscriber to coordinator
             for topic in set(self.subscribers) | set(self._remote_listeners):
-                await self._subscribe_to_coordinator(topic)
+                self._subscribe_to_coordinator(topic)
             logger.info("EventBus started with coordinator")
 
     async def stop(self):
@@ -491,13 +492,10 @@ class EventBus:
             event_filter=event_filter,
             route_key=route_key,
         )
-        if topic not in self.subscribers:
-            self.subscribers[topic] = []
-            # Subscribe to coordinator if available
-            if self._coordinator:
-                self._spawn(self._subscribe_to_coordinator(topic))
-
+        first_subscriber = topic not in self.subscribers
         self._register_subscriber(topic, subscriber)
+        if first_subscriber and self._coordinator:
+            self._subscribe_to_coordinator(topic)
         return subscriber
 
     def _register_subscriber(self, topic: str, subscriber: Subscriber) -> None:
@@ -529,7 +527,7 @@ class EventBus:
         first_subscriber = topic not in self.subscribers
         self._register_subscriber(topic, subscriber)
         if first_subscriber and self._coordinator:
-            self._spawn(self._subscribe_to_coordinator(topic))
+            self._subscribe_to_coordinator(topic)
 
     def add_remote_event_listener(
         self, topic: str, callback: Callable[[Event], None]
@@ -540,11 +538,7 @@ class EventBus:
         if callback not in listeners:
             listeners.append(callback)
         if self._coordinator and topic not in self._subscribed_channels:
-            try:
-                self._spawn(self._subscribe_to_coordinator(topic))
-            except RuntimeError:
-                # No running loop during module import; start() subscribes all topics.
-                pass
+            self._subscribe_to_coordinator(topic)
 
     def remove_remote_event_listener(
         self, topic: str, callback: Callable[[Event], None]
@@ -603,7 +597,7 @@ class EventBus:
             except ValueError:
                 pass
 
-    async def _subscribe_to_coordinator(self, topic: str):
+    def _subscribe_to_coordinator(self, topic: str) -> None:
         """Subscribe to coordinator for a topic."""
         if topic in self._subscribed_channels or (
             not self.subscribers.get(topic) and not self._remote_listeners.get(topic)
@@ -619,9 +613,19 @@ class EventBus:
             self._coordinator.subscribe(topic, on_event)
             self._coordinator_callbacks[topic] = on_event
             self._subscribed_channels.add(topic)
+            if self.has_distributed_coordinator():
+                # Register before replay can load its snapshot. A cached
+                # snapshot from before registration may omit remote writes.
+                self._evict_snapshot(topic)
             logger.debug(f"Subscribed to coordinator topic: {topic}")
         except Exception as e:
             logger.error(f"Failed to subscribe to coordinator topic {topic}: {e}")
+
+    @staticmethod
+    def _evict_snapshot(topic: str) -> None:
+        model_class = get_model_for_topic(topic)
+        if model_class is not None:
+            evict_cached_all(model_class)
 
     def _on_coordinator_event(self, event: Event, topic: str):
         """Handle event received from coordinator.
@@ -631,6 +635,10 @@ class EventBus:
         fires events from a background thread is responsible for bridging
         to the main loop itself (e.g. via loop.call_soon_threadsafe).
         """
+        if is_id_only(event.data):
+            # A change another server committed. The cache invalidation it
+            # sends as well is a message of its own and may come much later.
+            self._evict_snapshot(topic)
         try:
             self._spawn(self._process_coordinator_event(event, topic))
         except RuntimeError:

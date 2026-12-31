@@ -43,6 +43,38 @@ def test_periodic_scheduling_waits_until_the_manifest_is_retired(state, workload
     assert scheduler._should_schedule(instance)
 
 
+@pytest.mark.asyncio
+async def test_the_startup_scan_is_a_takeover():
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    forever = asyncio.Event()
+
+    async def fake_subscribe(*args, **kwargs):
+        await forever.wait()
+        if False:
+            yield  # pragma: no cover
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.ModelInstance.subscribe",
+            side_effect=fake_subscribe,
+        ),
+        patch.object(scheduler, "_schedule_cycle", AsyncMock()),
+        patch.object(
+            scheduler, "_enqueue_pending_instances", AsyncMock()
+        ) as mock_enqueue,
+        patch("gpustack.scheduler.scheduler.AsyncIOScheduler"),
+    ):
+        task = asyncio.create_task(scheduler.start())
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if mock_enqueue.await_count:
+                break
+        try:
+            mock_enqueue.assert_awaited_once_with(taking_over=True)
+        finally:
+            await _stop_task(task)
+
+
 async def _stop_task(task: asyncio.Task) -> None:
     if not task.done():
         task.cancel()
