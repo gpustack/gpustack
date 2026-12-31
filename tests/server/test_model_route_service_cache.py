@@ -39,3 +39,4 @@ async def test_rename_clears_route_caches_under_old_and_new_names(monkeypatch):
     for func in ("get_model_auth_info_by_name", "resolve_route_targets", "get_by_name"):
         for name in ("old", "acme/old", "new", "acme/new"):
             assert (func, name) in deleted
+    assert ("get_model_auth_info_by_id", 7) in deleted

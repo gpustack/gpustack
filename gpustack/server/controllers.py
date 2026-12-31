@@ -10481,6 +10481,9 @@ class ModelRouteTargetController:
                     await delete_cache_by_key(
                         route_service.get_live_target_model_ids, target.route_id
                     )
+                    await delete_cache_by_key(
+                        route_service.get_model_auth_info_by_id, target.route_id
+                    )
                 route_name = target.route_name
                 if route_name:
                     names = await collect_route_cache_names(
