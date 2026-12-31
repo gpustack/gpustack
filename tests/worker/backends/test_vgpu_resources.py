@@ -1000,6 +1000,26 @@ def test_operator_restart_pins_only_the_recorded_gpu(
     assert plan.annotations == {annotation: value}
 
 
+def test_operator_restart_without_pool_does_not_pin_recorded_gpu(
+    monkeypatch, passthrough_transform
+):
+    monkeypatch.setattr(base_module, "_is_kubernetes_deployer", lambda: True)
+    backend = _plan_backend(GPUTypeSelector(type=TYPE_NAME))
+    backend._config.data_dir = "/nowhere"
+    backend._model_instance.gpu_indexes = [1]
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram={1: 1},
+        gpu_uuids={1: "GPU-recorded"},
+        operator_gpu_allowlist=None,
+    )
+    plan = WorkloadPlan(name="restart-unpooled")
+
+    backend._transform_workload_plan(plan)
+
+    assert base_module.REQUIRED_ACCELERATOR_ANNOTATION not in (plan.annotations or {})
+    assert base_module.REQUIRED_ACCELERATOR_INDEX not in (plan.annotations or {})
+
+
 @pytest.mark.parametrize(
     "expected, observed", [(UUID, ""), ("", ""), (UUID, "GPU-other")]
 )
