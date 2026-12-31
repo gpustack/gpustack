@@ -197,6 +197,7 @@ class CacheServiceUpdate(CacheServiceBase):
 class CacheServicePublic(CacheServiceBase):
     id: int
     owner_principal_id: Optional[int] = None
+    worker_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -351,6 +352,8 @@ class CacheServiceInstanceUpdate(SQLModel):
 
 class CacheServiceInstancePublic(CacheServiceInstanceBase):
     id: int
+    worker_name: Optional[str] = None
+    worker_ip: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

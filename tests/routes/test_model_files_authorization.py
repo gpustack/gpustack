@@ -70,7 +70,7 @@ async def test_model_file_watch_replays_tokenizer_rows_only_to_supported_workers
         ),
     ]
 
-    async def replay(_model, _ctx, *, fields, filter_func):
+    async def replay(_model, _ctx, *, fields, filter_func, event_transform=None):
         for row in rows:
             if filter_func is None or filter_func(row):
                 yield row.id
@@ -87,10 +87,18 @@ async def test_model_file_watch_replays_tokenizer_rows_only_to_supported_workers
 
 @pytest.fixture
 def persistence(monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     worker = SimpleNamespace(
-        id=20, cluster_id=200, owner_principal_id=10, deleted_at=None
+        id=20, name="worker-20", cluster_id=200, owner_principal_id=10, deleted_at=None
     )
     cluster = SimpleNamespace(id=200, owner_principal_id=10, deleted_at=None)
+
+    def _persist(session, row):
+        row.id = 1
+        row.created_at = now
+        row.updated_at = now
+        return row
+
     mocks = SimpleNamespace(
         worker=worker,
         cluster=cluster,
@@ -98,7 +106,7 @@ def persistence(monkeypatch):
         get_cluster=AsyncMock(return_value=cluster),
         find_file=AsyncMock(return_value=None),
         list_files=AsyncMock(return_value=[]),
-        create=AsyncMock(side_effect=lambda session, row: row),
+        create=AsyncMock(side_effect=_persist),
     )
     monkeypatch.setattr(routes.Worker, "one_by_id", mocks.get_worker)
     monkeypatch.setattr(routes.Cluster, "one_by_id", mocks.get_cluster)
@@ -254,15 +262,37 @@ async def test_create_checks_duplicates_for_authorized_worker(
 
 @pytest.fixture
 def stored_file(monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     row = SimpleNamespace(
         id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="test/model",
+        huggingface_filename=None,
+        model_scope_model_id=None,
+        model_scope_file_path=None,
+        local_path=None,
+        local_dir=None,
         worker_id=20,
         cluster_id=200,
         owner_principal_id=10,
+        cleanup_on_delete=None,
+        is_lora=False,
+        base_model=None,
+        size=None,
+        download_progress=None,
+        resolved_paths=[],
+        state=ModelFileStateEnum.DOWNLOADING,
+        state_message=None,
+        source_index=None,
+        created_at=now,
+        updated_at=now,
         tokenizer_only=False,
         update=AsyncMock(),
     )
     monkeypatch.setattr(routes.ModelFile, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(
+        routes, "fetch_worker_names", AsyncMock(return_value={20: "worker-20"})
+    )
     return row
 
 
@@ -297,7 +327,8 @@ async def test_worker_can_report_download_progress(stored_file, include_worker):
 
     result = await routes.update_model_file(None, context, 1, payload)
 
-    assert result is stored_file
+    assert result.id == stored_file.id
+    assert result.worker_name == "worker-20"
     stored_file.update.assert_awaited_once_with(None, payload)
 
 
@@ -323,7 +354,8 @@ async def test_tokenizer_file_updates_preserve_the_acquisition_identity(
     payload = ModelFileUpdate.model_validate({**snapshot, **patch})
     ctx = _context(system=True, scoped_cluster_id=200)
     if "download_progress" in patch:
-        assert await routes.update_model_file(None, ctx, 1, payload) is stored_file
+        result = await routes.update_model_file(None, ctx, 1, payload)
+        assert result.id == stored_file.id
         stored_file.update.assert_awaited_once_with(None, payload)
     else:
         with pytest.raises(InvalidException) as error:
@@ -401,14 +433,14 @@ async def test_global_model_file_mutations_allow_platform_admin_all_mode(
             worker_id=20,
         )
         result = await routes.update_model_file(None, ctx, 1, payload)
-        assert result is stored_file
+        assert result.id == stored_file.id
         stored_file.update.assert_awaited_once()
     elif action == "delete":
         await routes.delete_model_file(None, ctx, 1, cleanup=False)
         stored_file.delete.assert_awaited_once()
     else:
         result = await routes.reset_model_file(None, ctx, 1)
-        assert result is stored_file
+        assert result.id == stored_file.id
         stored_file.update.assert_awaited_once()
 
 
@@ -513,7 +545,7 @@ async def test_update_strips_runtime_fields_from_non_system_callers(stored_file)
 
     result = await routes.update_model_file(None, _context(), 1, payload)
 
-    assert result is stored_file
+    assert result.id == stored_file.id
     stored_file.update.assert_awaited_once()
     submitted = stored_file.update.await_args.args[1]
     assert isinstance(submitted, dict)
@@ -607,6 +639,7 @@ async def test_update_rejects_enabling_cleanup_on_delete_for_external_paths(
 @pytest.mark.asyncio
 async def test_update_allows_noop_cleanup_flag_on_grandfathered_local_path(stored_file):
     stored_file.source = SourceEnum.LOCAL_PATH
+    stored_file.local_path = "/mnt/models/qwen"
     stored_file.local_dir = None
     stored_file.cleanup_on_delete = True
     payload = ModelFileUpdate(
@@ -618,7 +651,7 @@ async def test_update_allows_noop_cleanup_flag_on_grandfathered_local_path(store
 
     result = await routes.update_model_file(None, _context(), 1, payload)
 
-    assert result is stored_file
+    assert result.id == stored_file.id
     stored_file.update.assert_awaited_once()
 
 
