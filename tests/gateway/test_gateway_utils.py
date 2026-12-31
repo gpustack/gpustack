@@ -1062,6 +1062,182 @@ async def test_ensure_model_ingress_with_destinations_still_creates():
     )
 
 
+@pytest.mark.asyncio
+async def test_ensure_model_ingress_propagates_non_404_get_error():
+    api = _model_ingress_api(existing_status=503)
+    registry = MagicMock()
+    registry.get_service_name_with_port.return_value = "model-1-1.static:80"
+    with pytest.raises(ApiException) as exc:
+        await ensure_model_ingress.__wrapped__(
+            ingress_name="model-route-1",
+            ingress_class_name="higress",
+            route_name="route-1",
+            namespace="gpustack",
+            destinations=[(100, "qwen", registry)],
+            event_type=EventType.UPDATED,
+            networking_api=api,
+        )
+    assert exc.value.status == 503
+    api.create_namespaced_ingress.assert_not_awaited()
+    api.replace_namespaced_ingress.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_model_ingress_destinations_reports_observed_presence():
+    from gpustack.gateway.utils import add_model_ingress_destinations
+
+    registry = MagicMock()
+    registry.get_service_name_with_port.return_value = "model-1-1.static:80"
+
+    absent_api = SimpleNamespace(
+        read_namespaced_ingress=AsyncMock(
+            side_effect=ApiException(status=404, reason="not found")
+        ),
+        replace_namespaced_ingress=AsyncMock(),
+    )
+    observed = {}
+    assert not await add_model_ingress_destinations(
+        "ai-route-route-1.internal",
+        "gpustack",
+        [(100, "qwen", registry)],
+        absent_api,
+        observed=observed,
+    )
+    assert observed == {"absent": True}
+
+    present_ingress = MagicMock()
+    present_ingress.metadata = MagicMock(
+        annotations={"higress.io/destination": "100% model-1-1.static:80"}
+    )
+    present_api = SimpleNamespace(
+        read_namespaced_ingress=AsyncMock(return_value=present_ingress),
+        replace_namespaced_ingress=AsyncMock(),
+    )
+    observed = {}
+    assert not await add_model_ingress_destinations(
+        "ai-route-route-1.internal",
+        "gpustack",
+        [(100, "qwen", registry)],
+        present_api,
+        observed=observed,
+    )
+    assert observed == {"absent": False}
+
+
+@pytest.mark.asyncio
+async def test_ensure_wasm_plugin_returns_skipped_for_missing_or_unmanaged_cr():
+    from gpustack.gateway.client.extensions_higress_io_v1_api import (
+        WasmPluginMatchRule,
+        WasmPluginSpec,
+    )
+    from gpustack.gateway.labels_annotations import managed_labels
+    from gpustack.gateway.utils import ensure_wasm_plugin
+
+    # Missing CR with spec_diff returning None is reported as skipped.
+    missing_api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(
+            side_effect=ApiException(status=404, reason="not found")
+        ),
+        create_wasmplugin=AsyncMock(),
+        edit_wasmplugin=AsyncMock(),
+    )
+    action = await ensure_wasm_plugin.__wrapped__(
+        api=missing_api,
+        name="gpustack-model-mapper",
+        namespace="higress-system",
+        spec_diff=lambda current: None,
+    )
+    assert action == "skipped"
+    missing_api.create_wasmplugin.assert_not_awaited()
+
+    # Existing CR without managed labels is reported as skipped.
+    unmanaged_cr = {
+        "metadata": {
+            "name": "gpustack-model-mapper",
+            "namespace": "higress-system",
+            "labels": {"owner": "external"},
+        },
+        "spec": WasmPluginSpec(matchRules=[]).model_dump(exclude_none=True),
+    }
+    unmanaged_api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(return_value=unmanaged_cr),
+        create_wasmplugin=AsyncMock(),
+        edit_wasmplugin=AsyncMock(),
+    )
+    rule = WasmPluginMatchRule(
+        ingress=["ai-route-route-1.internal"], config={"candidates": []}
+    )
+    action = await ensure_wasm_plugin.__wrapped__(
+        api=unmanaged_api,
+        name="gpustack-model-mapper",
+        namespace="higress-system",
+        spec_diff=lambda current: WasmPluginSpec(matchRules=[rule]),
+    )
+    assert action == "skipped"
+    unmanaged_api.edit_wasmplugin.assert_not_awaited()
+
+    # Managed CR that already matches returns noop; differing spec returns edit.
+    managed_cr = {
+        "metadata": {
+            "name": "gpustack-model-mapper",
+            "namespace": "higress-system",
+            "labels": dict(managed_labels),
+        },
+        "spec": WasmPluginSpec(matchRules=[rule]).model_dump(exclude_none=True),
+    }
+    managed_api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(return_value=managed_cr),
+        create_wasmplugin=AsyncMock(),
+        edit_wasmplugin=AsyncMock(return_value=managed_cr),
+    )
+    assert (
+        await ensure_wasm_plugin.__wrapped__(
+            api=managed_api,
+            name="gpustack-model-mapper",
+            namespace="higress-system",
+            spec_diff=lambda current: WasmPluginSpec(matchRules=[rule]),
+        )
+        == "noop"
+    )
+    managed_api.edit_wasmplugin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_collector_flush_resets_missing_cr_flag_across_retries():
+    from gpustack.gateway import utils as gateway_utils
+    from gpustack.gateway.client.extensions_higress_io_v1_api import (
+        WasmPluginMatchRule,
+        WasmPluginSpec,
+    )
+    from gpustack.routes.plugins.artifacts import RouteArtifactCollector
+
+    collector = RouteArtifactCollector()
+    rule = WasmPluginMatchRule(
+        ingress=["ai-route-route-1.internal"], config={"candidates": []}
+    )
+    collector.set_rules(
+        cr_name="gpustack-model-mapper",
+        owner="lb",
+        ingresses=["ai-route-route-1.internal"],
+        rules=[rule],
+    )
+
+    # Simulate attempt 1 seeing a transient 404 (spec_diff(None) -> None)
+    # followed by attempt 2 reading the live CR and editing it.
+    async def retrying_ensure_wasm_plugin(api, name, namespace, spec_diff, **kw):
+        assert spec_diff(None) is None
+        updated = spec_diff(WasmPluginSpec(matchRules=[]))
+        assert updated is not None and len(updated.matchRules) == 1
+        return "edit"
+
+    cfg = SimpleNamespace(gateway_namespace="higress-system")
+    with patch.object(
+        gateway_utils, "ensure_wasm_plugin", side_effect=retrying_ensure_wasm_plugin
+    ):
+        results = await collector.flush(cfg, object(), only_cr="gpustack-model-mapper")
+    assert results == {"gpustack-model-mapper": "edit"}
+
+
 # --- Gateway TLS protocol version bounds -----------------------------------
 #
 # The failure these guard is silent: Higress refuses an annotation value it

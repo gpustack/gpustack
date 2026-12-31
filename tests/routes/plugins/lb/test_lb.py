@@ -1050,6 +1050,12 @@ class TestSyncModelRouteLb:
         gateway_namespace="ns",
         now=None,
         with_scheduler=True,
+        ingress_absent=None,
+        effective_name=None,
+        flush_action=None,
+        on_flush=None,
+        session=None,
+        categories=None,
     ) -> None:
         import asyncio
 
@@ -1080,7 +1086,14 @@ class TestSyncModelRouteLb:
 
         _Cfg.gateway_namespace = gateway_namespace
 
-        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0, meta=meta)
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta=meta,
+            categories=list(categories or []),
+        )
         envoy_filter_present = []
         filter_names = []
         filter_bodies = []
@@ -1204,13 +1217,17 @@ class TestSyncModelRouteLb:
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
             write_order.append("flush")
             flush_crs.append(only_cr)
-            return None
+            if on_flush is not None:
+                on_flush()
+            if flush_action is None:
+                return None
+            return {only_cr or CONTEXT_CR_NAME: flush_action}
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
         asyncio.run(
             sync_model_route_lb(
                 cfg=_Cfg(),
-                session=None,
+                session=session,
                 collector=collector,
                 istio_networking_api=api
                 or _LiveFilterApi(
@@ -1227,6 +1244,8 @@ class TestSyncModelRouteLb:
                     if with_scheduler
                     else None
                 ),
+                ingress_absent=ingress_absent,
+                effective_name=effective_name,
             )
         )
         self.write_order = list(write_order)
@@ -1939,6 +1958,702 @@ class TestSyncModelRouteLb:
         )
         assert status == 200
         assert attempts == [("outbound|80||inst-a.static", 200)]
+
+    def test_single_cluster_defers_envoy_filter_with_post_flush_monotonic_window(
+        self, monkeypatch
+    ):
+        # Single-cluster 0 -> 1 recovery flushes the WasmPlugin rule and
+        # defers installing cluster_header for a full settle window measured
+        # AFTER collector.flush completes (using monotonic time so slow
+        # flushes and wall-clock jumps cannot compress or stretch the window).
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 1000.0}
+        wall = {"t": 5000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+        monkeypatch.setattr(rec.time, "time", lambda: wall["t"])
+
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        # Pass 1: flush takes 4.0s (e.g. two 409 retries) and wall clock
+        # jumps backward by 100s mid-flush; deadline is stamped post-flush
+        # at 1004.0 + 3.0 = 1007.0, so Envoy gets the full 3.0s window.
+        def slow_flush():
+            mono["t"] += 4.0
+            wall["t"] -= 100.0
+
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+            on_flush=slow_flush,
+        )
+        assert self.write_order == ["flush"]
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+
+        # Repeat reconcile inside the window (same config, noop flush)
+        # keeps the original deadline without extending it.
+        mono["t"] = 1005.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert self.write_order == ["flush"]
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(2.0))]
+
+        # Pass 2 once the monotonic deadline elapses installs the filter
+        # and clears the pending deadline.
+        mono["t"] = 1007.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(True, None, False, ["503"])]
+        assert self.scheduled == []
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+        # Steady state (filter live, Ingress present) skips deferral.
+        mono["t"] = 1008.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="plain",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert self.scheduled == []
+
+    def test_config_change_at_expiry_refreshes_deadline_and_write_error_preserves_it(
+        self, monkeypatch
+    ):
+        # Replacing the single instance A -> B right at expiry mints a fresh
+        # post-flush settle window for B instead of installing cluster_header
+        # with zero settle time. If installing the filter on Pass 2 fails
+        # transiently, the expired deadline is preserved so retry installs
+        # immediately rather than waiting another 3s.
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 2000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+
+        inst_a = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+        inst_b = [
+            {
+                "cluster": "outbound|80||model-1-2.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        # Pass 1 for A.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=inst_a,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+        )
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+
+        # Right at A's expiry (t=2003.0), instance A is replaced by B.
+        mono["t"] = 2003.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=inst_b,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="edit",
+        )
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+
+        # At B's expiry (t=2006.0), a transient filter write error preserves
+        # the expired pending entry so the next retry installs immediately.
+        mono["t"] = 2006.0
+
+        async def failing_filter(*args, **kwargs):
+            raise RuntimeError("transient 503")
+
+        # Install the failing filter inside a direct call after arming B.
+        saved_pending = rec._PENDING_ENVOY_FILTER_DEADLINES[1]
+        assert saved_pending[0] == pytest.approx(2006.0)
+        with pytest.raises(RuntimeError, match="transient 503"):
+            import asyncio
+
+            monkeypatch.setattr(rec, "_ensure_envoy_filter", failing_filter)
+            asyncio.run(
+                rec._apply_deferred_envoy_filter(
+                    route_id=1,
+                    filter_kwargs={"present": True},
+                    live=rec._LiveFilter(rec.LIVE_ABSENT, 0, False),
+                    ingress_absent=False,
+                    mapper_action="noop",
+                    digest=saved_pending[1],
+                    schedule_reconcile=lambda rid, d: None,
+                )
+            )
+        assert rec._PENDING_ENVOY_FILTER_DEADLINES[1] == saved_pending
+
+        # Retry at t=2006.5 installs immediately and clears pending state.
+        mono["t"] = 2006.5
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=inst_b,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert filters == [(True, None, False, ["503"])]
+        assert self.scheduled == []
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+    def test_stale_envoy_filter_with_absent_ingress_is_deleted_and_deferred(
+        self, monkeypatch
+    ):
+        # Partial 1 -> 0 teardown can delete the Ingress and strip the Wasm
+        # rule while leaving a stale EnvoyFilter behind. On 0 -> 1 recovery
+        # with ingress_absent=True, the stale filter is deleted ahead of
+        # recreating the Ingress and re-installed only after the settle window.
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 3000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="plain",
+            ingress_absent=True,
+            flush_action="edit",
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(False, None, False, ["503"])]
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+
+        mono["t"] = 3003.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert filters == [(True, None, False, ["503"])]
+        assert self.scheduled == []
+
+    def test_skipped_mapper_flush_refuses_to_install_envoy_filter(self, monkeypatch):
+        # When gpustack-model-mapper CR is missing or unmanaged, flush reports
+        # "skipped". Installing cluster_header without published candidates
+        # would guarantee 503 NC, so the filter stays absent (and any stale
+        # filter over an absent Ingress is removed).
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="skipped",
+        )
+        assert filters == []
+        assert self.scheduled == []
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+        # Stale filter left over an absent Ingress is deleted when skipped.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="plain",
+            ingress_absent=True,
+            flush_action="skipped",
+        )
+        assert filters == [(False, None, False, ["503"])]
+        assert self.scheduled == []
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            # Multi-cluster route installs EnvoyFilter immediately.
+            dict(
+                candidates=[
+                    {"cluster": "outbound|80||model-1-1.static", "targetId": "1"},
+                    {"cluster": "outbound|80||model-1-2.static", "targetId": "1"},
+                ]
+            ),
+            # External provider relies on ai-proxy deny sentinel.
+            dict(
+                candidates=[
+                    {
+                        "cluster": "outbound|80||provider-1.static",
+                        "targetId": "1",
+                        "kind": "provider",
+                    }
+                ]
+            ),
+            # Cold-start Activator entries (static and dns).
+            dict(
+                candidates=[
+                    {"cluster": "outbound|80||model-1-0.static", "targetId": "1"}
+                ]
+            ),
+            dict(
+                candidates=[
+                    {"cluster": "outbound|8000||model-1-0.dns", "targetId": "1"}
+                ]
+            ),
+            # Fallback tier.
+            dict(
+                candidates=[
+                    {"cluster": "outbound|80||model-1-1.static", "targetId": "1"},
+                    {
+                        "cluster": "outbound|80||model-2-1.static",
+                        "targetId": "2",
+                        "fallback": True,
+                    },
+                ]
+            ),
+            # Active target groups.
+            dict(
+                candidates=[
+                    {
+                        "cluster": "outbound|80||model-1-1.static",
+                        "targetId": "1",
+                        "groups": ["long"],
+                    }
+                ],
+                meta={
+                    "lb": {"groups": [{"name": "long", "match": {"has_image": True}}]}
+                },
+            ),
+            # No scheduler wired.
+            dict(
+                candidates=[
+                    {"cluster": "outbound|80||model-1-1.static", "targetId": "1"}
+                ],
+                with_scheduler=False,
+            ),
+        ],
+    )
+    def test_ineligible_routes_install_envoy_filter_immediately(
+        self, monkeypatch, kwargs
+    ):
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+            **kwargs,
+        )
+        assert len(filters) == 1
+        assert filters[0][0] is True
+        assert self.scheduled == []
+
+    def test_lora_override_mismatch_is_excluded_while_matching_and_plain_aliases_defer(
+        self, monkeypatch
+    ):
+        # A LoRA target whose overridden_model_name differs from both the
+        # route alias and the deployment's base model name needs the LB
+        # finisher rewrite before serving, whereas a standard deployment
+        # alias (overridden_model_name=None) or an exact-name LoRA route
+        # qualifies for deferred EnvoyFilter installation.
+        from types import SimpleNamespace
+
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 4000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+
+        target_row = SimpleNamespace(
+            id=1, model_id=10, overridden_model_name="qwen:lora-a"
+        )
+        model_row = SimpleNamespace(id=10, name="qwen")
+
+        async def fake_target_one(cls, session, id, **kw):
+            return target_row
+
+        async def fake_model_one(cls, session, id, **kw):
+            return model_row
+
+        monkeypatch.setattr(
+            rec.ModelRouteTarget, "one_by_id", classmethod(fake_target_one)
+        )
+        monkeypatch.setattr(rec.Model, "one_by_id", classmethod(fake_model_one))
+
+        lora_candidate = [
+            {
+                "cluster": "outbound|80||model-10-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen:lora-a",
+            }
+        ]
+
+        # Renamed route alias -> LoRA adapter: excluded (installs immediately).
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=lora_candidate,
+            filter_state="absent",
+            ingress_absent=True,
+            effective_name="team-a/custom-alias",
+            flush_action="edit",
+            session=object(),
+        )
+        assert filters == [(True, None, False, ["503"])]
+        assert self.scheduled == []
+
+        # Route name matches the LoRA adapter name directly: qualifies.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=lora_candidate,
+            filter_state="absent",
+            ingress_absent=True,
+            effective_name="qwen:lora-a",
+            flush_action="edit",
+            session=object(),
+        )
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+        rec.clear_deferred_envoy_filter_deadline(1)
+
+        # Standard deployment target (overridden_model_name=None) behind an
+        # Org-prefixed alias: ai-proxy wildcard maps "*" -> "qwen", so it
+        # qualifies.
+        target_row = SimpleNamespace(id=1, model_id=10, overridden_model_name=None)
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=[
+                {
+                    "cluster": "outbound|80||model-10-1.static",
+                    "targetId": "1",
+                    "kind": "instance",
+                    "modelName": "qwen",
+                }
+            ],
+            filter_state="absent",
+            ingress_absent=True,
+            effective_name="team-a/qwen",
+            flush_action="edit",
+            session=object(),
+        )
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+        rec.clear_deferred_envoy_filter_deadline(1)
+
+    def test_mid_window_teardown_and_scale_up_clear_pending_filter_deadline(
+        self, monkeypatch
+    ):
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 5000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+        two = one + [
+            {
+                "cluster": "outbound|80||model-1-2.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        # Arm deferral on 0 -> 1.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+        )
+        assert filters == []
+        assert 1 in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+        # Mid-window teardown (0 -> 1 -> 0) clears deadline and deletes cleanly.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=False,
+            filter_state="absent",
+            ingress_absent=True,
+        )
+        assert filters == [(False, None, False, None)]
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+        # Re-arm 0 -> 1, then scale up 1 -> 2 mid-window: installs EnvoyFilter
+        # with 503 re-selection and clears pending deadline.
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+        )
+        assert 1 in rec._PENDING_ENVOY_FILTER_DEADLINES
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="edit",
+        )
+        assert filters == [(True, 3, True, ["503"])]
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+    def test_expired_deadline_with_still_absent_ingress_does_not_oscillate_filter(
+        self, monkeypatch
+    ):
+        # If Pass 1's Ingress creation failed so Pass 2 still sees
+        # ingress_absent=True after the settle window elapsed, do NOT create
+        # the EnvoyFilter until the Ingress actually exists (avoiding a
+        # create/delete loop across retries).
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 6000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "qwen",
+            }
+        ]
+
+        # Pass 1 arms 3s deadline.
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="edit",
+        )
+        assert filters == []
+        assert self.scheduled == [(1, pytest.approx(3.0))]
+
+        # Pass 2 at expiry with Ingress still absent keeps filter absent and
+        # schedules a prompt follow-up once the Ingress lands.
+        mono["t"] = 6003.0
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=True,
+            flush_action="noop",
+        )
+        assert filters == []
+        assert 1 in rec._PENDING_ENVOY_FILTER_DEADLINES
+        assert self.scheduled == [(1, pytest.approx(0.05))]
+
+        # Pass 3 once Ingress exists installs EnvoyFilter immediately.
+        mono["t"] = 6003.05
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="absent",
+            ingress_absent=False,
+            flush_action="noop",
+        )
+        assert filters == [(True, None, False, ["503"])]
+        assert 1 not in rec._PENDING_ENVOY_FILTER_DEADLINES
+
+    def test_aliased_video_and_decision_routes_do_not_defer_while_matching_names_do(
+        self, monkeypatch
+    ):
+        # /v1/videos/sync and /v1/systemone pass through ai-proxy without
+        # modelMapping rewrites, so aliased video/decision routes must not
+        # defer EnvoyFilter installation; matching-name routes need no
+        # rewrite and still qualify.
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        mono = {"t": 7000.0}
+        monkeypatch.setattr(rec.time, "monotonic", lambda: mono["t"])
+        one = [
+            {
+                "cluster": "outbound|80||model-1-1.static",
+                "targetId": "1",
+                "kind": "instance",
+                "modelName": "wan2",
+            }
+        ]
+
+        for category in ("video", "decision"):
+            _, filters = self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=one,
+                categories=[category],
+                effective_name="team-a/wan2",
+                filter_state="absent",
+                ingress_absent=True,
+                flush_action="edit",
+            )
+            assert filters == [(True, None, False, ["503"])]
+            assert self.scheduled == []
+
+            _, filters = self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=one,
+                categories=[category],
+                effective_name="wan2",
+                filter_state="absent",
+                ingress_absent=True,
+                flush_action="edit",
+            )
+            assert filters == []
+            assert self.scheduled == [(1, pytest.approx(3.0))]
+            rec.clear_deferred_envoy_filter_deadline(1)
+
+            # Custom aliased route with empty route.categories pointing to a
+            # video/decision Model must also be excluded via Model.categories.
+            from types import SimpleNamespace
+
+            target_row = SimpleNamespace(id=1, model_id=10, overridden_model_name=None)
+            model_row = SimpleNamespace(id=10, name="wan2", categories=[category])
+
+            async def fake_target_one(cls, session, id, _row=target_row, **kw):
+                return _row
+
+            async def fake_model_one(cls, session, id, _row=model_row, **kw):
+                return _row
+
+            monkeypatch.setattr(
+                rec.ModelRouteTarget, "one_by_id", classmethod(fake_target_one)
+            )
+            monkeypatch.setattr(rec.Model, "one_by_id", classmethod(fake_model_one))
+            _, filters = self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=one,
+                categories=[],
+                effective_name="prod-alias",
+                filter_state="absent",
+                ingress_absent=True,
+                flush_action="edit",
+                session=object(),
+            )
+            assert filters == [(True, None, False, ["503"])]
+            assert self.scheduled == []
+
+    def test_ineligible_stale_filter_with_absent_ingress_skips_prewrite_on_skipped_mapper(
+        self, monkeypatch
+    ):
+        # When ingress_absent=True on an ineligible (two-cluster) route with
+        # a stale plain EnvoyFilter and a skipped mapper flush, no prewrite
+        # runs ahead of the flush; the stale filter is deleted cleanly once.
+        from gpustack.routes.plugins.lb import reconciler as rec
+
+        monkeypatch.setattr(rec, "_PENDING_ENVOY_FILTER_DEADLINES", {})
+        two = [
+            {"cluster": "outbound|80||model-1-1.static", "targetId": "1"},
+            {"cluster": "outbound|80||model-1-2.static", "targetId": "1"},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="plain",
+            ingress_absent=True,
+            flush_action="skipped",
+        )
+        assert self.write_order == ["flush", "filter"]
+        assert filters == [(False, 3, True, ["503"])]
+
+        # When the mapper flush succeeds, the stale filter is still updated
+        # post-flush to the exact target spec before the Ingress is created.
+        for stale_state in ("plain", "redirectclass"):
+            _, filters = self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=two,
+                filter_state=stale_state,
+                ingress_absent=True,
+                flush_action="edit",
+            )
+            assert self.write_order == ["flush", "filter"]
+            assert filters == [(True, 3, True, ["503"])]
 
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a

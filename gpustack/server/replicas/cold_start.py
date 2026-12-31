@@ -222,8 +222,13 @@ def entry_registry(model_id: int, cfg: Optional[Config] = None) -> McpBridgeRegi
     return registry.model_copy(update=changes)
 
 
+def is_entry_service_name(service_name: str) -> bool:
+    """Whether ``service_name`` is a zero-replica cold-start Activator entry."""
+    return _ENTRY_NAME.fullmatch(service_name) is not None
+
+
 def is_entry(registry: McpBridgeRegistry) -> bool:
-    return _ENTRY_NAME.fullmatch(registry.get_service_name()) is not None
+    return is_entry_service_name(registry.get_service_name())
 
 
 def may_ask_another_server(cfg: Config, destinations: DestinationTupleList) -> bool:

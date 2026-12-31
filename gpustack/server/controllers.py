@@ -6794,18 +6794,32 @@ async def sync_gateway(
     retry_elsewhere = cold_start.may_ask_another_server(
         cfg, destinations + fallback_destinations
     )
+    ingress_probe: Dict[str, bool] = {}
     if destinations and event_type != EventType.DELETED:
         # The ingress is what makes the gateway build a replica's cluster;
         # it has to name a new replica before the LB rule written below can.
-        from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
+        # Skip the even-weight prewrite while the route's cluster_header
+        # EnvoyFilter is deferred so live weighted_clusters traffic is not
+        # split across newly added or retiring targets before cluster_header
+        # takes over; the GET still runs to populate ingress_probe.
+        from gpustack.routes.plugins.lb.reconciler import (
+            has_pending_deferred_envoy_filter,
+            route_lb_enabled,
+        )
+
+        async def _may_prewrite_ingress_destinations() -> bool:
+            return not has_pending_deferred_envoy_filter(
+                model_route.id
+            ) and await route_lb_enabled(cfg, session, model_route)
 
         await mcp_handler.add_model_ingress_destinations(
             ingress_name=ingress_name,
             namespace=cfg.get_namespace(),
             destinations=destinations,
             networking_api=networking_api,
-            only_if=partial(route_lb_enabled, cfg, session, model_route),
+            only_if=_may_prewrite_ingress_destinations,
             retry_elsewhere=retry_elsewhere,
+            observed=ingress_probe,
         )
     # One collector across every route plugin: the flush after dispatch turns
     # all their declarations into a single read-modify-write per shared CR.
@@ -6858,6 +6872,7 @@ async def sync_gateway(
             fallback_destinations=fallback_destinations,
             destinations=destinations,
             schedule_reconcile=schedule_reconcile,
+            ingress_absent=ingress_probe.get("absent"),
         )
     )
     if not ingress_teardown:
@@ -10552,7 +10567,19 @@ class ModelRouteController:
         # two passes lets a stale comparison clobber a fresher write.
         self._reconcile_lock = asyncio.Lock()
 
+    _DELAYED_RECONCILE_MAX_RETRIES = 5
+    _DELAYED_RECONCILE_RETRY_BASE_SECONDS = 2.0
+    _DELAYED_RECONCILE_RETRY_MAX_SECONDS = 30.0
+
     def _cancel_delayed_reconcile(self, route_id: int) -> None:
+        from gpustack.routes.plugins.lb.reconciler import (
+            clear_deferred_envoy_filter_deadline,
+        )
+
+        clear_deferred_envoy_filter_deadline(route_id)
+        failures = getattr(self, "_delayed_reconcile_failures", None)
+        if failures:
+            failures.pop(route_id, None)
         tasks = getattr(self, "_delayed_reconcile_tasks", None)
         if not tasks:
             return
@@ -10560,7 +10587,49 @@ class ModelRouteController:
         if entry is not None:
             entry[1].cancel()
 
-    def _schedule_route_reconcile(self, route_id: int, delay_seconds: float) -> None:
+    def _handle_delayed_reconcile_failure(
+        self, route_id: int, current_task: Optional[asyncio.Task]
+    ) -> None:
+        """Record a delayed reconcile failure and schedule bounded backoff
+        while the caller still holds ``_reconcile_lock``, cancelling any inner
+        timer queued on the lock before it can run."""
+        failures = getattr(self, "_delayed_reconcile_failures", None)
+        if failures is None:
+            failures = {}
+            self._delayed_reconcile_failures = failures
+        tasks = getattr(self, "_delayed_reconcile_tasks", None) or {}
+        failed_count = failures.get(route_id, 0) + 1
+        if failed_count <= self._DELAYED_RECONCILE_MAX_RETRIES:
+            failures[route_id] = failed_count
+            retry_delay = min(
+                self._DELAYED_RECONCILE_RETRY_MAX_SECONDS,
+                self._DELAYED_RECONCILE_RETRY_BASE_SECONDS * (2 ** (failed_count - 1)),
+            )
+            # Replace any shorter timer armed inside the failing pass
+            # so retry backoff is preserved rather than bypassed.
+            self._schedule_route_reconcile(
+                route_id, retry_delay, _replace_existing=True
+            )
+        else:
+            failures.pop(route_id, None)
+            entry = tasks.pop(route_id, None)
+            if entry is not None and entry[1] is not current_task:
+                entry[1].cancel()
+            logger.error(
+                "Delayed gateway route reconcile gave up for route %s after "
+                "%s retries; pending gateway convergence waits for the next "
+                "route event or periodic resync",
+                route_id,
+                self._DELAYED_RECONCILE_MAX_RETRIES,
+            )
+
+    def _schedule_route_reconcile(
+        self,
+        route_id: int,
+        delay_seconds: float,
+        *,
+        _replace_existing: bool = False,
+    ) -> None:
         """Schedule a single follow-up reconcile for ``route_id`` after
         ``delay_seconds`` without blocking the active reconcile loop."""
         delay = max(0.0, delay_seconds)
@@ -10572,39 +10641,60 @@ class ModelRouteController:
         if active is None:
             active = set()
             self._active_delayed_reconcile_tasks = active
+        failures = getattr(self, "_delayed_reconcile_failures", None)
+        if failures is None:
+            failures = {}
+            self._delayed_reconcile_failures = failures
         loop = asyncio.get_running_loop()
         fire_at = loop.time() + delay
         existing = tasks.get(route_id)
         if existing is not None:
             existing_fire_at, existing_task = existing
-            if not existing_task.done() and existing_fire_at <= fire_at:
+            if (
+                not _replace_existing
+                and not existing_task.done()
+                and existing_fire_at <= fire_at
+            ):
                 return
             existing_task.cancel()
 
         async def _run_delayed() -> None:
+            from gpustack.routes.plugins.lb.reconciler import (
+                clear_deferred_envoy_filter_deadline,
+            )
+
             current_task = asyncio.current_task()
             try:
                 await asyncio.sleep(delay)
-                # Clear the pending slot before reconciling so a follow-up
-                # schedule from inside _reconcile (e.g. timer wake-up slightly
-                # before the wall-clock deadline) can arm a fresh timer.
-                current = tasks.get(route_id)
-                if current is not None and current[1] is current_task:
-                    tasks.pop(route_id, None)
                 async with self._reconcile_lock:
-                    async with async_session() as session:
-                        route = await ModelRoute.one_by_id(session, route_id)
-                    if route is None or route.deleted_at is not None:
-                        return
-                    await self._reconcile(Event(type=EventType.UPDATED, data=route))
+                    # Clear the pending slot only after acquiring the lock so
+                    # any timer queued on _reconcile_lock stays tracked in
+                    # tasks[route_id] and can be cancelled on failure/shutdown,
+                    # while a follow-up scheduled from inside _reconcile can
+                    # still arm a fresh slot.
+                    current = tasks.get(route_id)
+                    if current is not None and current[1] is current_task:
+                        tasks.pop(route_id, None)
+                    try:
+                        async with async_session() as session:
+                            route = await ModelRoute.one_by_id(session, route_id)
+                        if route is None or route.deleted_at is not None:
+                            clear_deferred_envoy_filter_deadline(route_id)
+                            failures.pop(route_id, None)
+                            return
+                        await self._reconcile(Event(type=EventType.UPDATED, data=route))
+                        failures.pop(route_id, None)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.warning(
+                            "Delayed gateway route reconcile failed for route %s: %s",
+                            route_id,
+                            e,
+                        )
+                        self._handle_delayed_reconcile_failure(route_id, current_task)
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                logger.warning(
-                    "Delayed gateway route reconcile failed for route %s: %s",
-                    route_id,
-                    e,
-                )
             finally:
                 current = tasks.get(route_id)
                 if current is not None and current[1] is current_task:
@@ -10618,6 +10708,14 @@ class ModelRouteController:
         task.add_done_callback(active.discard)
 
     async def _cancel_all_delayed_reconciles(self) -> None:
+        from gpustack.routes.plugins.lb.reconciler import (
+            clear_all_deferred_envoy_filter_deadlines,
+        )
+
+        clear_all_deferred_envoy_filter_deadlines()
+        failures = getattr(self, "_delayed_reconcile_failures", None)
+        if failures:
+            failures.clear()
         tasks = getattr(self, "_delayed_reconcile_tasks", None)
         active = getattr(self, "_active_delayed_reconcile_tasks", None)
         pending: Set[asyncio.Task] = set()
@@ -10728,6 +10826,11 @@ class ModelRouteController:
                         session, fields={"deleted_at": None}
                     )
                 live = [route for route in routes if route.deleted_at is None]
+                from gpustack.routes.plugins.lb.reconciler import (
+                    prune_deferred_envoy_filter_deadlines,
+                )
+
+                prune_deferred_envoy_filter_deadlines(route.id for route in live)
                 expected = [
                     mcp_handler.model_route_ingress_name(route.id) for route in live
                 ]

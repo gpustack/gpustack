@@ -2545,6 +2545,7 @@ async def add_model_ingress_destinations(
     networking_api: k8s_client.NetworkingV1Api,
     only_if: Optional[Callable[[], Awaitable[bool]]] = None,
     retry_elsewhere: bool = False,
+    observed: Optional[Dict[str, bool]] = None,
 ) -> bool:
     """Add the upstreams a route is about to name to its existing ingress,
     keeping the ones it names now. Returns whether the ingress was written.
@@ -2575,8 +2576,12 @@ async def add_model_ingress_destinations(
             )
         except ApiException as e:
             if e.status == 404:
+                if observed is not None:
+                    observed["absent"] = True
                 return False
             raise
+        if observed is not None:
+            observed["absent"] = False
         metadata = existing.metadata or k8s_client.V1ObjectMeta()
         annotations = dict(metadata.annotations or {})
         current = [
@@ -2804,7 +2809,7 @@ def model_instances_ai_proxy_service_names(
     return names
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_model_ingress(
     ingress_name: str,
     ingress_class_name: str,
@@ -2863,7 +2868,7 @@ async def ensure_model_ingress(
         except ApiException as e:
             if e.status != 404:
                 logger.error(f"Failed to get ingress {ingress_name}: {e}")
-                return
+                raise
             existing_ingress = None
         anchor = await mirror_from_anchor_ingress(
             network_v1_client=networking_api,
@@ -2945,13 +2950,13 @@ def _prepare_wasm_plugin_action(
     namespace: str,
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     labels: Dict[str, str],
-) -> Tuple[Literal["noop", "create", "edit"], Optional[WasmPlugin]]:
+) -> Tuple[Literal["noop", "skipped", "create", "edit"], Optional[WasmPlugin]]:
     """Validate, diff, and compare a WasmPlugin spec off the event loop."""
     current_plugin = WasmPlugin.model_validate(data) if data is not None else None
     current_spec = getattr(current_plugin, "spec", None)
     expected = spec_diff(copy.deepcopy(current_spec))
     if expected is None:
-        return "noop", None
+        return "skipped", None
     if current_plugin is None:
         return (
             "create",
@@ -2964,12 +2969,13 @@ def _prepare_wasm_plugin_action(
                 spec=expected,
             ),
         )
-    if match_labels(current_plugin.metadata.get("labels", {}), labels):
-        comparable_current = _comparable_wasm_plugin_spec(current_plugin.spec)
-        comparable_expected = _comparable_wasm_plugin_spec(expected)
-        if comparable_current != comparable_expected:
-            current_plugin.spec = expected
-            return "edit", current_plugin
+    if not match_labels(current_plugin.metadata.get("labels", {}), labels):
+        return "skipped", None
+    comparable_current = _comparable_wasm_plugin_spec(current_plugin.spec)
+    comparable_expected = _comparable_wasm_plugin_spec(expected)
+    if comparable_current != comparable_expected:
+        current_plugin.spec = expected
+        return "edit", current_plugin
     return "noop", None
 
 
@@ -2980,7 +2986,7 @@ async def ensure_wasm_plugin(
     namespace: str,
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
-):
+) -> Literal["noop", "skipped", "create", "edit"]:
     """Create or edit a WasmPlugin so that it matches what ``spec_diff`` renders.
 
     Many callers own a share of the same object, so a write is a
@@ -3038,6 +3044,7 @@ async def ensure_wasm_plugin(
             )
             await confirm(written)
             logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+        return action
 
 
 async def cleanup_model_mapper(

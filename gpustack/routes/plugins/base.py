@@ -117,6 +117,10 @@ class RouteReconcileContext:
     reconcile pass once an asynchronous gateway propagation window has
     elapsed."""
 
+    ingress_absent: Optional[bool] = None
+    """Whether the route's model Ingress was confirmed absent (404) by the
+    pre-dispatch Ingress check; ``None`` when no probe ran."""
+
 
 @dataclass
 class RouteGatewayEntry:
