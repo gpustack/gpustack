@@ -2422,6 +2422,7 @@ def model_instances_registry_list(
     workers: Optional[Dict[int, Worker]] = None,
     downstream_model_name: Optional[str] = None,
     include_draining: bool = False,
+    fallback_model_name: Optional[str] = None,
 ) -> DestinationTupleList:
     registries: DestinationTupleList = []
     for model_instance in model_instances:
@@ -2455,7 +2456,14 @@ def model_instances_registry_list(
             )
             instance_registries = [registry] if registry is not None else []
         registries.extend(
-            (1, downstream_model_name or model_instance.model_name, registry)
+            (
+                1,
+                downstream_model_name
+                or model_instance.model_name
+                or fallback_model_name
+                or "",
+                registry,
+            )
             for registry in instance_registries
         )
     return registries

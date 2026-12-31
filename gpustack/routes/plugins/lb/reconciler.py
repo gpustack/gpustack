@@ -367,7 +367,9 @@ async def render_route(
         # already carries its own upstream name, and the wildcard keeps
         # the mapping total when the caller's model name is unknown to
         # this target.
-        model_mappers[str(target.id)] = {"*": registries[0][1]}
+        model_mappers[str(target.id)] = {
+            "*": min((name for _, name, _ in registries if name), default="")
+        }
 
     if not candidates:
         return None

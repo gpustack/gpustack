@@ -1045,7 +1045,12 @@ def assistant_deployment(assistant_api, monkeypatch):
             "get_running_instance",
             AsyncMock(
                 return_value=SimpleNamespace(
-                    model_id=7, id=2, name="fixture-instance", worker_id=3, port=8080
+                    model_id=7,
+                    id=2,
+                    name="fixture-instance",
+                    model_name="deployed-qwen3",
+                    worker_id=3,
+                    port=8080,
                 )
             ),
         ),
