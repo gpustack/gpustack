@@ -18,6 +18,7 @@ from kubernetes_asyncio.config.incluster_config import (
 )
 from kubernetes_asyncio.client.rest import ApiException
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
@@ -931,6 +932,13 @@ def _transformer_base_req_rules() -> List[Dict[str, Any]]:
             # let a caller schedule itself ahead of everyone.
             HeaderRule(
                 key=GATEWAY_REQUEST_PRIORITY_HEADER,
+            ),
+            # The key id is the server's to publish the same way, and the
+            # token-usage plugin's to copy onto its usage report: a
+            # client-supplied copy would let a caller bill a request to any
+            # key it can name the id of.
+            HeaderRule(
+                key=GATEWAY_API_KEY_ID_HEADER,
             ),
             HeaderRule(
                 key=consumer_header,

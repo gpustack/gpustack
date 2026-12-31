@@ -89,8 +89,10 @@ logger = logging.getLogger(__name__)
 # every entry as a key entry that carries the flag errs toward leaving room --
 # which is the direction that matters, since the cost of underestimating is a
 # refused write rather than a smaller table. The key figure also covers a
-# request priority: ``"priority":2147483647`` is the widest it can render.
-KEY_ENTRY_BYTES = 160
+# request priority and the key's own id: rendered compact, the widest entry a
+# key can produce -- ten-digit id and user_id, the flag, the widest priority --
+# is 173 bytes, which 176 rounds up (``test_the_entry_figure_covers_the_widest_rendered_entry``).
+KEY_ENTRY_BYTES = 176
 ROUTE_ID_BYTES = 16
 
 # The route policies whose authorization verdict the gateway can reproduce from
@@ -486,7 +488,16 @@ async def build_local_auth_tables(
         # that immediate instead of waiting one out. Unix seconds rather than
         # RFC 3339, so the plugin compares against proxy-wasm's integer clock
         # instead of parsing timestamps.
-        entry: Dict[str, Any] = {}
+        entry: Dict[str, Any] = {
+            # The key's own id, on every entry of either table: the plugin
+            # stamps it as ``X-GPUStack-Api-Key-Id`` on the routes it admits
+            # without calling ``/token-auth``, the same header a ``/token-auth``
+            # answer carries, so the usage report names the key however the
+            # request was admitted. In ``refs`` it repeats the map key, so the
+            # plugin reads one field off one entry shape rather than keeping
+            # track of which table it looked the entry up in.
+            "id": key_id,
+        }
         if expires_at is not None:
             entry["exp"] = int(expires_at.timestamp())
         # Emitted only when true, never as ``false``. Absent already means
