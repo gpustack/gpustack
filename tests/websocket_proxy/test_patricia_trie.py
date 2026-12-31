@@ -3,6 +3,7 @@
 Tests for patricia_trie.py - CIDR Registry using py-radix
 """
 
+import pytest
 import uuid
 from gpustack.websocket_proxy.patricia_trie import CIDRRegistry
 
@@ -187,3 +188,107 @@ class TestCIDRRegistry:
         for ip, expected in tests:
             result = registry.find_best_match(ip)
             assert result == expected, f"IP {ip}: expected {expected}, got {result}"
+
+    def test_insert_overwrite_evicts_previous_owner_on_rebuild(self):
+        """Overwriting a CIDR via insert must not resurrect or revert to old owner."""
+        registry = CIDRRegistry()
+        client_first = uuid.uuid4()
+        client_old = uuid.uuid4()
+        client_other = uuid.uuid4()
+
+        registry.insert("192.168.0.0/16", client_first)
+        registry.insert("10.0.0.0/8", client_old)
+        registry.insert("172.16.0.0/12", client_other)
+
+        registry.insert("10.0.0.0/8", client_first)
+        assert registry.find_exact("10.0.0.0/8") == client_first
+        assert registry.find_best_match("10.0.0.1") == client_first
+
+        registry.remove_client(client_other)
+        assert registry.find_exact("10.0.0.0/8") == client_first
+        assert registry.find_best_match("10.0.0.1") == client_first
+
+        registry.remove_client(client_first)
+        assert registry.find_exact("10.0.0.0/8") is None
+        assert registry.find_best_match("10.0.0.1") is None
+
+    def test_update_client_overwrite_evicts_previous_owner(self):
+        """Overwriting a CIDR via update_client assigns ownership regardless of order."""
+        registry = CIDRRegistry()
+        client_early = uuid.uuid4()
+        client_late = uuid.uuid4()
+
+        registry.insert("192.168.0.0/16", client_early)
+        registry.insert("10.0.0.0/8", client_late)
+
+        registry.update_client(client_early, ["10.0.0.0/8"])
+        assert registry.find_best_match("192.168.1.1") is None
+        assert registry.find_exact("10.0.0.0/8") == client_early
+        assert registry.find_best_match("10.0.0.1") == client_early
+
+        registry.remove_client(client_early)
+        assert registry.find_exact("10.0.0.0/8") is None
+        assert registry.find_best_match("10.0.0.1") is None
+
+    def test_non_canonical_cidr_overwrite_and_deduplication(self):
+        """Equivalent non-canonical IPv4 and IPv6 CIDRs map to canonical prefix ownership."""
+        registry = CIDRRegistry()
+        client_a = uuid.uuid4()
+        client_b = uuid.uuid4()
+
+        registry.insert("10.0.0.5/24", client_a)
+        registry.insert("2001:0db8::1/32", client_a)
+        registry.insert("10.0.0.9/24", client_b)
+        registry.update_client(
+            client_b,
+            ["10.0.0.0/24", "10.0.0.42/24", "2001:db8::/32"],
+        )
+
+        assert registry.find_exact("10.0.0.0/24") == client_b
+        assert registry.find_exact("2001:db8::/32") == client_b
+
+        registry.remove_client(client_b)
+        assert registry.find_best_match("10.0.0.1") is None
+        assert registry.find_best_match("2001:db8::1") is None
+
+    def test_update_client_invalid_cidr_preserves_existing_routes(self):
+        """Failed validation in update_client must not wipe or poison existing routes."""
+        registry = CIDRRegistry()
+        client_a = uuid.uuid4()
+        client_b = uuid.uuid4()
+        registry.insert("10.0.0.0/8", client_a)
+        registry.insert("192.168.0.0/16", client_b)
+
+        with pytest.raises((ValueError, OSError)):
+            registry.update_client(client_a, ["not-a-valid-cidr"])
+
+        assert registry.find_best_match("10.0.0.1") == client_a
+        assert registry.find_best_match("192.168.1.1") == client_b
+        registry.remove_client(client_b)
+        assert registry.find_best_match("10.0.0.1") == client_a
+
+    def test_update_client_batch_evicts_distinct_previous_owners(self):
+        """Batch update_client evicts exact previous owners via radix tree lookup."""
+        registry = CIDRRegistry()
+        owner_a = uuid.uuid4()
+        owner_b = uuid.uuid4()
+        owner_untouched = uuid.uuid4()
+        claimer = uuid.uuid4()
+
+        registry.insert("10.10.0.0/16", owner_a)
+        registry.insert("10.11.0.0/16", owner_a)
+        registry.insert("10.20.0.0/16", owner_b)
+        registry.insert("172.31.0.0/16", owner_untouched)
+
+        registry.update_client(claimer, ["10.10.0.9/16", "10.20.0.0/16"])
+
+        assert registry.find_exact("10.10.0.0/16") == claimer
+        assert registry.find_exact("10.20.0.0/16") == claimer
+        assert registry.find_exact("10.11.0.0/16") == owner_a
+        assert registry.find_exact("172.31.0.0/16") == owner_untouched
+
+        registry.remove_client(claimer)
+        assert registry.find_exact("10.10.0.0/16") is None
+        assert registry.find_exact("10.20.0.0/16") is None
+        assert registry.find_exact("10.11.0.0/16") == owner_a
+        assert registry.find_exact("172.31.0.0/16") == owner_untouched
