@@ -70,6 +70,8 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.bus import Event
 from gpustack.schemas.models import (
+    EVICTION_REFUSED,
+    STOP_OBSTACLES,
     BackendEnum,
     DistributedServers,
     Model,
@@ -2493,10 +2495,23 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
             message="Stop confirmation does not match the current stop barrier"
         )
     servers = instance.distributed_servers.model_copy(deep=True)
+    if report.refused is not None:
+        return servers
     servers.legacy_stop.confirmed_worker_ids = sorted(
         set(guard.confirmed_worker_ids) | {worker.id}
     )
     return servers
+
+
+def _legacy_stop_fields(instance, ctx, report, current_worker):
+    servers = _merge_legacy_stop_report(instance, ctx, report, current_worker)
+    source = {"distributed_servers": servers}
+    if report.refused is not None:
+        message = report.refused
+        if not message.startswith(STOP_OBSTACLES):
+            message = f"{EVICTION_REFUSED}: {message}"
+        source["state_message"] = message
+    return source
 
 
 def _preserve_router_identity(
@@ -3003,6 +3018,9 @@ def _preserve_managed_fields(
             if reported is not None and reported != stored_value:
                 raise ConflictException(message=f"{label} is server-owned")
             setattr(update.distributed_servers, field, stored_value)
+        update.distributed_servers.stop_epoch = getattr(
+            instance.distributed_servers, "stop_epoch", None
+        )
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested
@@ -3522,11 +3540,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             ctx.user.id,
         )
     elif stop_report:
-        source = {
-            "distributed_servers": _merge_legacy_stop_report(
-                model_instance, ctx, model_instance_in, current_worker
-            )
-        }
+        source = _legacy_stop_fields(
+            model_instance, ctx, model_instance_in, current_worker
+        )
     elif member_report:
         if get_model_instance_workloads(model_instance) is not None:
             source = await _managed_report_fields(
@@ -3797,6 +3813,12 @@ async def _managed_report_fields(
             source["state"] = model_instance_in.state
         if model_instance_in.state_message is not None:
             source["state_message"] = model_instance_in.state_message
+    elif (
+        model_instance.draining_since is not None
+        and model_instance.distributed_servers.stop_requested
+        and (model_instance_in.state_message or "").startswith(STOP_OBSTACLES)
+    ):
+        source["state_message"] = model_instance_in.state_message
     return source
 
 

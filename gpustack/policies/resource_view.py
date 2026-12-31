@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
@@ -38,6 +38,23 @@ def cpu_allocated_by_worker(instances: Iterable[ModelInstance]) -> Dict[int, int
         if worker_id is not None and (cpu := _model_cpu_millicores(instance)):
             allocated[worker_id] = allocated.get(worker_id, 0) + cpu
     return allocated
+
+
+def _apportion_residual_vram(claim: Dict[int, int], residual: int) -> Dict[int, int]:
+    """Spread an engine's measured total over its originally claimed GPUs."""
+    total = sum(claim.values())
+    if not total:
+        return claim
+    residual = max(0, min(residual, total))
+    remains: Dict[int, int] = {}
+    cumulative_claim = accounted = 0
+    for index, amount in sorted(claim.items()):
+        cumulative_claim += amount
+        # Cumulative rounding assigns every byte while keeping each share within its claim.
+        cumulative_residual = residual * cumulative_claim // total
+        remains[index] = cumulative_residual - accounted
+        accounted = cumulative_residual
+    return remains
 
 
 def compute_worker_allocated(
@@ -85,7 +102,7 @@ def compute_workers_allocated(
                         add_vram(primary, claim.vram, mi.gpu_type)
                     else:
                         # Others use the GPU in the meantime.
-                        remains = {index: residual for index in claim.vram or {}}
+                        remains = _apportion_residual_vram(claim.vram or {}, residual)
                         add_vram(primary, remains, mi.gpu_type)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
@@ -211,6 +228,21 @@ class ResourceView:
     def with_model_instances(self, instances: List[ModelInstance]) -> "ResourceView":
         """Replace model bindings, including any simulated assignments."""
         return ResourceView(instances, self._reservations)
+
+    def with_reservations(self, extra: Mapping[int, Allocated]) -> "ResourceView":
+        """Count further reservations as occupied, on top of the present ones."""
+        combined = dict(self._reservations)
+        for worker_id, claim in extra.items():
+            present = combined.get(worker_id, Allocated(ram=0, vram={}))
+            vram = dict(present.vram)
+            for index, amount in claim.vram.items():
+                vram[index] = vram.get(index, 0) + amount
+            combined[worker_id] = Allocated(
+                ram=present.ram + claim.ram,
+                vram=vram,
+                cpu_millicores=present.cpu_millicores + claim.cpu_millicores,
+            )
+        return ResourceView(self._model_instances, combined)
 
     def persisted(self) -> "ResourceView":
         """Leave out members that a group solve has placed but not saved."""

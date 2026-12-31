@@ -498,6 +498,31 @@ def test_only_a_sleeper_of_a_pool_leaves_its_gpu_to_others(
     assert ResourceView([instance]).allocated(1, "cuda").vram == {0: expected}
 
 
+@pytest.mark.parametrize(
+    "claim, residual, expected",
+    [
+        ({0: 20}, 3, {0: 3}),
+        ({0: 20}, 30, {0: 20}),
+        ({2: 20, 0: 20}, 7, {0: 3, 2: 4}),
+        ({0: 10, 1: 30}, 20, {0: 5, 1: 15}),
+        ({0: 10, 1: 30}, 50, {0: 10, 1: 30}),
+        ({0: 0, 1: 30}, 7, {0: 0, 1: 7}),
+        ({0: 10, 1: 30}, 0, {0: 0, 1: 0}),
+    ],
+)
+def test_a_pool_sleeper_accounts_for_its_total_residual_once(claim, residual, expected):
+    instance = _instance(1)
+    instance.gpu_indexes = list(claim)
+    instance.computed_resource_claim.vram = claim
+    instance.sleep_status = ModelInstanceSleepStatus(
+        phase=SleepPhaseEnum.ASLEEP,
+        reason=SleepReasonEnum.POOL,
+        residual_vram_bytes=residual,
+    )
+
+    assert ResourceView([instance]).allocated(1, "cuda").vram == expected
+
+
 def test_vram_holders_lists_every_instance_on_a_gpu():
     main = _instance(1, vram=20)
     subordinate = _instance(2, vram=90)
