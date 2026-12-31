@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 import os
 import logging
 import threading
@@ -68,6 +67,8 @@ class WorkerManager:
         self.last_status_sync_monotonic: Optional[float] = None
         self._status_sync_lock = threading.Lock()
         self._identity_callback_lock = threading.Lock()
+        self._status_sync_seq = 0
+        self._last_identity_callback_seq = 0
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -120,8 +121,7 @@ class WorkerManager:
                 sync_seq = self._status_sync_seq
         if self._on_identity_update is None:
             return
-        callback_lock = getattr(self, "_identity_callback_lock", None)
-        with callback_lock if callback_lock is not None else nullcontext():
+        with self._identity_callback_lock:
             if sync_seq < self._last_identity_callback_seq:
                 return
             self._last_identity_callback_seq = sync_seq

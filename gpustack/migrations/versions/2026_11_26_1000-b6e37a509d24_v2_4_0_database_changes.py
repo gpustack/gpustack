@@ -7,6 +7,9 @@ Bundles the pre-release schema changes for v2.4.0:
    ``benchmarks.env``: the environment a benchmark run carries.
    ``workers.gpu_device_configs``: per-GPU control-plane labels and
    maintenance settings keyed by GPU UUID with slot fallback.
+   ``workers.proxy_ready``: nullable Boolean indicating whether a worker's
+   HTTP proxy listener is ready to accept traffic (``None`` for legacy
+   workers).
 
 2. Generic physical-unit media metering columns on ``model_usages``,
    ``model_usage_details`` and ``model_usage_details_archive``
@@ -462,12 +465,21 @@ def upgrade() -> None:
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
-    if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
-        if is_opengauss(op.get_bind()):
+    if table_exists('workers'):
+        add_gpu_device_configs = not column_exists('workers', 'gpu_device_configs')
+        add_proxy_ready = not column_exists('workers', 'proxy_ready')
+        if (add_gpu_device_configs or add_proxy_ready) and is_opengauss(
+            op.get_bind()
+        ):
             op.execute(sa.text(worker_after_drop_view_stmt_postgres))
-        op.add_column(
-            'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
-        )
+        if add_gpu_device_configs:
+            op.add_column(
+                'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
+            )
+        if add_proxy_ready:
+            op.add_column(
+                'workers', sa.Column('proxy_ready', sa.Boolean(), nullable=True)
+            )
 
     _fold_former_grant_table()
     _upgrade_request_priority_classes_on_callers()
@@ -843,10 +855,17 @@ def downgrade() -> None:
     _downgrade_video_usage_schema()
     _downgrade_media_usage_columns()
 
-    if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
-        if is_opengauss(op.get_bind()):
+    if table_exists('workers'):
+        drop_proxy_ready = column_exists('workers', 'proxy_ready')
+        drop_gpu_device_configs = column_exists('workers', 'gpu_device_configs')
+        if (drop_proxy_ready or drop_gpu_device_configs) and is_opengauss(
+            op.get_bind()
+        ):
             op.execute(sa.text(worker_after_drop_view_stmt_postgres))
-        op.drop_column('workers', 'gpu_device_configs')
+        if drop_proxy_ready:
+            op.drop_column('workers', 'proxy_ready')
+        if drop_gpu_device_configs:
+            op.drop_column('workers', 'gpu_device_configs')
     # The plain number columns stay, where they are: they are what a build
     # of this release reads, and the grants were just written back as one.
     _downgrade_request_priority_classes_on_callers()

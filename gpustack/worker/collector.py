@@ -149,11 +149,10 @@ class WorkerStatusCollector:
             PD_FROZEN_BACKEND_FAMILY,
             PD_SGLANG_TOKENIZER_ONLY,
         ]
-        proxy_ready = (
-            bool(self._proxy_ready_getter())
-            if self._proxy_ready_getter is not None
-            else None
+        raw_proxy_ready = (
+            self._proxy_ready_getter() if self._proxy_ready_getter is not None else None
         )
+        proxy_ready = None if raw_proxy_ready is None else bool(raw_proxy_ready)
 
         # If disable_worker_metrics is set, set metrics_port to -1
         metrics_port = self._cfg.worker_metrics_port

@@ -7136,12 +7136,6 @@ async def _worker_still_unreachable(session, worker: Worker) -> bool:
     )
 
 
-def _unwrap_changed_bool(value: Any) -> Optional[bool]:
-    if isinstance(value, (list, tuple)):
-        return value[0] if value else None
-    return value
-
-
 def _worker_proxy_ready_change(
     changed_fields: Dict[str, Any],
 ) -> Optional[Tuple[Optional[bool], Optional[bool]]]:
@@ -7152,8 +7146,8 @@ def _worker_proxy_ready_change(
         or len(proxy_ready_changed) != 2
     ):
         return None
-    old_ready = _unwrap_changed_bool(proxy_ready_changed[0])
-    new_ready = _unwrap_changed_bool(proxy_ready_changed[1])
+    old_ready = changed_scalar(proxy_ready_changed[0])
+    new_ready = changed_scalar(proxy_ready_changed[1])
     if (old_ready is not False) == (new_ready is not False):
         return None
     return (old_ready, new_ready)

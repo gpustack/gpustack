@@ -55,6 +55,7 @@ def test_worker_manager_sync_updates_timestamp_and_forwards_identity(monkeypatch
     manager._on_identity_update = received.append
     manager.last_status_sync_monotonic = None
     manager._status_sync_lock = threading.Lock()
+    manager._identity_callback_lock = threading.Lock()
 
     manager._status_client.create.return_value = {
         "id": 7,

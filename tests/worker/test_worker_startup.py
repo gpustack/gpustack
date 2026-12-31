@@ -305,6 +305,9 @@ def test_worker_status_collector_reports_proxy_ready_state():
     started_payload = collector.collect(initial=False)
     assert started_payload.proxy_ready is True
 
+    ready = None
+    assert collector.collect(initial=False).proxy_ready is None
+
     legacy_collector = WorkerStatusCollector(
         cfg=cfg,
         worker_ip_getter=lambda: "10.0.0.2",
