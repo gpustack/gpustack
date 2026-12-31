@@ -562,20 +562,6 @@ GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD = max(
     int(os.getenv("GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD", 100000)),
 )
 
-# Per-connection upstream buffer limit (bytes) applied via a managed
-# EnvoyFilter to the GPUStack API upstream cluster(s) so long-lived watch
-# streams do not inherit the global 10 MiB inference buffer limit from
-# higress-config. Set to 0 to disable and remove the managed EnvoyFilter;
-# positive values are clamped to >= 32768 (matching downstream).
-_RAW_GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES = int(
-    os.getenv("GPUSTACK_GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES", 262144)
-)
-GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES = (
-    0
-    if _RAW_GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES <= 0
-    else max(32768, _RAW_GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES)
-)
-
 # TLS protocol version floor and ceiling for the gateway's HTTPS listeners,
 # stamped onto every Ingress gpustack manages (the mirror Ingress and every
 # generated LLM route). Both empty by default, which leaves Higress on its own
