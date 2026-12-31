@@ -1231,9 +1231,11 @@ async def validate_model_in(
     )
     manual_dp = _validate_manual_dp_config(effective, backend_family=family)
     # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only stops an unchanged deployment.
+    # deciding whether a request only stops an unchanged deployment. What the
+    # engine can read back is judged below, once the request is known not to
+    # be only stopping the deployment.
     if not generic_custom:
-        validate_and_normalize_lora_list(model_in, backend_family=family)
+        normalize_lora_list(model_in)
 
     from gpustack.validation.volume_mounts import (
         has_configured_volume_mounts,
@@ -1289,6 +1291,15 @@ async def validate_model_in(
     )
 
     if not pause_only:
+        # An adapter name SGLang cannot read back, judged on the merged
+        # deployment: a stored name still has to load after an edit that does
+        # not mention it. A request that only stops the deployment is left
+        # alone, and so is one that sets its own --lora-paths.
+        validate_sglang_lora_names(
+            effective,
+            backend_family=family,
+            stopping_only=stopping_only,
+        )
         if (
             canonical_builtin_backend_name(family)
             in (
@@ -1475,9 +1486,51 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
             )
 
 
-def validate_and_normalize_lora_list(
-    model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
+def validate_sglang_lora_names(
+    effective: ModelSpecBase,
     backend_family: Optional[str] = None,
+    *,
+    stopping_only: bool = False,
+) -> None:
+    """Refuse an SGLang adapter name the engine cannot read back.
+
+    SGLang reads each ``--lora-paths`` entry as ``<name>=<path>``, so a name
+    holding ``=`` is cut short at startup. Judged on the merged deployment, so
+    a stored adapter is caught when a later edit makes the deployment SGLang or
+    starts it. Two cases are left alone: a deployment that sets its own
+    ``--lora-paths``, where GPUStack renders no entry of its own, and a request
+    that only stops an unchanged deployment.
+    """
+    if backend_family != BackendEnum.SGLANG or stopping_only:
+        return
+    lora_list = getattr(effective, "lora_list", None)
+    if not lora_list:
+        return
+    if find_parameter(
+        getattr(effective, "backend_parameters", None) or [],
+        ["lora-paths", "lora_paths"],
+    ):
+        return
+
+    prefix = f"{getattr(effective, 'name', '') or ''}:"
+    for item in lora_list:
+        entry = LoraListEntry.model_validate(item) if isinstance(item, dict) else item
+        short_name = (entry.lora_name or "").strip()
+        if prefix != ":" and short_name.startswith(prefix):
+            short_name = short_name[len(prefix) :]
+        if "=" in short_name:
+            raise BadRequestException(
+                message=(
+                    f"lora_name '{short_name}' must not contain '='. SGLang reads "
+                    f"each --lora-paths entry as '<name>=<path>', so the engine "
+                    f"would take only the text before the '=' as the adapter name "
+                    f"and fail to load it at startup."
+                )
+            )
+
+
+def normalize_lora_list(
+    model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
 ) -> None:
     """Normalize each lora_name to the stored "<base>:<short>" form.
 
@@ -1523,15 +1576,6 @@ def validate_and_normalize_lora_list(
                         f"':' after the base model prefix."
                     )
                 )
-        if backend_family == BackendEnum.SGLANG and "=" in short_name:
-            raise BadRequestException(
-                message=(
-                    f"lora_name '{short_name}' must not contain '='. SGLang reads "
-                    f"each --lora-paths entry as '<name>=<path>', so the engine "
-                    f"would take only the text before the '=' as the adapter name "
-                    f"and fail to load it at startup."
-                )
-            )
         entry.lora_name = lora_route_name_for(model_in.name, short_name)
         lora_list[i] = entry
         if short_name in seen:
