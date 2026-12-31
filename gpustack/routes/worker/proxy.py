@@ -23,6 +23,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     UnauthorizedException,
     ErrorResponse,
+    http_exception_factory,
 )
 from gpustack import envs
 from gpustack.observability.tracing import (
@@ -33,6 +34,11 @@ from gpustack.observability.tracing import (
     trace_inference_http,
     trace_log_fields,
 )
+from gpustack.utils.engine_endpoints import (
+    is_engine_private_path,
+    is_public_engine_path,
+)
+from gpustack.utils.engine_sleep import is_engine_sleep_management_path
 from gpustack.utils.asgi import get_route_path
 from gpustack.utils.http_headers import filter_proxy_request_headers
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
@@ -45,6 +51,12 @@ router = APIRouter(dependencies=[Depends(worker_proxy_auth)])
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Whoever holds requests for a deployment knows the reason, and asks again.
+EngineAsleepException = http_exception_factory(
+    503, "TryAgainLater", "The model is asleep or about to wake. Try again shortly."
+)
+_ASLEEP_RETRY_AFTER_SECONDS = 1
 
 # Strip hop-by-hop and server-regenerated headers before forwarding the upstream
 # response; otherwise the ASGI server appends its own Server/Date/Content-Length
@@ -322,11 +334,19 @@ class _ProxyStreamingResponse(StreamingResponse):
     methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
 )
 async def proxy(path: str, request: Request):  # noqa: C901
+    if is_engine_sleep_management_path(path) or is_engine_private_path(path):
+        await _discard_request_body(request.receive)
+        raise HTTPException(status_code=404, detail="Not found")
+    endpoint = getattr(request.state, "model_instance_endpoint", None)
+    if getattr(endpoint, "restrict_paths", False) and not is_public_engine_path(path):
+        await _discard_request_body(request.receive)
+        raise HTTPException(status_code=404, detail="Not found")
     worker_ip_getter: Callable[[], str] = request.app.state.worker_ip_getter
     if worker_ip_getter is None:
         worker_ip_getter = localhost_fallback
     target_service_port = getattr(request.state, "x_target_port", None)
     if not target_service_port:
+        await _discard_request_body(request.receive)
         raise HTTPException(
             status_code=400,
             detail="Missing target port; ensure the request includes the routing header",
@@ -336,9 +356,8 @@ async def proxy(path: str, request: Request):  # noqa: C901
         logger.debug(
             f"Proxying request to worker at port {target_service_port} for path: {path}"
         )
-        url = (
-            f"http://{format_url_host(worker_ip_getter())}:{target_service_port}/{path}"
-        )
+        host = getattr(endpoint, "local_host", None) or worker_ip_getter()
+        url = f"http://{format_url_host(host)}:{target_service_port}/{path}"
         if request.url.query:
             url = f"{url}?{request.url.query}"
         headers = _filter_request_headers(request.headers)
@@ -393,12 +412,18 @@ async def proxy(path: str, request: Request):  # noqa: C901
         timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT)
 
         async def open_upstream():
+            options = (
+                {"allow_redirects": False}
+                if getattr(endpoint, "restrict_paths", False)
+                else {}
+            )
             resp = await http_client.request(
                 method=request.method,
                 url=url,
                 headers=headers,
                 data=content,
                 timeout=timeout,
+                **options,
             )
 
             streaming = _is_event_stream(resp.headers.get("content-type"))
@@ -527,6 +552,9 @@ def _resolve_model_instance_endpoint(
         worker_id=target.worker_id,
     )
     if endpoint is None:
+        is_asleep = getattr(app.state, "is_instance_asleep", None)
+        if is_asleep is not None and is_asleep(model_instance_id, target.model_id):
+            raise EngineAsleepException()
         message = f"No running model instance found for model name: {model_instance_id}"
         if (
             unavailable_instance_status(method, path)
@@ -590,7 +618,11 @@ class WorkerProxyRoutingMiddleware:
             state["x_target_port"] = str(endpoint.port)
             state["x_target_instance_id"] = model_instance_id
             scope["path"] = f"/proxy{route_path}"
-        except (NotFoundException, ServiceUnavailableException) as e:
+        except (
+            NotFoundException,
+            ServiceUnavailableException,
+            EngineAsleepException,
+        ) as e:
             logger.debug("failed to find model instance for proxying: %s", e.message)
             response = JSONResponse(
                 status_code=e.status_code,
@@ -599,6 +631,11 @@ class WorkerProxyRoutingMiddleware:
                     reason=e.reason,
                     message=e.message,
                 ).model_dump(),
+                headers=(
+                    {"Retry-After": str(_ASLEEP_RETRY_AFTER_SECONDS)}
+                    if isinstance(e, EngineAsleepException)
+                    else None
+                ),
             )
             await _discard_request_body(receive)
             await response(scope, receive, send)

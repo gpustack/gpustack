@@ -1534,6 +1534,24 @@ class TestServerAndWorker:
         assert f"docker.io/gpustack/gpustack-operator:{__operator_version__}" in images
         assert "docker.io/gpustack/mirrored-kueue:v0.18.11" in images
 
+    def test_workers_can_read_the_node_memory_cgroups(self):
+        (worker,) = [
+            doc["spec"]["template"]["spec"]
+            for doc in render("--set", "worker.enabled=true")
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        ]
+        volumes = {volume["name"]: volume for volume in worker["volumes"]}
+        mounts = {
+            mount["name"]: mount for mount in worker["containers"][0]["volumeMounts"]
+        }
+        assert volumes["host-cgroup"]["hostPath"] == {
+            "path": "/sys/fs/cgroup",
+            "type": "Directory",
+        }
+        assert mounts["host-cgroup"]["mountPath"] == "/run/gpustack/host-cgroup"
+        assert mounts["host-cgroup"]["readOnly"] is True
+
     def test_workers_address_the_in_release_server(self):
         docs = render("--set", "worker.enabled=true")
         env = container_env(docs, "DaemonSet", "gpustack-worker")

@@ -33,6 +33,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.worker import log_sources
+from gpustack.worker.fast_load import failed_before as fast_load_failed_before
 from gpustack.worker.log_export import EngineLogExport
 from gpustack.worker.log_sources import (
     CappedLogWriter,
@@ -2149,6 +2150,10 @@ def test_permanent_teardown_purges_logs_but_restart_keeps_them(tmp_path: Path):
 
     manager, _clients = _build_serve_manager(worker_id=1)
     manager._serve_log_dir = str(serve_dir)
+    manager._config.data_dir = str(tmp_path)
+    checkpoint = tmp_path / "engine-sleep" / "1.json"
+    checkpoint.parent.mkdir()
+    checkpoint.write_text("old generation", encoding="utf-8")
     model_instance = new_model_instance(
         1, "qwen3-0.6b", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
     )
@@ -2162,6 +2167,7 @@ def test_permanent_teardown_purges_logs_but_restart_keeps_them(tmp_path: Path):
         # Restart-style stop keeps the logs.
         manager._stop_model_instance(model_instance)
         assert log.exists()
+        assert not checkpoint.exists()
 
         # Permanent teardown removes them.
         manager._stop_model_instance(model_instance, delete_logs=True)
@@ -3627,6 +3633,34 @@ def test_error_state_surfaces_workload_state_message():
     )
 
 
+def test_error_state_removes_the_compile_cache_that_failed_the_start(tmp_path):
+    manager, clientset = _build_serve_manager()
+    manager._config.cache_dir = str(tmp_path / "cache")
+    manager._serve_log_dir = str(tmp_path / "logs")
+    instance = new_model_instance(
+        1, "qwen", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    entry = tmp_path / "cache/vllm/torch_compile_cache/torch_aot_compile/1041b8afcd"
+    entry.mkdir(parents=True)
+    log = container_log_path(Path(manager._serve_log_dir), "qwen", 1, 0)
+    log.parent.mkdir(parents=True)
+    log.write_text(f"InductorError: RuntimeError: Failed to import {entry}/a.py\n")
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="Failed", state_message=""),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    assert not entry.exists()
+    assert update.call_args.kwargs["state"] == ModelInstanceStateEnum.ERROR
+
+
 @pytest.mark.parametrize(
     "state, injected, stops",
     [
@@ -3645,6 +3679,19 @@ def test_a_failed_start_with_fastsafetensors_is_not_repeated(
     instance = new_model_instance(1, "qwen", 1, worker_id=1, state=state)
     instance.injected_backend_parameters = injected
     clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="Failed", state_message=""),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    assert fast_load_failed_before(manager._serve_log_dir, 1) == stops
+    assert update.call_args.kwargs["state"] == ModelInstanceStateEnum.ERROR
 
 
 def test_error_state_falls_back_to_generic_message():

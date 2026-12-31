@@ -7,6 +7,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
 from gpustack.schemas.workers import SystemReserved, Worker
+from gpustack.utils.model_instance_workers import residual_claim
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +64,9 @@ def compute_workers_allocated(
     """
     allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(worker: Allocated, claim, claim_type: Optional[str]):
+    def add_vram(worker: Allocated, vram_claim, claim_type: Optional[str]):
         typed = worker.vram_by_type.setdefault(claim_type, {})
-        for gpu_index, vram in (claim.vram or {}).items():
+        for gpu_index, vram in (vram_claim or {}).items():
             worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
             typed[gpu_index] = typed.get(gpu_index, 0) + vram
 
@@ -79,7 +80,13 @@ def compute_workers_allocated(
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(primary, claim, mi.gpu_type)
+                    residual = residual_claim(mi)
+                    if residual is None:
+                        add_vram(primary, claim.vram, mi.gpu_type)
+                    else:
+                        # Others use the GPU in the meantime.
+                        remains = {index: residual for index in claim.vram or {}}
+                        add_vram(primary, remains, mi.gpu_type)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
@@ -92,7 +99,7 @@ def compute_workers_allocated(
                         or sw_gpu_type is None
                         or sw_gpu_type == gpu_type
                     ):
-                        add_vram(follower, sw.computed_resource_claim, sw_gpu_type)
+                        add_vram(follower, sw.computed_resource_claim.vram, sw_gpu_type)
 
     return allocated
 

@@ -232,6 +232,9 @@ spec:
               mountPath: /var/lib/gpustack
             - name: cdi
               mountPath: /var/run/cdi
+            - name: host-cgroup
+              mountPath: /run/gpustack/host-cgroup
+              readOnly: true
             - name: kubelet-device-plugins
               mountPath: /var/lib/kubelet/device-plugins
             {{- if eq $w.runtime "amd" }}
@@ -317,6 +320,10 @@ spec:
           hostPath:
             path: /var/run/cdi
             type: DirectoryOrCreate
+        - name: host-cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
         - name: kubelet-device-plugins
           hostPath:
             path: /var/lib/kubelet/device-plugins

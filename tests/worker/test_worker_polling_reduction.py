@@ -167,7 +167,6 @@ def test_watch_reconnect_delay_within_bounds():
 @pytest.mark.parametrize(
     "manager, watch, resource",
     [
-        (ServeManager, "watch_models", "models"),
         (ServeManager, "watch_model_instances_event", "model_instances"),
         (ModelFileManager, "watch_model_files", "model_files"),
     ],

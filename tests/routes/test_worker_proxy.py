@@ -1216,7 +1216,7 @@ def test_rank_destination_resolves_selected_port_and_epoch(rank_instance):
         resolve_model_instance_endpoint(rank_instance, target, worker_id=2)
 
 
-@pytest.mark.parametrize('change', ['empty', 'draining', 'error', 'unready', 'unknown'])
+@pytest.mark.parametrize('change', ['empty', 'stopping', 'error', 'unready', 'unknown'])
 def test_rank_destination_never_falls_back_to_primary(rank_instance, change):
     from datetime import datetime, timezone
     from gpustack.schemas.models import (
@@ -1231,8 +1231,9 @@ def test_rank_destination_never_falls_back_to_primary(rank_instance, change):
     if change == 'empty':
         rank_instance.distributed_servers.workloads = []
         rank_instance.distributed_servers.orchestration_mode = "managed"
-    elif change == 'draining':
+    elif change == 'stopping':
         rank_instance.draining_since = datetime.now(timezone.utc)
+        rank_instance.distributed_servers.stop_requested = True
     elif change == 'error':
         rank_instance.state = ModelInstanceStateEnum.ERROR
     elif change == 'unready':
@@ -1247,6 +1248,48 @@ def test_rank_destination_never_falls_back_to_primary(rank_instance, change):
         resolve_model_instance_endpoint(
             rank_instance, parse_model_instance_target('model-1-7-dp1.static')
         )
+
+
+@pytest.mark.parametrize('managed', [True, False])
+def test_draining_instance_serves_requests_already_routed_to_it(rank_instance, managed):
+    """The gateway keeps sending for a moment after an instance is withdrawn."""
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+    from gpustack.worker.serve_manager import ServeManager
+
+    selector, port = {'model_id': 1, 'dp_rank': 1}, 41001
+    if not managed:
+        rank_instance.distributed_servers = None
+        selector, port = {}, 49999
+    manager = ServeManager.__new__(ServeManager)
+    manager._worker_id_getter = lambda: 1
+    manager._model_instance_by_instance_id = {7: rank_instance}
+    client = MagicMock()
+    manager._clientset_getter = lambda: client
+    client.model_instances.get_cached.return_value = rank_instance
+
+    rank_instance.draining_since = datetime.now(timezone.utc)
+
+    endpoint = manager.get_instance_endpoint_by_model_instance_id(7, **selector)
+    assert endpoint is not None and endpoint.port == port
+    assert model_instance_endpoints(rank_instance) == []
+
+
+@pytest.mark.parametrize('stop', ['requested', 'legacy_stop'])
+def test_stopping_instance_takes_no_request(rank_instance, stop):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+
+    servers = rank_instance.distributed_servers
+    rank_instance.draining_since = datetime.now(timezone.utc)
+    assert model_instance_endpoints(rank_instance, include_draining=True)
+    if stop == 'requested':
+        servers.stop_requested = True
+    else:
+        object.__setattr__(servers, 'legacy_stop', SimpleNamespace())
+    assert model_instance_endpoints(rank_instance, include_draining=True) == []
 
 
 @pytest.mark.parametrize('cache_present', [True, False])
@@ -2055,6 +2098,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     app.state.config = SimpleNamespace(token='registration-token')
     app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     getter = MagicMock(side_effect=manager.get_instance_endpoint_by_model_instance_id)
+    app.state.is_instance_asleep = lambda *_: False
     app.state.get_instance_endpoint_by_model_instance_id = getter
     forwards = []
 
@@ -2151,6 +2195,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
     app = FastAPI()
     register_handlers(app)
     app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.is_instance_asleep = lambda *_: False
     app.state.get_instance_endpoint_by_model_instance_id = (
         manager.get_instance_endpoint_by_model_instance_id
     )
@@ -2315,6 +2360,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
         app.include_router(worker_proxy.router)
         app.dependency_overrides[worker_proxy_auth] = lambda: None
         app.state.worker_ip_getter = lambda: '127.0.0.1'
+        app.state.is_instance_asleep = lambda *_: False
         app.state.get_instance_endpoint_by_model_instance_id = (
             manager.get_instance_endpoint_by_model_instance_id
         )
@@ -2403,6 +2449,7 @@ async def test_rank_middleware_reports_unsynchronized_watch_as_503():
 
     app = FastAPI()
     app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.is_instance_asleep = lambda *_: False
     app.state.get_instance_endpoint_by_model_instance_id = MagicMock(
         side_effect=ServiceUnavailableException(message='Routing cache unavailable')
     )
@@ -2668,6 +2715,7 @@ async def test_worker_proxy_routing_middleware_resolves_target(
 ):
     app = FastAPI()
     app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.is_instance_asleep = lambda *_: False
     app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=endpoint)
 
     @app.post("/proxy/v1/chat/completions")
@@ -2889,3 +2937,167 @@ def test_a_watch_that_reconnects_stops_only_managed_replicas(rank_instance, mana
         assert endpoint is not None and endpoint.port == 49999
         manager._worker_id_getter = lambda: 2
         assert manager.get_instance_endpoint_by_model_instance_id(7, **selector) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synced", [True, False])
+@pytest.mark.parametrize(
+    "phase, target, sleeping",
+    [
+        ("falling_asleep", "model-1-7", True),
+        ("asleep", "model-1-7", True),
+        ("waking", "model-1-7", True),
+        ("asleep", "model-1-8", False),
+        ("asleep", "model-2-7", False),
+        (None, "model-1-7", False),
+    ],
+)
+async def test_a_request_for_a_sleeping_engine_may_be_sent_again(
+    synced, phase, target, sleeping
+):
+    from gpustack.schemas.models import (
+        ModelInstanceSleepStatus,
+        ModelInstanceStateEnum,
+    )
+    from gpustack.worker.serve_manager import ServeManager
+    from tests.utils.model import new_model_instance
+
+    instance = new_model_instance(7, "m", 1, worker_id=1)
+    instance.ports, instance.port = [40000], 40000
+    instance.state = ModelInstanceStateEnum.ERROR
+    if phase:
+        instance.state = ModelInstanceStateEnum.SLEEPING
+        instance.sleep_status = ModelInstanceSleepStatus(phase=phase)
+    client = Mock()
+    client.model_instances.get_cached.side_effect = (
+        {7: instance}.get if synced else ServiceUnavailableException()
+    )
+    manager = ServeManager.__new__(ServeManager)
+    manager._worker_id_getter = lambda: 1
+    manager._clientset_getter = lambda: client
+    manager._model_instance_by_instance_id = {7: instance}
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.is_instance_asleep = manager.is_instance_asleep
+    app.state.get_instance_endpoint_by_model_instance_id = (
+        manager.get_instance_endpoint_by_model_instance_id
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as http:
+        response = await http.post(
+            "/v1/chat/completions",
+            content=b"{}",
+            headers={router_header_key: f"{target}.static"},
+        )
+    assert response.status_code == 503
+    if sleeping:
+        assert response.headers["retry-after"] == "1"
+        assert response.json()["reason"] == "TryAgainLater"
+    else:
+        assert "retry-after" not in response.headers
+        assert response.json()["reason"] == "ServiceUnavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "restricted", "status_code"),
+    [
+        ("sleep", False, 404),
+        ("collective_rpc", False, 404),
+        ("release_memory_occupation", False, 404),
+        ("checkpoint/save", False, 404),
+        ("unlisted", True, 404),
+        ("v1/chat/completions", False, 400),
+    ],
+)
+async def test_worker_proxy_discards_the_body_of_rejected_posts(
+    monkeypatch, path, restricted, status_code
+):
+    from fastapi import HTTPException
+
+    discard = AsyncMock()
+    monkeypatch.setattr(worker_proxy, "_discard_request_body", discard)
+    app = FastAPI()
+    app.state.worker_ip_getter = None
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "app": app,
+            "state": {
+                "model_instance_endpoint": SimpleNamespace(restrict_paths=restricted)
+            },
+        },
+        receive=AsyncMock(),
+    )
+    with pytest.raises(HTTPException) as error:
+        await worker_proxy.proxy(path, request)
+    assert error.value.status_code == status_code
+    discard.assert_awaited_once_with(request.receive)
+
+
+@pytest.mark.asyncio
+async def test_worker_forwards_only_public_apis_to_the_loopback_engine():
+    reached = []
+
+    async def upstream(request):
+        reached.append(request.path)
+        return web.Response(text="engine")
+
+    async with _fake_inference_server(upstream) as port:
+        app = _build_worker_app(port, instance_id=7)
+        app.state.worker_ip_getter = lambda: "192.0.2.1"
+        app.state.routed_target = ModelInstanceEndpoint(
+            42, 7, 1, port, local_host="127.0.0.1", restrict_paths=True
+        )
+        safe = [
+            "/v1/chat/completions",
+            "/tokenize",
+            "/detokenize",
+            "/rerank",
+            "/health",
+            "/metrics",
+            "/v1/videos/job-42/content",
+            "/cohere/v2/rerank",
+        ]
+        inference = [
+            "/v1/chat/completions/batch",
+            "/cohere/v2/chat",
+            "/v2/embed",
+            "/v1/responses/resp-42/cancel",
+        ]
+        restricted = [
+            "/pause",
+            "/resume",
+            "/abort_requests",
+            "/update_weights",
+            "/checkpoint/save",
+            "/collective_rpc",
+            "/sleep",
+            "/wake_up",
+            "/inference/v1/abort_requests",
+            "/v1/load_lora_adapter",
+            "/v1/responses/resp-42/input_items",
+            "/v1/responses/resp-42/pause",
+            "/unlisted",
+        ]
+        async with (
+            ClientSession() as session,
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://worker"
+            ) as client,
+        ):
+            app.state.http_client = app.state.http_client_no_proxy = session
+            for path in safe:
+                response = await client.get(path)
+                assert response.status_code == 200, path
+            for path in inference:
+                response = await client.post(path)
+                assert response.status_code == 200, path
+            for path in restricted:
+                response = await client.post(path)
+                assert response.status_code == 404, path
+            assert (await client.get("/is_sleeping")).status_code == 404
+
+    assert reached == safe + inference

@@ -123,6 +123,14 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
+from gpustack.utils.engine_sleep import (
+    POOL_OBSTACLE_ACCELERATOR,
+    UNSUPPORTED_MULTI_GPU,
+    non_pool_sleep_obstacle,
+    pool_sleep_obstacle,
+    sleep_enabled,
+    sleeps_in_pool,
+)
 from gpustack.worker.compile_cache import writable_by
 from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
@@ -321,6 +329,9 @@ class InferenceServer(ABC):
 
     _compile_cache_dirs: Tuple[str, ...] = ()
     """The persistent directory the engine keeps its compiled kernels in."""
+
+    _native_sleep_enabled: bool = False
+    """Whether the container is started with its sleep control."""
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -1988,6 +1999,44 @@ class InferenceServer(ABC):
                 declared.add(norm_path)
         return mounts
 
+    def _enable_native_sleep(self) -> bool:
+        """Check whether this engine can be launched with native Sleep enabled."""
+        instance = self._model_instance
+        claim = instance.computed_resource_claim
+        if claim is not None and (
+            claim.native_sleep_disabled or claim.pool_sleep is False
+        ):
+            return False
+        pooled = sleeps_in_pool(instance)
+        if not pooled and not sleep_enabled(self._model):
+            return False
+        devices = self._get_selected_gpu_devices()
+        servers = instance.distributed_servers
+        types = {device.type for device in devices or []}
+        obstacle = (
+            pool_sleep_obstacle(self._model, types)
+            if pooled
+            else non_pool_sleep_obstacle(self._model, types)
+        ) or (
+            "distributed"
+            if get_model_instance_workloads(instance) is not None
+            or (servers and servers.subordinate_workers)
+            else (None if types else POOL_OBSTACLE_ACCELERATOR)
+        )
+        if (pooled or get_backend(self._model) == BackendEnum.SGLANG) and len(
+            instance.gpu_indexes or []
+        ) > 1:
+            obstacle = obstacle or UNSUPPORTED_MULTI_GPU
+        if obstacle:
+            logger.warning(
+                "Model instance %s cannot sleep (%s) and will stop when scaled down",
+                instance.name,
+                obstacle,
+            )
+            return False
+        self._native_sleep_enabled = True
+        return True
+
     def _get_configured_files(self) -> List[ContainerFile]:
         """Bind the PD role's host files read-only, including in mirrored deployments.
 
@@ -2475,11 +2524,11 @@ exec "$@"
 
     def _record_injected_parameters(
         self, injected_parameters: Optional[List[str]], env: Dict[str, str]
-    ) -> None:
+    ) -> bool:
         """
         Persist the backend parameters GPUStack added to this launch's command.
 
-        Best-effort: serving does not depend on it.
+        The result lets launchers require the report for an isolated HTTP binding.
 
         Args:
             injected_parameters: Backend parameters GPUStack added to the command.
@@ -2512,6 +2561,7 @@ exec "$@"
             )
             if "model_config_snapshot" in updates:
                 self._model_config_snapshot = snapshot
+            return True
         except Exception as e:
             # Exception text can contain configuration values; log only its type.
             logger.warning(
