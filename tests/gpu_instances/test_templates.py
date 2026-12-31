@@ -38,3 +38,15 @@ async def test_jupyter_templates_carry_generated_token():
         assert "--ServerApp.token={{generated_token}}" in spec.command
         port = next(p for p in spec.ports if p.name == "JUPYTER")
         assert port.access_params == {"token": "{{generated_token}}"}
+
+
+@pytest.mark.asyncio
+async def test_builtin_templates_use_mirrored_images():
+    # Every built-in image resolves from the project-controlled mirror, so an
+    # instance never depends on reaching several upstream registries.
+    templates = await get_builtin_templates()
+    for template in templates:
+        spec = GPUInstanceSpecTemplate.model_validate(template.spec)
+        repository, _, tag = spec.image.partition(":")
+        assert repository == "quay.io/gpustack/instance", template.name
+        assert tag, template.name
