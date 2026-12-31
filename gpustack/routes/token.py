@@ -473,7 +473,7 @@ def _extract_raw_path(request: Request) -> str:
     ):
         value = request.headers.get(header)
         if value:
-            return value
+            return value.split("?", 1)[0]
     url = getattr(request, "url", None)
     return getattr(url, "path", "") or ""
 
@@ -578,7 +578,11 @@ async def _try_cache_hit(
                 return None
             target_label = f"{family.name}:{resource.kind}:{resource.id}"
         else:
-            if data.get("model") != request_model:
+            if (
+                not request_model
+                or "model" not in data
+                or data.get("model") != request_model
+            ):
                 return None
             target_label = f"model {request_model!r}"
 
