@@ -32,6 +32,13 @@ logger = logging.getLogger(__name__)
 SESSION_CLOSE_TIMEOUT = 10.0
 
 
+def _close_connection_on_teardown(connection: IOConnection):
+    """Close a session during WebSocket teardown without writing to a dead socket."""
+    if isinstance(connection, TunnelConnection):
+        return connection.close(notify_peer=False)
+    return connection.close()
+
+
 # ==================== Independent Handlers ====================
 
 
@@ -146,12 +153,10 @@ class ConnectionManager:
 
     async def _close_session(self, session_id, connection) -> None:
         try:
-            close_coro = (
-                connection.close(notify_peer=False)
-                if isinstance(connection, TunnelConnection)
-                else connection.close()
+            await asyncio.wait_for(
+                _close_connection_on_teardown(connection),
+                timeout=SESSION_CLOSE_TIMEOUT,
             )
-            await asyncio.wait_for(close_coro, timeout=SESSION_CLOSE_TIMEOUT)
         except Exception as e:
             logger.debug(
                 f"[ConnectionManager] Failed to close session {session_id}: {e}"
@@ -295,12 +300,10 @@ class ClientConnectionManager:
         try:
             # Bounded per session: one target that will not finish closing
             # must not hold back EOF for the sessions after it.
-            close_coro = (
-                connection.close(notify_peer=False)
-                if isinstance(connection, TunnelConnection)
-                else connection.close()
+            await asyncio.wait_for(
+                _close_connection_on_teardown(connection),
+                timeout=SESSION_CLOSE_TIMEOUT,
             )
-            await asyncio.wait_for(close_coro, timeout=SESSION_CLOSE_TIMEOUT)
         except Exception as e:
             logger.debug(
                 f"[ConnectionManager] Failed to close session {session_id}: {e}"

@@ -541,17 +541,20 @@ async def _report_stall(
         logger.debug(f"[Proxy] Failed to report stall to client: {e}")
 
 
-async def _report_empty_response(client_writer: IOConnection, status_code: int) -> None:
+async def _report_empty_response(
+    client_writer: IOConnection, status_code: int, expect_body: bool = True
+) -> None:
     """Send an error status when the tunnel closes before upstream headers arrive."""
     reason = "Service Unavailable" if status_code == 503 else "Bad Gateway"
     body = f"{reason}: Upstream closed before response".encode()
-    await client_writer.write(
+    head = (
         f"HTTP/1.1 {status_code} {reason}\r\n"
         f"Content-Type: text/plain\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n"
-        f"\r\n".encode() + body
-    )
+        f"\r\n"
+    ).encode()
+    await client_writer.write(head + body if expect_body else head)
 
 
 async def _send_missing_connection_manager_error(
@@ -643,7 +646,9 @@ async def wait_for_complete_response(  # noqa: C901
                     and not headers_sent
                     and empty_response_status is not None
                 ):
-                    await _report_empty_response(client_writer, empty_response_status)
+                    await _report_empty_response(
+                        client_writer, empty_response_status, expect_body=expect_body
+                    )
                     headers_sent = True
                 break
             pending_data += chunk

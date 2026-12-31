@@ -2056,14 +2056,21 @@ async def test_connect_and_initial_send_errors_status_depends_on_model_routing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('routed_by_header', [True, False])
+@pytest.mark.parametrize(
+    ('method', 'routed_by_header'),
+    [
+        ('POST', True),
+        ('HEAD', True),
+        ('POST', False),
+    ],
+)
 async def test_upstream_eof_before_headers_returns_503_for_model_routed_requests(
-    monkeypatch, routed_by_header
+    monkeypatch, method, routed_by_header
 ):
     reader = asyncio.StreamReader()
     reader.feed_data(
-        b'POST http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
-        b'Host: 10.0.0.99:40001\r\n\r\n'
+        f'{method} http://10.0.0.99:40001/v1/chat/completions HTTP/1.1\r\n'
+        f'Host: 10.0.0.99:40001\r\n\r\n'.encode()
     )
     reader.feed_eof()
     written = bytearray()
@@ -2099,6 +2106,13 @@ async def test_upstream_eof_before_headers_returns_503_for_model_routed_requests
     await proxy._handle_client(reader, MagicMock())
 
     if routed_by_header:
-        assert bytes(written).startswith(b'HTTP/1.1 503 Service Unavailable\r\n')
+        raw = bytes(written)
+        assert raw.startswith(b'HTTP/1.1 503 Service Unavailable\r\n')
+        head, body = raw.split(b'\r\n\r\n', 1)
+        assert head
+        if method == 'HEAD':
+            assert body == b''
+        else:
+            assert body != b''
     else:
         assert bytes(written) == b''
