@@ -411,3 +411,52 @@ def test_namespace_listings_use_all_namespaces_and_all_statuses():
     for cmd in lists:
         assert "-A" in cmd
         assert "--all" in cmd
+
+
+def test_labeled_namespace_with_custom_named_foreign_gpu_chart_is_refused():
+    executor = _StubExecutor(
+        namespace_exists=True,
+        namespace_labels={"gpustack.io/e2e-owned": "true"},
+        listings={
+            "helm:list": json.dumps(
+                [
+                    {
+                        "name": "custom-gpu",
+                        "namespace": "ai-prod",
+                        "chart": "gpustack-2.4.0",
+                    }
+                ]
+            ),
+            "get:crd": (
+                "customresourcedefinitions.apiextensions.k8s.io/"
+                "models.worker.gpustack.ai\n"
+            ),
+        },
+    )
+
+    with pytest.raises(HelmClusterError, match="not installed by this suite"):
+        _cluster(executor).cleanup_release()
+
+    assert not any("delete" in cmd for cmd in executor.commands if "kubectl" in cmd)
+
+
+def test_labeled_namespace_with_unrelated_release_in_other_namespace_proceeds():
+    executor = _StubExecutor(
+        namespace_exists=True,
+        namespace_labels={"gpustack.io/e2e-owned": "true"},
+        listings={
+            "helm:list": json.dumps(
+                [
+                    {
+                        "name": "prometheus",
+                        "namespace": "monitoring",
+                        "chart": "prometheus-27.0.0",
+                    }
+                ]
+            ),
+        },
+    )
+
+    _cluster(executor).cleanup_release()
+
+    assert _namespace_deletes(executor)

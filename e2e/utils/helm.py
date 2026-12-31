@@ -487,10 +487,7 @@ class HelmCluster:
         when another namespace holds a GPUStack release, or when such CRDs /
         APIServices exist with no suite-owned release or suite label here.
         """
-        release_filter = (
-            f"^({re.escape(self.config.release)}|" f"{re.escape(BOOTSTRAP_RELEASE)})$"
-        )
-        base_args = ["list", "-A", "--all", "-f", release_filter]
+        base_args = ["list", "-A", "--all"]
         listing = self.helm(base_args + ["-o", "json"], timeout=60, check=False)
         owned = self.helm(
             base_args + ["--selector", f"{self.OWNERSHIP_LABEL}=true", "-o", "json"],
@@ -510,8 +507,8 @@ class HelmCluster:
         if ns_state is None:
             return False
         namespace_exists, namespace_labeled = ns_state
-        local_owned = {name for ns, name in owned_refs if ns == namespace}
-        namespace_owned = namespace_labeled or bool(local_owned)
+        local_owned_refs = {(ns, name) for ns, name, _ in owned_refs if ns == namespace}
+        namespace_owned = namespace_labeled or bool(local_owned_refs)
         if namespace_exists and not namespace_owned:
             logger.warning(
                 f"Namespace {namespace} exists without suite ownership; "
@@ -519,14 +516,18 @@ class HelmCluster:
             )
             return False
 
-        for ref_ns, name in all_refs:
+        for ref_ns, name, chart in all_refs:
             if ref_ns != namespace:
-                logger.warning(
-                    f"Release {name} in namespace {ref_ns} shares cluster "
-                    "operator CRDs/APIServices; refusing cleanup"
-                )
-                return False
-            if name in local_owned:
+                if self._is_gpu_release(name, chart):
+                    logger.warning(
+                        f"Release {name} in namespace {ref_ns} shares cluster "
+                        "operator CRDs/APIServices; refusing cleanup"
+                    )
+                    return False
+                continue
+            if name not in (self.config.release, BOOTSTRAP_RELEASE):
+                continue
+            if (ref_ns, name) in local_owned_refs:
                 continue
             if name == BOOTSTRAP_RELEASE and namespace_owned:
                 continue
@@ -587,10 +588,16 @@ class HelmCluster:
             for line in apiservices.stdout.splitlines()
         )
 
+    def _is_gpu_release(self, name: str, chart: str) -> bool:
+        return name in (
+            self.config.release,
+            BOOTSTRAP_RELEASE,
+        ) or chart.startswith("gpustack")
+
     @staticmethod
     def _listed_release_refs(
         result, default_namespace: str
-    ) -> Optional[List[Tuple[str, str]]]:
+    ) -> Optional[List[Tuple[str, str, str]]]:
         if result.returncode != 0:
             return None
         try:
@@ -608,7 +615,10 @@ class HelmCluster:
             ns = entry.get("namespace") or default_namespace
             if not isinstance(ns, str):
                 return None
-            refs.append((ns, entry["name"]))
+            chart = entry.get("chart") or ""
+            if not isinstance(chart, str):
+                return None
+            refs.append((ns, entry["name"], chart))
         return refs
 
     def _is_our_release_annotation(self, annotations: dict) -> bool:
