@@ -2365,8 +2365,14 @@ def static_fit(
                 RecipeFitEnum.INCOMPATIBLE,
                 messages=["No GPU satisfies the required filters."],
             )
-    # A variant with its own image needs no backend version.
-    if variant.deployment.get("image_name"):
+    # A variant with its own image (or with every engine role pinned to an
+    # image) needs no backend version from the runner catalog.
+    all_engines_have_image = bool(
+        variant.disaggregation
+        and variant.disaggregation.members
+        and all((r.image_name or "").strip() for r in variant.disaggregation.members)
+    )
+    if (variant.deployment.get("image_name") or "").strip() or all_engines_have_image:
         return _StaticFit(fit)
     version = _resolve_static_version(
         variant, vendors, workers, catalog, summary, version_cache

@@ -1564,3 +1564,82 @@ def test_conductor_role_rejects_custom_image():
         service.validate_custom_recipe(
             recipe_in(variant("bad-conductor", disaggregation=pd))
         )
+
+
+@pytest.mark.asyncio
+async def test_static_fit_skips_version_check_only_when_all_pd_engines_pin_images():
+    from gpustack.schemas.recipes import RecipeFitEnum
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStatus,
+    )
+    from gpustack.server.recipes import BackendCatalog, static_fit
+
+    workers = [
+        Worker(
+            id=i,
+            name=f"w{i}",
+            status=WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        index=0,
+                        name="NVIDIA H200",
+                        vendor="nvidia",
+                        memory=MemoryInfo(total=140 * 1024**3),
+                    )
+                ]
+            ),
+        )
+        for i in (1, 2)
+    ]
+
+    all_pinned = await service.prepare_custom_recipe(
+        recipe_in(
+            variant(
+                "pd-all-images",
+                disaggregation={
+                    "mode": "vllm-nixl",
+                    "roles": [
+                        {
+                            "name": "prefill",
+                            "image_name": "registry.example.com/vllm:p1",
+                        },
+                        {
+                            "name": "decode",
+                            "image_name": "registry.example.com/vllm:d1",
+                        },
+                        {
+                            "name": "router",
+                            "image_name": "registry.example.com/router:r1",
+                        },
+                    ],
+                },
+            )
+        )
+    )
+    fit = static_fit(all_pinned.variants[0], workers, BackendCatalog([], []))
+    assert fit.fit == RecipeFitEnum.MATCHED
+    assert fit.version is None
+
+    mixed = await service.prepare_custom_recipe(
+        recipe_in(
+            variant(
+                "pd-mixed",
+                disaggregation={
+                    "mode": "vllm-nixl",
+                    "roles": [
+                        {
+                            "name": "prefill",
+                            "image_name": "registry.example.com/vllm:p1",
+                        },
+                        {"name": "decode"},
+                    ],
+                },
+            )
+        )
+    )
+    mixed_fit = static_fit(mixed.variants[0], workers, BackendCatalog([], []))
+    assert mixed_fit.fit == RecipeFitEnum.INCOMPATIBLE
+    assert mixed_fit.missing_version == ""

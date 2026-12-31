@@ -1234,6 +1234,47 @@ async def test_a_recipe_document_is_parsed_once_however_often_the_rows_are_rewri
 
 
 @pytest.mark.asyncio
+async def test_legacy_stored_inline_custom_recipe_does_not_block_reconcile(session):
+    legacy_raw = yaml.safe_dump(
+        {
+            "recipes": [
+                {
+                    "name": "org/Legacy",
+                    "title": "Legacy",
+                    "variants": [
+                        {
+                            "name": "legacy-custom",
+                            "backend": "Custom",
+                            "repo_id": "org/Legacy",
+                            "deployment": {"image_name": "repo/custom:v1"},
+                            "origin": {"source": "custom-catalog"},
+                        }
+                    ],
+                }
+            ]
+        },
+        sort_keys=False,
+    )
+    await CatalogSource.create(
+        session, _source("legacy", SourceTypeEnum.FILE, legacy_raw)
+    )
+    await CustomRecipe.create(
+        session,
+        CustomRecipe(
+            name="org/New",
+            recipe={
+                "name": "org/New",
+                "title": "New",
+                "variants": [_variant("v", "org/New")],
+            },
+        ),
+    )
+    await catalog_recipes.reconcile_recipe_entries(session, pending_write=True)
+    rows = await _recipe_rows(session)
+    assert {"org/Legacy", "org/New"}.issubset(rows)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owner", [None, 7])
 async def test_one_s_own_configuration_is_offered_whatever_version_it_names(
     session, owner

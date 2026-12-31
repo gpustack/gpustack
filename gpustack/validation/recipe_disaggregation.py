@@ -91,12 +91,15 @@ def validate_custom_backend(variant: RecipeVariant) -> None:
         )
 
 
-def validate_recipe_document(data: dict) -> RecipeDocument:
+def validate_recipe_document(
+    data: dict, *, strict_custom_backend: bool = True
+) -> RecipeDocument:
     """Check a document against the local deployment catalog before publication."""
     document = RecipeDocument.model_validate(data)
     for recipe in document.recipes:
         for variant in recipe.variants:
-            validate_custom_backend(variant)
+            if strict_custom_backend:
+                validate_custom_backend(variant)
             validate_recipe_disaggregation(variant)
     return document
 
