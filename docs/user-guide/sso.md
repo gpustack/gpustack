@@ -4,6 +4,22 @@ GPUStack supports Single Sign-On (SSO) authentication methods such as OIDC, SAML
 
 One SSO method is active at a time, and the login page labels its SSO button with the protocol in use, e.g. `Log in with OIDC`. To name the identity provider instead, e.g. `Log in with Okta`, set `--external-auth-provider-name`.
 
+Platform administrators configure OIDC, SAML or CAS and attribute mappings in **Settings > Authentication & SSO**. Use the HTTPS callback registered with your identity provider. When accessing the console through an SSH tunnel, enter the registered domain instead of a loopback address. For CAS, allow the dynamic `gpustack_cas_state` parameter in the service URL. Saving client secrets or private keys requires a [Settings encryption key (automatic or `GPUSTACK_SYSTEM_SETTINGS_KEY`)](../environment-variables.md#authentication-security).
+
+Before enabling or switching SSO, verify local administrator access in a separate browser session. Test the configuration, save it, then verify sign-in and sign-out. A connection check alone cannot verify a user's identity or permissions. Existing accounts can prevent a change to the identity provider or username mapping. If the deployment specifies SSO options, the entire SSO group is read-only. Removing those options does not automatically reactivate settings suspended by the deployment.
+
+## Move SSO from deployment options to Settings
+
+Keep managing SSO through deployment options if you rely on group sync, disabled TLS verification (`--external-auth-insecure-skip-tls-verify`), custom SAML security settings (`--saml-security`) or a custom post-logout redirect key (`--external-auth-post-logout-redirect-key`). Settings cannot carry these options over. Before migrating, also check that your provider URLs use HTTPS and contain no query strings.
+
+During a read-only upgrade, keep the identity provider, username mapping, OIDC client ID (`--oidc-client-id`), UserInfo behavior (`--oidc-skip-userinfo`) and SAML SP entity ID (`--saml-sp-entity-id`) unchanged. If any of these conflict with the recorded identity, the Server refuses to start. Restore the original options and restart the Server to continue the upgrade. For an intentional change, finish the upgrade and lift read-only mode first.
+
+1. Keep the existing SSO options and start the new GPUStack version at least once **before removing them**. For a rolling upgrade, finish upgrading all Servers and lift `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` with those options still in place. GPUStack records the active provider and username mapping without copying deployment secrets.
+2. Sign in as a local administrator. Remove all SSO options from the deployment and restart the Servers. New SSO sign-ins are unavailable until you enable SSO in Settings.
+3. In **Settings > Authentication & SSO**, enter or review the same configuration, supply any missing credentials, and enable and save it. Verify sign-in with an existing account.
+
+If accounts already exist for this protocol, GPUStack rejects a different or unrecorded identity with HTTP 409. If you skipped step 1, restore the original options, restart and repeat the steps. If the deployment temporarily took over an existing Settings configuration, you can re-enable it only when its identity matches the last one used by the deployment.
+
 ## OIDC
 
 Any authentication provider that supports OIDC can be configured. The `email`, `name`, and `picture` claims are used if available. The allowed redirect URI should include `<server-url>/auth/oidc/callback`.
@@ -14,13 +30,13 @@ The following CLI flags are available for OIDC configuration:
 
 | <div style="width:180px">Flag</div>                   | Description                                                                                                                                                          |
 |-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--oidc-issuer`                                       | OIDC issuer URL. OIDC discovery under `<issuer>/.well-known/openid-configuration` will be used to discover the OIDC configuration.                                   |
+| `--oidc-issuer`                                       | Tenant-specific OIDC issuer URL (for example, `https://login.microsoftonline.com/<tenant-id>/v2.0` for Microsoft Entra ID). OIDC discovery under `<issuer>/.well-known/openid-configuration` is used to load provider metadata; multi-tenant issuer templates containing `{tenantid}` (such as `/common/`) are rejected. |
 | `--oidc-client-id`                                    | OIDC client ID.                                                                                                                                                      |
 | `--oidc-client-secret`                                | OIDC client secret.                                                                                                                                                  |
 | `--oidc-redirect-uri`                                 | The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.                                                         |
 | `--oidc-pkce` (Optional)                              | Enable PKCE with `S256` if your provider requires it. Disabled by default for compatibility. Keep the client secret configured.                                      |
 | `--external-auth-provider-name` (Optional)            | Name of the identity provider shown on the login page's SSO button, e.g., `Okta`. Defaults to `OIDC` when unset.                                                     |
-| `--external-auth-name` (Optional)                     | Mapping of OIDC user information to username, e.g., `preferred_username`. By default, the `email` claim is used if available.                                        |
+| `--external-auth-name` (Optional)                     | Mapping of OIDC user information to username, e.g., `preferred_username`. By default, the `email` claim is used if available (falling back to `sub`). When `email` is used as the username, logins are rejected if the provider reports an unverified `email_verified` or `xms_edov` claim. |
 | `--external-auth-full-name` (Optional)                | Mapping of OIDC user information to user's full name. Multiple elements can be combined, e.g., `name` or `firstName+lastName`. By default, the `name` claim is used. |
 | `--external-auth-avatar-url` (Optional)               | Mapping of OIDC user information to user's avatar URL. By default, the `picture` claim is used if available.                                                         |
 | `--external-auth-default-inactive` (Optional)         | Prevents new SSO users from being activated by default.                                                                                                              |
@@ -195,6 +211,8 @@ sudo docker run -d --name gpustack \
 
 ## CAS
 
+For CAS configured in Settings, start sign-in from the HTTPS host that receives the callback. Only a configured HTTPS external Server URL lets you leave the callback blank. Otherwise, verify and save the suggested HTTPS callback or enter the URL registered with your CAS server.
+
 !!! note
 
     Modern Apereo CAS servers ship modules for OIDC and SAML2 alongside the native CAS protocol. If your CAS server has either enabled, you can also wire it up via the [OIDC](#oidc) or [SAML](#saml) section above — capability is the same; pick whichever matches what your server actually exposes. The native CAS protocol below is the right choice when only CAS is available (common in older Apereo / education / government deployments) or when you want the smallest integration surface.
@@ -207,8 +225,8 @@ The following CLI flags are available for CAS configuration:
 
 | <div style="width:200px">Flag</div>           | Description                                                                                                                                                                                |
 |-----------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--cas-server-url`                            | CAS server base URL, e.g., `https://cas.example.com/cas`. Setting this enables CAS login.                                                                                                  |
-| `--cas-callback-url` (Optional)               | CAS callback URL registered with the CAS server. Defaults to `<server-url>/auth/cas/callback` at request time when unset.                                                                  |
+| `--cas-server-url`                            | CAS server base URL, e.g., `https://cas.example.com/cas`. Setting this enables CAS login and requires `--cas-callback-url` or `--server-external-url`.                                                                     |
+| `--cas-callback-url` (Conditional)            | CAS callback URL registered with the CAS server. Required when CAS is enabled unless `--server-external-url` is set, in which case it defaults to `<server-external-url>/auth/cas/callback`.                               |
 | `--cas-validate-endpoint` (Optional)          | CAS ticket validation endpoint, relative to `--cas-server-url`. Default: `/p3/serviceValidate` (CAS 3.0, returns user attributes). Use `/serviceValidate` only when targeting a pre-CAS-3.0 server. |
 | `--cas-username-attribute` (Optional)         | CAS XML attribute name to use as the GPUStack username. Defaults to the CAS `cas:user` element when unset.                                                                                 |
 | `--cas-full-name-attribute` (Optional)        | CAS XML attribute name to use as the user's full name, e.g., `displayName`. Falls back to a `displayName` attribute if present, otherwise the username.                                    |
@@ -220,6 +238,8 @@ You can also set these options via environment variables instead of CLI flags:
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

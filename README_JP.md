@@ -71,12 +71,13 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 - **AMD GPU**
 - **Ascend NPU**
 - **Hygon DCU**
+- **T-Head PPU**
+- **MetaX GPU**
 - **MThreads GPU**
 - **Iluvatar GPU**
-- **MetaX GPU**
 - **Cambricon MLU**
-- **T-Head PPU**
 - **Intel GPU**
+- **Denglin GPU**
 
 詳細な要件とセットアップ手順については、[インストール要件](https://docs.gpustack.ai/latest/installation/requirements/)ドキュメントを参照してください。
 
@@ -96,6 +97,7 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -109,6 +111,7 @@ sudo docker run -d --name gpustack \
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     quay.io/gpustack/gpustack \

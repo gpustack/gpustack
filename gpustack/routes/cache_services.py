@@ -77,6 +77,7 @@ from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.worker_request import (
     build_log_stream_timeout,
     format_log_stream_exception,
+    get_worker_http_clients,
     stream_to_worker,
 )
 from gpustack.utils.grafana import resolve_grafana_base_url
@@ -180,6 +181,101 @@ def _redacted_for_user(
     return public
 
 
+def _normalized_secret_context_value(
+    value: Any, *, field_type: Optional[str] = None, default: Any = None
+) -> Any:
+    """Normalize omitted/empty optional values so equivalent states match."""
+    if value == "":
+        value = None
+    if field_type == "boolean" and default is None and value is None:
+        return False
+    return value
+
+
+def _normalized_parameters(
+    parameters: Optional[Dict[str, List[str]]],
+) -> Dict[str, List[str]]:
+    """Drop empty per-component parameter lists ignored at container launch."""
+    return {key: values for key, values in (parameters or {}).items() if values}
+
+
+def _assert_runtime_context_unchanged_for_secret_reuse(
+    incoming_config, existing_config, field_name: str
+) -> None:
+    """Reject reusing a stored secret when container runtime settings change.
+
+    Changing the container image, environment variables (such as proxy or
+    endpoint overrides), or extra command-line parameters could redirect or
+    exfiltrate a restored secret.
+    """
+    incoming_image = (
+        _normalized_secret_context_value(incoming_config.image)
+        if incoming_config
+        else None
+    )
+    existing_image = (
+        _normalized_secret_context_value(existing_config.image)
+        if existing_config
+        else None
+    )
+    incoming_env = (incoming_config.env if incoming_config else None) or {}
+    existing_env = (existing_config.env if existing_config else None) or {}
+    incoming_params = _normalized_parameters(
+        incoming_config.parameters if incoming_config else None
+    )
+    existing_params = _normalized_parameters(
+        existing_config.parameters if existing_config else None
+    )
+    if (
+        incoming_image != existing_image
+        or incoming_env != existing_env
+        or incoming_params != existing_params
+    ):
+        raise BadRequestException(
+            message=(
+                f"Cannot reuse stored secret '{field_name}' when changing "
+                "container image, environment variables, or parameters; "
+                "supply the actual secret value"
+            )
+        )
+
+
+def _assert_fields_unchanged_for_secret_reuse(
+    incoming: Dict[str, Any],
+    stored: Dict[str, Any],
+    declared_fields,
+    secret_name: str,
+    scope_label: str,
+) -> None:
+    """Ensure every non-secret field that does not declare
+    ``allow_secret_reuse_on_change`` matches the stored value before restoring
+    a placeholder secret."""
+    declared_by_name = {f.name: f for f in declared_fields}
+    skipped = {
+        f.name
+        for f in declared_fields
+        if f.type == "password" or f.allow_secret_reuse_on_change
+    }
+    keys = sorted((set(declared_by_name) | set(incoming) | set(stored)) - skipped)
+    for key in keys:
+        field = declared_by_name.get(key)
+        field_type = field.type if field is not None else None
+        default = field.default if field is not None else None
+        incoming_val = _normalized_secret_context_value(
+            incoming.get(key, default), field_type=field_type, default=default
+        )
+        stored_val = _normalized_secret_context_value(
+            stored.get(key, default), field_type=field_type, default=default
+        )
+        if incoming_val != stored_val:
+            raise BadRequestException(
+                message=(
+                    f"Cannot reuse stored secret '{secret_name}' for {scope_label} "
+                    f"when '{key}' is changed; supply the actual secret value"
+                )
+            )
+
+
 def _restore_secret_params(
     cache_service_in: CacheServiceUpdate,
     existing: CacheService,
@@ -190,37 +286,66 @@ def _restore_secret_params(
     placeholder with no stored counterpart (e.g. on a freshly added L2
     entry) is dropped rather than stored literally. L2 entries match
     their stored counterpart by backend, positionally among same-backend
-    entries."""
+    entries.
+
+    Stored secrets are only restored when every non-secret field not marked
+    ``allow_secret_reuse_on_change`` and container runtime settings (image,
+    env, parameters) remain unchanged.
+    """
     if provider is None:
         return
 
-    def restore(params: Dict[str, Any], name: str, stored: Dict[str, Any]) -> None:
+    incoming_config = cache_service_in.config
+    existing_config = getattr(existing, "config", None)
+    incoming_fields = (incoming_config.fields if incoming_config else None) or {}
+    stored_fields = (existing_config.fields if existing_config else None) or {}
+
+    def restore(
+        params: Dict[str, Any],
+        name: str,
+        stored: Dict[str, Any],
+        declared_fields,
+        scope_label: str,
+    ) -> None:
         if params.get(name) != SECRET_PLACEHOLDER:
             return
         if name in stored:
+            _assert_runtime_context_unchanged_for_secret_reuse(
+                incoming_config, existing_config, name
+            )
+            _assert_fields_unchanged_for_secret_reuse(
+                incoming_fields,
+                stored_fields,
+                provider.fields,
+                name,
+                f"provider '{provider.name}'",
+            )
+            if params is not incoming_fields:
+                _assert_fields_unchanged_for_secret_reuse(
+                    params, stored, declared_fields, name, scope_label
+                )
             params[name] = stored[name]
         else:
             params.pop(name, None)
 
-    existing_config = getattr(existing, "config", None)
     # The declared field values round-trip the same way the L2 params do:
     # a redacted GET carries the placeholder back, and it stands for what
     # is stored rather than for a new secret.
-    incoming_fields = (
-        cache_service_in.config.fields if cache_service_in.config else None
-    ) or {}
-    stored_fields = (existing_config.fields if existing_config else None) or {}
     for field in provider.fields:
         if field.type == "password":
-            restore(incoming_fields, field.name, stored_fields)
+            restore(
+                incoming_fields,
+                field.name,
+                stored_fields,
+                provider.fields,
+                f"provider '{provider.name}'",
+            )
 
     stored_by_backend: Dict[str, List[Dict[str, Any]]] = {}
     for storage in (existing_config.l2_storages if existing_config else None) or []:
         stored_by_backend.setdefault(storage.backend, []).append(storage.params or {})
     position: Dict[str, int] = {}
-    for storage in (
-        cache_service_in.config.l2_storages if cache_service_in.config else None
-    ) or []:
+    for storage in (incoming_config.l2_storages if incoming_config else None) or []:
         index = position.get(storage.backend, 0)
         position[storage.backend] = index + 1
         backend = provider.l2_backends.get(storage.backend)
@@ -230,7 +355,13 @@ def _restore_secret_params(
         stored_params = stored_entries[index] if index < len(stored_entries) else {}
         for field in backend.fields:
             if field.type == "password":
-                restore(storage.params, field.name, stored_params)
+                restore(
+                    storage.params,
+                    field.name,
+                    stored_params,
+                    backend.fields,
+                    f"L2 storage backend '{storage.backend}'",
+                )
 
 
 def _every_config_value(
@@ -509,13 +640,14 @@ async def _proxy_instance_logs(
         ),
     )
 
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     return StreamingResponseWithStatusCode(
         stream_to_worker(
             worker=worker,
             method="GET",
             path=f"cacheServiceInstanceLogs/{instance.id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params=params,
             timeout=timeout,
             on_exception=format_log_stream_exception,
@@ -1586,7 +1718,9 @@ async def create_cache_service(
             message=f"Failed to create cache service: {e}"
         )
 
-    return cache_service
+    if _system_caller(ctx):
+        return cache_service
+    return _redacted_for_user(cache_service, provider)
 
 
 @router.put("/{id}", response_model=CacheServicePublic)
@@ -1720,7 +1854,9 @@ async def update_cache_service(
             message=f"Failed to update cache service: {e}"
         )
 
-    return cache_service
+    if is_system:
+        return cache_service
+    return _redacted_for_user(cache_service, provider)
 
 
 async def _models_referencing_cache_service(

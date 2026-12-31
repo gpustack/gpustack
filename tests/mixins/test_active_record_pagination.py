@@ -167,6 +167,69 @@ async def test_a_positive_page_size_still_paginates(
     assert (result.pagination.total, result.pagination.totalPage) == (3, total_page)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "page, per_page",
+    [
+        (999_999_999_999_999_999, 100),
+        (10**30, 100),
+        (2, 10**30),
+    ],
+)
+async def test_oversized_page_skips_row_query_and_avoids_int64_offset_overflow(
+    engine, page, per_page
+):
+    await _seed(engine, "a", "b", "c")
+    executed_sql: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+    try:
+        result = await _sized_page(engine, page, per_page)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+
+    assert result.items == []
+    assert result.pagination.page == page
+    assert result.pagination.perPage == per_page
+    assert result.pagination.total == 3
+    assert result.pagination.totalPage == (3 + per_page - 1) // per_page
+    # Only the COUNT query runs; no SELECT with an overflowing OFFSET is issued.
+    select_sql = [s for s in executed_sql if s.lstrip().upper().startswith("SELECT")]
+    assert len(select_sql) == 1
+    assert "OFFSET" not in select_sql[0].upper()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_page", [1 << 63, 10**400])
+async def test_oversized_per_page_clamps_sql_limit_and_avoids_float_overflow(
+    engine, per_page
+):
+    await _seed(engine, "a", "b", "c")
+    captured_params: list = []
+
+    def _capture(_conn, _cursor, _statement, parameters, _context, _executemany):
+        captured_params.append(parameters)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+    try:
+        result = await _sized_page(engine, 1, per_page)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture)
+
+    assert sorted(i.name for i in result.items) == ["a", "b", "c"]
+    assert (result.pagination.total, result.pagination.totalPage) == (3, 1)
+    assert result.pagination.perPage == per_page
+    # Every bound integer parameter stays within signed 64-bit SQL limits.
+    for params in captured_params:
+        values = params.values() if isinstance(params, dict) else params
+        for value in values:
+            if isinstance(value, int):
+                assert -(1 << 63) <= value <= (1 << 63) - 1
+
+
 #
 # The needle is a LIKE pattern, so its wildcards have to be escaped or the search
 # means something the user did not type — and something the watch stream, which

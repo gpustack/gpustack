@@ -27,6 +27,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.worker.port_reservations import (
     WorkerPortReservations,
+    model_instance_listener_ports,
     model_instance_ports,
 )
 from tests.utils.model import new_model_instance, new_model_instance_workload
@@ -88,6 +89,49 @@ def test_managed_port_view_is_local_and_never_falls_back_to_primary_ports(worker
     model.distributed_servers.workloads = []
     model.distributed_servers.orchestration_mode = "managed"
     assert model_instance_ports(model, worker_id) == set()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_retiring_sglang_engine_owns_only_active_publisher_listeners(native):
+    instance = new_model_instance(7, "sg", 1, worker_id=1)
+    instance.named_ports = {
+        "_sglang_kv_events": PortBand(base=40100, count=2),
+    }
+    if native:
+        instance.named_ports["_sglang_load"] = PortBand(base=40200, count=2)
+    instance.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="engine",
+                worker_id=1,
+                state="running",
+                component=dict(
+                    kind="sglang_engine",
+                    api_port=40000,
+                    dp_size=2,
+                    image="runner",
+                    router_version="0.1.0" if native else "0.3.2",
+                ),
+            ),
+            ModelInstanceWorkload(
+                name="router",
+                worker_id=1,
+                state="running",
+                component=dict(
+                    kind="sglang_smg",
+                    api_port=40002,
+                    metrics_port=None if native else 40003,
+                ),
+            ),
+        ]
+    )
+    assert model_instance_listener_ports(instance, 1, "engine") == (
+        {40000, 40100, 40101, 40200, 40201} if native else {40000}
+    )
+    assert model_instance_listener_ports(instance, 1, "router") == (
+        {40002} if native else {40002, 40003}
+    )
+    assert model_instance_listener_ports(instance, 2, "engine") == set()
 
 
 def test_adopted_ports_remain_unavailable_until_explicit_release():

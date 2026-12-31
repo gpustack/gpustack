@@ -1,13 +1,16 @@
 import asyncio
 from contextlib import nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from enum import Enum
 import importlib
 from inspect import isawaitable
 import logging
 import math
+import time
 import types
+import weakref
 from uuid import UUID
 from typing import (
     AbstractSet,
@@ -31,14 +34,25 @@ from sqlmodel import SQLModel, and_, asc, col, desc, or_, select, text, exists
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.orm import Session, SessionTransaction
-from sqlalchemy.orm.attributes import set_committed_value
+from sqlalchemy.orm.attributes import get_history, set_committed_value
 from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.mixins.immutable import ImmutableFieldsMixin
 from gpustack.server.coordinator.base import encode_watch_event
-from gpustack.server.bus import Event, EventType, event_bus, is_id_only
-from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
+from gpustack.server.bus import (
+    Event,
+    EventType,
+    _extract_route_values,
+    event_bus,
+    is_id_only,
+)
+from gpustack.server.cache import (
+    class_key,
+    delete_cache_by_key,
+    invalidate_cache_by_key_sync,
+    locked_cached,
+)
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -63,12 +77,29 @@ def _copy_field_value(value: Any, memo: dict) -> Any:
     if isinstance(value, _IMMUTABLE_EVENT_TYPES):
         return value
     if isinstance(value, BaseModel):
-        return value.model_copy(deep=True)
+        obj_id = id(value)
+        cached = memo.get(obj_id)
+        if cached is not None:
+            return cached
+        copied = value.model_copy(deep=True)
+        memo[obj_id] = copied
+        return copied
     if type(value) is dict:
         return {k: _copy_field_value(v, memo) for k, v in value.items()}
     if type(value) is list:
         return [_copy_field_value(v, memo) for v in value]
+    if type(value) is tuple:
+        return tuple(_copy_field_value(v, memo) for v in value)
     return deepcopy(value, memo)
+
+
+def _copy_changed_fields(
+    changed_fields: Optional[dict], memo: Optional[dict] = None
+) -> dict:
+    if not changed_fields:
+        return {}
+    memo = {} if memo is None else memo
+    return {k: _copy_field_value(v, memo) for k, v in changed_fields.items()}
 
 
 def _copy_event_data(data: Any, memo: Optional[dict] = None) -> Any:
@@ -119,23 +150,26 @@ class CommitEvent:
         self.data = data
         self.event = Event(type=type, data=data)
         self.needs_snapshot = True
+        self.needs_commit_snapshot = False
 
     def snapshot(self) -> None:
         """Keep a payload usable after rollback expires the source object."""
-        payload = _copy_event_data(self.data)
+        memo: dict = {}
+        payload = _copy_event_data(self.data, memo)
         state = inspect(self.data, raiseerr=False)
         for key in state.expired_attributes if isinstance(state, InstanceState) else ():
             if key in self.event.data.__dict__:
-                payload.__dict__[key] = _copy_event_data(self.event.data.__dict__[key])
+                payload.__dict__[key] = _copy_event_data(
+                    self.event.data.__dict__[key], memo
+                )
         self.event = Event(
             type=self.event.type,
             data=payload,
-            changed_fields=(
-                deepcopy(self.event.changed_fields) if self.event.changed_fields else {}
-            ),
+            changed_fields=_copy_changed_fields(self.event.changed_fields, memo),
             id=self.event.id,
         )
         self.needs_snapshot = False
+        self.needs_commit_snapshot = False
 
 
 @sa_event.listens_for(Session, "after_transaction_create")
@@ -145,7 +179,7 @@ def checkpoint_pending_events(
     if transaction.nested:
         events = session.info.get("pending_events", [])
         for event in events:
-            if event.needs_snapshot:
+            if event.needs_snapshot or event.needs_commit_snapshot:
                 event.snapshot()
         session.info.setdefault("pending_event_savepoints", {})[transaction] = [
             (
@@ -153,7 +187,7 @@ def checkpoint_pending_events(
                 Event(
                     type=event.event.type,
                     data=event.event.data,
-                    changed_fields=deepcopy(event.event.changed_fields),
+                    changed_fields=_copy_changed_fields(event.event.changed_fields),
                     id=event.event.id,
                 ),
             )
@@ -178,6 +212,7 @@ def discard_uncommitted_events(
             for event, snapshot in checkpoint:
                 event.event = snapshot
                 event.needs_snapshot = False
+                event.needs_commit_snapshot = False
         if not checkpoints:
             session.info.pop("pending_event_savepoints", None)
 
@@ -189,38 +224,58 @@ def snapshot_pending_events(session: Session, flush_context) -> None:
             event.snapshot()
 
 
+def _has_loaded_relationships(obj: Any) -> bool:
+    """True when ``obj`` has any ORM relationship already populated in memory."""
+    state = inspect(obj, raiseerr=False)
+    if not isinstance(state, InstanceState):
+        return False
+    return any(rel.key in state.dict for rel in state.mapper.relationships)
+
+
 @sa_event.listens_for(Session, "before_flush")
 def find_history(session: Session, flush_context, instances):
     events: List[CommitEvent] = session.info.get("pending_events", [])
     if len(events) == 0:
         return
     dirty_objs = [obj for obj in session.dirty if instances is None or obj in instances]
-    changed_ids = {id(obj) for obj in (*dirty_objs, *session.new, *session.deleted)}
+    dirty_obj_ids = {id(obj) for obj in dirty_objs}
+    changed_ids = dirty_obj_ids | {id(obj) for obj in (*session.new, *session.deleted)}
     for event in events:
-        if id(event.data) in changed_ids:
+        obj_id = id(event.data)
+        if obj_id in changed_ids:
             event.needs_snapshot = True
-        if event.data not in dirty_objs:
+        elif changed_ids and _has_loaded_relationships(event.data):
+            # Defer re-snapshotting loaded related rows until commit (or a
+            # SAVEPOINT checkpoint) so N sequential flushes stay O(N).
+            event.needs_commit_snapshot = True
+        if obj_id not in dirty_obj_ids:
             continue
         obj = event.data
-        relationship_keys = set(rel.key for rel in obj.__mapper__.relationships)
+        relationship_keys = {rel.key for rel in obj.__mapper__.relationships}
         state = inspect(obj)
-        for attr in state.attrs:
-            hist = attr.history
+        # Include loaded relationships alongside committed_state because
+        # in-place collection mutations (e.g. list.append) do not record the
+        # relationship key in committed_state.
+        keys_to_check = set(state.committed_state.keys()) | (
+            relationship_keys & state.dict.keys()
+        )
+        for key in keys_to_check:
+            hist = get_history(obj, key)
             if hist.has_changes():
-                if attr.key in relationship_keys:
+                if key in relationship_keys:
                     added_dump = [
-                        obj.__class__.model_validate(obj.model_dump())
-                        for obj in hist.added
-                        if obj is not None
+                        rel_obj.__class__.model_validate(rel_obj.model_dump())
+                        for rel_obj in hist.added
+                        if rel_obj is not None
                     ]
                     deleted_dump = [
-                        obj.__class__.model_validate(obj.model_dump())
-                        for obj in hist.deleted
-                        if obj is not None
+                        rel_obj.__class__.model_validate(rel_obj.model_dump())
+                        for rel_obj in hist.deleted
+                        if rel_obj is not None
                     ]
-                    event.event.changed_fields[attr.key] = (deleted_dump, added_dump)
+                    event.event.changed_fields[key] = (deleted_dump, added_dump)
                 else:
-                    event.event.changed_fields[attr.key] = (hist.deleted, hist.added)
+                    event.event.changed_fields[key] = (hist.deleted, hist.added)
 
 
 _POST_COMMIT_HOOKS: dict[str, List[Callable[[Event], None]]] = {}
@@ -247,11 +302,23 @@ def send_post_commit_events(session: Session):
         session.info.get("pending_event_savepoints", {}).pop(nested, None)
         return
     events: List[CommitEvent] = session.info.pop("pending_events", [])
+    invalidated_classes = set()
+    for event in events:
+        model_cls = type(event.data) if event.data is not None else None
+        if model_cls is not None and model_cls not in invalidated_classes:
+            invalidated_classes.add(model_cls)
+            _clear_replay_index_for_class(model_cls)
+            invalidate_cache_by_key_sync(
+                _key=class_key("cached_all")(None, model_cls),
+                sync_coordinator=False,
+            )
     for event in events:
         try:
-            # Capture final loaded values and preserve flushed values for any
-            # attributes expired by a SAVEPOINT rollback. No SQL is issued.
-            event.snapshot()
+            # Capture final loaded values if the row changed after its last
+            # flush snapshot or if a later flush may have updated a loaded
+            # related row. No SQL is issued.
+            if event.needs_snapshot or event.needs_commit_snapshot:
+                event.snapshot()
             bus_event = event.event
             for hook in _POST_COMMIT_HOOKS.get(event.name, ()):
                 try:
@@ -275,6 +342,10 @@ def send_post_commit_events(session: Session):
 # searched page listed a superset of the rows it then received updates for.
 # Escaping converges the SQL onto the literal reading the stream already had.
 _LIKE_ESCAPE = "\\"
+
+
+# SQL LIMIT/OFFSET values are signed 64-bit integers across supported databases.
+_MAX_SQL_BIGINT = (1 << 63) - 1
 
 
 def _fuzzy_pattern(value: Any) -> str:
@@ -344,6 +415,90 @@ def _contains_orm_or_model(value: Any) -> bool:
 _ROUTABLE_FIELD_PRIORITY = ("worker_id", "model_id", "cluster_id", "owner_principal_id")
 
 
+# Single-entry replay index per (model_cls, field_name) keyed by identity of
+# the list returned by ``cached_all()``. Turns O(W * N) reconnect replay into
+# O(N) once per snapshot + O(1) lookup per reconnecting worker.
+_REPLAY_INDEX_CACHE: dict[Tuple[type, str], Tuple[List[Any], dict[Any, List[Any]]]] = {}
+
+# Shared initial replay Event wrappers per model_cls keyed by identity of the
+# list returned by ``cached_all()`` so reconnecting watch streams reuse
+# ``event._watch_frame_cache`` for cacheable transforms instead of re-encoding
+# every item per subscriber.
+_REPLAY_EVENTS_CACHE: dict[type, Tuple[List[Any], dict[int, Event]]] = {}
+
+
+def _replay_events_for_snapshot(
+    cls: type, initial_items: List[Any], items: Iterable[Any]
+) -> List[Event]:
+    cached = _REPLAY_EVENTS_CACHE.get(cls)
+    if cached is not None and cached[0] is initial_items:
+        events_by_item = cached[1]
+    else:
+        events_by_item = {
+            id(item): Event(type=EventType.CREATED, data=item) for item in initial_items
+        }
+        _REPLAY_EVENTS_CACHE[cls] = (initial_items, events_by_item)
+    return [
+        events_by_item.get(id(item)) or Event(type=EventType.CREATED, data=item)
+        for item in items
+    ]
+
+
+def _replay_items_for_route_key(
+    cls: type, initial_items: List[Any], route_key: Tuple[str, Any]
+) -> Iterable[Any]:
+    field_name, field_value = route_key
+    cache_key = (cls, field_name)
+    cached = _REPLAY_INDEX_CACHE.get(cache_key)
+    if cached is not None and cached[0] is initial_items:
+        return cached[1].get(field_value, ())
+
+    index: dict[Any, List[Any]] = {}
+    for item in initial_items:
+        values = _extract_route_values(
+            Event(type=EventType.CREATED, data=item), field_name
+        )
+        if values is None:
+            return initial_items
+        for val in values:
+            try:
+                bucket = index.get(val)
+            except TypeError:
+                return initial_items
+            if bucket is None:
+                index[val] = [item]
+            else:
+                bucket.append(item)
+    _REPLAY_INDEX_CACHE[cache_key] = (initial_items, index)
+    return index.get(field_value, ())
+
+
+def _clear_replay_index_for_class(cls: type) -> None:
+    stale_keys = [key for key in _REPLAY_INDEX_CACHE if key[0] is cls]
+    for key in stale_keys:
+        _REPLAY_INDEX_CACHE.pop(key, None)
+    _REPLAY_EVENTS_CACHE.pop(cls, None)
+
+
+def _build_streaming_subscribe_kwargs(
+    options: Optional[List],
+    effective_route_key: Optional[Tuple[str, Any]],
+    extra_topics: Optional[Iterable[str]],
+    use_cache: bool,
+    event_filter: Optional[Callable[[Event], bool]] = None,
+) -> dict:
+    subscribe_kwargs: dict = {"source": "streaming", "options": options}
+    if effective_route_key is not None:
+        subscribe_kwargs["route_key"] = effective_route_key
+    if extra_topics:
+        subscribe_kwargs["extra_topics"] = extra_topics
+    if not use_cache:
+        subscribe_kwargs["use_cache"] = False
+    if event_filter is not None:
+        subscribe_kwargs["event_filter"] = event_filter
+    return subscribe_kwargs
+
+
 def _select_route_key(
     fields: Optional[dict],
     send_delete_for_previously_delivered: bool,
@@ -351,17 +506,177 @@ def _select_route_key(
 ) -> Optional[Tuple[str, Any]]:
     """Choose the most selective exact-match field for EventBus routing.
 
-    Disabled whenever ``send_delete_for_previously_delivered`` is true so
-    deletions after an ownership or scope change still reach subscribers
-    tracking previously delivered IDs.
+    Auto-derived ``fields`` routing is disabled when
+    ``send_delete_for_previously_delivered`` is true so deletions after an
+    ownership or scope change still reach subscribers tracking previously
+    delivered IDs; an explicit caller-verified ``explicit_route_key`` for an
+    immutable partition field is still honored.
     """
     if send_delete_for_previously_delivered:
-        return None
+        return explicit_route_key
     if fields:
         for key in _ROUTABLE_FIELD_PRIORITY:
             if key in fields and fields[key] is not None:
                 return (key, fields[key])
     return explicit_route_key
+
+
+_DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+_HEARTBEAT_INTERVAL_SECONDS = _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+# HTTP watch streams use a 25s heartbeat cadence (well within 30s proxy idle
+# timeouts and the 45s client read timeout) to cut steady-state ASGI framing
+# CPU across 10k-25k concurrent worker watch streams while internal controllers
+# keep the 15s cadence.
+_STREAM_HEARTBEAT_INTERVAL_SECONDS = 25.0
+_HEARTBEAT_TICK_SECONDS = 1.0
+# Shared read-only sentinel pushed to idle subscribers; consumers must not
+# mutate this Event instance.
+_HEARTBEAT_EVENT = Event(type=EventType.HEARTBEAT, data=None)
+_HEARTBEAT_WHEELS: (
+    "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _HeartbeatWheel]"
+) = weakref.WeakKeyDictionary()
+# Set by ActiveRecordMixin.streaming() so subscribe() delegates activity resets
+# to actual delivered frames rather than events that streaming() filters out.
+_STREAM_ACTIVITY_HOOK: ContextVar[Optional[List[Callable[[], None]]]] = ContextVar(
+    "_stream_activity_hook", default=None
+)
+
+
+class _HeartbeatWheel:
+    """Deadline-based 1-second timer wheel that pushes shared HEARTBEAT events
+    to idle EventBus subscribers without per-subscriber ``asyncio.wait_for``
+    Task allocation or cancellation.
+
+    Activity resets update only a subscriber's deadline timestamp in O(1); when
+    the wheel reaches the subscriber's current slot and its deadline has moved
+    out, the subscriber is lazily re-slotted into the exact future bucket.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self._loop = loop
+        self._interval_seconds = _HEARTBEAT_INTERVAL_SECONDS
+        self._tick_seconds = _HEARTBEAT_TICK_SECONDS
+        max_interval = max(
+            self._interval_seconds,
+            (
+                _STREAM_HEARTBEAT_INTERVAL_SECONDS
+                if _HEARTBEAT_INTERVAL_SECONDS == _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+                else self._interval_seconds
+            ),
+        )
+        self._num_buckets = max(
+            2, int(math.ceil(max_interval / self._tick_seconds)) + 1
+        )
+        self._buckets: List[set] = [set() for _ in range(self._num_buckets)]
+        self._bucket_of: dict = {}
+        self._deadlines: dict = {}
+        self._intervals: dict = {}
+        self._heartbeat_pending: set = set()
+        self._tick_index: int = 0
+        self._task: Optional[asyncio.Task] = None
+
+    def _slot_for_delay(self, delay_seconds: float) -> int:
+        ticks = max(
+            1, min(self._num_buckets, int(round(delay_seconds / self._tick_seconds)))
+        )
+        return (self._tick_index + ticks - 1) % self._num_buckets
+
+    def _place(self, subscriber: Any, delay_seconds: float) -> None:
+        target = self._slot_for_delay(delay_seconds)
+        self._buckets[target].add(subscriber)
+        self._bucket_of[subscriber] = target
+
+    def register(
+        self, subscriber: Any, interval_seconds: Optional[float] = None
+    ) -> None:
+        interval = (
+            self._interval_seconds if interval_seconds is None else interval_seconds
+        )
+        now = time.monotonic()
+        self._intervals[subscriber] = interval
+        self._deadlines[subscriber] = now + interval
+        self._place(subscriber, interval)
+        if self._task is None or self._task.done():
+            self._task = self._loop.create_task(self._run())
+
+    def mark_activity(self, subscriber: Any) -> None:
+        if subscriber in self._deadlines:
+            interval = self._intervals.get(subscriber, self._interval_seconds)
+            self._deadlines[subscriber] = time.monotonic() + interval
+
+    def clear_heartbeat_pending(self, subscriber: Any) -> None:
+        self._heartbeat_pending.discard(subscriber)
+
+    def unregister(self, subscriber: Any) -> None:
+        idx = self._bucket_of.pop(subscriber, None)
+        if idx is not None:
+            self._buckets[idx].discard(subscriber)
+        self._deadlines.pop(subscriber, None)
+        self._intervals.pop(subscriber, None)
+        self._heartbeat_pending.discard(subscriber)
+        if not self._deadlines and self._task is not None and not self._task.done():
+            self._task.cancel()
+            self._task = None
+
+    async def _run(self) -> None:
+        try:
+            half_tick = self._tick_seconds * 0.5
+            while self._deadlines:
+                await asyncio.sleep(self._tick_seconds)
+                due = self._buckets[self._tick_index]
+                self._buckets[self._tick_index] = set()
+                self._tick_index = (self._tick_index + 1) % self._num_buckets
+                if not due:
+                    continue
+                now = time.monotonic()
+                for subscriber in due:
+                    deadline = self._deadlines.get(subscriber)
+                    if deadline is None or getattr(subscriber, "_closed", False):
+                        continue
+                    interval = self._intervals.get(subscriber, self._interval_seconds)
+                    remaining = deadline - now
+                    if remaining > half_tick:
+                        self._place(subscriber, remaining)
+                        continue
+                    if subscriber in self._heartbeat_pending:
+                        self._deadlines[subscriber] = now + interval
+                        self._place(subscriber, interval)
+                        continue
+                    try:
+                        subscriber.queue.put_nowait(_HEARTBEAT_EVENT)
+                        self._heartbeat_pending.add(subscriber)
+                        self._deadlines[subscriber] = now + interval
+                        self._place(subscriber, interval)
+                    except asyncio.QueueFull:
+                        # Queue is saturated with real events; recheck on the
+                        # next tick without advancing the expired deadline.
+                        self._place(subscriber, self._tick_seconds)
+        except asyncio.CancelledError:
+            return
+
+
+async def _first_stream_event(
+    events: AsyncGenerator[Event, None],
+    mark_frame_delivered: List[Callable[[], None]],
+) -> Tuple[bool, Optional[Event]]:
+    """Pull the first event from ``subscribe()`` with ``_STREAM_ACTIVITY_HOOK``
+    scoped strictly to ``__anext__()`` so it never spans a yield."""
+    hook_token = _STREAM_ACTIVITY_HOOK.set(mark_frame_delivered)
+    try:
+        return True, await events.__anext__()
+    except StopAsyncIteration:
+        return False, None
+    finally:
+        _STREAM_ACTIVITY_HOOK.reset(hook_token)
+
+
+def _get_heartbeat_wheel() -> _HeartbeatWheel:
+    loop = asyncio.get_running_loop()
+    wheel = _HEARTBEAT_WHEELS.get(loop)
+    if wheel is None:
+        wheel = _HeartbeatWheel(loop)
+        _HEARTBEAT_WHEELS[loop] = wheel
+    return wheel
 
 
 class ActiveRecordMixin(ImmutableFieldsMixin):
@@ -435,6 +750,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         *,
         for_update: bool = False,
         refresh: bool = False,
+        options: Optional[List] = None,
     ) -> List[SQLModel]:
         """Read distinct primary keys in order; omit missing rows.
 
@@ -446,6 +762,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             ids: Primary keys to read; absent rows are omitted.
             for_update: Hold row locks until the caller ends the transaction.
             refresh: Reload existing objects without autoflush. Defaults to False.
+            options: Optional SQLAlchemy loader options (e.g. ``defer``).
         """
         identities = sorted(set(ids))
         if not identities:
@@ -457,6 +774,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             .where(cls.id.in_(identities))
             .order_by(*cls.__mapper__.primary_key)
         )
+        if options:
+            statement = statement.options(*options)
         if refresh:
             statement = statement.execution_options(
                 populate_existing=True, autoflush=False
@@ -703,12 +1022,6 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     else desc(field_expression)
                 )
 
-        # A page size below one means "no pagination", as for page < 1.
-        sized = per_page is not None and per_page > 0
-        if page is not None and page > 0 and sized:
-            statement = statement.offset((page - 1) * per_page).limit(per_page)
-        items = (await session.exec(statement)).all()
-
         count_statement = select(func.count(cls.id))
         if fields:
             conditions = [
@@ -723,7 +1036,23 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             count_statement = count_statement.where(and_(*extra_conditions))
 
         count = (await session.exec(count_statement)).one()
-        total_page = math.ceil(count / per_page) if sized else int(count > 0)
+
+        # A page size below one means "no pagination", as for page < 1.
+        sized = per_page is not None and per_page > 0
+        paginated = page is not None and page > 0 and sized
+        total_page = (count + per_page - 1) // per_page if sized else int(count > 0)
+
+        # Skip the row query once OFFSET reaches the total row count so an
+        # arbitrarily large page number never binds an out-of-range int64 OFFSET.
+        if paginated and (page - 1) * per_page >= count:
+            items = []
+        else:
+            if paginated:
+                statement = statement.offset((page - 1) * per_page).limit(
+                    min(per_page, _MAX_SQL_BIGINT)
+                )
+            items = (await session.exec(statement)).all()
+
         pagination = Pagination(
             page=page,
             perPage=per_page,
@@ -867,16 +1196,19 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         rtn = [self]
         state: InstanceState = inspect(self)
         dirty_objs = [obj for obj in session.dirty]
+        state_dict = state.dict
         for rel in self.__mapper__.relationships:
             if rel.direction.name != "MANYTOMANY":
                 continue
-            attr = state.attrs[rel.key]
-            if not attr.history.has_changes():
+            if rel.key not in state_dict:
                 continue
-            for obj in attr.value:
+            hist = get_history(self, rel.key)
+            if not hist.has_changes():
+                continue
+            for obj in getattr(self, rel.key, ()) or ():
                 if obj in dirty_objs:
                     rtn.append(obj)
-            for obj in attr.history.deleted:
+            for obj in hist.deleted:
                 if obj in dirty_objs:
                     rtn.append(obj)
         return rtn
@@ -1012,6 +1344,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         session: AsyncSession,
         updates: List[SQLModel],
         auto_commit: bool = True,
+        publish_event_ids: Optional[AbstractSet[Any]] = None,
     ) -> int:
         """Batch update multiple records with different data.
 
@@ -1019,6 +1352,9 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             session: The database session
             updates: A list of SQLModel objects with id field
             auto_commit: Whether to commit the transaction automatically
+            publish_event_ids: Optional subset of IDs that should emit
+                control-plane ``UPDATED`` events. ``None`` publishes for every
+                updated row.
 
         Returns:
             The number of records successfully updated
@@ -1035,14 +1371,24 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
         try:
             for obj in updates:
-                cls._publish_event_after_commit(session, EventType.UPDATED, obj)
+                if publish_event_ids is None or obj.id in publish_event_ids:
+                    cls._publish_event_after_commit(session, EventType.UPDATED, obj)
                 session.add(obj)
 
             if auto_commit:
                 await session.commit()
 
-            # Invalidate cached_all cache after successful batch update
-            await cls._invalidate_cached_all()
+            # Evict cached_all locally on telemetry-only batches without
+            # broadcasting cross-replica invalidation when no control-plane
+            # events were emitted.
+            if publish_event_ids is None or publish_event_ids:
+                await cls._invalidate_cached_all()
+            else:
+                _clear_replay_index_for_class(cls)
+                invalidate_cache_by_key_sync(
+                    _key=class_key("cached_all")(None, cls),
+                    sync_coordinator=False,
+                )
             return len(updates)
         except Exception as e:
             await session.rollback()
@@ -1130,6 +1476,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
     @classmethod
     async def _invalidate_cached_all(cls):
         """Invalidate cached_all cache for this model class."""
+        _clear_replay_index_for_class(cls)
         cache_key = class_key("cached_all")(None, cls)
         await delete_cache_by_key(_key=cache_key)
 
@@ -1171,6 +1518,48 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
 
     @classmethod
+    async def _load_replay_items(
+        cls,
+        options: Optional[List],
+        route_key: Optional[Tuple[str, Any]],
+        use_cache: bool,
+    ) -> list:
+        if use_cache:
+            initial_items = await cls.cached_all(options=options)
+            if route_key is not None:
+                return _replay_items_for_route_key(cls, initial_items, route_key)
+            return initial_items
+        initial_items = await cls._do_cached_all_query(options=options)
+        if route_key is not None:
+            field_name, expected = route_key
+            return [
+                item
+                for item in initial_items
+                if getattr(item, field_name, None) == expected
+            ]
+        return initial_items
+
+    @classmethod
+    async def _load_replay_events(
+        cls,
+        options: Optional[List],
+        route_key: Optional[Tuple[str, Any]],
+        use_cache: bool,
+    ) -> List[Event]:
+        if use_cache:
+            initial_items = await cls.cached_all(options=options)
+            items = (
+                _replay_items_for_route_key(cls, initial_items, route_key)
+                if route_key is not None
+                else initial_items
+            )
+            if options is None:
+                return _replay_events_for_snapshot(cls, initial_items, items)
+            return [Event(type=EventType.CREATED, data=item) for item in items]
+        replay_items = await cls._load_replay_items(options, route_key, use_cache=False)
+        return [Event(type=EventType.CREATED, data=item) for item in replay_items]
+
+    @classmethod
     async def subscribe(
         cls,
         source: str,
@@ -1179,6 +1568,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         replay_existing: bool = True,
         event_filter: Optional[Callable[[Event], bool]] = None,
         route_key: Optional[Tuple[str, Any]] = None,
+        extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
@@ -1197,40 +1588,67 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         if route_key is not None:
             subscribe_kwargs["route_key"] = route_key
         subscriber = event_bus.subscribe(topic, **subscribe_kwargs)
-        logger.info(
+        attached_extra_topics = tuple(
+            t for t in (extra_topics or ()) if t and t != topic
+        )
+        for extra_topic in attached_extra_topics:
+            event_bus.attach_topic(extra_topic, subscriber)
+        log_fn = logger.debug if source == "streaming" else logger.info
+        log_fn(
             "subscribed, source=%s topic=%s subscriber=%s",
             source,
             topic,
             id(subscriber),
         )
 
+        wheel: Optional[_HeartbeatWheel] = None
         try:
             if replay_existing:
                 include_created = (
                     event_types is None or EventType.CREATED in event_types
                 )
                 if include_created:
-                    initial_items = await cls.cached_all(options=options)
-                    for item in initial_items:
-                        yield Event(type=EventType.CREATED, data=item)
-
-            heartbeat_interval = timedelta(seconds=15)
-            last_event_time = datetime.now(timezone.utc)
-
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        subscriber.receive(), timeout=heartbeat_interval.total_seconds()
-                    )
-                    yield event
-                except asyncio.TimeoutError:
-                    if (
-                        datetime.now(timezone.utc) - last_event_time
-                        >= heartbeat_interval
+                    for replay_event in await cls._load_replay_events(
+                        options, route_key, use_cache
                     ):
-                        yield Event(type=EventType.HEARTBEAT, data=None)
-                        last_event_time = datetime.now(timezone.utc)
+                        yield replay_event
+
+            if isinstance(getattr(subscriber, "queue", None), asyncio.Queue):
+                wheel = _get_heartbeat_wheel()
+                activity_hook = _STREAM_ACTIVITY_HOOK.get()
+                external_activity_tracking = activity_hook is not None
+                stream_interval = (
+                    _STREAM_HEARTBEAT_INTERVAL_SECONDS
+                    if (
+                        external_activity_tracking
+                        and _HEARTBEAT_INTERVAL_SECONDS
+                        == _DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+                    )
+                    else _HEARTBEAT_INTERVAL_SECONDS
+                )
+                wheel.register(subscriber, interval_seconds=stream_interval)
+                if external_activity_tracking:
+                    activity_hook.append(lambda: wheel.mark_activity(subscriber))
+                while True:
+                    event = await subscriber.receive()
+                    if event.type == EventType.HEARTBEAT:
+                        wheel.clear_heartbeat_pending(subscriber)
+                    elif not external_activity_tracking:
+                        wheel.mark_activity(subscriber)
+                    yield event
+            else:
+                while True:
+                    try:
+                        async with asyncio.timeout(_HEARTBEAT_INTERVAL_SECONDS):
+                            event = await subscriber.receive()
+                        yield event
+                    except TimeoutError:
+                        yield _HEARTBEAT_EVENT
         finally:
+            if wheel is not None:
+                wheel.unregister(subscriber)
+            for extra_topic in attached_extra_topics:
+                event_bus.detach_topic(extra_topic, subscriber)
             event_bus.unsubscribe(cls.__name__.lower(), subscriber)
 
     @classmethod
@@ -1243,7 +1661,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
         *,
         send_delete_for_previously_delivered: bool = False,
+        send_delete_on_unmatch: bool = False,
         route_key: Optional[Tuple[str, Any]] = None,
+        extra_topics: Optional[Iterable[str]] = None,
+        use_cache: bool = True,
+        event_filter: Optional[Callable[[Event], bool]] = None,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1276,10 +1698,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         effective_route_key = _select_route_key(
             fields, send_delete_for_previously_delivered, route_key
         )
-        subscribe_kwargs: dict = {"source": "streaming", "options": options}
-        if effective_route_key is not None:
-            subscribe_kwargs["route_key"] = effective_route_key
-        events = cls.subscribe(**subscribe_kwargs)
+        events = cls.subscribe(
+            **_build_streaming_subscribe_kwargs(
+                options, effective_route_key, extra_topics, use_cache, event_filter
+            )
+        )
 
         # Share public projection and JSON encoding across concurrent
         # subscribers receiving the same Event instance when the transform is
@@ -1289,29 +1712,44 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
         cache_key = (cls, event_transform) if cacheable_transform else None
 
+        mark_frame_delivered: List[Callable[[], None]] = []
         try:
-            async for event in events:
+            has_event, event = await _first_stream_event(events, mark_frame_delivered)
+            while has_event:
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"
-                    continue
+                elif event_filter is None or event_filter(event):
+                    formatted, delivered_type, delivered_id = (
+                        await cls._stream_one_event(
+                            event,
+                            fields,
+                            fuzzy_fields,
+                            filter_func,
+                            delivered_ids,
+                            event_transform,
+                            cache_key,
+                            send_delete_on_unmatch=send_delete_on_unmatch,
+                        )
+                    )
+                    if formatted is not None:
+                        if delivered_ids is not None:
+                            if delivered_type == EventType.DELETED:
+                                delivered_ids.discard(delivered_id)
+                            elif delivered_id is not None:
+                                delivered_ids.add(delivered_id)
+                        if mark_frame_delivered:
+                            mark_frame_delivered[0]()
+                        yield formatted
 
-                formatted, delivered_type, delivered_id = await cls._stream_one_event(
-                    event,
-                    fields,
-                    fuzzy_fields,
-                    filter_func,
-                    delivered_ids,
-                    event_transform,
-                    cache_key,
-                )
-                if formatted is None:
-                    continue
-                if delivered_ids is not None:
-                    if delivered_type == EventType.DELETED:
-                        delivered_ids.discard(delivered_id)
-                    elif delivered_id is not None:
-                        delivered_ids.add(delivered_id)
-                yield formatted
+                if not mark_frame_delivered:
+                    has_event, event = await _first_stream_event(
+                        events, mark_frame_delivered
+                    )
+                else:
+                    try:
+                        event = await events.__anext__()
+                    except StopAsyncIteration:
+                        break
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state
             raise
@@ -1330,13 +1768,12 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         delivered_ids: Optional[AbstractSet[Any]],
         event_transform: Optional[Callable[[Event], Awaitable[None]]],
         cache_key: Optional[Tuple[Any, Any]],
+        *,
+        send_delete_on_unmatch: bool = False,
     ) -> Tuple[Optional[str], Optional[EventType], Optional[Any]]:
         """Filter, project, and encode one event for a watch stream."""
-        known_delete = (
-            delivered_ids is not None
-            and event.type == EventType.DELETED
-            and event.id in delivered_ids
-        )
+        previously_delivered = delivered_ids is not None and event.id in delivered_ids
+        known_delete = previously_delivered and event.type == EventType.DELETED
         if known_delete and is_id_only(event.data):
             tombstone = Event(type=EventType.DELETED, data={"id": event.id})
             return await cls._transform_and_format(tombstone, event_transform)
@@ -1376,7 +1813,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 frame_cache[cache_key] = result
             return result
 
-        if known_delete:
+        if known_delete or (
+            send_delete_on_unmatch
+            and previously_delivered
+            and event.type == EventType.UPDATED
+        ):
             tombstone = Event(type=EventType.DELETED, data={"id": event.id})
             return await cls._transform_and_format(tombstone, event_transform)
 

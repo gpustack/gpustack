@@ -57,6 +57,7 @@ from gpustack.utils.command import (
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_vllm_priority_scheduling_arguments,
+    is_parameter_key,
     request_priority_injection_enabled,
     resolve_executor_backend,
 )
@@ -79,6 +80,8 @@ from gpustack.worker.speculative import (
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
+    VLLM_HYBRID_LB_ALIASES,
+    VLLM_HYBRID_LB_NEGATIVE_ALIASES,
     VLLM_MP_CONNECTING_PORT_COUNT,
     parse_user_parallelism,
     ray_dp_requires_rpc_port,
@@ -123,6 +126,26 @@ logger = logging.getLogger(__name__)
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
 _MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
+
+_VLLM_ENTRYPOINTS = {"vllm", VLLM_KV_EVENT_WRAPPER}
+_VLLM_PARALLEL_ALIASES = {
+    "--tp": "--tensor-parallel-size",
+    "--pp": "--pipeline-parallel-size",
+    "--dp": "--data-parallel-size",
+    "--dpl": "--data-parallel-size-local",
+    "--pcp": "--prefill-context-parallel-size",
+}
+
+# Topology readers accept either prefix for short aliases. Consume both before
+# rebuilding the managed options with vLLM's canonical long names.
+_MANAGED_PARALLEL_SHORT_OPTIONS = {
+    f"{prefix}{name}"
+    for name in ("dpn", "dpr", "dps", "dp", "dpl", "tp", "pp", "dprl")
+    for prefix in ("-", "--")
+}
+_MANAGED_LB_SHORT_FLAGS = {
+    f"{prefix}{name}" for name in ("dpe", "dpm", "dph") for prefix in ("-", "--")
+}
 
 _DEVICE_TASK_EXEC = """import json, os, sys
 key, count, indexes = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
@@ -183,11 +206,44 @@ def _top_level_only_keys(
     return tuple(declared.top_level_only) if declared else TOP_LEVEL_ONLY_KEYS
 
 
+def _expand_vllm_parallel_aliases(arguments: List[str]) -> List[str]:
+    """Expand only double-dash short options, which the vLLM CLI rejects."""
+    result = list(arguments)
+    for index, token in enumerate(arguments):
+        if token == "--":
+            break
+        key, sep, value = token.partition("=")
+        if key in _VLLM_PARALLEL_ALIASES:
+            result[index] = f"{_VLLM_PARALLEL_ALIASES[key]}{sep}{value}"
+    return result
+
+
 def _round_up_vllm_lora_rank(rank: int) -> int:
     for choice in _VLLM_LORA_RANK_CHOICES:
         if rank <= choice:
             return choice
     return rank  # Beyond the known set: pass through and let vLLM validate it.
+
+
+def _uses_vllm_rust_frontend(env: Dict[str, str]) -> bool:
+    """Whether ``VLLM_USE_RUST_FRONTEND`` enables vLLM's Rust frontend.
+
+    vLLM parses this variable with ``int()``, so only non-zero integers enable it.
+    """
+    raw = str(env.get("VLLM_USE_RUST_FRONTEND") or "").strip()
+    try:
+        return bool(int(raw))
+    except ValueError:
+        return False
+
+
+def _rust_frontend_supports_tracing(engine_version: Optional[str]) -> bool:
+    """Whether vLLM's Rust frontend can export request traces.
+
+    No vLLM release supports this yet. Upstream support is tracked in
+    https://github.com/vllm-project/vllm/issues/44757.
+    """
+    return False
 
 
 def extend_vllm_mounted_lora_arguments(
@@ -1027,14 +1083,15 @@ class VLLMServer(InferenceServer):
     ) -> List[str]:
         """Keep non-managed options from a direct vllm serve command."""
         argv = normalize_vllm_parameters(arguments, tokenized=True)
-        entrypoints = {"vllm", VLLM_KV_EVENT_WRAPPER}
         if not (
-            len(argv) > 1 and Path(argv[0]).name in entrypoints and argv[1] == "serve"
+            len(argv) > 1
+            and Path(argv[0]).name in _VLLM_ENTRYPOINTS
+            and argv[1] == "serve"
         ):
             argv = normalize_vllm_parameters(list(command or []) + argv, tokenized=True)
         if (
             len(argv) < 3
-            or Path(argv[0]).name not in entrypoints
+            or Path(argv[0]).name not in _VLLM_ENTRYPOINTS
             or argv[1] != "serve"
             or any(token in {"&&", "||", "|", ";", ">", "<", "&"} for token in argv)
         ):
@@ -1057,27 +1114,20 @@ class VLLMServer(InferenceServer):
                 "Managed External-LB requires local multiprocessing executors."
             )
         managed_keys = {
+            *_MANAGED_PARALLEL_SHORT_OPTIONS,
             "--port",
             "--host",
             "--data-parallel-rank",
-            "-dpn",
             "--data-parallel-start-rank",
-            "-dpr",
-            "-dps",
             "--data-parallel-supervisor-port",
             "--data-parallel-size",
-            "-dp",
             "--data-parallel-size-local",
-            "-dpl",
             "--tensor-parallel-size",
-            "-tp",
             "--pipeline-parallel-size",
-            "-pp",
             "--data-parallel-address",
             "--data-parallel-rpc-port",
             "--api-server-count",
             "--data-parallel-rank-local",
-            "-dprl",
             "--node-rank",
             "--nnodes",
             "--master-addr",
@@ -1089,23 +1139,24 @@ class VLLMServer(InferenceServer):
         index = 0
         while index < len(argv):
             token = argv[index]
-            key, sep, _ = token.partition("=")
+            key, sep, value = token.partition("=")
             if key in ("--device-ids", "-di"):
                 raise ValueError(
                     "Device selection is managed by GPUStack; use the deployment GPU selector."
                 )
             if key in managed_keys:
+                if not sep and index + 1 < len(argv):
+                    value = argv[index + 1]
+                if not value or is_parameter_key(value):
+                    raise ValueError(f"{key} requires a value.")
                 index += 1 if sep else 2
-            elif key in (
+            elif key in _MANAGED_LB_SHORT_FLAGS or key in (
                 "--data-parallel-external-lb",
                 "--no-data-parallel-external-lb",
-                "-dpe",
                 "--headless",
                 "--data-parallel-multi-port-external-lb",
-                "-dpm",
                 "--data-parallel-hybrid-lb",
                 "--no-data-parallel-hybrid-lb",
-                "-dph",
             ):
                 index += 1
                 if (
@@ -1129,6 +1180,9 @@ class VLLMServer(InferenceServer):
                 ):
                     index += 1
             else:
+                # The managed builders do not re-emit PCP, so keep its value in place.
+                if key == "--pcp":
+                    token = f"--prefill-context-parallel-size{sep}{value}"
                 base.append(token)
                 index += 1
         return base
@@ -1698,6 +1752,10 @@ class VLLMServer(InferenceServer):
         )
         entrypoint = ctx.entrypoint
         arguments = ctx.generated_arguments
+        legacy_launch = get_model_instance_workloads(self._model_instance) is None
+        direct_launch = legacy_launch and (
+            not entrypoint or Path(entrypoint[0]).name in _VLLM_ENTRYPOINTS
+        )
         parallelism_parameters = ctx.parallelism_arguments
         # EPD engine commands affect automatic defaults only. Their ports and
         # distributed coordination follow the role's backend parameters.
@@ -1708,12 +1766,8 @@ class VLLMServer(InferenceServer):
             )
             parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
-        if not (
-            ctx.is_omni
-            and not ctx.is_distributed
-            and self._should_skip_auto_omni_tp(
-                [*arguments, *(parallelism_parameters or [])]
-            )
+        if not self._should_skip_auto_tp(
+            ctx, parallelism_parameters, legacy_launch=legacy_launch
         ):
             arguments.extend(
                 get_auto_parallelism_arguments(
@@ -1721,8 +1775,7 @@ class VLLMServer(InferenceServer):
                     self._model_instance,
                     ctx.is_distributed,
                     ctx.deployment_metadata,
-                    legacy_launch=get_model_instance_workloads(self._model_instance)
-                    is None,
+                    legacy_launch=legacy_launch,
                     executor_backend=ctx.executor_backend,
                     tokenized=True,
                 )
@@ -1814,6 +1867,11 @@ class VLLMServer(InferenceServer):
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint
         )
+        # Identify user parameters in their original spelling before expanding
+        # aliases in both the launch command and its recorded injected options.
+        if direct_launch:
+            arguments = _expand_vllm_parallel_aliases(arguments)
+            injected = _expand_vllm_parallel_aliases(injected)
         return arguments, injected
 
     def _get_observability_arguments(
@@ -1862,16 +1920,26 @@ class VLLMServer(InferenceServer):
             and "--otlp-traces-endpoint" not in options
             and allows_managed_engine_tracing(env)
         ):
-            arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
-            self._set_engine_trace_headers(env)
-            set_engine_trace_service_name(env, "vllm", self._model_instance.role)
-            set_engine_trace_instance(
-                env,
-                self._model_instance.id,
-                self._model_instance.name,
-                self._model_instance.model_id,
-                self._model_instance.role,
-            )
+            if _uses_vllm_rust_frontend(env) and not _rust_frontend_supports_tracing(
+                engine_version
+            ):
+                logger.info(
+                    "Skipping automatic engine tracing for instance %s because "
+                    "VLLM_USE_RUST_FRONTEND=%s does not support --otlp-traces-endpoint",
+                    self._model_instance.name,
+                    env.get("VLLM_USE_RUST_FRONTEND"),
+                )
+            else:
+                arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
+                self._set_engine_trace_headers(env)
+                set_engine_trace_service_name(env, "vllm", self._model_instance.role)
+                set_engine_trace_instance(
+                    env,
+                    self._model_instance.id,
+                    self._model_instance.name,
+                    self._model_instance.model_id,
+                    self._model_instance.role,
+                )
         return arguments
 
     def _make_args_context(
@@ -1886,20 +1954,22 @@ class VLLMServer(InferenceServer):
         )
         user_arguments = self._flatten_backend_param()
         is_omni = is_omni_model(self._model, backend_family=self._backend_family)
-        # Engine flags in a rendered command precede user overrides. Inspect
-        # the original tokens so quoted values cannot introduce extra flags.
+        # Entrypoint flags precede the rendered command and user overrides,
+        # even when the default command supplies only the model path.
         planned_parameters = normalize_vllm_parameters(self._model.backend_parameters)
         parameters = planned_parameters
         disaggregation = getattr(self._model, "disaggregation", None)
+        entrypoint_flags = any(arg.startswith("-") for arg in entrypoint or [])
         use_command = (
-            not uses_default_command
+            (not uses_default_command or entrypoint_flags)
             and not is_omni
             and disaggregation is None
             and get_model_instance_workloads(self._model_instance) is None
         )
         if use_command:
+            command = [] if uses_default_command else arguments
             parameters = normalize_vllm_parameters(
-                [*(entrypoint or []), *arguments, *user_arguments], tokenized=True
+                [*(entrypoint or []), *command, *user_arguments], tokenized=True
             )
         executor_backend = self._executor_backend()
         # Without a planned DP RPC port, ports[1] may already be VLLM_PORT.
@@ -1956,6 +2026,45 @@ class VLLMServer(InferenceServer):
         if find_bool_parameter(self._model.backend_parameters, ["omni"]):
             return []
         return ["--omni"]
+
+    def _should_skip_auto_tp(
+        self,
+        ctx: _VLLMArgsContext,
+        parallelism_parameters: Optional[List[str]],
+        *,
+        legacy_launch: bool,
+    ) -> bool:
+        if not ctx.is_omni:
+            if (
+                not legacy_launch
+                or (ctx.is_distributed and ctx.executor_backend == "mp")
+                or getattr(self._model, "disaggregation", None) is not None
+            ):
+                return False
+            # Prefill context parallelism consumes ranks of its own. MP uses
+            # the full topology to derive TP, including this dimension.
+            flat = parse_user_parallelism(
+                parallelism_parameters, last_wins=True, tokenized=True
+            )
+            return (flat.pcp or 1) > 1
+
+        if ctx.is_distributed:
+            return False
+
+        # Respect the actual rendered layout even when the executable
+        # requires its original option spelling or values depend on placement.
+        if legacy_launch:
+            flat = parse_user_parallelism(
+                [*ctx.generated_arguments, *ctx.user_arguments],
+                last_wins=True,
+                tokenized=True,
+            )
+            if any(v is not None for v in (flat.tp, flat.pp, flat.dp, flat.pcp)):
+                return True
+
+        return self._should_skip_auto_omni_tp(
+            [*ctx.generated_arguments, *(parallelism_parameters or [])]
+        )
 
     def _should_skip_auto_omni_tp(
         self, declared_arguments: Optional[List[str]]
@@ -2129,8 +2238,8 @@ class VLLMServer(InferenceServer):
         # opts into it.
         hybrid_lb = find_bool_parameter(
             self._distributed_parameters(ctx),
-            ["data-parallel-hybrid-lb", "dph"],
-            negative_param_names=["no-data-parallel-hybrid-lb"],
+            VLLM_HYBRID_LB_ALIASES,
+            negative_param_names=VLLM_HYBRID_LB_NEGATIVE_ALIASES,
             last_wins=True,
             tokenized=True,
         )

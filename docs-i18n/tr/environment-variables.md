@@ -17,9 +17,20 @@ Yapılandırma değerleri aşağıdaki öncelik sırasına göre uygulanır (en 
 1. Komut satırı argümanları
 2. Ortam değişkenleri
 3. Yapılandırma dosyası
-4. Varsayılan değerler
+4. Ayarlar sayfasında kaydedilmiş etkin değerler (desteklenen seçenekler için)
+5. Varsayılan değerler
 
 Bu, komut satırı argümanlarının her zaman ortam değişkenlerini geçersiz kılacağı ve ortam değişkenlerinin de yapılandırma dosyasındaki değerleri geçersiz kılacağı anlamına gelir.
+
+### Genel ve sorun giderme { #general-and-troubleshooting }
+
+Platform yöneticisi olarak **Ayarlar → Genel ve sorun giderme** bölümünü açın. Dağıtım sırasında açıkça belirtilen değerler önceliklidir ve ilgili seçenekler arayüzde salt okunur olur. Bu değerleri kaldırdıktan sonra askıya alınan ayarları yeniden uygulamak için gözden geçirip kaydedin.
+
+- **Harici sunucu URL’si** (`GPUSTACK_SERVER_EXTERNAL_URL`). Oturum açma geri çağrıları ve küme erişimi için HTTPS temel URL’sini girin. Adresi kaydettikten veya sildikten sonra **tüm sunucuları** yeniden başlatın.
+- **Varsayılan imaj kayıt defteri** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Adresi `registry.example.com:5000/team` örneğindeki gibi protokolsüz girin. Worker süreçleri varsayılan kayıt defterini kayıt sırasında alır. Değişikliğin sonraki dağıtımlarda geçerli olması için mevcut Worker süreçlerini yeniden başlatın. Kümede belirtilen kayıt defteri önceliklidir.
+- **Sunucu günlük düzeyi** (dağıtım sırasında hata ayıklama modunu `GPUSTACK_DEBUG` belirler). Her sunucu, GPUStack uygulamasının günlük düzeyindeki değişiklikleri 5 saniyede bir kontrol eder. `DEBUG` ve `TRACE` düzeylerinde hata ayıklama modu açıktır. Kapatıldığında `INFO` düzeyine dönülür. Worker günlükleri etkilenmez.
+
+GPUStack sürümünü elle kontrol etmek için **Güncellemeleri denetle** seçeneğine tıklayın. Aynı sayfada model kataloğu, yerleşik altyapılar, topluluk altyapıları, yerleşik yönlendiriciler ve KV önbellek sağlayıcıları için güncelleme kaynaklarını yönetebilirsiniz.
 
 ## GPUStack Çekirdek Ortam Değişkenleri { #gpustack-core-environment-variables }
 
@@ -99,13 +110,23 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Saniyeler içinde sunucu önbelleği TTL. | `600`   | Sunucu |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | Tek düğümlü sunucularda commit sonrası geçersiz kılınan kimlik doğrulama önbellekleri (`UserService.get_by_id`, `APIKeyService.get_by_access_key`) için saniye cinsinden TTL. Çoklu replika dağıtımları `GPUSTACK_SERVER_CACHE_TTL_SECONDS` değerini kullanmaya devam eder. Doğrudan veritabanında yapılan (ORM kancalarını atlayan) kimlik bilgisi düzenlemelerinin tek bir düğümde uygulanması bu TTL süresine kadar (varsayılan olarak 1 saat) sürebilir. | `3600`  | Sunucu |
 
 ### Kimlik Doğrulama ve Güvenlik { #authentication-security }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. | `120` | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Ayarlarda saklanan kimlik bilgilerini şifreleyen Fernet anahtarı. Açıkça belirtilen değer yerel anahtardan önceliklidir. JWT imzalama anahtarından farklı bir anahtar kullanın. | (ayarlanmamış) | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Farklı sunucu sürümleri birlikte çalışırken yöneticilerin sistem ayarlarını değiştirmesini veya test etmesini engeller. Mevcut ayarlar geçerliliğini korur. | `false` | Sunucu |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Arayan tarafından sağlanan bir temel URL'yi (`/get-models`, `/test-model`, `/test-decision-model`) çevirerek sağlayıcı uç noktalarının ulaşabileceği CIDR'lerin, IP adreslerinin ve DNS adlarının izin verilenler listesi. Bir hedefe yalnızca ana bilgisayar adının adlardan birine eşit olması veya bu adlardan biriyle bitmesi (nokta sınırı) veya çözümlenen her adresin CIDR'lerden birinin içinde olması durumunda izin verilir; http(s) olmayan temel URL dahil olmak üzere diğer her şey reddedilir. Boş, kısıtlama olmadığı anlamına gelir. örneğin, `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (boş) | Sunucu |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | İşçi `/files/*` uç noktalarının `cache_dir` ile birlikte inceleyebileceği virgülle ayrılmış mutlak dizin yolları listesi. Boş olmadığında, her `/files/*` isteği sembolik bağlantılar çözümlendikten sonra listedeki dizinlerden birinin veya `cache_dir` dizininin içinde yer almalıdır; listedeki göreli yollar, `..` bölümleri ve kök dizin yok sayılır. Boş bırakıldığında `cache_dir` dışındaki mevcut `local_path` dağıtımları korunur, ancak `data_dir` altında `cache_dir` dışındaki işçi çalışma zamanı dosyalarına erişim yine de engellenir. Örneğin `/models,/mnt/nfs/models` | (boş) | İşçi |
+
+Yerleşik veritabanı kullanan bağımsız bir Docker sunucusunda anahtar belirtilmezse ilk başlatmada `<data_dir>/system_settings_key` oluşturulur ve sonraki başlatmalarda aynı dosya kullanılır. Dosyayı veritabanından ayrı yedekleyin. Şifrelenmiş ayarlar varsa GPUStack kaybolan veya bozulan anahtarı otomatik olarak değiştirmez. Özgün anahtarı yedekten geri yükleyin.
+
+Helm veya harici veritabanı kullanıyorsanız kimlik bilgilerini okuyan veya kaydeden tüm sunucularda aynı kalıcı `GPUSTACK_SYSTEM_SETTINGS_KEY` değerini kullanın. Helm’de `server.settingsKeySecretName` alanına bu anahtarı içeren Secret nesnesinin adını girin.
+
+Anahtarları yenilemek için önce tüm sunuculara `old,new`, ardından tümüne `new,old` değerini uygulayın. Gerçek anahtarları virgülle ayırın. Yazma sırasında yalnızca ilk anahtar kullanılır. Askıya alınanlar dahil, şifrelenmiş kimlik bilgileri içeren tüm grupları yeni anahtarla yeniden kaydedin. Yalnızca yeni anahtarla şifrelerinin çözülebildiğini doğruladıktan sonra eski anahtarı kaldırın. Askıya alınan grupları sırf anahtar yenilemek için etkinleştirmeyin.
 
 ### Ağ Geçidi Yapılandırması { #gateway-configuration }
 
@@ -132,10 +153,14 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Kapsam |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Yerleşik Tempo’yu koruyarak yönetilen izleme yolunu etkinleştirir. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Yönetilen günlük aktarımı için yapılandırılmış günlükleri etkinleştirir. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | GPUStack tarafından yönetilen iz aktarımını ve yerleşik Tempo'yu devre dışı bırakır. | `false` | Sunucu & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | İzleri aktarmak için harici OTLP/gRPC `host:port` adresi. Ayarlandığında varsayılan yerleşik Tempo alıcısının yerine kullanılır. | — | Sunucu & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |
 | `GPUSTACK_TRACE_QUERY_URL` | Dağıtım ayrıntılarından izleri sorgulamak için Tempo'nun HTTP(S) temel URL'si. | — | Sunucu |
+| `GPUSTACK_TRACE_INGEST_PORT` | Kimliği doğrulanmış Worker izlerini alan trace-ingest işleminin dahili HTTP bağlantı noktası. İnternete açmayın. | `30082` | Sunucu |
+| `GPUSTACK_WORKER_TRACE_INGEST_PORT` | Worker izlerini göndermek için sunucuda kullanılacak bağlantı noktası. Aynı sürümde yerleşik Tempo ve varsayılan sunucu adresi kullanıldığında Helm tarafından ayarlanır. Bu ayar yalnızca HTTP için geçerlidir. HTTPS kullanıldığında yapılandırılan ağ geçidi adresi kullanılır. | — | Worker |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | `http://<collector-host>:4318/v1/logs` gibi tam OTLP/HTTP günlük alım URL'si. Ayarlandığında yapılandırılmış günlük aktarımı etkinleşir. | — | Sunucu & Worker |
 | `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` ve `query_system_logs` Asistan/MCP aracı üzerinden aktarılan platform günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. Bkz. [Sistem Sağlığı ve Aktarılan Günlük Sorguları](user-guide/observability.md#system-health-and-exported-log-queries). | — | Sunucu |
 | `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki günlük sorguları için `Authorization` başlık değeri. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
@@ -286,7 +311,6 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `PYPI_PACKAGES_INSTALL`                                   | Model sunumu veya kıyaslama kapsayıcısı başlatılmadan önce kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`, aksi takdirde `pip install` kullanır. Kıyaslamalar için kıyaslamanın `env` alanı üzerinden yapılandırılır (örneğin, `transformers` sürümünü yükseltmek veya tokenizer bağımlılıklarını kurmak için). | (boş) | Model ve Kıyaslama |
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | Kapasite planlaması için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen RAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
-| `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Qwen3 yeniden sıralama şablonlarını istek gövdesine uygulayın. https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.'deki talimatlara bakın | (boş) | Modeli |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için hızlandırıcı türü ön kontrolü atlanır. P/D eşleşme kontrolleri yalnızca bir doğrulama ilkesi ayarlanmamışsa atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 sonrasında eklendi. Yeni vLLM MP sürümlerinde ayrı dağıtımlar üzerinden manuel DP yöntemini korumak için `1` olarak ayarlayın. | `0` | Modeli |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Manuel olarak seçilen GPU sayısının paralellik dünya boyutuna (tp×pp×dp) eşit olması gerektiği doğrulamasını atlar. Yalnızca GPU'lar manuel olarak seçildiğinde etkili olur; otomatik planlama hiçbir zaman etkilenmez. Paralellik parametrelerinin kasıtlı olarak seçilen GPU sayısından farklı olduğu manuel tek düğümlü dağıtımlar için kullanın. | (boş) | Modeli |
@@ -337,10 +361,11 @@ Sadece çalışanlar arasında kullanılabilir. Düzgün bir şekilde etkili olm
 
 | Değişken | Açıklama | Varsayılan |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, DENGLIN, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | Algılama sırasında PCI kontrolünün yapılmamasını etkinleştirin. WSL ortamları için kullanışlıdır. | (boş) |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | Algılama sırasında kontrol edilecek PCI sınıfı önekleri. `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` yanlış olduğunda dedektör, cihazın PCI sınıfının verilen öneklerden herhangi biriyle başlayıp başlamadığını kontrol edecektir. | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | Kaynak anahtarlarıyla algılanan arka uç eşlemesi, örneğin `{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`. Gpustack-runner'ın arka uç adını karşılık gelen kaynak anahtarıyla eşlemek için kullanılır. | Her satıcı tarafından adlandırılan varsayılan değerler |
+| `GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS`          | DLML aracılığıyla Denglin GPU'lar için isteğe bağlı sıcaklık ve güç ölçümlerini sorgulayın. | `0`                                     |
 | `GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY`  | Cihaz tespitinde fiziksel indeks önceliğini kullanın. | `1`                                     |
 
 #### ROCm Dedektörüne Özel Değişkenler { #rocm-detector-specific-variables }

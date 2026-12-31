@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.policies.resource_view import GPUVram
 from gpustack.routes.gpu_devices import to_gpu_device_public
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.schemas.stmt import worker_after_create_view_stmt_sqlite
@@ -107,14 +108,17 @@ async def test_route_serialization_emits_no_serializer_warnings(session):
     devices = await load_devices(session)
     device = devices[0]
 
-    caught = serializer_warnings(lambda: to_gpu_device_public(device, {0: 1024}))
+    caught = serializer_warnings(
+        lambda: to_gpu_device_public(device, GPUVram(1024, 2048))
+    )
     assert caught == []
 
 
 @pytest.mark.asyncio
-async def test_route_serialization_injects_allocated_for_device_index(session):
+async def test_route_serialization_injects_the_vram_accounting(session):
     devices = await load_devices(session)
     device = devices[0]
 
-    public = to_gpu_device_public(device, {0: 1024})
+    public = to_gpu_device_public(device, GPUVram(1024, 2048))
     assert public.memory.allocated == 1024
+    assert public.memory.allocatable == 2048

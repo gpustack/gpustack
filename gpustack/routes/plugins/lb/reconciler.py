@@ -199,6 +199,14 @@ def _is_fallback_target(target: ModelRouteTarget) -> bool:
     return bool(target.fallback_status_codes)
 
 
+class RenderedRoute(NamedTuple):
+    candidates: List[Dict[str, Any]]
+    model_mappers: Dict[str, Dict[str, str]]
+    # The classes the rendered fallback tier re-enters on; empty when the
+    # route renders no fallback candidate.
+    fallback_status_codes: List[str]
+
+
 async def route_lb_enabled(
     cfg: Config, session: AsyncSession, model_route: ModelRoute
 ) -> bool:
@@ -220,7 +228,7 @@ async def route_lb_enabled(
 
 async def render_route(
     session: AsyncSession, route: ModelRoute
-) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]]:
+) -> Optional[RenderedRoute]:
     """Candidates and modelMappers for one route, or None when the
     configuration is unusable: no usable target, or mixed weights —
     some targets weighted and some not leave the latter's semantics
@@ -231,6 +239,9 @@ async def render_route(
     them out of normal selection and only drains to them once the main tier
     is exhausted. They sit outside the weighted main pool, so the
     mixed-weights check runs over the main tier alone.
+    ``fallback_status_codes`` is the sorted union of the classes the
+    rendered fallback targets declare -- the re-entry trigger the tier is
+    entered on -- and empty when the route renders no fallback candidate.
 
     A target's ``groups`` are membership names in the route's group
     definitions (``meta["lb"]["groups"]``). Only names the route defines
@@ -343,7 +354,18 @@ async def render_route(
 
     if not candidates:
         return None
-    return candidates, model_mappers
+    return RenderedRoute(
+        candidates=candidates,
+        model_mappers=model_mappers,
+        fallback_status_codes=sorted(
+            {
+                code
+                for target, _ in rendered_targets
+                if _is_fallback_target(target)
+                for code in (target.fallback_status_codes or [])
+            }
+        ),
+    )
 
 
 def lb_route_envoy_filter(
@@ -361,8 +383,9 @@ def lb_route_envoy_filter(
     - ``cluster_header``: the request header the wasm plugin names the
       chosen cluster in, displacing Envoy's own weighted_clusters choice;
     - the re-selection ``custom_response``, only with ``reselect``: a
-      response matching ``reentry_status_codes`` (a status class or an
-      exact code; None keeps the builder's 4xx/5xx classes) minus the
+      response matching ``reentry_status_codes`` (status classes or exact
+      codes; the LB sync passes a route's configured fallback classes, or
+      None only where the builder's 4xx/5xx default is wanted) minus the
       plugin's own rejections re-enters the route so the plugin picks
       another candidate. A route without a fallback tier triggers on "503"
       alone: the code every connectivity failure is synthesised under
@@ -518,14 +541,14 @@ async def _ensure_envoy_filter(
 # The staging decision reads the live filter's TRIGGER WIDTH and the pool
 # the last event published under it, so the probe's contract is named, not
 # bare strings. Trigger values (LIVE_*): the exact connectivity code is
-# narrower than the 4xx/5xx classes -- a narrow trigger can never mask an
+# narrower than the status classes -- a narrow trigger can never mask an
 # application error, so it may install before the pool; the wide one may
 # only follow the candidates that answer it. The values are substrings of
 # the predicates the builder emits.
 LIVE_ABSENT = "absent"  # no LB EnvoyFilter, or an unanswerable probe
 LIVE_PLAIN = "plain"  # cluster_header only, no redirect policy
 LIVE_503 = "redirect503"  # redirect, exact-code trigger (narrow)
-LIVE_CLASS = "redirectclass"  # redirect, 4xx/5xx class trigger (wide)
+LIVE_CLASS = "redirectclass"  # redirect, status-class trigger (the tier's codes)
 
 # New-state trigger values for the staging matrix: what THIS event's
 # rendered rule + gate + codes ask the filter to be.
@@ -641,7 +664,8 @@ def _new_trigger(
     rule: Optional[Dict[str, Any]], reselect: bool, codes: Optional[List[str]]
 ) -> str:
     """What this event asks the redirect to be: no coverage, the narrow
-    exact-code trigger, or the wide class trigger."""
+    exact-code trigger, or the wide class trigger (the fallback tier's
+    configured codes -- one class or both)."""
     if rule is None or not reselect:
         return NEW_NONE
     return NEW_503 if codes == ["503"] else NEW_CLASS
@@ -674,10 +698,13 @@ def _staging_decision(
       deterministic 400 drains into no_candidate. Two relaxations still
       go first: the predicate is ALREADY class and the ceiling grows (the
       live matcher must accommodate the new budgets before they take
-      effect, or chains truncate into visible 503s); and the predicate
-      is 503 with a growing ceiling (prewrite the ceiling under the
-      NARROW code -- inert against the old rule -- then widen only after
-      the pool that answers classes is published).
+      effect, or chains truncate into visible 503s) -- a class-over-class
+      change is the tier's configured codes moving on a rule that already
+      carries the tier, so a narrowed or widened predicate over it is
+      safe either way; and the predicate is 503 with a growing ceiling
+      (prewrite the ceiling under the NARROW code -- inert against the
+      old rule -- then widen only after the pool that answers classes is
+      published).
     - NEW_503 (narrow): installable ahead of the rule, it can never mask
       an application error -- except over a published provider pool,
       whose zero budget would drain a provider's genuine load-shed into
@@ -739,10 +766,11 @@ async def sync_model_route_lb(
 
     The matchRule is declared on the collector (one flush per CR across
     the mapper sync and every plugin) and the EnvoyFilter — a
-    single-owner, per-route resource — is written directly. On the
-    create direction, the rule is flushed BEFORE the EnvoyFilter lands
-    (see the ordering note at the bottom) — whatever collector was
-    passed in, shared or local to one plugin.
+    single-owner, per-route resource — is written directly. The rule
+    flush and the EnvoyFilter write are ordered so the route never
+    serves weighted_clusters while the finisher rewrites (see the
+    ordering note at the bottom) — whatever collector was passed in,
+    shared or local to one plugin.
     """
     ingress_prefix = f"{cfg.get_namespace()}/"
     if cfg.get_namespace() == cfg.gateway_namespace:
@@ -752,6 +780,7 @@ async def sync_model_route_lb(
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
     candidates: List[Dict[str, Any]] = []
+    fallback_codes: List[str] = []
     main_clusters = 0
     has_fallback = False
     has_provider = False
@@ -782,7 +811,7 @@ async def sync_model_route_lb(
                 else None
             )
             if rendered is not None:
-                candidates, model_mappers = rendered
+                candidates, model_mappers, fallback_codes = rendered
                 rule_config = {
                     "candidates": candidates,
                     "modelMappers": model_mappers,
@@ -879,18 +908,25 @@ async def sync_model_route_lb(
             else []
         ),
     )
-    # Order by direction: on create the matchRule must land BEFORE the
-    # EnvoyFilter switches the route to cluster_header — writing the
-    # filter first opens a window (and, if the rule flush fails after
-    # its retries, a permanent state) where the route has no candidates.
-    # The early flush is restricted to this CR (only_cr), so it never
-    # touches another plugin's pending declarations and stays correct
-    # whatever the registration order. On delete the filter goes first,
-    # restoring the static weighted_clusters destination before the
-    # rule is stripped. The flush runs for a local collector too: the
-    # alternative flush site in ``reconcile_route`` (the bare-context
-    # fallback) is after the EnvoyFilter write, which reopens the very
-    # window this ordering closes.
+    # Order by direction, so the route never serves weighted_clusters
+    # while the finisher rewrites the body: on create the matchRule must
+    # land BEFORE the EnvoyFilter switches the route to cluster_header —
+    # writing the filter first opens a window (and, if the rule flush
+    # fails after its retries, a permanent state) where the route has no
+    # candidates. On strip the rule goes BEFORE the filter delete: a
+    # route still serving while the delete propagates answers the
+    # candidate-less window with the plugin's no-header 503 (retryable),
+    # never with the finisher's rewrite paired against Envoy's
+    # independent weighted roll (a wrong-model 404). The caller removes
+    # the ingress ahead of this pass whenever the route is going away
+    # entirely (see sync_gateway), so the strip normally runs over a
+    # route that no longer serves at all. The early flush is restricted
+    # to this CR (only_cr), so it never touches another plugin's pending
+    # declarations and stays correct whatever the registration order.
+    # The flush runs for a local collector too: the alternative flush
+    # site in ``reconcile_route`` (the bare-context fallback) is after
+    # the EnvoyFilter write, which reopens the very window this ordering
+    # closes.
     #
     # Once the route is live, the ordering follows what the LIVE filter
     # and PUBLISHED pool can wrongly answer while the two resources
@@ -921,10 +957,16 @@ async def sync_model_route_lb(
     # attempt, undrained and unmasked. An upstream 503 shares the code;
     # the drain default is kept off provider pools precisely because
     # their 503s are load-sheds (see the has_provider note). With a
-    # fallback tier the classes stay: entering the tier is the response
-    # to those failures too. No rule at all (a stripped route) has no
+    # fallback tier the trigger is the tier's configured codes (the
+    # classes the fallback target declares): the tier is entered on
+    # exactly those responses. No rule at all (a stripped route) has no
     # redirect to trigger either.
-    reentry_codes = ["503"] if rule_config is not None and not has_fallback else None
+    if rule_config is None:
+        reentry_codes = None
+    elif has_fallback:
+        reentry_codes = fallback_codes
+    else:
+        reentry_codes = ["503"]
     new_valve = 2 + effective_max + effective_fallback if reselect else 0
     new_trigger = _new_trigger(rule_config, reselect, reentry_codes)
     live = (
@@ -934,11 +976,9 @@ async def sync_model_route_lb(
         if rule_config is not None
         else _LiveFilter(LIVE_ABSENT, 0, False)
     )
-    # The delete path (no rule at all) keeps its own fixed order: the
-    # filter goes first, restoring the static weighted_clusters
-    # destination before the collector strips the rule (the strip flush
-    # happens outside this function, so "staged first" and "written
-    # before the skipped flush" coincide here).
+    # The strip path (no rule at all) never stages: the flush below
+    # strips the rule before the filter delete, so the rewrite coverage
+    # comes down while the cluster_header patch is still in force.
     staging = (
         _staging_decision(live, new_trigger, new_valve, has_provider)
         if rule_config is not None
@@ -980,7 +1020,9 @@ async def sync_model_route_lb(
         if staging == STAGE_CEILING:
             prewrite["reentry_status_codes"] = ["503"]
         await _ensure_envoy_filter(**prewrite)
-    if rule_config is not None:
-        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    # Both directions flush here: create publishes the candidates before
+    # the filter installs cluster_header; strip withdraws them before the
+    # filter delete restores weighted_clusters.
+    await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
     if staging != STAGE_TARGET:
         await _ensure_envoy_filter(**filter_kwargs)

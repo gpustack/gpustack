@@ -832,7 +832,7 @@ def test_legacy_readiness_cannot_cross_a_reassignment_during_probe(
     )
     worker_index = int(follower)
     client = recovery.clients[worker_index].model_instances
-    client.list.side_effect = lambda: SimpleNamespace(items=[old])
+    client.list.side_effect = lambda **kwargs: SimpleNamespace(items=[old])
     client.get.side_effect = lambda **kwargs: current
     probes = []
 

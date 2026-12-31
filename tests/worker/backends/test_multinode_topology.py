@@ -25,6 +25,7 @@ from gpustack.utils.vllm_topology import (
     MultinodeUserParallelism,
     ValidatedTopology,
     validate_multinode_topology,
+    vllm_lb_mode,
 )
 from gpustack.worker.backends.base import cal_distributed_parallelism_arguments
 from gpustack.worker.backends.vllm import (
@@ -353,12 +354,22 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
+@pytest.mark.parametrize("entrypoint_only", [False, True])
+def test_command_tp_drives_mp_rendezvous_and_env(
+    worker_id, monkeypatch, entrypoint_only
+):
     from gpustack.worker.backends.base import InferenceServer
 
     server = _vllm_server("mp", worker_id)
-    server._model.run_command = "{{model_path}} --tensor-parallel-size={{TP}} --pp 1"
-    server._model.env = {"TP": "2"}
+    if entrypoint_only:
+        version = server.inference_backend.version_configs.root["nightly"]
+        version.entrypoint = "vllm serve --tensor-parallel-size=2"
+        version.run_command = None
+    else:
+        server._model.run_command = (
+            "{{model_path}} --tensor-parallel-size={{TP}} --pp 1"
+        )
+        server._model.env = {"TP": "2"}
     server._worker.id = worker_id
     server._get_configured_image = MagicMock(return_value="test/vllm")
     server._get_serving_port = MagicMock(return_value=40000)
@@ -368,15 +379,17 @@ def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
     server._set_cache_env = MagicMock()
     monkeypatch.setattr(InferenceServer, "_get_configured_env", lambda self: {})
 
+    master_port = str(server._model_instance.ports[2])
     server._start()
     launch = server._create_workload.call_args.kwargs
-    argv = launch["command_args"]
+    argv = launch["command"] + launch["command_args"]
     assert "--tensor-parallel-size=2" in argv
     assert "--tensor-parallel-size" not in argv
     assert "--data-parallel-size" not in argv
     assert "--data-parallel-rpc-port" not in argv
     assert _argument_value(argv, "--nnodes") == "2"
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--master-port") == master_port
     assert ("--headless" in argv) is (worker_id == 2)
     assert "VLLM_DP_MASTER_PORT" not in launch["env"]
     assert "VLLM_PORT" not in launch["env"]
@@ -389,6 +402,8 @@ def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
         ("--pp 4", [], (None, 4)),
         ("--tensor_parallel_size 2", ["--pp=2"], (2, 2)),
         ("--tp 2", ["--tensor-parallel-size=4"], (4, None)),
+        ("-pcp=4", [], (None, None)),
+        ("-pcp=4", ["--prefill-context-parallel-size=1"], (4, None)),
         ("--served-model-name='model --tp 2'", [], (4, None)),
     ],
 )
@@ -403,6 +418,185 @@ def test_single_node_auto_tp_respects_command(command, parameters, expected):
     argv, _ = server._build_command_args(40000, False)
     parallelism = parse_user_parallelism(argv, last_wins=True, tokenized=True)
     assert (parallelism.tp, parallelism.pp) == expected
+
+
+@pytest.mark.parametrize("mode", ["external", "hybrid", "multi-port-external"])
+def test_managed_vllm_keeps_parallel_aliases_for_workload_builder(mode):
+    from gpustack.schemas.models import DistributedServers
+
+    server = _vllm_server(None, 1)
+    server._model_instance.distributed_servers = DistributedServers(workloads=[])
+    server._model_instance.gpu_indexes = [0, 1, 2, 3]
+    server._model.run_command = "serve {{model_path}} --tp=1"
+    user = [f"--data-parallel-{mode}-lb", "--dp=2", "--tp", "2"]
+    server._model.backend_parameters = user
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    expected = ["serve", "/weights", "--tp=1", *user]
+    assert argv[: len(expected)] == expected
+    assert injected == ["--tp=1", *argv[len(expected) :]]
+
+
+@pytest.mark.parametrize(
+    "short,long",
+    [
+        ("--tp", "--tensor-parallel-size"),
+        ("--pp", "--pipeline-parallel-size"),
+        ("--dp", "--data-parallel-size"),
+        ("--dpl", "--data-parallel-size-local"),
+        ("--pcp", "--prefill-context-parallel-size"),
+    ],
+)
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("options", [[], ["--omni"]])
+def test_legacy_vllm_parallel_options_keep_command_and_user_order(
+    short, long, inline, options
+):
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    command = f"{short}=1" if inline else f"{short} 1"
+    override = f"{short} 2" if inline else f"{short}=2"
+    prefix = {"--pcp": ["-tp=1"], "--dpl": ["-dp=2"]}.get(short, [])
+    server._model.run_command = " ".join(["serve", "{{model_path}}", *prefix, command])
+    server._model.backend_parameters = [*options, override]
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    default = [f"{long}=1"] if inline else [long, "1"]
+    user = [long, "2"] if inline else [f"{long}=2"]
+    expected = ["serve", "/weights", *prefix, *default, *options, *user]
+    assert argv[: len(expected)] == expected
+    assert injected == [*prefix, *default, *argv[len(expected) :]]
+    assert server._model.backend_parameters == [*options, override]
+
+
+@pytest.mark.parametrize("executable", ["/usr/bin/vllm", "gpustack-vllm-kv-events"])
+def test_legacy_vllm_only_expands_exact_double_dash_parallel_options(executable):
+    server = _vllm_server(None, 1)
+    server._model.run_command = (
+        "serve {{model_path}} -tp=1 --pp=1 --chat-template='text --dp=3'"
+    )
+    server._model.backend_parameters = [
+        "--dp-extra=1",
+        "--tensor_parallel_size=2",
+        "--",
+        "--tp=3",
+    ]
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=[executable])
+    assert argv[2:9] == [
+        "-tp=1",
+        "--pipeline-parallel-size=1",
+        "--chat-template=text --dp=3",
+        "--dp-extra=1",
+        "--tensor_parallel_size=2",
+        "--",
+        "--tp=3",
+    ]
+
+
+@pytest.mark.parametrize(
+    "layout,defaults",
+    [
+        (["--tensor-parallel-size=1", "--pipeline-parallel-size", "2"], []),
+        (["--tp", "1"], []),
+        (["--pp=2"], []),
+        (["--dp=2"], []),
+        (["--pcp=2"], []),
+        ([], ["--tensor-parallel-size", "2"]),
+    ],
+)
+def test_omni_custom_executable_respects_command_parallelism(layout, defaults):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1, backend="vendor-vllm")
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.run_command = "serve {{model_path}} " + " ".join(layout)
+    entrypoint = server.inference_backend.get_container_entrypoint("nightly")
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=entrypoint)
+
+    expected = ["serve", "/weights", *layout, "--omni", *defaults]
+    assert argv[: argv.index("--host")] == expected
+    assert injected == argv[2:]
+
+
+@pytest.mark.parametrize("pcp", ["--pcp=2", "--prefill-context-parallel-size 2"])
+def test_omni_custom_executable_user_pcp_skips_auto_tp(pcp):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1, backend="vendor-vllm")
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.backend_parameters = [pcp]
+    entrypoint = server.inference_backend.get_container_entrypoint("nightly")
+
+    argv, injected = server._build_command_args(40000, False, entrypoint=entrypoint)
+
+    host = argv.index("--host")
+    assert argv[:host] == ["serve", "/weights", "--omni", *shlex.split(pcp)]
+    assert injected == ["--omni", *argv[host:]]
+
+
+@pytest.mark.parametrize("options", [[], ["--omni"]])
+def test_legacy_vllm_preserves_custom_executable_options(options):
+    server = _vllm_server(None, 1)
+    server._model.backend_parameters = [*options, "--tp=1"]
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vendor-vllm"])
+    assert "--tp=1" in argv
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        (
+            "--tp=1 --pp 2",
+            ["--tensor-parallel-size=1", "--pipeline-parallel-size", "2"],
+        ),
+        ("--tensor-parallel-size=1 -pp 2", ["--tensor-parallel-size=1", "-pp", "2"]),
+        ("--pp=2", ["--pipeline-parallel-size=2"]),
+        ("--dp=2", ["--data-parallel-size=2"]),
+        ("--pcp=2", ["--prefill-context-parallel-size=2"]),
+    ],
+)
+def test_omni_command_parallelism_prevents_extra_auto_tp(command, expected):
+    from gpustack.schemas.models import CategoryEnum
+
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.categories = [CategoryEnum.IMAGE]
+    server._model.run_command = "serve {{model_path}} " + command
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert argv[: argv.index("--host")] == ["serve", "/weights", *expected, "--omni"]
+
+
+def test_omni_command_local_dp_alone_preserves_auto_tp():
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.run_command = "serve {{model_path}} --dpl=1"
+    server._model.backend_parameters = ["--omni"]
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert "--data-parallel-size-local=1" in argv
+    assert _argument_value(argv, "--tensor-parallel-size") == "2"
+
+
+def test_omni_template_and_local_replica_option_preserve_auto_tp():
+    server = _vllm_server(None, 1)
+    server._model_instance.gpu_indexes = [0, 1]
+    server._model.run_command = "serve {{model_path}} --chat-template='text --tp=1'"
+    server._model.backend_parameters = ["--omni", "--omni-dp-size-local=1"]
+
+    argv, _ = server._build_command_args(40000, False, entrypoint=["vllm"])
+
+    assert "--chat-template=text --tp=1" in argv
+    assert "--omni-dp-size-local=1" in argv
+    assert _argument_value(argv, "--tensor-parallel-size") == "2"
 
 
 @pytest.mark.parametrize("reserved", [None, (40004, 1), (40005, 10), (40004, 10)])
@@ -429,11 +623,16 @@ def test_command_cannot_enable_dp_without_its_reserved_ports(reserved):
     assert "--tensor-parallel-size" not in argv
 
 
-@pytest.mark.parametrize("command", ["--dp=2", "--data_parallel_size {{DP}}"])
+@pytest.mark.parametrize("command", ["--dp=2", "--data_parallel_size {{DP}}", None])
 def test_ray_rejects_command_dp_without_a_reserved_rpc_port(command):
     server = _vllm_server("ray", 1)
     server._model.backend_parameters = ["--distributed-executor-backend=ray"]
-    server._model.run_command = "{{model_path}} --tp=1 " + command
+    if command:
+        server._model.run_command = "{{model_path}} --tp=1 " + command
+    else:
+        version = server.inference_backend.version_configs.root["nightly"]
+        version.entrypoint = "vllm serve -dp=2"
+        version.run_command = None
     server._model.env = {"DP": "2"}
     mi = server._model_instance
     mi.ports = [40000, 40004]
@@ -442,7 +641,10 @@ def test_ray_rejects_command_dp_without_a_reserved_rpc_port(command):
         ValueError, match="RPC port.*literal integer in backend_parameters"
     ):
         server._build_command_args(
-            mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+            mi.port,
+            True,
+            entrypoint=server._get_configured_entrypoint(),
+            deployment_metadata=mi.get_deployment_metadata(1),
         )
 
 
@@ -470,6 +672,28 @@ def test_ray_dp_uses_effective_parallelism(command, parameter, ports, rpc_port):
     )
 
 
+@pytest.mark.parametrize("executor", ["mp", "ray"])
+def test_entrypoint_prefill_parallelism_uses_both_workers(executor):
+    server = _vllm_server(executor, 1)
+    server._model.backend_parameters = [f"--distributed-executor-backend={executor}"]
+    version = server.inference_backend.version_configs.root["nightly"]
+    version.entrypoint = "vllm serve -pcp=2"
+    version.run_command = None
+    mi = server._model_instance
+    argv, _ = server._build_command_args(
+        mi.port,
+        True,
+        entrypoint=server._get_configured_entrypoint(),
+        deployment_metadata=mi.get_deployment_metadata(1),
+    )
+    assert "--pipeline-parallel-size" not in argv
+    if executor == "mp":
+        assert _argument_value(argv, "--tensor-parallel-size") == "1"
+        assert _argument_value(argv, "--nnodes") == "2"
+    else:
+        assert "--tensor-parallel-size" not in argv
+
+
 def test_single_node_ray_command_dp_needs_no_cross_worker_port():
     server = _vllm_server("ray", 1)
     server._model.backend_parameters = ["--distributed-executor-backend=ray"]
@@ -480,7 +704,7 @@ def test_single_node_ray_command_dp_needs_no_cross_worker_port():
     mi.ports = [mi.port]
 
     argv, _ = server._build_command_args(mi.port, False)
-    assert "--dp=2" in argv
+    assert "--data-parallel-size=2" in argv
     assert "--data-parallel-rpc-port" not in argv
 
 
@@ -565,11 +789,18 @@ def test_follower_gets_headless_by_default():
         (['-dph', '--no-data-parallel-hybrid-lb'], True),
         (['--no-data-parallel-hybrid-lb', '-dph'], False),
         (['--data_parallel_hybrid_lb', '--no_data_parallel_hybrid_lb'], True),
-        (['--data-parallel-start-rank=8', '--no-data-parallel-hybrid-lb'], True),
+        (['--no_data_parallel_hybrid_lb', '-dph'], False),
     ],
 )
-def test_follower_headless_follows_explicit_hybrid_flag_order(parameters, headless):
+def test_topology_and_follower_follow_explicit_hybrid_flag_order(parameters, headless):
+    assert vllm_lb_mode(parameters) == ('internal' if headless else 'hybrid')
     assert ('--headless' in _dp_only_mp_arguments(parameters)) is headless
+
+
+def test_start_rank_implies_hybrid_topology_but_not_an_explicit_follower_flag():
+    parameters = ['--data-parallel-start-rank=8', '--no-data-parallel-hybrid-lb']
+    assert vllm_lb_mode(parameters) == 'hybrid'
+    assert '--headless' in _dp_only_mp_arguments(parameters)
 
 
 @pytest.mark.parametrize(
@@ -817,6 +1048,30 @@ def test_nested_dp_2_pp_2():
     # vLLM derives DP rank from node_rank // nnodes_within_dp internally;
     # we surface it here for diagnostics but do not emit --data-parallel-start-rank.
     assert follower2.start_rank == 1
+
+
+@pytest.mark.parametrize("worker_id", [1, 2, 3, 4])
+def test_nested_mp_uses_leader_dp_address(worker_id):
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    server = _vllm_server("mp", worker_id)
+    mi = server._model_instance
+    mi.distributed_servers.subordinate_workers = [
+        ModelInstanceSubordinateWorker(worker_id=i, gpu_indexes=[0]) for i in (2, 3, 4)
+    ]
+    # Each DP rank spans two single-GPU workers.
+    server._model.backend_parameters.extend(["--tp=1", "--pp=2", "--dp=2"])
+
+    argv, _ = server._build_command_args(
+        mi.port, True, deployment_metadata=mi.get_deployment_metadata(worker_id)
+    )
+
+    assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--nnodes") == "4"
+    assert _argument_value(argv, "--master-addr") == mi.worker_ip
+    assert _argument_value(argv, "--master-port") == str(mi.ports[2])
+    assert _argument_value(argv, "--data-parallel-address") == mi.worker_ip
+    assert _argument_value(argv, "--data-parallel-rpc-port") == str(mi.ports[1])
 
 
 def test_nested_rejects_non_divisible_nnodes():

@@ -7,7 +7,6 @@ from sqlalchemy import BigInteger, Column, Integer
 from sqlmodel import Field, SQLModel
 from gpustack.mixins.active_record import ActiveRecordMixin
 
-
 # Largest value the BIGINT usage quantity columns hold on every supported
 # database. Quantities derived from client or reporter input are clamped to
 # it: one out-of-range value would fail the whole usage flush batch.
@@ -20,6 +19,7 @@ class OperationEnum(str, Enum):
     EMBEDDING = "embedding"
     RERANK = "rerank"
     IMAGE_GENERATION = "image_generation"
+    VIDEO_GENERATION = "video_generation"
     AUDIO_SPEECH = "audio_speech"
     AUDIO_TRANSCRIPTION = "audio_transcription"
 
@@ -81,19 +81,35 @@ class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
     request_count: int = Field(
         default=..., sa_column=Column(BigInteger, nullable=False)
     )
-    # Media generation units — see ``ImageRequestParams`` and
-    # ``compute_image_usage`` in ``gpustack/schemas/images.py`` for how they
-    # are derived. Image generation is metered per image and per pixel, not
-    # per token, so these are the quantities that make an
-    # ``image_generation`` row meaningful; they stay 0 for text operations.
-    image_count: int = Field(
+    # Generic physical-unit media columns, disambiguated by ``operation``:
+    # - ``image_generation``: ``media_count`` (images), ``media_pixels`` (total pixels)
+    # - ``video_generation``: ``media_count`` (clips), ``output_duration_ms`` (total ms),
+    #   ``unknown_duration_requests`` (successful clips with unmeasured duration)
+    # - ``audio_speech``: ``input_characters`` (TTS Unicode characters)
+    # - ``audio_transcription``: ``input_duration_ms`` (STT ms),
+    #   ``unknown_duration_requests`` (successful transcriptions with unmeasured duration)
+    # All stay 0 for text operations.
+    media_count: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
-    # Sum of width x height over every generated image. 0 when the request
-    # did not carry a parseable ``size`` (e.g. ``auto``); ``image_count`` is
-    # still authoritative then.
-    image_pixel_count: int = Field(
+    media_pixels: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    output_duration_ms: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    input_duration_ms: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    input_characters: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
+    )
+    unknown_duration_requests: int = Field(
         default=0,
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )

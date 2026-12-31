@@ -103,7 +103,7 @@ class RuntimeMetric(_StrictModel):
 
 class HardwareMetric(_StrictModel):
     family: str = Field(pattern=r'^worker_[A-Za-z0-9_]+$')
-    kind: Literal['gauge']
+    kind: Literal['gauge', 'counter']
     unit: str
     query_profile: str = 'hardware_gauge'
     minimum: Optional[FiniteFloat] = None
@@ -118,6 +118,8 @@ class HardwareMetric(_StrictModel):
             and self.minimum > self.maximum
         ):
             raise ValueError('Invalid sensor bounds')
+        if self.kind == 'counter' and not self.family.endswith('_total'):
+            raise ValueError('Hardware counter family must end with _total')
         return self
 
 
@@ -188,6 +190,11 @@ _PROFILE_VARIABLES = {
         },
     },
     ('hardware', 'gauge'): {'sample': {'selector', 'freshness_seconds'}},
+    ('hardware', 'counter'): {
+        'rate': {'selector', 'window_seconds'},
+        'increase': {'selector', 'window_seconds'},
+        'window_rate': {'expression', 'window_seconds'},
+    },
     ('gateway', 'histogram'): {
         'rate': {'family', 'selector', 'window_seconds'},
         'increase': {'family', 'selector', 'window_seconds'},
@@ -262,6 +269,7 @@ class MonitoringQueries(_StrictModel):
             ('counter', 'counter', 'engine'),
             ('histogram', 'histogram', 'engine'),
             ('hardware_gauge', 'gauge', 'hardware'),
+            ('hardware_counter', 'counter', 'hardware'),
         ):
             self._profile(name, kind, scope)
 

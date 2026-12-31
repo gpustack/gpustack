@@ -673,3 +673,44 @@ def test_provider_dashboard_json_matches_declaration():
         if uid.startswith("gpustack-") and uid not in platform and uid not in declared
     )
     assert not orphans, f"dashboards nothing declares: {orphans}"
+
+
+@pytest.mark.parametrize("helm", [False, True])
+def test_external_trace_queries_preserve_the_worker_export_endpoint(
+    tmp_path, monkeypatch, helm
+):
+    from gpustack.config.config import worker_trace_endpoint
+
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    if helm:
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kube-api")
+    else:
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path),
+        gateway_mode="disabled",
+        trace_otlp_endpoint="collector:4317",
+        trace_query_url="http://tempo:3200",
+    )
+    assert worker_trace_endpoint(cfg) == "collector:4317"
+    cfg.trace_query_url = None
+    assert worker_trace_endpoint(cfg) == "collector:4317"
+    cfg.trace_ingest_url = "https://tempo:4318/v1/traces"
+    assert worker_trace_endpoint(cfg) is None
+
+
+def test_worker_trace_port_only_changes_the_upload_destination(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("GPUSTACK_WORKER_TRACE_INGEST_PORT", "31082")
+    cfg = Config(
+        data_dir=str(tmp_path / "worker-data"),
+        server_url="http://gpustack-server.default.svc:30080",
+        token="registration-token",
+    )
+    assert not cfg.use_trace_ingest_service()
+    assert cfg.get_worker_trace_url() == "http://gpustack-server.default.svc:31082"
+    assert cfg.get_server_url() == "http://gpustack-server.default.svc:30080"
+    cfg.server_url = "https://control.example"
+    assert cfg.get_worker_trace_url() == "https://control.example"
+    cfg.worker_trace_ingest_port = None
+    assert cfg.get_worker_trace_url() == cfg.get_server_url()

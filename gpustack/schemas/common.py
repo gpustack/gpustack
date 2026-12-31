@@ -1,8 +1,10 @@
 from datetime import timezone, datetime
 import json
+import math
 from typing import (
     Annotated,
     Any,
+    Callable,
     ClassVar,
     Generic,
     List,
@@ -25,8 +27,10 @@ T = TypeVar("T", bound=BaseModel)
 
 # SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
 # as "all" only bind positive IDs to the database.
-DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
-DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
+MAX_DATABASE_ID = 2**31 - 1
+MIN_DATABASE_ID = -(2**31)
+DatabaseIdOrAll = Annotated[int, Field(le=MAX_DATABASE_ID)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=MIN_DATABASE_ID)]
 
 
 class PublicFields:
@@ -172,6 +176,79 @@ class NullToEmptyString(sa.TypeDecorator):
         return value
 
 
+class PreSerializedJSON:
+    """Wrapper for a JSON string already serialized off the event loop via pydantic-core."""
+
+    __slots__ = ("raw_json",)
+
+    def __init__(self, raw_json: str):
+        self.raw_json = raw_json
+
+
+def has_non_finite_float(obj: Any) -> bool:
+    """Return True if ``obj`` contains ``NaN`` or ``Infinity`` float values."""
+    obj_type = type(obj)
+    if obj_type is float:
+        return not math.isfinite(obj)
+    if obj_type is int or obj_type is str or obj_type is bool or obj is None:
+        return False
+    if obj_type is list or obj_type is tuple:
+        for item in obj:
+            if has_non_finite_float(item):
+                return True
+        return False
+    if obj_type is dict:
+        for val in obj.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    if isinstance(obj, BaseModel):
+        for val in obj.__dict__.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    return False
+
+
+def _dump_pydantic_column_json(
+    adapter: TypeAdapter,
+    value: Any,
+    pydantic_type: Any,
+    is_direct_type: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    exclude_unset: bool,
+) -> Optional[str]:
+    """Serialize directly to a JSON string via pydantic-core, avoiding
+    intermediate Python dicts/lists and pure-Python ``json.dumps``."""
+    value_to_dump = (
+        value
+        if (is_direct_type and isinstance(value, pydantic_type))
+        else adapter.validate_python(value)
+    )
+    # Reject NaN/Infinity explicitly rather than letting pydantic-core coerce
+    # them into JSON null (which breaks required float fields on readback).
+    if has_non_finite_float(value_to_dump):
+        raise ValueError("Out of range float values are not JSON compliant")
+    try:
+        if isinstance(value_to_dump, BaseModel):
+            return value_to_dump.model_dump_json(
+                by_alias=True,
+                exclude_defaults=exclude_defaults,
+                exclude_none=exclude_none,
+                exclude_unset=exclude_unset,
+            )
+        return adapter.dump_json(
+            value_to_dump,
+            by_alias=True,
+            exclude_defaults=exclude_defaults,
+            exclude_none=exclude_none,
+            exclude_unset=exclude_unset,
+        ).decode("utf-8")
+    except (TypeError, ValueError):
+        return None
+
+
 def _dump_pydantic_column_value(
     adapter: TypeAdapter,
     value: Any,
@@ -218,6 +295,7 @@ def pydantic_column_type(  # noqa: C901
     exclude_defaults: bool = False,
     exclude_none: bool = False,
     exclude_unset: bool = False,
+    null_factory: Optional[Callable[[], T]] = None,
 ):
     _adapter: Optional[TypeAdapter] = None
     _is_direct_type = isinstance(pydantic_type, type)
@@ -241,10 +319,21 @@ def pydantic_column_type(  # noqa: C901
         def bind_processor(self, dialect):
             impl_processor = self.impl.bind_processor(dialect)
             dumps = self.json_encoder.dumps
+            use_direct_json = (
+                self.json_encoder is json
+                and getattr(dialect, "_json_serializer", None) is None
+            )
 
             def process(value: T):
-                if value is not None:
-                    value = _dump_pydantic_column_value(
+                if value is None or value is JSON.NULL:
+                    return impl_processor(value) if impl_processor else dumps(value)
+                if isinstance(value, PreSerializedJSON):
+                    if use_direct_json:
+                        return value.raw_json
+                    dumped = json.loads(value.raw_json)
+                    return impl_processor(dumped) if impl_processor else dumps(dumped)
+                if use_direct_json:
+                    serialized = _dump_pydantic_column_json(
                         _get_adapter(),
                         value,
                         pydantic_type,
@@ -253,18 +342,29 @@ def pydantic_column_type(  # noqa: C901
                         exclude_none,
                         exclude_unset,
                     )
-                return impl_processor(value) if impl_processor else dumps(value)
+                    if serialized is not None:
+                        return serialized
+                dumped = _dump_pydantic_column_value(
+                    _get_adapter(),
+                    value,
+                    pydantic_type,
+                    _is_direct_type,
+                    exclude_defaults,
+                    exclude_none,
+                    exclude_unset,
+                )
+                return impl_processor(dumped) if impl_processor else dumps(dumped)
 
             return process
 
-        def result_processor(self, dialect, coltype) -> T:
+        def result_processor(self, dialect, coltype) -> Callable[[Any], Optional[T]]:
             impl_processor = self.impl.result_processor(dialect, coltype)
 
             def process(value):
                 if impl_processor:
                     value = impl_processor(value)
                 if value is None:
-                    return None
+                    return null_factory() if null_factory is not None else None
                 return _get_adapter().validate_python(value)
 
             return process

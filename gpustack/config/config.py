@@ -6,7 +6,7 @@ import secrets
 import socket
 import uuid
 from enum import Enum
-from typing import Any, List, Literal, Optional, Dict
+from typing import Any, Callable, List, Literal, Optional, Dict
 from urllib.parse import urlparse
 
 import httpx
@@ -48,6 +48,7 @@ from gpustack.schemas.workers import (
 )
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.schemas.config import (
+    GatewayWatchIsolationEnum,
     ModelInstanceProxyModeEnum,
     PredefinedConfig,
     PredefinedConfigNoDefaults,
@@ -210,6 +211,7 @@ class Config(WorkerConfig, BaseSettings):
         service_discovery_name: Name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.
         gateway_mode: Gateway deployment mode. Options are 'auto', 'embedded', 'incluster', 'external', 'disabled'. Default is 'auto'.
         gateway_kubeconfig: Path to the kubeconfig file for gateway. Only used when gateway_mode is 'external'.
+        gateway_watch_isolation: Keep the server's /v2 API route out of the inference Wasm filters. Options are 'auto' (default: on when the gateway is Higress >= 2.2.8), 'on', 'off'.
         gateway_concurrency: Number of concurrent connections for the embedded gateway. Default is 16.
         gateway_namespace: The namespace where the gateway component is deployed.
         namespace: Kubernetes namespace for GPUStack to deploy gateway routing rules and model instances.
@@ -358,10 +360,10 @@ class Config(WorkerConfig, BaseSettings):
     # with or without the ``cas:`` namespace prefix, so most CAS
     # servers in the wild work without extra tuning.
     cas_server_url: Optional[str] = None  # e.g. https://cas.example.com/cas
-    # Defaults to ``{server_external_url}/auth/cas/callback`` at request
-    # time when unset, but the ``service`` parameter sent to CAS must
-    # match what's registered on the CAS server, so allow an override
-    # for deployments fronted by a proxy that rewrites paths.
+    # Required unless ``server_external_url`` is set; when unset, the CAS
+    # ``service`` URL is built as ``{server_external_url}/auth/cas/callback``.
+    # The value must match what is registered on the CAS server and is never
+    # derived from request headers.
     cas_callback_url: Optional[str] = None
     # CAS 3.0 ``/p3/serviceValidate`` returns ``<cas:attributes>``;
     # CAS 2.0 ``/serviceValidate`` returns only ``<cas:user>``. We
@@ -386,6 +388,10 @@ class Config(WorkerConfig, BaseSettings):
     gateway_concurrency: int = 16
     gateway_plugin_server_url: Optional[str] = None
     gateway_ingress_class: str = "higress"
+    # Server only: the /v2 API route's isolation from the inference Wasm
+    # filters (see gpustack.gateway.ensure_watch_isolation_resources). A
+    # Worker gateway never carries that route.
+    gateway_watch_isolation: GatewayWatchIsolationEnum = GatewayWatchIsolationEnum.auto
     # CIDR networks of the proxies deployed in front of the gateway.
     # ``client_ip_getter`` walks X-Forwarded-For from the right and skips
     # entries inside these networks (addresses trusted proxies appended);
@@ -406,6 +412,10 @@ class Config(WorkerConfig, BaseSettings):
     shuihua_api_base_url: str = "https://hub.do.top"
 
     disable_builtin_observability: bool = False
+    # Deployment capabilities. External destinations are configured separately
+    # in Settings and must never replace the internal receiver or its TLS keys.
+    managed_trace_export: bool = False
+    managed_log_export: bool = False
     log_otlp_endpoint: Optional[str] = Field(default=None, repr=False)
     log_otlp_authorization: Optional[SecretStr] = Field(default=None, repr=False)
     log_otlp_ca_file: Optional[str] = None
@@ -420,6 +430,9 @@ class Config(WorkerConfig, BaseSettings):
     trace_query_tls_dir: Optional[str] = None
     trace_otlp_tls_dir: Optional[str] = None
     trace_ingest_url: Optional[str] = None
+    trace_ingest_port: int = Field(default=30082, gt=0, le=65535)
+    # In-release Helm Workers contact the Server service without using Ingress.
+    worker_trace_ingest_port: Optional[int] = Field(default=None, gt=0, le=65535)
     builtin_tempo_otlp_listen_address: str = "127.0.0.1"
     builtin_tempo_otlp_port: int = Field(default=4317, gt=0, le=65535)
     builtin_tempo_otlp_http_port: int = Field(default=4318, gt=0, le=65535)
@@ -462,10 +475,12 @@ class Config(WorkerConfig, BaseSettings):
 
     _set_worker_fields = {}
     _derive_gateway_token = None
+    _derive_gateway_metrics_token = None
     _derive_gateway_hop_marker = None
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
     _data_dir_was_fresh = False
+    _deployment_fields: frozenset[str] = frozenset()
     _local_trace_proxy_endpoint: Optional[str] = None
 
     model_config = SettingsConfigDict(
@@ -475,7 +490,14 @@ class Config(WorkerConfig, BaseSettings):
         hide_input_in_errors=True,
     )
 
+    def model_post_init(self, context: Any) -> None:
+        # Capture CLI, YAML and BaseSettings environment inputs before validators
+        # and initialization assign derived values (including auth aliases).
+        self._deployment_fields = frozenset(self.model_fields_set)
+
     def __init__(self, **values):
+        if {"system_settings_key", "GPUSTACK_SYSTEM_SETTINGS_KEY"} & values.keys():
+            raise ValueError("Supply GPUSTACK_SYSTEM_SETTINGS_KEY via the environment")
         super().__init__(**values)
         self._set_worker_fields = self.model_dump(
             exclude_defaults=True,
@@ -554,8 +576,13 @@ class Config(WorkerConfig, BaseSettings):
         if self.proxy_mode is None:
             self.proxy_mode = ModelInstanceProxyModeEnum.WORKER
 
+        # Keep this label stable to preserve deployed forwarding credentials.
         self._derive_gateway_token = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-metrics-push", hashlib.sha256
+        ).hexdigest()
+        # Reporting authority must never be attached to forwarded client requests.
+        self._derive_gateway_metrics_token = hmac.new(
+            self.jwt_secret_key.encode(), b"gateway-metrics-report", hashlib.sha256
         ).hexdigest()
         # This marker only continues gateway tracing context. A separate,
         # domain-separated value keeps it from authorizing metrics, identity,
@@ -671,6 +698,63 @@ class Config(WorkerConfig, BaseSettings):
             self.log_query_url and urlparse(self.log_query_url).scheme == "https"
         ):
             raise ValueError("Log query authentication and custom CAs require HTTPS")
+        return self
+
+    @field_validator("cas_callback_url")
+    @classmethod
+    def _validate_cas_callback_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip()
+        if not value:
+            return None
+        try:
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("cas_callback_url must be a valid HTTP(S) URL") from None
+        return value
+
+    def uses_chart_trace_receiver(self) -> bool:
+        """Recognize the chart's internal mTLS pair, not an external collector."""
+        name = "alloy" if self.managed_trace_export else "tempo"
+        tls_dir = "alloy-tls" if self.managed_trace_export else "tempo-query-tls"
+        endpoint = self.trace_otlp_endpoint or ""
+        return bool(
+            re.fullmatch(
+                rf"[a-z0-9-]+-{name}\.[a-z0-9-]+\.svc\.[a-z0-9.-]+:4317", endpoint
+            )
+            and self.trace_ingest_url == f"https://{endpoint[:-5]}:4318/v1/traces"
+            and self.trace_otlp_tls_dir == f"/etc/gpustack/{tls_dir}"
+        )
+
+    @model_validator(mode="after")
+    def validate_managed_exports(self):
+        if self.managed_log_export and (
+            self.log_otlp_endpoint
+            or self.log_otlp_authorization
+            or self.log_otlp_ca_file
+        ):
+            raise ValueError("managed_log_export conflicts with direct log export")
+        if self.managed_trace_export and (
+            self.disable_tracing
+            or self.trace_advertise_endpoint
+            or (
+                (
+                    self.trace_otlp_endpoint
+                    or self.trace_ingest_url
+                    or self.trace_otlp_tls_dir
+                )
+                and not self.uses_chart_trace_receiver()
+            )
+        ):
+            raise ValueError(
+                "managed_trace_export requires built-in tracing without a direct receiver"
+            )
         return self
 
     @field_validator("trusted_proxy_cidrs")
@@ -1081,6 +1165,7 @@ class Config(WorkerConfig, BaseSettings):
 
     def init_auth(self):
         if self.oidc_issuer:
+            self._validate_oidc_issuer_config(self.oidc_issuer)
             self.external_auth_type = AuthProviderEnum.OIDC
             self.openid_configuration = get_openid_configuration(
                 self.oidc_issuer,
@@ -1095,10 +1180,62 @@ class Config(WorkerConfig, BaseSettings):
                     or bool(self.insecure_tls)
                 ),
             )
+            discovered_issuer = (
+                self.openid_configuration.get("issuer")
+                if isinstance(self.openid_configuration, dict)
+                else None
+            )
+            self._validate_oidc_issuer_config(discovered_issuer)
         elif self.saml_idp_server_url:
             self.external_auth_type = AuthProviderEnum.SAML
         elif self.cas_server_url:
             self.external_auth_type = AuthProviderEnum.CAS
+            self._validate_cas_callback_config()
+
+    def _validate_oidc_issuer_config(self, issuer: Optional[str]) -> None:
+        """Reject tenant-independent templated OIDC issuers.
+
+        Endpoints such as Microsoft Entra ID ``/common/`` advertise an issuer
+        template containing ``{tenantid}`` that accepts tokens from arbitrary
+        external tenants when the IdP app is multi-tenant. Require a concrete
+        single-tenant issuer URL instead.
+        """
+        if isinstance(issuer, str) and "{tenantid}" in issuer.lower():
+            raise ValueError(
+                "Multi-tenant OIDC issuer templates containing '{tenantid}' "
+                "are not supported. Configure a tenant-specific '--oidc-issuer' "
+                "URL (for example, "
+                "'https://login.microsoftonline.com/<tenant-id>/v2.0')."
+            )
+
+    def _validate_cas_callback_config(self) -> None:
+        """Require an operator-configured CAS callback or external URL.
+
+        The CAS ``service`` parameter binds a service ticket to this server
+        and must come from static configuration rather than request headers.
+        """
+        external_url = (self.server_external_url or "").strip()
+        if not self.cas_callback_url and not external_url:
+            raise ValueError(
+                "CAS authentication requires either 'cas_callback_url' or "
+                "'server_external_url' to be configured."
+            )
+        if external_url:
+            try:
+                validate_http_url(
+                    external_url,
+                    allowed_schemes=("http", "https"),
+                    allow_credentials=False,
+                    allow_query=False,
+                    allow_fragment=False,
+                    allow_port_zero=False,
+                    max_length=None,
+                )
+            except URLSecurityError:
+                raise ValueError(
+                    "server_external_url must be a valid HTTP(S) URL when used "
+                    "with CAS authentication."
+                ) from None
 
     @staticmethod
     def get_data_dir():
@@ -1246,6 +1383,28 @@ class Config(WorkerConfig, BaseSettings):
         """Return the explicitly configured Loki query endpoint."""
         return self.log_query_url
 
+    def use_trace_ingest_service(self) -> bool:
+        """Run a sibling HTTP receiver only where the gateway can route to it."""
+        return bool(
+            os.getenv("GPUSTACK_RUN_DIR")
+            and not self._is_worker()
+            and self.gateway_mode
+            in (GatewayModeEnum.embedded, GatewayModeEnum.incluster)
+            and self.get_trace_ingest_url()
+        )
+
+    def get_worker_trace_url(self) -> str:
+        """The embedded Worker normally bypasses the gateway's HTTP routes."""
+        if self.use_trace_ingest_service():
+            return f"http://127.0.0.1:{self.trace_ingest_port}"
+        if self.server_url and self.worker_trace_ingest_port:
+            # Only the internal HTTP service has a separate receiver port.
+            # HTTPS Workers must use the gateway for TLS termination.
+            url = httpx.URL(self.server_url)
+            if url.scheme == "http":
+                return str(url.copy_with(port=self.worker_trace_ingest_port))
+        return self.get_server_url()
+
     def get_trace_ingest_url(self) -> Optional[str]:
         """Return the platform OTLP/HTTP receiver used by authenticated Worker ingest."""
         if self.disable_tracing:
@@ -1253,6 +1412,8 @@ class Config(WorkerConfig, BaseSettings):
         if self.trace_ingest_url:
             return self.trace_ingest_url
         if self.use_builtin_tempo():
+            if self.managed_trace_export:
+                return "https://127.0.0.1:14318/v1/traces"
             return f"https://127.0.0.1:{self.builtin_tempo_otlp_http_port}/v1/traces"
         return None
 
@@ -1264,6 +1425,8 @@ class Config(WorkerConfig, BaseSettings):
         if self._local_trace_proxy_endpoint:
             return self._local_trace_proxy_endpoint
         if self.use_builtin_tempo():
+            if self.managed_trace_export:
+                return "127.0.0.1:14317"
             listen_ip = ipaddress.ip_address(self.builtin_tempo_otlp_listen_address)
             if listen_ip.is_unspecified:
                 host = "::1" if listen_ip.version == 6 else "127.0.0.1"
@@ -1438,6 +1601,9 @@ class Config(WorkerConfig, BaseSettings):
     def get_derived_gateway_token(self) -> str:
         return self._derive_gateway_token
 
+    def get_derived_gateway_metrics_token(self) -> str:
+        return self._derive_gateway_metrics_token
+
     def get_derived_gateway_hop_marker(self) -> str:
         return self._derive_gateway_hop_marker
 
@@ -1495,11 +1661,16 @@ def worker_trace_endpoint(cfg: Optional[Config]) -> Optional[str]:
 def get_cluster_image_name(
     worker_config: Optional[PredefinedConfigNoDefaults],
     cluster_registry: Optional[str] = None,
+    registry_resolver: Optional[Callable[[Config], Optional[str]]] = None,
 ) -> str:
     cfg = get_global_config()
-    registry = determine_default_registry(
-        cluster_registry or cfg.system_default_container_registry
+    # A resolver can explicitly clear a process-local registry override.
+    default_registry = (
+        registry_resolver(cfg)
+        if registry_resolver
+        else cfg.system_default_container_registry
     )
+    registry = determine_default_registry(cluster_registry or default_registry)
     cluster_override = worker_config.image_name_override if worker_config else None
     cluster_repo = worker_config.image_repo if worker_config else None
     cluster_namespace = worker_config.container_namespace if worker_config else None

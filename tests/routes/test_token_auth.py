@@ -997,3 +997,75 @@ async def test_a_request_without_a_key_runs_at_the_users_class():
     assert await _caller_priority(object(), user, None) == 10
     with_key = _api_key(request_priority_class_id=None)
     assert await _caller_priority(object(), user, with_key) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "credential_header",
+    [
+        ("authorization", f"Bearer gpustack_{ACCESS_KEY}_secret"),
+        ("x-api-key", f"gpustack_{ACCESS_KEY}_secret"),
+    ],
+    ids=["bearer-with-cookie", "x-api-key-with-cookie"],
+)
+async def test_form_a_api_key_overrides_session_cookie_in_consumer(
+    monkeypatch, route_policy, credential_header
+):
+    """When both a session cookie and an explicit API key reach /token-auth,
+    the API key determines X-Mse-Consumer."""
+    key_user = _principal(id=7)
+    api_key = _api_key(id=58, user_id=7, access_key=ACCESS_KEY)
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not override an explicit API key")
+    )
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr(
+        "gpustack.api.auth.get_user_from_api_token",
+        AsyncMock(return_value=(key_user, api_key)),
+    )
+
+    header_name, header_val = credential_header
+    req = _request(
+        {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            header_name: header_val,
+            "x-higress-llm-model": MODEL,
+        }
+    )
+    req.cookies = {"gpustack_session": "valid-admin-session-jwt"}
+
+    response = await server_auth(req, session=object())
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+    cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_form_a_invalid_bearer_with_session_cookie_is_rejected(
+    monkeypatch, route_policy
+):
+    """An invalid Bearer key alongside a valid session cookie must fail 401 on
+    non-PUBLIC routes instead of admitting the request under the cookie."""
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not mask an invalid Bearer key")
+    )
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr(
+        "gpustack.api.auth.get_user_from_api_token",
+        AsyncMock(return_value=(None, None)),
+    )
+
+    req = _request(
+        {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            "authorization": "Bearer gpustack_bad_secret",
+            "x-higress-llm-model": MODEL,
+        }
+    )
+    req.cookies = {"gpustack_session": "valid-admin-session-jwt"}
+
+    with pytest.raises(UnauthorizedException):
+        await server_auth(req, session=object())
+
+    cookie_spy.assert_not_awaited()

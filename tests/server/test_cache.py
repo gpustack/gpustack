@@ -8,6 +8,7 @@ from gpustack.logging import TRACE_LEVEL, setup_logging
 from gpustack.server import cache as cache_module
 from gpustack.server.cache import (
     build_cache_key,
+    bypass_locked_cache,
     delete_cache_by_key,
     locked_cached,
     class_key,
@@ -115,6 +116,25 @@ class TestBuildCacheKey:
 
 
 class TestLockedCached:
+    @pytest.mark.asyncio
+    async def test_bypass_is_task_local_and_restores_cache_after_failure(self):
+        class Service:
+            @locked_cached(cache=make_cache())
+            async def fetch(self):
+                return value
+
+        service = Service()
+        value = "cached"
+        assert await service.fetch() == "cached"
+        value = "live"
+        other = asyncio.create_task(service.fetch())
+        with pytest.raises(RuntimeError, match="policy failed"):
+            with bypass_locked_cache():
+                assert await other == "cached"
+                assert await service.fetch() == "live"
+                raise RuntimeError("policy failed")
+        assert await service.fetch() == "cached"
+
     @pytest.mark.asyncio
     async def test_result_is_cached_on_second_call(self):
         call_count = 0
@@ -573,3 +593,93 @@ async def test_cluster_post_commit_hook_invalidates_cached_cluster(monkeypatch):
         coordinator.publish.assert_awaited()
     finally:
         await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_worker_post_commit_hook_evicts_cached_worker():
+    from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
+    from gpustack.server.bus import Event, EventType
+    from gpustack.server.services import (
+        WorkerService,
+        _invalidate_worker_cache_on_commit,
+        get_worker_commit_gen,
+    )
+
+    await global_cache.clear()
+    try:
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 42)
+        worker = Worker(
+            id=42,
+            name="w-42",
+            hostname="w-42",
+            ip="10.0.0.42",
+            ifname="eth0",
+            port=10150,
+            worker_uuid="uuid-42",
+            cluster_id=1,
+            state=WorkerStateEnum.READY,
+            status=WorkerStatus(),
+        )
+        await cache_module.set_cache_by_key(key, worker, ttl=30)
+        assert await global_cache.get(key) is worker
+        gen_before = get_worker_commit_gen(42)
+
+        _invalidate_worker_cache_on_commit(
+            Event(type=EventType.UPDATED, data=worker, id=42)
+        )
+        assert await global_cache.get(key) is None
+        assert get_worker_commit_gen(42) == gen_before + 1
+    finally:
+        await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_locked_cached_skips_store_when_invalidated_during_fetch():
+    """An in-flight cache miss must not write back a stale snapshot after a
+    concurrent invalidation or write-through updates the same key."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class MyService:
+        @locked_cached()
+        async def fetch(self, item_id: int):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+                return "stale"
+            return "fresh"
+
+    svc = MyService()
+    await global_cache.clear()
+    try:
+        task = asyncio.create_task(svc.fetch(7))
+        await started.wait()
+        await delete_cache_by_key(svc.fetch, 7, sync_coordinator=False)
+        release.set()
+
+        assert await task == "stale"
+        key = cache_module.build_cache_key(svc.fetch, 7)
+        assert await global_cache.get(key) is None
+        assert await svc.fetch(7) == "fresh"
+        assert calls == 2
+    finally:
+        await global_cache.clear()
+
+
+def test_is_distributed_cache_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.server.coordinator.local import LocalCoordinator
+
+    monkeypatch.setattr(cache_module, "_coordinator", None)
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(cache_module, "_coordinator", LocalCoordinator())
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(
+        cache_module, "_coordinator", SimpleNamespace(is_distributed=True)
+    )
+    assert cache_module.is_distributed_cache_enabled() is True

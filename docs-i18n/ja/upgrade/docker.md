@@ -30,19 +30,32 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 
 最初に**サーバー**、次に**ワーカー**をアップグレードします。サーバーは、新しいイメージ（特定のバージョンタグまたは `latest` タグ）を取得し、古いコンテナーを削除して、以前と**同じ引数とボリューム**で新しいイメージのコンテナーを起動することでアップグレードします。
 
+!!! note
+
+    デプロイ設定と `GPUSTACK_SYSTEM_SETTINGS_KEY` はデータベースとは別にバックアップしてください。Docker が生成したキーを使う場合は、データボリュームの `<data_dir>/system_settings_key` を保持します。
+
+    ローリングアップグレード中は、設定画面に対応するすべてのサーバーで [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) を指定し、全レプリカで同じキーとデプロイ設定を維持してください。デプロイ設定が停止されていないオンライン設定グループを上書きする場合、新しいレプリカは準備完了になる前に起動を中止します。競合する設定を元に戻して再試行してください。全サーバーの更新後に UI を更新し、読み取り専用を解除します。
+
+    Loki のクエリ URL だけに対応するバージョンに戻す場合、書き込み可能な状態で現行バージョンの設定画面からクエリ用の認証情報を削除してください。設定画面に対応しないバージョンに戻す場合は、ロールバック前に必要な連携をデプロイ設定に戻してください。
+
 ## サーバーのアップグレード { #upgrade-the-server }
+
+組み込みゲートウェイと組み込み Tempo を併用する場合、サーバーはループバックアドレスの TCP ポート `30082` で Worker からトレースを受信します。別のプロセスが使用中の場合は、Worker の認証情報を保護するためサーバーの起動を中止します。アップグレード前に `GPUSTACK_TRACE_INGEST_PORT` に空きポートを指定するか、`GPUSTACK_DISABLE_TRACING=true` で GPUStack が管理するトレースを無効にしてください。受信ポートは外部に公開しないでください。
 
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+`--stop-timeout 60` を付けずに作成した既存のコンテナーは、60 秒の停止タイムアウトを自動的に引き継ぎません。既存コンテナーの停止時には `docker stop -t 60` を指定し、コンテナーを再作成する際に `--stop-timeout 60` を追加してください。
 
 ## ワーカーのアップグレード { #upgrade-the-workers }
 
@@ -69,3 +82,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    同梱の `docker-compose.server.yaml` では、組み込みサービスが正常に終了できるよう GPUStack サーバーサービスに `stop_grace_period: 60s` を設定しています。カスタムの Docker Compose ファイルでも同様に `stop_grace_period: 60s` を設定し、単独の `docker run` デプロイメントでは `--stop-timeout 60` を指定してください。コンテナー内では組み込み PostgreSQL サービスに s6 の `timeout-kill` 上限（`40s`）が設定されているため、`--stop-timeout`、`docker stop -t`、または `stop_grace_period` を引き上げるだけではこの 40 秒の上限は延長されません。

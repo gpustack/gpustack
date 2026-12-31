@@ -1,5 +1,6 @@
 """Read a bounded interval from Loki's native OTLP log store."""
 
+import asyncio
 import json
 import logging
 import ssl
@@ -7,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Literal, Optional, get_args
+from urllib.parse import urlsplit
 
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from gpustack.config.config import Config
 from gpustack.monitoring.prometheus import parse_window
 from gpustack.utils.redaction import redact_text
+from gpustack.utils.url_security import (
+    async_check_host_addresses,
+    validate_resolved_addresses,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,15 +179,32 @@ def _parse_entries(payload: dict) -> List[SystemLogEntry]:
     return sorted(entries, key=lambda entry: entry.timestamp_ns, reverse=True)
 
 
+class _OnlineResolver(aiohttp.resolver.ThreadedResolver):
+    """Recheck the addresses aiohttp actually connects to after preflight."""
+
+    async def resolve(self, host, port=0, family=0):
+        addresses = await super().resolve(host, port, family)
+        validate_resolved_addresses(
+            host, (item["host"] for item in addresses), block_loopback=True
+        )
+        return addresses
+
+
 async def _read_loki_response(
-    url: str, params: dict, authorization: Optional[str], ca_file: Optional[str]
+    url: str,
+    params: dict,
+    authorization: Optional[str],
+    ca_file: Optional[str],
+    *,
+    online: bool = False,
 ) -> List[SystemLogEntry]:
     headers = {"Accept": "application/json"}
     if authorization:
         headers["Authorization"] = authorization
     tls = ssl.create_default_context(cafile=ca_file) if ca_file else True
     timeout = aiohttp.ClientTimeout(total=_QUERY_TIMEOUT, ceil_threshold=float("inf"))
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    connector = aiohttp.TCPConnector(resolver=_OnlineResolver()) if online else None
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         async with session.get(
             url, params=params, headers=headers, ssl=tls, allow_redirects=False
         ) as response:
@@ -195,7 +218,9 @@ async def _read_loki_response(
     return _parse_entries(json.loads(body))
 
 
-async def query_system_logs(cfg: Config, filters: SystemLogQuery) -> SystemLogResponse:
+async def query_system_logs(
+    cfg: Config, filters: SystemLogQuery, *, online: bool = False
+) -> SystemLogResponse:
     """Query Loki or report an unavailable source without upstream details."""
     start, end = filters.time_range()
     url = cfg.get_log_query_url()
@@ -204,8 +229,8 @@ async def query_system_logs(cfg: Config, filters: SystemLogQuery) -> SystemLogRe
             available=False,
             reason="log_query_not_configured",
             hint=(
-                "Configure GPUSTACK_LOG_QUERY_URL (with log export enabled via "
-                "GPUSTACK_LOG_OTLP_ENDPOINT) to query exported system logs."
+                "Configure Loki Query in Settings or set GPUSTACK_LOG_QUERY_URL "
+                "to query exported system logs."
             ),
         )
 
@@ -219,12 +244,18 @@ async def query_system_logs(cfg: Config, filters: SystemLogQuery) -> SystemLogRe
     }
     authorization = cfg.log_query_authorization
     try:
-        entries = await _read_loki_response(
-            f"{url}/loki/api/v1/query_range",
-            params,
-            authorization.get_secret_value() if authorization else None,
-            cfg.log_query_ca_file,
-        )
+        async with asyncio.timeout(_QUERY_TIMEOUT):
+            if online:
+                await async_check_host_addresses(
+                    urlsplit(url).hostname, block_loopback=True
+                )
+            entries = await _read_loki_response(
+                f"{url}/loki/api/v1/query_range",
+                params,
+                authorization.get_secret_value() if authorization else None,
+                cfg.log_query_ca_file,
+                online=online,
+            )
     except (
         aiohttp.ClientError,
         OSError,

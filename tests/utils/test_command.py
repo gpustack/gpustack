@@ -4,6 +4,7 @@ import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    _bool_flag_on,
     backend_version_in_range,
     build_pypi_packages_install_script,
     is_command_available,
@@ -84,6 +85,49 @@ def test_is_command_available_false(monkeypatch):
 )
 def test_find_parameter(parameters, param_names, expected):
     assert find_parameter(parameters, param_names) == expected
+
+
+@pytest.mark.parametrize(
+    'reader,expected',
+    [
+        (find_parameter, '9000'),
+        (find_last_parameter, '9001'),
+        (find_int_parameter, 9000),
+        (find_last_int_parameter, 9001),
+    ],
+)
+def test_parameter_readers_match_a_string_name_exactly(reader, expected):
+    assert reader(['--port=8000'], 'master-port') is None
+    argv = [
+        '--port=8000',
+        '--master-port=9000',
+        '--master-port',
+        '9001',
+        '--port=8001',
+    ]
+    assert reader(argv, 'master-port', tokenized=True) == expected
+
+
+def test_bool_parameter_ignores_a_substring_of_a_string_name():
+    assert not find_bool_parameter(['--cache'], 'enable-cache')
+
+
+@pytest.mark.parametrize(
+    'parameters,last_wins,expected',
+    [
+        (['--enable-cache'], False, True),
+        (['--enable-cache', '--no-enable-cache'], True, False),
+        (['--no-enable-cache', '--enable-cache'], True, True),
+    ],
+)
+def test_bool_parameter_matches_string_names_exactly(parameters, last_wins, expected):
+    enabled = find_bool_parameter(
+        parameters,
+        'enable-cache',
+        negative_param_names='no-enable-cache',
+        last_wins=last_wins,
+    )
+    assert enabled is expected
 
 
 @pytest.mark.parametrize(
@@ -272,6 +316,26 @@ def test_safe_split_placeholder_collision():
     # not be rewritten when a real JSON segment elsewhere triggers masking.
     tokens = safe_split('--foo=__JSON_0__ --config={"key":"value"}')
     assert tokens == ['--foo=__JSON_0__', '--config={"key":"value"}']
+
+
+@pytest.mark.parametrize(
+    'expr,expected',
+    [
+        (r'--c={\"a\":\"b\"}', ['--c={"a":"b"}']),
+        (r'"--c={\"a\": \"b c\"}"', ['--c={"a": "b c"}']),
+        (r'"--c=[\"x\", \"y z\"]"', ['--c=["x", "y z"]']),
+        (r'"--c={\"a\": {\"b\": \"c\"}}"', ['--c={"a": {"b": "c"}}']),
+        (r'"--c={\"a\": [1, 2]}"', ['--c={"a": [1, 2]}']),
+        (r'--c={"a": "say \"hi\""}', [r'--c={"a": "say \"hi\""}']),
+        (
+            r'"--c={\"a\": \"b c\"}" --hf-overrides={"k": "v w"}',
+            ['--c={"a": "b c"}', '--hf-overrides={"k": "v w"}'],
+        ),
+        (r"--c='{\"a\": \"b\"}'", [r'--c={\"a\": \"b\"}']),
+    ],
+)
+def test_safe_split_preserves_shell_escaped_json(expr, expected):
+    assert safe_split(expr) == expected
 
 
 @pytest.mark.parametrize(
@@ -633,6 +697,68 @@ class TestSanitizeArgs:
             None,
             "mp",
         ),
+        (
+            "uppercase custom suffix at the cut",
+            None,
+            "0.18.0-CUSTOM",
+            None,
+            "mp",
+        ),
+        (
+            "custom CUDA build tag below the cut",
+            None,
+            "0.17.0-cu128-custom",
+            None,
+            "ray",
+        ),
+        (
+            "custom CUDA build tag at the cut",
+            None,
+            "0.18.0-cu128-custom",
+            None,
+            "mp",
+        ),
+        (
+            "non-suffix custom substring on runner image",
+            None,
+            "0.18.0-custom-runner",
+            None,
+            "ray",
+        ),
+        (
+            "runner image, underscore alias asks for mp",
+            ["--distributed_executor_backend=mp"],
+            "0.18.0",
+            None,
+            "mp",
+        ),
+        (
+            "pinned image, underscore alias asks for ray",
+            ["--distributed_executor_backend=ray"],
+            None,
+            "vllm/vllm-openai:nightly",
+            "ray",
+        ),
+        (
+            "last explicit executor wins when overriding ray with mp",
+            [
+                "--distributed-executor-backend=ray",
+                "--distributed-executor-backend=mp",
+            ],
+            "0.18.0",
+            None,
+            "mp",
+        ),
+        (
+            "last explicit executor wins when overriding mp with ray",
+            [
+                "--distributed-executor-backend=mp",
+                "--distributed_executor_backend=ray",
+            ],
+            None,
+            "vllm/vllm-openai:nightly",
+            "ray",
+        ),
     ],
 )
 def test_resolve_executor_backend(
@@ -640,6 +766,14 @@ def test_resolve_executor_backend(
 ):
     actual = resolve_executor_backend(backend_parameters, backend_version, image_name)
     assert actual == expected, f"case {case_name}: expected {expected}, got {actual}"
+
+
+def test_resolve_executor_backend_tokenized_preserves_quoted_values():
+    argv = [
+        "--distributed_executor_backend=mp",
+        "--served-model-name=demo --distributed_executor_backend=ray",
+    ]
+    assert resolve_executor_backend(argv, "0.18.0", None, tokenized=True) == "mp"
 
 
 def test_find_last_parameter_reads_an_argv_the_way_argparse_does():
@@ -822,6 +956,7 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     assert find_bool_parameter(parameters, ['foo', 'bar'], last_wins=True) == expected
 
 
+@pytest.mark.parametrize('alias_type', [list, tuple])
 @pytest.mark.parametrize('tokenized', [False, True])
 @pytest.mark.parametrize(
     'parameters,expected',
@@ -835,13 +970,13 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     ],
 )
 def test_find_bool_parameter_resolves_explicit_negative_aliases(
-    parameters, expected, tokenized
+    parameters, expected, tokenized, alias_type
 ):
     assert (
         find_bool_parameter(
             parameters if tokenized else [' '.join(parameters)],
-            ['foo', 'bar'],
-            negative_param_names=['no-foo'],
+            alias_type(('foo', 'bar')),
+            negative_param_names=alias_type(('no-foo',)),
             last_wins=True,
             tokenized=tokenized,
         )
@@ -958,6 +1093,23 @@ def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disab
     assert "TIMEOUT=600\n" in recorded
     assert "NOCACHE=0\n" in recorded
     assert "ARGS=pip install --system pkg[a] *\n" in recorded
+
+
+@pytest.mark.parametrize(
+    'parameters,argv,expected',
+    [
+        (['--priority'], [], None),
+        ([], ['--priority'], None),
+        (['--priority=false'], ['--enable-priority-scheduling'], True),
+        (
+            ['--enable-priority-scheduling=false'],
+            ['--enable-priority-scheduling'],
+            False,
+        ),
+    ],
+)
+def test_priority_flag_matches_a_string_name_exactly(parameters, argv, expected):
+    assert _bool_flag_on(parameters, argv, 'enable-priority-scheduling') is expected
 
 
 # SGLang's two priority flags are read alike: from the deployment's own

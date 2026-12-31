@@ -1,5 +1,7 @@
 """Validate and compose the inputs that contribute to a resolved PD role."""
 
+import re
+import shlex
 from typing import Dict, List, Optional, Set, Tuple
 
 from gpustack.schemas.models import ModelSpecBase, RoleSpec, role_effective_env
@@ -118,6 +120,36 @@ def resolve_parameters(
             **{name: source for name in user_keys},
         },
     )
+
+
+def _quote_parameter_part(value: str) -> str:
+    # Break adjacency to embedded JSON so safe_split cannot mask shell
+    # escapes inside the value.
+    return ''.join(
+        shlex.quote(part) for part in re.split(r"(?<=[=\s])(?=[{\[])", value)
+    )
+
+
+def role_parameter_rows(argv: List[str]) -> List[str]:
+    """Project resolved argv back into the editable rows expected by RoleSpec."""
+    rows = []
+    for flag, tokens in argument_groups(argv, tokenized=True):
+        if not flag:
+            rows.extend(tokens)
+            continue
+        head, *values = tokens
+        key, sep, value = head.partition('=')
+        # Keep the leading dash visible to flatten_to_argv.
+        head = '-' + _quote_parameter_part(key[1:])
+        if sep:
+            head += '=' + _quote_parameter_part(value)
+        # A standalone operand row is stripped or dropped if empty. Quote
+        # these operands together with their option to preserve the exact argv.
+        if any(not v or v != v.strip() for v in values):
+            rows.append(' '.join([head, *map(_quote_parameter_part, values)]))
+        else:
+            rows.extend([head, *values])
+    return rows
 
 
 def resolve_environment(

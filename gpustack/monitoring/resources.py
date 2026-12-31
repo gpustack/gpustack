@@ -1,9 +1,10 @@
 """Current authorized resource associations and owner-qualified hardware history."""
 
+import asyncio
 from collections import Counter
 import math
 import time
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import aiohttp
 from sqlmodel import or_, select
@@ -16,14 +17,14 @@ from gpustack.api.tenant import (
     tenant_stream_filter,
 )
 from gpustack.schemas.models import Model, ModelInstance
-from gpustack.schemas.model_metrics import MetricDimensions
+from gpustack.schemas.model_metrics import MetricDimensions, ModelMetric
 from gpustack.schemas.principals import OrgRole
 from gpustack.schemas.resource_metrics import (
     ResourceAssociation,
     ResourceMetrics,
     ResourcePlacement,
 )
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import RDMAPortStatus, Worker
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
 
 from . import hardware
@@ -198,6 +199,126 @@ def filesystem_targets(worker: Worker) -> List[hardware._Target]:
     ]
 
 
+_RDMA_RANGE_KEYS = frozenset(
+    key for key in hardware.RDMA_HARDWARE_KEYS if key != 'rdma_port_state'
+)
+
+
+def rdma_port_targets(
+    worker: Worker,
+) -> Tuple[List[RDMAPortStatus], List[hardware.RDMAPortTarget]]:
+    """Use only valid, unambiguous RDMA ports within the per-query target limit."""
+    raw_ports = worker.status.rdma_ports or [] if worker.status else []
+    valid_ports: List[RDMAPortStatus] = []
+    for port in raw_ports:
+        if not isinstance(port, RDMAPortStatus):
+            port = RDMAPortStatus.model_validate(port)
+        adapter = port.adapter.strip() if isinstance(port.adapter, str) else ''
+        link_layer = port.link_layer.strip() if isinstance(port.link_layer, str) else ''
+        if (
+            not adapter
+            or type(port.port) is not int
+            or port.port <= 0
+            or not link_layer
+        ):
+            continue
+        valid_ports.append(port)
+    counts = Counter((port.adapter.strip(), port.port) for port in valid_ports)
+    if len(counts) > hardware.MAX_RESOURCE_TARGETS:
+        raise InvalidException(message='Too many RDMA ports for one resource query')
+    ports: List[RDMAPortStatus] = []
+    targets: List[hardware.RDMAPortTarget] = []
+    for port in valid_ports:
+        adapter = port.adapter.strip()
+        link_layer = port.link_layer.strip()
+        if counts[(adapter, port.port)] != 1:
+            continue
+        ports.append(
+            port.model_copy(
+                deep=True, update={'adapter': adapter, 'link_layer': link_layer}
+            )
+        )
+        targets.append(
+            hardware.RDMAPortTarget(
+                adapter=adapter,
+                port=str(port.port),
+                link_layer=link_layer,
+                supported_counters=frozenset(port.supported_counters or ()),
+            )
+        )
+    return ports, targets
+
+
+def _not_applicable_rdma_metrics() -> Dict[str, ModelMetric]:
+    return {
+        key: hardware._empty(key, 'not_applicable', 'role_not_applicable', 'rdma_port')
+        for key in hardware.RDMA_HARDWARE_KEYS
+    }
+
+
+async def _collect_rdma_for_resource(
+    worker: Worker,
+    rdma_targets: List[hardware.RDMAPortTarget],
+    *,
+    interval: MonitoringInterval,
+    step: int,
+    client: Optional[aiohttp.ClientSession],
+    url: Optional[str],
+    query_options: dict,
+) -> Dict[str, ModelMetric]:
+    if not rdma_targets:
+        return _not_applicable_rdma_metrics()
+    return await hardware.collect_rdma_metrics(
+        worker,
+        rdma_targets,
+        start=interval.start,
+        end=interval.end,
+        step=step,
+        client=client,
+        url=url,
+        range_keys=_RDMA_RANGE_KEYS,
+        **query_options,
+    )
+
+
+async def _collect_hardware_and_rdma(
+    worker: Worker,
+    scoped: List[hardware._Device],
+    workers: Dict[int, Worker],
+    response: ResourceMetrics,
+    extra: dict,
+    rdma_targets: List[hardware.RDMAPortTarget],
+    *,
+    interval: MonitoringInterval,
+    step: int,
+    client: aiohttp.ClientSession,
+    url: str,
+    query_options: dict,
+) -> Dict[str, ModelMetric]:
+    if rdma_targets:
+        _, rdma_metrics = await asyncio.gather(
+            hardware._collect_all_history(
+                scoped, workers, response, client, url, extra, **query_options
+            ),
+            hardware.collect_rdma_metrics(
+                worker,
+                rdma_targets,
+                start=interval.start,
+                end=interval.end,
+                step=step,
+                client=client,
+                url=url,
+                range_keys=_RDMA_RANGE_KEYS,
+                **query_options,
+            ),
+        )
+        return rdma_metrics
+    await hardware._collect_all_history(
+        scoped, workers, response, client, url, extra, **query_options
+    )
+    return _not_applicable_rdma_metrics()
+
+
 async def collect_resource_metrics(
     worker: Worker,
     devices: List[hardware._Device],
@@ -220,6 +341,7 @@ async def collect_resource_metrics(
     )
     selected = select_device(devices, device_id)
     scoped = [selected] if selected else devices
+    rdma_ports, rdma_targets = ([], []) if selected else rdma_port_targets(worker)
     policies = query_config.get_query_config().time_windows
     step = policies.hardware.step(interval.seconds)
     if start is not None:
@@ -240,6 +362,7 @@ async def collect_resource_metrics(
         step=step,
         last_refreshed_at=interval.end,
         devices=[device.public for device in scoped],
+        rdma_ports=rdma_ports,
     )
     workers = {worker.id: worker}
     extra = {} if selected else {'filesystem_usage': filesystem_targets(worker)}
@@ -256,15 +379,45 @@ async def collect_resource_metrics(
             )
             for key, value in {**targets, **extra}.items()
         }
+        rdma_metrics = await _collect_rdma_for_resource(
+            worker,
+            rdma_targets,
+            interval=interval,
+            step=step,
+            client=None,
+            url=None,
+            query_options=query_options,
+        )
     elif client is None:
         async with aiohttp.ClientSession() as owned:
-            await hardware._collect_all_history(
-                scoped, workers, response, owned, url, extra, **query_options
+            rdma_metrics = await _collect_hardware_and_rdma(
+                worker,
+                scoped,
+                workers,
+                response,
+                extra,
+                rdma_targets,
+                interval=interval,
+                step=step,
+                client=owned,
+                url=url,
+                query_options=query_options,
             )
     else:
-        await hardware._collect_all_history(
-            scoped, workers, response, client, url, extra, **query_options
+        rdma_metrics = await _collect_hardware_and_rdma(
+            worker,
+            scoped,
+            workers,
+            response,
+            extra,
+            rdma_targets,
+            interval=interval,
+            step=step,
+            client=client,
+            url=url,
+            query_options=query_options,
         )
+    response.metrics.update(rdma_metrics)
     hardware._update_device_history(scoped, response)
     response.available = any(
         m.status in ('available', 'stale') for m in response.metrics.values()

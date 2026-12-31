@@ -13,16 +13,20 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from gpustack.api.exceptions import UnauthorizedException
+from gpustack.config.config import Config
+from gpustack.routes import auth
 from gpustack.routes.auth import get_oidc_user_data
 
 ISSUER = "https://idp.example.com/realms/gpustack"
 ENTRA_ISSUER = "https://login.microsoftonline.com/{tenantid}/v2.0"
+ENTRA_TENANT_ISSUER = "https://login.microsoftonline.com/t1/v2.0"
 CLIENT_ID = "gpustack"
 CLIENT_SECRET = "gpustack-test-client-secret-0123456789"
 
@@ -377,9 +381,9 @@ async def test_id_token_for_another_client_or_issuer_is_rejected(keys, claims):
             id="issuer-ending-in-slash",
         ),
         pytest.param(
-            ENTRA_ISSUER,
-            {"iss": "https://login.microsoftonline.com/t1/v2.0", "tid": "t1"},
-            id="entra-multi-tenant",
+            ENTRA_TENANT_ISSUER,
+            {"iss": ENTRA_TENANT_ISSUER, "tid": "t1"},
+            id="entra-single-tenant",
         ),
         pytest.param(
             "https://accounts.google.com",
@@ -402,11 +406,40 @@ async def test_id_token_issuer_matches_discovered_issuer(keys, issuer, claims):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "skip_userinfo", [True, False], ids=["skip-userinfo", "userinfo"]
+)
+async def test_templated_multi_tenant_issuer_is_rejected(keys, skip_userinfo):
+    signer = keys["signer"]
+    id_token = _token(signer, iss=ENTRA_TENANT_ISSUER, tid="t1")
+    config = SimpleNamespace(
+        oidc_skip_userinfo=skip_userinfo,
+        oidc_client_id=CLIENT_ID,
+        oidc_issuer="https://login.microsoftonline.com/common/v2.0",
+        openid_configuration={
+            "jwks_uri": "https://idp.example.com/jwks",
+            "userinfo_endpoint": "https://idp.example.com/userinfo",
+            "issuer": ENTRA_ISSUER,
+        },
+    )
+    client = _client({"keys": [_jwk(signer, kid="k1")]})
+
+    with pytest.raises(UnauthorizedException):
+        await get_oidc_user_data(
+            client,
+            {"access_token": "opaque-token", "id_token": id_token},
+            config,
+        )
+
+    client.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "key_issuer, expectation",
     [
         pytest.param(ENTRA_ISSUER, nullcontext(), id="templated-key"),
         pytest.param(
-            "https://login.microsoftonline.com/t1/v2.0",
+            ENTRA_TENANT_ISSUER,
             nullcontext(),
             id="key-for-token-tenant",
         ),
@@ -421,13 +454,13 @@ async def test_entra_id_token_issuer_must_match_its_signing_key_issuer(
     keys, key_issuer, expectation
 ):
     signer = keys["signer"]
-    id_token = _token(signer, iss="https://login.microsoftonline.com/t1/v2.0", tid="t1")
+    id_token = _token(signer, iss=ENTRA_TENANT_ISSUER, tid="t1")
 
     with expectation:
         user_data = await get_oidc_user_data(
             _client({"keys": [_jwk(signer, kid="k1", issuer=key_issuer)]}),
             {"id_token": id_token},
-            _config(ENTRA_ISSUER),
+            _config(ENTRA_TENANT_ISSUER),
         )
         assert user_data["sub"] == "alice-id"
 
@@ -449,3 +482,324 @@ async def test_signed_access_token_is_used_without_id_token(keys):
     )
 
     assert user_data["email"] == "alice@example.com"
+
+
+def _callback_request(**config_overrides):
+    config = Config.model_construct(
+        jwt_secret_key="shared-test-key",
+        oidc_issuer=ISSUER,
+        oidc_client_id=CLIENT_ID,
+        oidc_client_secret=CLIENT_SECRET,
+        oidc_redirect_uri="https://server.example/auth/oidc/callback",
+        openid_configuration={
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com/token",
+            "userinfo_endpoint": "https://idp.example.com/userinfo",
+            "jwks_uri": "https://idp.example.com/jwks",
+            "issuer": ISSUER,
+        },
+        **config_overrides,
+    )
+    state = SimpleNamespace(
+        server_config=config,
+        jwt_manager=SimpleNamespace(
+            create_jwt_token=lambda username, user_id=None: "session",
+            expires_in_seconds=60,
+        ),
+    )
+    return SimpleNamespace(
+        app=SimpleNamespace(state=state),
+        url=SimpleNamespace(scheme="https"),
+        cookies={auth.OIDC_STATE_COOKIE_NAME: "state-token"},
+        query_params={"state": "state-token", "code": "auth-code"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_data, external_auth_name",
+    [
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": False, "sub": "evil-1"},
+            None,
+            id="email-verified-false-default",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": "false", "sub": "evil-1"},
+            None,
+            id="email-verified-string-false",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": 0, "sub": "evil-1"},
+            None,
+            id="email-verified-zero",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": None, "sub": "evil-1"},
+            None,
+            id="email-verified-none",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": False},
+            "email",
+            id="email-verified-false-explicit-email-claim",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": False, "sub": "evil-1"},
+            None,
+            id="entra-xms-edov-false",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": 0, "sub": "evil-1"},
+            None,
+            id="entra-xms-edov-zero",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": "0", "sub": "evil-1"},
+            None,
+            id="entra-xms-edov-string-zero",
+        ),
+        pytest.param(
+            {
+                "email": "alice@corp.com",
+                "email_verified": True,
+                "xms_edov": False,
+                "sub": "evil-1",
+            },
+            None,
+            id="entra-xms-edov-false-overrides-email-verified",
+        ),
+    ],
+)
+async def test_oidc_callback_rejects_unverified_email_claim(
+    monkeypatch, caplog, user_data, external_auth_name
+):
+    exchange = AsyncMock(return_value=httpx.Response(200, json={"access_token": "t"}))
+    resolve_user = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "request", exchange)
+    monkeypatch.setattr(auth, "get_oidc_user_data", AsyncMock(return_value=user_data))
+    monkeypatch.setattr(auth, "_resolve_or_provision_external_user", resolve_user)
+
+    request = _callback_request(external_auth_name=external_auth_name)
+    response = await auth.oidc_callback(request, session=object())
+
+    assert response.headers["location"] == auth.AUTH_FAILED_LOGIN_URL
+    resolve_user.assert_not_awaited()
+    assert "OIDC email claim is not verified" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_data, external_auth_name, expected_username",
+    [
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": True, "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="email-verified-true",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": "true", "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="email-verified-string-true",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="email-verified-omitted-single-tenant",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": True, "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="entra-xms-edov-true",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": 1, "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="entra-xms-edov-int-one",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "xms_edov": "1", "sub": "alice-sub"},
+            None,
+            "alice@corp.com",
+            id="entra-xms-edov-string-one",
+        ),
+        pytest.param(
+            {"email": "   ", "sub": "alice-sub"},
+            None,
+            "alice-sub",
+            id="whitespace-email-falls-back-to-sub",
+        ),
+        pytest.param(
+            {"email": "alice@corp.com", "email_verified": False, "sub": "alice-sub"},
+            "sub",
+            "alice-sub",
+            id="unverified-email-ignored-when-using-sub",
+        ),
+    ],
+)
+async def test_oidc_callback_accepts_verified_or_non_email_claims(
+    monkeypatch, user_data, external_auth_name, expected_username
+):
+    exchange = AsyncMock(return_value=httpx.Response(200, json={"access_token": "t"}))
+    resolve_user = AsyncMock(
+        return_value=SimpleNamespace(id=1, name=expected_username, is_active=True)
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "request", exchange)
+    monkeypatch.setattr(auth, "get_oidc_user_data", AsyncMock(return_value=user_data))
+    monkeypatch.setattr(auth, "_resolve_or_provision_external_user", resolve_user)
+
+    request = _callback_request(external_auth_name=external_auth_name)
+    response = await auth.oidc_callback(request, session=object())
+
+    assert response.headers["location"] == "/"
+    resolve_user.assert_awaited_once()
+    assert resolve_user.await_args.args[1] == expected_username
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_data, external_auth_name",
+    [
+        pytest.param({"email": "   "}, None, id="whitespace-email-no-sub"),
+        pytest.param(
+            {"email": "   ", "sub": "alice-sub"},
+            "email",
+            id="whitespace-explicit-claim",
+        ),
+    ],
+)
+async def test_oidc_callback_rejects_whitespace_only_username(
+    monkeypatch, caplog, user_data, external_auth_name
+):
+    exchange = AsyncMock(return_value=httpx.Response(200, json={"access_token": "t"}))
+    resolve_user = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncClient, "request", exchange)
+    monkeypatch.setattr(auth, "get_oidc_user_data", AsyncMock(return_value=user_data))
+    monkeypatch.setattr(auth, "_resolve_or_provision_external_user", resolve_user)
+
+    request = _callback_request(external_auth_name=external_auth_name)
+    response = await auth.oidc_callback(request, session=object())
+
+    assert response.headers["location"] == auth.AUTH_FAILED_LOGIN_URL
+    resolve_user.assert_not_awaited()
+    assert "No valid username found in user data" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "skip_userinfo, id_token_claims",
+    [
+        pytest.param(
+            False,
+            {"email": "alice@corp.com", "xms_edov": False},
+            id="userinfo-mode-id-token-xms-edov-false",
+        ),
+        pytest.param(
+            False,
+            {"email": "alice@corp.com", "email_verified": False},
+            id="userinfo-mode-id-token-email-verified-false",
+        ),
+        pytest.param(
+            True,
+            {"email": "alice@corp.com", "xms_edov": False},
+            id="jwt-access-token-mode-id-token-xms-edov-false",
+        ),
+        pytest.param(
+            True,
+            {"email": "alice@corp.com", "email_verified": False},
+            id="jwt-access-token-mode-id-token-email-verified-false",
+        ),
+    ],
+)
+async def test_oidc_callback_rejects_unverified_email_in_id_token(
+    keys, monkeypatch, caplog, skip_userinfo, id_token_claims
+):
+    signer = keys["signer"]
+    jwks = {"keys": [_jwk(signer, kid="k1")]}
+    access_token = (
+        _token(signer, aud="api://resource", email="alice@corp.com")
+        if skip_userinfo
+        else "opaque-access-token"
+    )
+    id_token = _token(signer, **id_token_claims)
+    token_response = httpx.Response(
+        200, json={"access_token": access_token, "id_token": id_token}
+    )
+
+    async def fake_get(self, url, headers=None):
+        if url == "https://idp.example.com/jwks":
+            return httpx.Response(200, json=jwks)
+        assert url == "https://idp.example.com/userinfo"
+        return httpx.Response(200, json={"email": "alice@corp.com", "sub": "evil-sub"})
+
+    resolve_user = AsyncMock()
+    monkeypatch.setattr(
+        httpx.AsyncClient, "request", AsyncMock(return_value=token_response)
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.setattr(auth, "_resolve_or_provision_external_user", resolve_user)
+
+    request = _callback_request(oidc_skip_userinfo=skip_userinfo)
+    response = await auth.oidc_callback(request, session=object())
+
+    assert response.headers["location"] == auth.AUTH_FAILED_LOGIN_URL
+    resolve_user.assert_not_awaited()
+    assert "OIDC email claim is not verified" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "id_token_factory",
+    [
+        pytest.param(
+            lambda keys: _token(keys["signer"], email="alice@corp.com", xms_edov=1),
+            id="verified-entra-id-token",
+        ),
+        pytest.param(
+            lambda keys: _token(
+                CLIENT_SECRET,
+                kid=None,
+                algorithm="HS256",
+                email="alice@corp.com",
+                email_verified=True,
+            ),
+            id="hs256-id-token-in-userinfo-mode",
+        ),
+        pytest.param(
+            lambda keys: "hdr.key.iv.cipher.tag",
+            id="encrypted-jwe-id-token-in-userinfo-mode",
+        ),
+    ],
+)
+async def test_oidc_callback_userinfo_mode_allows_compatible_id_tokens(
+    keys, monkeypatch, id_token_factory
+):
+    token_response = httpx.Response(
+        200,
+        json={"access_token": "opaque-token", "id_token": id_token_factory(keys)},
+    )
+    userinfo_response = httpx.Response(
+        200, json={"email": "alice@corp.com", "sub": "alice-sub"}
+    )
+    resolve_user = AsyncMock(
+        return_value=SimpleNamespace(id=1, name="alice@corp.com", is_active=True)
+    )
+    monkeypatch.setattr(
+        httpx.AsyncClient, "request", AsyncMock(return_value=token_response)
+    )
+    monkeypatch.setattr(
+        httpx.AsyncClient, "get", AsyncMock(return_value=userinfo_response)
+    )
+    monkeypatch.setattr(auth, "_resolve_or_provision_external_user", resolve_user)
+
+    request = _callback_request(oidc_skip_userinfo=False)
+    response = await auth.oidc_callback(request, session=object())
+
+    assert response.headers["location"] == "/"
+    resolve_user.assert_awaited_once()
+    assert resolve_user.await_args.args[1] == "alice@corp.com"

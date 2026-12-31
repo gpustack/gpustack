@@ -69,3 +69,57 @@ def test_an_unquotable_command_still_reads_the_parameters():
     )
 
     assert selector._find_whole_card_fraction() == 0.8
+
+
+def test_json_values_and_line_continuations_preserve_fraction():
+    """Unquoted JSON segments and pasted shell continuations must not drop
+    or corrupt arguments while reading the whole-card memory fraction."""
+    from types import SimpleNamespace
+
+    from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (  # noqa: E501
+        CustomBackendResourceFitSelector,
+    )
+
+    selector = CustomBackendResourceFitSelector.__new__(
+        CustomBackendResourceFitSelector
+    )
+    selector._model = SimpleNamespace(
+        run_command=(
+            "vllm serve /models/m \\\n"
+            '  --hf-overrides={"note": "a --gpu-memory-utilization 0.1"} '
+            "--gpu-memory-utilization 0.85 \\"
+        ),
+        backend_parameters=None,
+    )
+
+    assert selector._find_whole_card_fraction() == 0.85
+    assert (
+        '--hf-overrides={"note": "a --gpu-memory-utilization 0.1"}'
+        in selector._declared_arguments()
+    )
+
+
+def test_embedded_fraction_flag_inside_json_is_ignored():
+    """Flag-like text inside a JSON value is data, not a memory fraction."""
+    from types import SimpleNamespace
+
+    from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (  # noqa: E501
+        CustomBackendResourceFitSelector,
+    )
+
+    selector = CustomBackendResourceFitSelector.__new__(
+        CustomBackendResourceFitSelector
+    )
+    selector._model = SimpleNamespace(
+        run_command=(
+            "vllm serve /models/m "
+            '--hf-overrides={"note": "x --gpu-memory-utilization 0.2"}'
+        ),
+        backend_parameters=None,
+    )
+
+    assert selector._find_whole_card_fraction() is None
+    assert (
+        '--hf-overrides={"note": "x --gpu-memory-utilization 0.2"}'
+        in selector._declared_arguments()
+    )

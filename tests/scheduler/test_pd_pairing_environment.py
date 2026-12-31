@@ -277,7 +277,15 @@ async def test_group_scheduler_binds_scoped_families_before_placement(
         for owner in (99, 100)
     ]
     monkeypatch.setattr(scheduler, "async_session", MagicMock())
-    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[object()]))
+    ready_worker = SimpleNamespace(
+        id=1, name="w1", state=scheduler.WorkerStateEnum.READY, labels={}
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_fields", AsyncMock(return_value=[ready_worker])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[ready_worker])
+    )
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
     monkeypatch.setattr(

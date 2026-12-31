@@ -26,19 +26,32 @@
 
 先升级 **GPUStack Server**，再升级 **Worker**。GPUStack Server 的升级方式为：拉取新镜像，可以指定版本标签或使用 `latest` 标签；移除旧容器；使用与之前**相同的参数和数据卷**，通过新镜像启动新容器。
 
+!!! note
+
+    请将部署参数和 `GPUSTACK_SYSTEM_SETTINGS_KEY` 与数据库分开备份。若密钥由 Docker 自动生成，请保留数据卷中的 `<data_dir>/system_settings_key`。
+
+    滚动升级时，在所有支持设置页的 Server 上设置 [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security)，保持各副本使用相同的密钥和部署参数。如果部署参数将覆盖尚未挂起的在线配置组，新副本会在就绪前停止启动。撤销冲突参数后重试。所有 Server 都升级完成后，再更新 UI 并解除只读限制。
+
+    若要回退到仅支持 Loki 查询 URL 的版本，请先在当前版本允许写入时，通过设置页清除查询凭据。若目标版本不支持设置页，请在回退前通过部署参数恢复必要的集成。
+
 ## 升级 GPUStack Server { #upgrade-the-server }
+
+同时使用内置网关和内置 Tempo 时，Server 会在回环地址上使用 TCP 端口 `30082` 接收 Worker 的追踪上报。若该端口已有其他进程监听，Server 将拒绝启动，以免将 Worker 凭证发给其他进程。此时可将 `GPUSTACK_TRACE_INGEST_PORT` 设为可用端口，或设置 `GPUSTACK_DISABLE_TRACING=true` 关闭 GPUStack 管理的追踪功能。无需将接收端口映射到外部网络。
 
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+未使用 `--stop-timeout 60` 创建的已有容器不会自动继承 60 秒停止超时；停止旧容器时请使用 `docker stop -t 60`，并在重新创建容器时添加 `--stop-timeout 60`。
 
 ## 升级 Worker { #upgrade-the-workers }
 
@@ -65,3 +78,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    仓库自带的 `docker-compose.server.yaml` 已为 GPUStack Server 服务配置 `stop_grace_period: 60s`，使内嵌服务有足够时间正常退出；自定义 Docker Compose 文件也应配置 `stop_grace_period: 60s`，独立 `docker run` 部署应添加 `--stop-timeout 60`。在容器内部，内嵌 PostgreSQL 服务受 s6 的 `40s` `timeout-kill` 上限约束，仅提高 `--stop-timeout`、`docker stop -t` 或 `stop_grace_period` 不会延长该 40 秒的 PostgreSQL 停止上限。

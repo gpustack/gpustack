@@ -349,3 +349,105 @@ async def test_reconcile_sglang_encoders_logs_prefill_errors(monkeypatch, caplog
         and 'connection refused' in record.message
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sglang_encoders_blocks_hostname_resolving_to_loopback(
+    monkeypatch,
+):
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from aiohttp import web
+
+    from gpustack.schemas.models import ModelInstanceStateEnum, PortBand
+    from gpustack.server.pd import sglang_epd
+    from gpustack.utils.url_security import SafeWorkerResolver
+
+    hit = False
+
+    async def handler(_request):
+        nonlocal hit
+        hit = True
+        return web.json_response({'encoder_urls': []})
+
+    app = web.Application()
+    app.router.add_get('/list_encoder_urls', handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0)
+    await site.start()
+    loopback_port = site._server.sockets[0].getsockname()[1]
+
+    class _LoopbackResolver:
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [
+                {
+                    'hostname': host,
+                    'host': '127.0.0.1',
+                    'port': port,
+                    'family': socket.AF_INET,
+                    'proto': 0,
+                    'flags': 0,
+                }
+            ]
+
+        async def close(self):
+            return None
+
+    import aiohttp
+
+    monkeypatch.setattr(
+        sglang_epd,
+        'create_worker_tcp_connector',
+        lambda **kwargs: aiohttp.TCPConnector(
+            resolver=SafeWorkerResolver(resolver=_LoopbackResolver()),
+            use_dns_cache=False,
+            **kwargs,
+        ),
+    )
+
+    model = SimpleNamespace(id=1, cluster_id=1)
+    instances = [
+        SimpleNamespace(
+            id=1,
+            role='encoder',
+            port=7000,
+            worker_id=7,
+            worker_ip='10.0.0.2',
+            group_id='g',
+            state=ModelInstanceStateEnum.RUNNING,
+            draining_since=None,
+            deleted_at=None,
+        ),
+        SimpleNamespace(
+            id=2,
+            role='prefill',
+            port=8000,
+            named_ports={'encoder_bootstrap': PortBand(base=loopback_port)},
+            worker_id=8,
+            worker_ip='10.0.0.3',
+            group_id='g',
+            state=ModelInstanceStateEnum.RUNNING,
+            draining_since=None,
+            deleted_at=None,
+        ),
+    ]
+    monkeypatch.setattr(
+        sglang_epd,
+        'router_worker_ips',
+        AsyncMock(return_value={7: '10.0.0.2', 8: '10.0.0.3'}),
+    )
+
+    try:
+        reason = await sglang_epd.reconcile_sglang_encoders(
+            None,
+            model,
+            instances,
+            AsyncMock(return_value=('evil-prefill.example', None, None)),
+        )
+        assert reason == 'waiting for SGLang Encoder registration'
+        assert hit is False
+    finally:
+        await runner.cleanup()

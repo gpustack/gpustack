@@ -296,7 +296,7 @@ async def test_schedule_to_single_worker_multi_gpu_with_deepseek_r1(config):
             side_effect=mock_calculate_model_resource_claim_for_deepseek_r1,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -786,7 +786,7 @@ async def test_schedule_to_multi_worker_multi_gpu(config):
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -887,7 +887,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu(config):
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -993,7 +993,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu_with_deepseek_r1(config
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1129,7 +1129,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu_with_deepseek_r1_distil
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1465,7 +1465,7 @@ async def test_schedule_candidates_1x_197gx1(config, m, expected):
 
     with (
         patch(
-            "gpustack.schemas.workers.Worker.all",
+            "gpustack.schemas.workers.Worker.all_by_ids",
             return_value=workers,
         ),
         patch(

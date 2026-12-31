@@ -64,6 +64,12 @@ helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpust
   --set gateway.ingressClassname=<your-higress-ingressclass>
 ```
 
+### Isolating Watch Requests
+
+The server isolates its `/v2` API route from the inference Wasm filters by default (`gateway_watch_isolation=auto`: on with Higress 2.2.8 or newer), so long-lived Watch streams no longer hold old Wasm VMs after a rebuild. It creates the `<release>-api` Ingress and the `<release>-api-disable-wasm` EnvoyFilter itself; nothing in this chart needs to be set for that.
+
+For a server older than that, set `gateway.watchIsolation.enabled=true` on the server release. This requires the bundled Higress gateway with `higress-core.global.enableIstioAPI=true`. Only new `GET` requests with `watch=true` on the six exact Watch paths skip the inference filters. Authentication and request header cleanup stay enabled. Existing streams use their original route until they reconnect. If you manually created the `<release>-watch` Ingress or the `<release>-watch-disable-ai-wasm` EnvoyFilter, check Helm ownership before enabling this option.
+
 ### Installing Higress Separately
 
 If you set `higress-core.enabled=false`, install a compatible Higress instance before deploying GPUStack:
@@ -123,11 +129,81 @@ aliases through SDS. The server certificate must cover the full
 Tempo Service DNS name. To renew certificates, sign them with the same CA,
 create a new Secret, and update the Helm value to roll the Tempo and Server Pods.
 
+#### Manage external exports in Settings
+
+Managed trace and log exports are experimental. Enable either or both on a
+release that includes the Server. These values enable collection. A platform
+administrator must configure and enable the external destinations in Settings
+before data is exported.
+
+```yaml
+server:
+  settingsKeySecretName: gpustack-settings
+tracing:
+  managedExport: true
+logging:
+  managedExport: true
+```
+
+For saved credentials, provision an existing Secret with a
+`GPUSTACK_SYSTEM_SETTINGS_KEY` entry containing a persistent Fernet key shared by
+all Server replicas. Keep it separate from the JWT key and back it up separately
+from the database. The chart passes the key to the Server container via
+`secretKeyRef`. Never put it in `environmentConfig`, which creates a ConfigMap.
+Restart the Server Pods after changing the Secret. Without the key, Settings
+cannot store new credentials or decrypt existing ones.
+
+- **Traces** require built-in Tempo and an empty `tracing.advertiseEndpoint`.
+  Leave `tracing.endpoint` empty. When using bundled Higress, enable
+  `higress-core.global.enableIstioAPI`. Server and Higress send OTLP/gRPC to
+  `<release>-alloy.<namespace>.svc.<clusterDomain>:4317`. Worker traffic still
+  uses the authenticated Server API, which forwards verified traces over HTTPS
+  to the same Service on port 4318. Each Alloy sidecar forwards traces to Tempo
+  with a separate queue and sends a copy to the local Server. The existing Tempo
+  storage, query URL, ports and TLS Secret stay in use.
+- **Logs** require empty `logging.endpoint`, `logging.authorizationSecret.name`
+  and `logging.caSecret.name`. Opting in creates one Alloy Deployment per release
+  with a namespace Role granting read access to Pods and their logs. This
+  collector uses the existing release selectors, engine filters and
+  `logging.redactPatterns`. It sends redacted records to the Alloy Service over
+  mTLS on port 4319. A separate Worker-only release retains its own collection
+  configuration. It cannot opt into this release's managed log pipeline.
+
+The chart creates separate mTLS identities for the trace and log receivers.
+Live Helm upgrades reuse the generated Secrets. Offline rendering generates
+fresh identities, so coordinate certificate replacement and restart clients
+and receivers together when applying offline manifests or changing the cluster
+DNS domain. The Server Pod creates a private token on a memory-backed volume
+for the loopback bridge at `127.0.0.1:19318`. Only the Server and sidecar mount
+it during normal operation. Restrict access to namespace Secrets and Pod exec,
+including the permissions of the Worker service account.
+
+Managed copies use no retries or sending queue. A bridge outage can lose
+external copies. The optional test in Settings sends one sample from the Server.
+Check the Collector for actual traffic after saving. A directly configured
+destination for the other signal can remain in place.
+
+### Deployment values and Settings
+
+Leave `debug` unset or `null` to manage the Server log level in Settings.
+Workers default to `false` and keep their deployment log level when the Server
+level changes. An explicit `debug: true` or `debug: false` configures both
+components and makes the Server log level read-only in Settings. A component's
+`environmentConfig.GPUSTACK_DEBUG` takes precedence over `debug` for that
+component only. Remove any explicit Server override when returning control to
+Settings.
+
+The chart always supplies `global.hub` (default `docker.io`) as the default
+container registry, so that setting is read-only. Setting
+`server.ingress.hostname` also makes the Server external URL read-only. An
+explicit `server.environmentConfig.GPUSTACK_SERVER_EXTERNAL_URL` takes
+precedence over the URL derived from the hostname.
+
 ### GPUStack Helm Chart Parameters
 
 | Parameter                                | Default                           | Description                                                               |
 | ---------------------------------------- | --------------------------------- | ------------------------------------------------------------------------- |
-| debug                                    | false                             | Enable debug mode                                                         |
+| debug                                    | null                              | Optional debug mode for Server and Workers. See [Deployment values and Settings](#deployment-values-and-settings). |
 | registrationToken                        | null                              | Registration token; auto-generated if null, reused across upgrades. Required when `server.enabled` is false |
 | registrationTokenSecretName              | ""                                | Reference an existing Secret holding `GPUSTACK_TOKEN` instead of creating one |
 | defaultDataDir                           | /var/lib/gpustack                 | Host data directory path for worker nodes                                 |
@@ -150,7 +226,9 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | server.externalDatabaseURL               | null                              | External database connection string                                       |
 | server.dataVolume.hostPath               | null                              | Host path for data volume; if set, uses hostPath instead of PVC           |
 | server.dataVolume.size                   | `100Gi`                           | PVC storage request per Server replica. An explicit empty value falls back to `10Gi`. |
+| logging.managedExport                    | false                             | Collect release logs for a Settings-managed external destination. Requires the Server. |
 | logging.endpoint                         | `""`                              | Full OTLP/HTTP logs ingest URL. A value enables the release's Alloy Deployment. |
+| tracing.managedExport                    | false                             | Send a trace copy to the Settings-managed exporter alongside built-in Tempo. |
 | tracing.enabled                          | true                              | Enable GPUStack-managed tracing. |
 | tracing.endpoint                         | `""`                              | External OTLP/gRPC `host:port`. A value overrides built-in Tempo. With a built-in Server receiver, Worker-only releases use the authenticated Server API. |
 | tracing.queryURL                         | `""`                              | Tempo HTTP(S) base URL for trace queries. The built-in Service URL is used by default when the release deploys Tempo. |
@@ -160,11 +238,13 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | tracing.tempo.queryTLSSecretName          | `""`                              | Existing mTLS Secret for built-in Tempo queries and ingestion, including the client `tls.crt` / `tls.key` aliases used by Higress. |
 | server.apiPort                           | 30080                             | API service port                                                          |
 | server.metricsPort                       | 10161                             | Metrics port                                                              |
+| server.settingsKeySecretName             | `""`                              | Existing Secret with `GPUSTACK_SYSTEM_SETTINGS_KEY` for Server-side encryption. |
 | server.environmentConfig                 | {}                                | Extra environment variables for GPUStack server                           |
 | server.extraVolumeMounts                 | []                                | Extra volume mounts appended to the server container                      |
 | server.extraVolumes                      | []                                | Extra volumes appended to the server StatefulSet                          |
 | server.nodeSelector                      | {}                                | Server pod nodeSelector; replaces `global.nodeSelector` when non-empty    |
 | gateway.ingressClassname                 | higress                           | Higress IngressClass name; enables in-cluster mode when found             |
+| gateway.watchIsolation.enabled           | false                             | Manual Watch isolation for servers that do not isolate the `/v2` route themselves; see [Isolating Watch Requests](#isolating-watch-requests). |
 | higress-core.enabled                     | true                              | Deploy Higress gateway as a sub-chart; disable if already installed       |
 | higress-core.global.ingressClass         | higress                           | Must match `gateway.ingressClassname`                                     |
 | higress-core.global.enablePluginServer   | false                             | GPUStack manages its own plugin server; keep disabled                     |

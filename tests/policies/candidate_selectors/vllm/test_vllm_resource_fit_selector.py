@@ -634,7 +634,7 @@ async def test_select_candidates(
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -899,7 +899,7 @@ async def test_select_candidates_headless(
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1154,7 +1154,7 @@ async def test_select_candidates_from_different_gpu_types(
             return_value=True,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1226,7 +1226,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
 
     with (
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1248,7 +1248,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - The current available GPU only has 24.23 GiB allocatable VRAM (100.00%)."""
         ]
         assert resource_fit_selector._messages == expect_msg
@@ -1264,7 +1264,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at '
-                'least 29.99 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.\n'
+                'least 29.99 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.\n'
                 '- Total number of attention heads (25) must be divisible by tensor parallel size (4).\n'
                 '- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs '
                 'meet the VRAM utilization ratio, providing 57.57 GiB of allocatable VRAM.'
@@ -1276,7 +1276,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             make_model(1, None, "Qwen/Qwen3-32B"),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 57.57 GiB of allocatable VRAM."""
             ],
         ),
@@ -1287,7 +1287,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at '
-                'least 29.99 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.\n'
+                'least 29.99 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.\n'
                 '- Vocabulary size (10001) must be divisible by tensor parallel size (4).\n'
                 '- The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs '
                 'meet the VRAM utilization ratio, providing 57.57 GiB of allocatable VRAM.'
@@ -1321,7 +1321,7 @@ async def test_auto_schedule_single_work_multi_gpu(
 
     with (
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1613,6 +1613,48 @@ async def test_ray_placement_skips_bound_workers_and_keeps_alternatives(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [1, 2])
+async def test_manual_mp_uses_disjoint_worker_pairs(
+    distributed_selector, monkeypatch, replicas
+):
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers',
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=32, max_position_embeddings=8192
+            )
+        ),
+    )
+    workers = [
+        linux_nvidia_22_H100_80gx8(),
+        linux_nvidia_23_H100_80gx8(),
+        linux_nvidia_24_H100_80gx8(),
+        linux_nvidia_25_H100_80gx8(),
+    ]
+    model = make_model(
+        16,
+        [f"{worker.name}:cuda:{i}" for worker in workers for i in range(8)],
+        backend=BackendEnum.VLLM,
+        backend_parameters=[
+            "--tp=16",
+            "--distributed-executor-backend=mp",
+            "--gpu-memory-utilization=0.8",
+        ],
+    )
+    model.replicas = replicas
+    offer = await count_offer_slots(
+        lambda instances: distributed_selector(model, instances), workers, [], limit=2
+    )
+
+    assert offer.unavailable is None
+    assert offer.slots == 2, offer.notes
+    for candidate, pair in zip(offer.placements, (workers[:2], workers[2:])):
+        assert set(member_worker_ids(candidate)) == {worker.id for worker in pair}
+        [subordinate] = candidate.subordinate_workers
+        assert candidate.gpu_indexes == subordinate.gpu_indexes == list(range(8))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'parameters,manual_dp,slots',
     [
@@ -1778,7 +1820,7 @@ async def test_auto_schedule_multi_work_multi_gpu(config):
 
     with (
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1800,7 +1842,7 @@ async def test_auto_schedule_multi_work_multi_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - The optimal combination ['host4080', 'host4080-1'] provides 57.57 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and GPUs."""
         ]
@@ -1861,7 +1903,7 @@ async def test_manual_schedule_multi_work_multi_gpu(config):
 
     with (
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -1883,9 +1925,9 @@ async def test_manual_schedule_multi_work_multi_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 47.22 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 42.50 GiB of allocatable VRAM."""
+- Selected GPUs have 47.22 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 43.40 GiB of allocatable VRAM."""
         ]
 
         assert resource_fit_selector._messages == expect_msg
@@ -1900,12 +1942,13 @@ async def test_manual_schedule_multi_work_multi_gpu(config):
 
         expect_msg2 = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 25.87 GiB allocatable VRAM, 0/2 of GPUs meet the VRAM utilization ratio, providing 23.28 GiB of allocatable VRAM."""
+- Selected GPUs have 25.87 GiB allocatable VRAM, 0/2 of GPUs meet the VRAM utilization ratio, providing 0.00 GiB of allocatable VRAM.
+- 2/2 of GPUs do not have enough allocatable VRAM to meet the VRAM utilization ratio: worker host4090 GPU 0 has 13.05 of 24.23 GiB allocatable (53.9%); worker host-2-4090 GPU 0 has 12.81 of 23.99 GiB allocatable (53.4%)."""
         ]
 
-        assert resource_fit_selector2._messages == expect_msg2
+        assert resource_fit_selector2.get_messages() == expect_msg2
 
 
 @pytest.mark.parametrize(
@@ -2320,7 +2363,7 @@ async def test_model_parameters_preserve_unrelated_config_errors(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Selected GPUs have 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 28.79 GiB of allocatable VRAM."""
             ],
@@ -2341,7 +2384,7 @@ async def test_model_parameters_preserve_unrelated_config_errors(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least 83.59 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Using worker host-4-4080 GPU indexes [0, 1] out of 4 selected devices.
 - Used GPUs provide 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 28.79 GiB of allocatable VRAM."""
@@ -2361,7 +2404,7 @@ async def test_output_schedule_msg(config, index, workers, model, expect_msg):
 
     with (
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -2445,7 +2488,7 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
             side_effect=fake_get_model_weight_size,
         ),
         patch(
-            "gpustack.schemas.workers.Worker.all",
+            "gpustack.schemas.workers.Worker.all_by_ids",
             return_value=workers,
         ),
         patch(
@@ -2466,7 +2509,7 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
 
     expect_msg = [
         f"""- The model requires approximately {expected_gib} GiB of VRAM.
-- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least {expected_total_gib} GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --gpu-memory-utilization=0.9, all GPUs combined need to provide at least {expected_total_gib} GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 57.57 GiB of allocatable VRAM."""
     ]
     assert resource_fit_selector._messages == expect_msg
@@ -2509,7 +2552,7 @@ async def test_a_shared_kv_cache_books_no_host_ram(config):
             'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
             return_value=True,
         ),
-        patch('gpustack.schemas.workers.Worker.all', return_value=workers),
+        patch('gpustack.schemas.workers.Worker.all_by_ids', return_value=workers),
         patch(
             'gpustack.policies.worker_filters.backend_framework_filter.async_session',
             return_value=mock_async_session(),
@@ -2557,7 +2600,7 @@ async def test_a_member_is_priced_by_what_it_reserves_not_by_its_weights(config)
             'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
             return_value=True,
         ),
-        patch('gpustack.schemas.workers.Worker.all', return_value=workers),
+        patch('gpustack.schemas.workers.Worker.all_by_ids', return_value=workers),
         patch(
             'gpustack.policies.worker_filters.backend_framework_filter.async_session',
             return_value=mock_async_session(),

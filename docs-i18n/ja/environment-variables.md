@@ -17,9 +17,20 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 1. コマンドライン引数
 2. 環境変数
 3. 設定ファイル
-4. デフォルト値
+4. 設定画面で保存した有効な値（対応する項目のみ）
+5. デフォルト値
 
 コマンドライン引数は常に環境変数を上書きし、環境変数は設定ファイルの値を上書きします。
+
+### 一般設定とトラブルシューティング { #general-and-troubleshooting }
+
+プラットフォーム管理者として **設定 → 一般設定とトラブルシューティング** を開きます。デプロイ時に明示した値が優先され、該当する項目は画面上で読み取り専用になります。指定を解除した後、停止中の設定を再適用するには、内容を確認して保存し直してください。
+
+- **Server の外部 URL**（`GPUSTACK_SERVER_EXTERNAL_URL`）。ログインのコールバックとクラスターへのアクセスに使う HTTPS ベース URL を入力します。URL を保存または削除した後は、**すべてのサーバー**を再起動してください。
+- **システムのデフォルトレジストリ**（`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）。`registry.example.com:5000/team` のようにスキームなしで入力します。Worker は登録時にデフォルトのレジストリを取得します。変更を今後のデプロイに反映するには、既存の Worker を再起動してください。クラスターで指定したレジストリが優先されます。
+- **Server のログレベル**（デプロイ時は `GPUSTACK_DEBUG` でデバッグモードを制御）。各サーバーは 5 秒ごとに GPUStack アプリケーションのログレベルの変更を確認します。`DEBUG` と `TRACE` ではデバッグモードがオンになり、オフにすると `INFO` に戻ります。ワーカーのログには影響しません。
+
+**更新を確認** を選ぶと、GPUStack のバージョンを手動で確認できます。同じ画面でモデルカタログ、内蔵バックエンド、コミュニティバックエンド、内蔵 Router、KV キャッシュプロバイダーの更新元も管理できます。
 
 ## GPUStack コアの環境変数 { #gpustack-core-environment-variables }
 
@@ -99,13 +110,23 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | 変数 | 説明 | デフォルト | 適用先 |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | サーバーキャッシュの TTL（秒）。 | `600`   | サーバー |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | シングルノードサーバーでコミット後に無効化される認証キャッシュ（`UserService.get_by_id`、`APIKeyService.get_by_access_key`）の TTL（秒）。マルチレプリカ構成では引き続き `GPUSTACK_SERVER_CACHE_TTL_SECONDS` を使用します。ORM フックを経由せずにデータベースの認証情報を直接編集した場合、シングルノードではこの TTL（デフォルト 1 時間）まで反映が遅れることがあります。 | `3600`  | サーバー |
 
 ### 認証とセキュリティ { #authentication-security }
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Web UI の各セッショントークンとその Cookie の有効期間（分、1〜525600）。使用中のセッションは有効期限前に更新できます。 | `120` | サーバー |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | 設定画面で保存する認証情報の暗号化に使う Fernet キーです。明示した値がローカルキーより優先されます。JWT 署名キーとは別のキーを使ってください。 | （未設定） | サーバー |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | サーバーのバージョンが混在する間、管理者によるシステム設定の変更とテストを禁止します。適用済みの設定は引き続き有効です。 | `false` | サーバー |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | 呼び出し元が指定するベース URL に接続するプロバイダーエンドポイント（`/get-models`、`/test-model`、`/test-decision-model`）の接続先を許可する CIDR、IP アドレス、DNS 名の一覧。ホスト名が指定名と一致またはドット境界で終わる場合、あるいは名前解決された全アドレスが指定 CIDR 内にある場合にのみ許可します。それ以外（http(s) 以外のベース URL を含む）は拒否します。空の場合は制限なし。例：`api.openai.com,10.0.1.0/24,vllm.internal.corp` | （空） | サーバー |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | ワーカーの `/files/*` エンドポイントが `cache_dir` と併せて参照できる絶対ディレクトリパスのカンマ区切り一覧。空でない場合、すべての `/files/*` リクエストはシンボリックリンク解決後に一覧内のディレクトリまたは `cache_dir` 配下に収まる必要があります。一覧内の相対パス、`..` セグメント、ルートディレクトリは無視されます。空の場合は `cache_dir` 外の既存 `local_path` デプロイとの互換性を維持しつつ、`data_dir` 配下の `cache_dir` 以外のワーカー状態ファイルへのアクセスを拒否します。例：`/models,/mnt/nfs/models` | （空） | ワーカー |
+
+内蔵データベースを使う単体の Docker サーバーでは、キーを指定しない場合、初回起動時に `<data_dir>/system_settings_key` が作成され、再起動後も使われます。このファイルはデータベースとは別にバックアップしてください。暗号化済みの設定がある場合、キーの紛失や破損時に新しいキーは生成されません。元のキーを復元してください。
+
+Helm または外部データベースを使う場合、認証情報を読み書きするすべてのサーバーに同じ永続キーを `GPUSTACK_SYSTEM_SETTINGS_KEY` で指定します。Helm では、この項目を含む Secret の名前を `server.settingsKeySecretName` に指定します。
+
+キーをローテーションするには、まず全サーバーを `old,new` に更新し、その後すべてを `new,old` に更新します。実際のキーを半角コンマで区切ってください。書き込みには先頭のキーだけが使われます。停止中のグループも含め、暗号化した認証情報を持つすべてのグループを新しいキーで書き直し、新しいキーだけで復号できることを確認してから古いキーを削除してください。キーの更新だけを目的に停止中のグループを有効にしないでください。
 
 ### ゲートウェイ設定 { #gateway-configuration }
 
@@ -145,10 +166,14 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 
 | 変数 | 説明 | デフォルト | 対象 |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | 組み込み Tempo を維持し、設定画面で管理するトレース経路を有効にします。 | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | 設定画面で管理するログ経路用に構造化ログを有効にします。 | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | GPUStack が管理するトレースのエクスポートと組み込み Tempo を無効にします。 | `false` | サーバー & ワーカー |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | トレースのエクスポート先となる外部の OTLP/gRPC `host:port`。設定すると、デフォルトの組み込み Tempo レシーバーに代わって使用されます。 | — | サーバー & ワーカー |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新しく生成するワーカー登録コマンドに含める外部 OTLP/gRPC レシーバーの `host:port`。組み込み Tempo を使用する場合など、サーバーのトレース取り込み API が有効なときは、GPUStack はこの設定を無視します。 | — | サーバー |
 | `GPUSTACK_TRACE_QUERY_URL` | デプロイの詳細画面でトレースを検索するための Tempo の HTTP(S) ベース URL。 | — | サーバー |
+| `GPUSTACK_TRACE_INGEST_PORT` | 認証済み Worker のトレースを受け取る trace-ingest の内部 HTTP ポート。外部への公開は不要です。 | `30082` | サーバー |
+| `GPUSTACK_WORKER_TRACE_INGEST_PORT` | Worker のトレース送信先の Server ポート。同じリリースで組み込み Tempo と既定の Server URL を使う場合、Helm が設定します。 この設定は HTTP にのみ適用されます。HTTPS では設定されたゲートウェイ URL を使います。 | — | Worker |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | OTLP/HTTP の完全なログ取り込み URL。例は `http://<collector-host>:4318/v1/logs` です。設定すると構造化ログのエクスポートが有効になります。 | — | サーバー & ワーカー |
 | `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` およびアシスタント/MCP の `query_system_logs` ツールでエクスポート済みプラットフォームログを検索するための Loki の HTTP(S) ベース URL。[システムヘルスとエクスポートログの検索](user-guide/observability.md#system-health-and-exported-log-queries)を参照してください。 | — | サーバー |
 | `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS の Loki ログ検索に使用する `Authorization` ヘッダー値。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |
@@ -304,7 +329,6 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `PYPI_PACKAGES_INSTALL`                                   | モデル提供環境またはベンチマークコンテナーの起動前に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。ベンチマークで使用する場合は、ベンチマークの `env` フィールドで設定します（例：`transformers` のアップグレードやトークナイザー依存パッケージのインストール）。 | （空） | モデル & ベンチマーク |
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
-| `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | リクエスト本文に Qwen3 リランカーのテンプレートを適用します。https://huggingface.co/Qwen/Qwen3-Reranker-0.6B の手順を参照。 | （空） | モデル |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD ではアクセラレータ種別の事前確認を省略し、検証ポリシーが未設定の場合に限り P/D ペアのチェックも省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 より後に追加。`1` に設定すると、新しい vLLM MP バージョンでも複数の独立したデプロイメントで DP を手動構成できます。 | `0` | モデル |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 手動選択した GPU 数と並列処理の world size（tp×pp×dp）の一致チェックを省略します。GPU を手動選択した場合のみ有効で、自動スケジューリングには影響しません。並列パラメーターと選択 GPU 数を意図的に変える単一ノードの手動デプロイに使用します。 | （空） | モデル |
@@ -355,10 +379,11 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 
 | 変数 | 説明 | デフォルト |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | 使用する検出器。選択肢：Auto、AMD、ASCEND、CAMBRICON、HYGON、ILUVATAR、INTEL、METAX、MTHREADS、NVIDIA。 | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | 使用する検出器。選択肢：Auto、AMD、ASCEND、CAMBRICON、DENGLIN、HYGON、ILUVATAR、INTEL、METAX、MTHREADS、NVIDIA。 | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | 検出時の PCI チェックを省略します。WSL 環境で便利です。 | （空） |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | 検出時にチェックする PCI クラスの接頭辞。`GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` が false の場合、デバイスの PCI クラスが指定したいずれかの接頭辞で始まるかを確認します。 | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | 検出バックエンドからリソースキーへのマッピング。例：`{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`。gpustack-runner のバックエンド名を対応リソースキーに対応付けます。 | 各ベンダーが定義するデフォルト値 |
+| `GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS`          | DLML を通じて Denglin GPU のオプションの温度および消費電力指標を照会します。 | `0`                                     |
 | `GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY`  | デバイス検出時に物理インデックスを優先。 | `1`                                     |
 
 #### ROCm 検出器固有の変数 { #rocm-detector-specific-variables }

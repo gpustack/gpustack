@@ -23,7 +23,7 @@ from gpustack.scheduler.calculator import (
     MemoryEstimate,
     calculate_gguf_model_resource_claim,
 )
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import GGUF_GPU_LAYER_ALIASES, find_last_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.unit import byte_to_gib
 from gpustack.schemas.gpu_instance_types import (
@@ -54,18 +54,7 @@ def _explicit_gguf_gpu_layers(model: Model) -> Optional[int]:
     """Return an explicit non-negative --gpu-layers / -ngl override, if set."""
     if not model.backend_parameters:
         return None
-    raw = find_last_parameter(
-        model.backend_parameters,
-        [
-            "ngl",
-            "gpu-layers",
-            "gpu_layers",
-            "n-gpu-layers",
-            "n_gpu_layers",
-            "n-gpu_layers",
-            "n_gpu-layers",
-        ],
-    )
+    raw = find_last_parameter(model.backend_parameters, GGUF_GPU_LAYER_ALIASES)
     if not raw:
         return None
     layers = safe_int(raw, default=None)

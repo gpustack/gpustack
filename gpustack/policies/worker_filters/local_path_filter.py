@@ -57,12 +57,15 @@ class LocalPathFilter(WorkerFilter):
         ):
             return workers, []
 
+        if not workers:
+            return [], []
+
         candidates = []
         invalid_workers = []
         unchecked_workers = []
 
         checks = _path_checks.get()
-        limit = asyncio.Semaphore(8)
+        limit = asyncio.Semaphore(32)
         async with WorkerFilesystemClient() as filesystem_client:
 
             async def check(worker):

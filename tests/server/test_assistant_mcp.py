@@ -132,6 +132,11 @@ def app_factory(config, monkeypatch):
         "get_by_username",
         AsyncMock(side_effect={user.name: user for user in users.values()}.get),
     )
+    monkeypatch.setattr(
+        auth.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
     monkeypatch.setattr(tenant, "_resolve_effective_org_role", role)
     monkeypatch.setattr(tenant, "_user_group_principal_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(
@@ -486,7 +491,7 @@ async def test_mcp_diagnostics_and_source_tools(app_factory, monkeypatch):
 async def test_cookie_and_reverse_proxy_headers(app_factory):
     create, _ = app_factory
     app = create(server_external_url="https://stack.example")
-    cookie = app.state.jwt_manager.create_jwt_token("owner")
+    cookie = app.state.jwt_manager.create_jwt_token("owner", user_id=11)
     async with (
         app.router.lifespan_context(app),
         _http(app, cookies={auth.SESSION_COOKIE_NAME: cookie}) as client,

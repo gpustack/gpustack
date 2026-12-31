@@ -65,6 +65,12 @@ ITEM_KEYS = {
     "total_tokens",
     "image_count",
     "image_pixels",
+    "video_count",
+    "video_seconds",
+    "video_width",
+    "video_height",
+    "audio_characters",
+    "audio_seconds",
     "ttft_ms",
 }
 
@@ -187,8 +193,24 @@ async def app_and_engine():
                         status=200,
                         tokens=0,
                         operation="image_generation",
-                        image_count=4,
-                        image_pixel_count=4 * 1024 * 1024,
+                        media_count=4,
+                        media_pixels=4 * 1024 * 1024,
+                    )
+                ),
+                # Alice's request to an offline worker: Envoy's 503 is kept
+                # as the row's outcome, outside every other test's range.
+                ModelUsageDetails(
+                    **_detail(
+                        7,
+                        day=date(2026, 1, 10),
+                        user_id=1,
+                        user_name="alice",
+                        consumer_id=1,
+                        key_id=200,
+                        route_id=100,
+                        status=503,
+                        completed=False,
+                        tokens=0,
                     )
                 ),
                 # Bob's request: another user entirely.
@@ -264,6 +286,12 @@ async def test_a_user_sees_their_own_rows_across_the_hot_table_and_the_archive(
         "total_tokens": 51,
         "image_count": 4,
         "image_pixels": 4 * 1024 * 1024,
+        "video_count": 0,
+        "video_seconds": 0.0,
+        "video_unknown_duration_requests": 0,
+        "audio_characters": 0,
+        "audio_seconds": 0.0,
+        "audio_unknown_duration_requests": 0,
     }
 
     _, by_request = await _page(client, FULL_RANGE)
@@ -460,6 +488,32 @@ async def test_csv_export_streams_the_callers_own_rows_and_nothing_else(app_and_
         "route-100",
     ]
     assert trailer[0].startswith("# rows=4 scope=self")
+
+
+@pytest.mark.asyncio
+async def test_a_reported_failure_status_survives_the_own_requests_reads(
+    app_and_engine,
+):
+    client, _ = app_and_engine
+    jan = {"start_date": "2026-01-01", "end_date": "2026-01-31"}
+
+    body, _ = await _page(client, {**jan, "status_code": 503})
+    (item,) = body["items"]
+    assert item["request_id"] == "req-7"
+    assert item["status_code"] == 503
+    assert item["completed"] is False
+    assert body["summary"]["failed_requests"] == 1
+
+    meta = (await client.get("/usage/requests/meta", params=jan)).json()
+    assert meta["status_codes"] == [503]
+
+    response = await client.post(
+        "/usage/requests/export", json={**jan, "format": "csv"}
+    )
+    assert response.status_code == 200
+    lines = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    status_index = lines[0].index("Status Code")
+    assert [row[status_index] for row in lines[1:-1]] == ["503"]
 
 
 @pytest.mark.asyncio

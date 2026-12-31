@@ -1,5 +1,4 @@
 import logging
-import shlex
 from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -35,7 +34,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.config import Config
-from gpustack.utils.command import find_last_parameter
+from gpustack.utils.command import find_last_parameter, flatten_to_argv, safe_split
 from gpustack.utils.unit import byte_to_gib
 
 logger = logging.getLogger(__name__)
@@ -80,6 +79,8 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
     - Finds suitable workers based on resource availability
     - Supports both GPU and CPU-only deployments
     """
+
+    supports_idle_profile_reuse: bool = True
 
     def __init__(
         self,
@@ -147,10 +148,10 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         command = getattr(self._model, "run_command", None)
         if command:
             try:
-                tokens.extend(shlex.split(command))
+                tokens.extend(safe_split(command))
             except ValueError:
                 pass
-        tokens.extend(self._model.backend_parameters or [])
+        tokens.extend(flatten_to_argv(self._model.backend_parameters))
         return tokens
 
     def _find_whole_card_fraction(self) -> Optional[float]:
@@ -176,7 +177,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         # first; they predate `find_last_parameter` and changing them would
         # move placement for deployments that already run.)
         raw = find_last_parameter(
-            self._declared_arguments(), list(_WHOLE_CARD_FRACTION_PARAMETERS)
+            self._declared_arguments(),
+            list(_WHOLE_CARD_FRACTION_PARAMETERS),
+            tokenized=True,
         )
         if raw is None:
             return None

@@ -29,6 +29,7 @@ from gpustack.schemas.pd_mode_resolution import (
     VLLM_KV_EVENT_WRAPPER,
 )
 from gpustack.schemas.pd_modes import (
+    PDMode,
     PDPortSpec,
     PDPortScopeEnum,
     PDRecipe,
@@ -42,6 +43,7 @@ from gpustack.schemas.role_images import (
     RoleImageSelection,
 )
 from gpustack.utils.command import safe_split
+from gpustack.utils.sglang_port_layout import sglang_kv_event_parallelism
 from gpustack.utils.motor_kv_conductor import (
     MOTOR_ENTRYPOINT,
     MOTOR_IMAGE_PLATFORM,
@@ -68,6 +70,7 @@ from gpustack.utils.version import version_in_range
 from gpustack.validation.pd.effective import (
     PDRoleConflict,
     argument_groups,
+    overridden_parameters,
     resolve_environment,
     resolve_parameters,
     suppressed_environment,
@@ -101,6 +104,7 @@ _SGLANG_NATIVE_ROUTER_VERSION = '0.1.0'
 _SGLANG_PACKAGED_ROUTER_FLAGS = _SGLANG_NATIVE_ROUTER_FLAGS | {
     '--cache-affinity-min-matched-tokens',
     '--chat-routing',
+    '--dp-aware',
     '--policy',
     '--tokenizer-path',
 }
@@ -417,7 +421,7 @@ def _validate_nixl_connector_override(
 ) -> None:
     overrides = [
         tokens
-        for flag, tokens in argument_groups(parameters)
+        for flag, tokens in argument_groups(parameters, tokenized=True)
         if flag == '--kv-transfer-config'
     ]
     if not overrides:
@@ -800,7 +804,7 @@ def _enable_stock_vllm_discovery(
         _VLLM_HASH_ALGORITHM_FLAG: [_VLLM_HASH_ALGORITHM_FLAG, 'sha256_cbor'],
         '--enable-prefix-caching': ['--enable-prefix-caching'],
     }
-    flags = argument_groups(prefill.backend_parameters)
+    flags = argument_groups(prefill.backend_parameters, tokenized=True)
     if (
         {flag for flag, _ in flags}
         & {
@@ -898,6 +902,87 @@ def _vllm_event_publisher_override(
     )
 
 
+def _check_sglang_dp_aware(
+    role: RoleSpec, router: PDResolvedRole, router_flags: Set[str]
+) -> None:
+    # A failed bundle match can also leave router.bundle unset. Only an
+    # unprobed custom image can proceed through the usual confirmation flow.
+    unprobed_custom_image = (
+        router.image_source == 'role'
+        and router.bundle is None
+        and router.artifact is not None
+        and not _has_pack_bundle_probe(router.artifact)
+    )
+    if not unprobed_custom_image and '--dp-aware' not in router_flags:
+        raise PDRoleConflict(
+            'feature_capability_unavailable',
+            'Multi-rank SGLang Prefill requires a Router image that supports '
+            '--dp-aware. Choose a compatible image or disable KV Event Routing.',
+            'router',
+            '--dp-aware',
+            params={'feature': 'kv_event_routing', 'capabilities': '--dp-aware'},
+        )
+
+    # The Worker replaces matching command flags with the role's overrides.
+    overridden = '--dp-aware' in overridden_parameters(role)
+    argv = (
+        router.backend_parameters
+        if overridden
+        else safe_split(router.run_command or '')
+    )
+    options = [
+        tokens
+        for flag, tokens in argument_groups(argv, tokenized=True)
+        if flag == '--dp-aware'
+    ]
+    if overridden and not options:
+        raise PDRoleConflict(
+            'invalid_configuration',
+            'Multi-rank SGLang Prefill requires --dp-aware. Remove its suppression '
+            'on the Router or disable KV Event Routing.',
+            'router',
+            '--dp-aware',
+        )
+    if options and options != [['--dp-aware']]:
+        raise PDRoleConflict(
+            'invalid_configuration',
+            'Pass --dp-aware once without a value or let GPUStack add it automatically.',
+            'router',
+            '--dp-aware',
+        )
+
+
+def configure_sglang_event_routing(
+    mode: PDMode,
+    prefill: PDResolvedRole,
+    router_role: RoleSpec,
+    resolved_router: PDResolvedRole,
+    router_flags: Set[str],
+) -> bool:
+    """Size the publisher band and enable rank selection on this recipe copy."""
+    router = mode.router
+    if not router or not router.sglang_kv_events:
+        return False
+    ranks, _ = sglang_kv_event_parallelism(
+        prefill.entrypoint, prefill.run_command, prefill.env, prefill.backend_parameters
+    )
+    if ranks == 1:
+        return False
+    _check_sglang_dp_aware(router_role, resolved_router, router_flags)
+    # Each rank binds base + rank. The Engine and Router still need only
+    # one base address per Prefill instance.
+    settings = mode.role('prefill')
+    for port in settings.ports:
+        if port.name == 'kv_events':
+            port.count = ranks
+    prefill.ports = settings.ports
+    router.connection_args.append('--dp-aware')
+    # Persist the same command that the Worker will render from these parts.
+    router.command = []
+    router.compose_command()
+    return True
+
+
 def _check_sglang_events_engine(
     role: RoleSpec,
     resolved: PDResolvedRole,
@@ -910,7 +995,9 @@ def _check_sglang_events_engine(
         '--tokenizer',
         '--tokenizer-path',
         '--tokenizer-revision',
-    } & {flag for flag, _ in argument_groups(resolved.backend_parameters)}
+    } & {
+        flag for flag, _ in argument_groups(resolved.backend_parameters, tokenized=True)
+    }
     if incompatible:
         raise PDRoleConflict(
             'sglang_events_tokenizer_mismatch',
@@ -1146,7 +1233,9 @@ def _managed_router_args(
     required = dict.fromkeys(router.platform_owned_flags, 'platform')
     groups = dict(argument_groups(router.connection_args))
     required.update(dict.fromkeys(groups, 'recipe'))
-    authored = dict(argument_groups(safe_split(command))) if command else {}
+    authored = (
+        dict(argument_groups(safe_split(command), tokenized=True)) if command else {}
+    )
     for flag in authored.keys() & required.keys():
         if flag not in groups or _flag_values(authored[flag]) != _flag_values(
             groups[flag]

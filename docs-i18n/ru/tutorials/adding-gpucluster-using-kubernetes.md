@@ -20,7 +20,7 @@ GPUStack поддерживает добавление кластера Kubernet
 
 Нажмите `Save`, чтобы создать кластер.
 
-После создания кластера поставщиков `Kubernetes` выберите нужный вам `GPU Vendors`. Вы можете выбрать нескольких поставщиков или не выбрать ни одного.
+После создания кластера `Kubernetes` выберите один или несколько типов оборудования в разделе `Select Hardware Type`. Для кластера без GPU выберите `CPU Node`.
 
 ![nvidia-производитель графического процессора](../assets/tutorials/adding-gpucluster-using-kubernetes/nvidia-gpu-vendor.png)
 

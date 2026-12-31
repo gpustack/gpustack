@@ -34,6 +34,7 @@ from gpustack.observability.tracing import (
     trace_log_fields,
 )
 from gpustack.utils.asgi import get_route_path
+from gpustack.utils.http_headers import filter_proxy_request_headers
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.stall import stall_error_sse
 from gpustack.gateway.utils import router_header_key
@@ -276,6 +277,16 @@ async def _cancel_on_client_disconnect(
         raise
 
 
+def _filter_request_headers(request_headers) -> dict[str, str]:
+    """Drop hop-by-hop, credential, and internal GPUStack headers before
+    forwarding to the local inference backend."""
+    return filter_proxy_request_headers(
+        request_headers,
+        extra_excluded=("host",),
+        strip_internal_prefix=True,
+    )
+
+
 def _filter_response_headers(resp_headers) -> List[Tuple[str, str]]:
     # Return a list of tuples (not a dict) so multi-value headers such as
     # Set-Cookie are preserved; aiohttp's CIMultiDictProxy emits one item per
@@ -330,8 +341,7 @@ async def proxy(path: str, request: Request):  # noqa: C901
         )
         if request.url.query:
             url = f"{url}?{request.url.query}"
-        headers = dict(request.headers)
-        headers.pop("host", None)
+        headers = _filter_request_headers(request.headers)
         span = current_inference_span()
         inject_trace_context(headers, span)
         target_instance_id = getattr(request.state, "x_target_instance_id", None)
@@ -353,9 +363,9 @@ async def proxy(path: str, request: Request):  # noqa: C901
                     )
             if f"/{path}" in PUBLIC_INFERENCE_PATHS:
                 span.set_attribute("http.route", f"/{path}")
-        # Read the header while popping it: aiohttp sets its own framing, and
-        # checking after the pop would never see a chunked upload.
-        transfer_encoding = headers.pop("transfer-encoding", "")
+        # Read Transfer-Encoding from the inbound request: _filter_request_headers
+        # strips hop-by-hop framing so aiohttp sets its own.
+        transfer_encoding = request.headers.get("transfer-encoding", "")
         body_consumed = asyncio.Event()
         if transfer_encoding.lower() == "chunked":
 
@@ -392,7 +402,9 @@ async def proxy(path: str, request: Request):  # noqa: C901
             )
 
             streaming = _is_event_stream(resp.headers.get("content-type"))
-            body_iter = resp.content.iter_chunked(1024)
+            # iter_chunked caps each read without waiting for a full chunk.
+            # Reduce ASGI sends for large non-SSE bodies such as base64 images.
+            body_iter = resp.content.iter_chunked(1024 if streaming else 16 * 1024)
 
             # Hold the downstream headers until the first body chunk arrives. vLLM
             # answers an SSE request with 200 + text/event-stream *before* prefill,

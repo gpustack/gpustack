@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -100,11 +100,62 @@ async def test_management_routes_reject_inference_key(worker_app, method, path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("credential", ["worker-token", "registration-token"])
 @pytest.mark.parametrize("header", ["Authorization", "X-API-Key"])
-@pytest.mark.parametrize("path", ["/debug/log_level", "/proxy/v1/models"])
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("GET", "/v2/config"),
+        ("PUT", "/v2/config"),
+        ("GET", "/debug/log_level"),
+        ("PUT", "/debug/log_level"),
+        ("GET", "/debug/memory"),
+        ("GET", "/serveLogs/8"),
+        ("GET", "/serveLogOptions/8"),
+        ("GET", "/cacheServiceInstanceLogs/8"),
+        ("GET", "/benchmark_logs/8"),
+        ("GET", "/files/file-exists?path=/private"),
+        ("GET", "/files/model-config?path=/private/config.json"),
+        ("GET", "/files/model-weight-size?path=/private"),
+        ("GET", "/files/safetensors-tensors?path=/private&marker=.engram."),
+        ("POST", "/files/parse-gguf"),
+        ("GET", "/cluster-proxy/api/v1/secrets"),
+        ("POST", "/cluster-proxy/api/v1/namespaces"),
+        ("PUT", "/cluster-proxy/api/v1/namespaces/example"),
+        ("PATCH", "/cluster-proxy/api/v1/namespaces/example"),
+        ("DELETE", "/cluster-proxy/api/v1/namespaces/example"),
+        ("GET", "/port-reservations"),
+    ],
+)
+async def test_management_routes_reject_registration_token(
+    worker_app, method, path, header
+):
+    credential = "registration-token"
+    headers = {
+        header: f"Bearer {credential}" if header == "Authorization" else credential,
+        "X-Higress-Llm-Model": "allowed-model",
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker_app), base_url="http://worker"
+    ) as client:
+        response = await client.request(method, path, headers=headers)
+
+    assert response.status_code == 401
+    worker_app.state.http_client_no_proxy.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "credential, path, expected_status",
+    [
+        ("worker-token", "/debug/log_level", 200),
+        ("registration-token", "/debug/log_level", 401),
+        ("worker-token", "/proxy/v1/models", 400),
+        ("registration-token", "/proxy/v1/models", 400),
+    ],
+)
+@pytest.mark.parametrize("header", ["Authorization", "X-API-Key"])
 async def test_control_plane_tokens_remain_authorized(
-    worker_app, credential, header, path
+    worker_app, credential, header, path, expected_status
 ):
     headers = {
         header: f"Bearer {credential}" if header == "Authorization" else credential,
@@ -115,12 +166,10 @@ async def test_control_plane_tokens_remain_authorized(
     ) as client:
         response = await client.get(path, headers=headers)
 
-    if path.startswith("/proxy/"):
-        # An authorized request reaches the proxy's target-port validation.
-        assert response.status_code == 400
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        # An authorized proxy request reaches the proxy's target-port validation.
         assert "Missing target port" in response.text
-    else:
-        assert response.status_code == 200
     worker_app.state.http_client_no_proxy.get.assert_not_called()
 
 
@@ -283,5 +332,5 @@ async def test_failed_worker_routes_cannot_poison_trace_batch(
     await request_traces._authorize_trace_batch(
         batch.SerializeToString(), "", SimpleNamespace(id=1, cluster_id=3)
     )
-    lookup_instance.assert_awaited_once_with(session, [7])
+    lookup_instance.assert_awaited_once_with(session, [7], options=ANY)
     provider.shutdown()

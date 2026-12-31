@@ -169,14 +169,18 @@ async def test_worker_recovers_active_run_before_watching_queue(tmp_path):
 
     async def watch(**kwargs):
         observed.append(
-            (instance._active_benchmark_id, instance._benchmark_by_id.get(active.id))
+            (
+                instance._active_benchmark_id,
+                instance._benchmark_by_id.get(active.id),
+                kwargs.get("params"),
+            )
         )
         raise asyncio.CancelledError
 
     client.awatch = watch
     await instance.watch_benchmarks_event()
     await instance._worker_task
-    assert observed == [(active.id, active)]
+    assert observed == [(active.id, active, {"worker_id": 3})]
     assert client.list.call_args.kwargs['use_cache'] is False
 
 

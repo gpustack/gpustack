@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 import logging
 from pathlib import Path
-import ssl
 from typing import Optional
 import aiohttp
 from fastapi import FastAPI
@@ -17,6 +16,8 @@ from gpustack.api.auth import BearerTokenAuthenticator
 from gpustack.config.config import Config
 from gpustack import envs
 from gpustack.logging import log_export_configured
+from gpustack.observability import managed_export
+from gpustack.observability.tempo import tempo_http_client
 from gpustack.observability.tracing import inference_tracing
 from gpustack.observability.request_traces import TempoQueryClient
 from gpustack.routes import ui
@@ -27,6 +28,7 @@ from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
 from gpustack.server.db import async_session
 from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
+from gpustack.utils.url_security import create_worker_tcp_connector
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
 from gpustack.websocket_proxy.message import RegisteredClientInfo
@@ -44,25 +46,9 @@ from gpustack.extension import (
 logger = logging.getLogger(__name__)
 
 
-def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession:
-    context: ssl.SSLContext | bool = True
-    if directory:
-        path = Path(directory)
-        context = ssl.create_default_context(cafile=str(path / "ca.crt"))
-        context.load_cert_chain(path / "client.crt", path / "client.key")
-    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context))
-
-
 def create_app(cfg: Config) -> FastAPI:
     native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
     log_access = log_export_configured(cfg)
-    native_inference_access = native_inference and bool(
-        cfg.effective_trace_otlp_endpoint or log_access
-    )
-    gateway_inference_tracing = not native_inference and bool(
-        cfg.effective_trace_otlp_endpoint
-    )
-    inference_access_enabled = native_inference_access or gateway_inference_tracing
     assistant_mcp = AssistantMCP(cfg)
 
     @asynccontextmanager
@@ -76,13 +62,23 @@ def create_app(cfg: Config) -> FastAPI:
             connector=connector, trust_env=True
         )
         app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
+        worker_connector = create_worker_tcp_connector(
+            limit=envs.TCP_CONNECTOR_LIMIT,
+            force_close=True,
+        )
+        app.state.worker_http_client = aiohttp.ClientSession(
+            connector=worker_connector, trust_env=True
+        )
+        app.state.worker_http_client_no_proxy = aiohttp.ClientSession(
+            connector=worker_connector
+        )
         tempo_client = None
         ingest_client = None
         try:
             if cfg.get_trace_query_url():
                 try:
                     tempo_client = TempoQueryClient(
-                        _tempo_http_client(
+                        tempo_http_client(
                             cfg.trace_query_tls_dir
                             or (
                                 cfg.get_trace_tls_dir()
@@ -96,13 +92,14 @@ def create_app(cfg: Config) -> FastAPI:
                 app.state.tempo_query_client = tempo_client
             if cfg.get_trace_ingest_url():
                 # Managed ingest must have valid credentials before serving requests.
-                ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
+                ingest_client = tempo_http_client(cfg.get_trace_tls_dir())
                 app.state.tempo_ingest_client = ingest_client
             tunnel_release = start_worker_tunnel_release_watcher(
                 app.state.message_server_handler
             )
             try:
                 async with (
+                    managed_export.deployment_exports(cfg),
                     assistant_mcp.run(),
                     inference_tracing(
                         cfg.effective_trace_otlp_endpoint,
@@ -111,7 +108,14 @@ def create_app(cfg: Config) -> FastAPI:
                     ) as tracer,
                 ):
                     app.state.inference_tracer = tracer
-                    yield
+                    try:
+                        yield
+                    finally:
+                        drain_gateway_metrics = getattr(
+                            app.state, "drain_gateway_metrics", None
+                        )
+                        if drain_gateway_metrics is not None:
+                            await drain_gateway_metrics()
             finally:
                 # Joined, not just cancelled: unsubscribing from the event
                 # bus happens in the watcher's own cleanup, and a subscriber
@@ -127,6 +131,8 @@ def create_app(cfg: Config) -> FastAPI:
                 await tempo_client.close()
             await app.state.http_client.close()
             await app.state.http_client_no_proxy.close()
+            await app.state.worker_http_client.close()
+            await app.state.worker_http_client_no_proxy.close()
 
     app = FastAPI(
         title="GPUStack",
@@ -159,23 +165,20 @@ def create_app(cfg: Config) -> FastAPI:
             allow_credentials=cfg.allow_credentials,
             allow_methods=cfg.allow_methods,
             allow_headers=cfg.allow_headers,
-            expose_headers=(
-                [middlewares.GPUSTACK_REQUEST_ID_HEADER]
-                if native_inference_access
-                else []
-            ),
+            expose_headers=[middlewares.GPUSTACK_REQUEST_ID_HEADER],
         )
-    if inference_access_enabled:
-        app.add_middleware(
-            middlewares.InferenceAccessMiddleware,
-            paths={
-                route.path
-                for route in inference_router.routes
-                if "POST" in route.methods
-            },
-            log_access=log_access if native_inference else False,
-            gateway_downstream=not native_inference,
-        )
+    app.add_middleware(
+        middlewares.InferenceAccessMiddleware,
+        paths={
+            route.path for route in inference_router.routes if "POST" in route.methods
+        },
+        log_access=log_access if native_inference else False,
+        gateway_downstream=not native_inference,
+        rewrite_request_headers=(
+            not native_inference
+            or bool(cfg.effective_trace_otlp_endpoint or log_access)
+        ),
+    )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)
     if not native_inference:
@@ -206,7 +209,11 @@ def create_app(cfg: Config) -> FastAPI:
             worker_websocket_connect_callback,
             proxy_address=cfg.get_proxy_url(),
         ),
-        callback_on_disconnect=worker_websocket_connect_callback,
+        callback_on_disconnect=partial(
+            worker_websocket_connect_callback,
+            proxy_address=None,
+            expected_proxy_address=cfg.get_proxy_url(),
+        ),
         registration_guard=worker_is_registered,
     )
 
@@ -232,7 +239,17 @@ async def worker_is_registered(client: Optional[RegisteredClientInfo]) -> bool:
     return any(worker.deleted_at is None for worker in workers)
 
 
-def _load_extension_plugins(app: FastAPI, cfg: Config):
+def load_authentication_plugins(app: FastAPI, cfg: Config) -> None:
+    """Install policy state and middleware before registering receiver routes."""
+    routes = list(app.routes)
+    lifespan = app.router.lifespan_context
+    _load_extension_plugins(app, cfg, auth_only=True)
+    app.router.routes[:] = routes
+    app.router.lifespan_context = lifespan
+    app.add_middleware(middlewares.GatewayHopMiddleware, cfg=cfg)
+
+
+def _load_extension_plugins(app: FastAPI, cfg: Config, *, auth_only: bool = False):
     """Load extension plugins registered via entry points.
 
     Every registered plugin gets a :class:`PluginContext` on
@@ -252,7 +269,8 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
       constructor. It is appended to ``app.state.extension_plugins``
       exactly as before and no classmethod hook is collected for it.
 
-    Any exception from either shape refuses startup.
+    With auth_only, only static authentication policies are set up. Database
+    migrations remain the API's responsibility. Setup errors refuse startup.
     """
     app.state.extension_plugins = []
     app.state.plugin_contexts = {}
@@ -264,6 +282,13 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
                 logger.warning(
                     f"Extension plugin {name} does not implement the Plugin interface."
                 )
+                continue
+
+            if auth_only and (
+                plugin_needs_instantiation(plugin_class)
+                or getattr(plugin_class.on_authenticated, "__func__", None)
+                is Plugin.on_authenticated.__func__
+            ):
                 continue
 
             # Two installed distributions can register the same
@@ -289,7 +314,8 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
                 ctx.instance = plugin
                 logger.info(f"Loaded extension plugin: {name}")
             else:
-                plugin_class.migrate(ctx)
+                if not auth_only:
+                    plugin_class.migrate(ctx)
                 plugin_class.setup(ctx)
                 logger.info(f"Loaded extension plugin: {name}")
         except Exception as e:

@@ -62,7 +62,9 @@ def configs(monkeypatch):
     the repository or directory."""
     served = {"org/New-8B": CONFIG, "/models/new-8b-fp8": FP8_CONFIG}
 
-    async def read(source, workers, filename="config.json"):
+    async def read(
+        source, workers, filename="config.json", *, allow_server_local_path=False
+    ):
         where = source.local_path or source.huggingface_repo_id
         return served.get(where if filename == "config.json" else f"{where}/{filename}")
 
@@ -610,6 +612,9 @@ async def test_an_exported_configuration_imports_as_ones_own():
     "content, message",
     [
         ("recipes: [", "The document is not valid YAML"),
+        ("name: !!int QAMARKER", "^The document is not valid YAML.$"),
+        ("name: !!bool QAMARKER", "^The document is not valid YAML.$"),
+        ("name: 2026-99-99", "^The document is not valid YAML.$"),
         ("schema_version: 1", "The document lists no recipes under recipes."),
         ("- name: org/New-8B", "The document lists no recipes under recipes."),
         (
@@ -664,7 +669,9 @@ async def test_a_local_checkpoint_is_looked_for_on_the_workers(
     from gpustack.schemas.custom_recipes import CustomRecipeIn
 
     workers = AsyncMock(return_value=["worker"])
-    prepare = AsyncMock(side_effect=lambda recipe, workers: recipe)
+    prepare = AsyncMock(
+        side_effect=lambda recipe, workers, allow_server_local_path=False: recipe
+    )
     monkeypatch.setattr(routes, "cluster_workers", workers)
     monkeypatch.setattr(routes, "prepare_custom_recipe", prepare)
     fields = {"source": source} if source else {}
@@ -681,6 +688,10 @@ async def test_a_local_checkpoint_is_looked_for_on_the_workers(
 
     assert workers.await_count == int(reads_workers)
     assert prepare.await_args.args[1] == (["worker"] if reads_workers else [])
+    assert prepare.await_args.kwargs["allow_server_local_path"] is True
+
+    await routes._stored(None, tenant(7), recipe_in)
+    assert prepare.await_args.kwargs["allow_server_local_path"] is False
 
 
 @pytest_asyncio.fixture
@@ -821,22 +832,111 @@ async def test_an_admin_acting_in_no_org_manages_the_platform_s_alone(db):
 
 
 @pytest.mark.asyncio
-async def test_a_local_checkpoint_is_looked_for_on_the_org_s_clusters_alone(
-    monkeypatch,
-):
-    from types import SimpleNamespace
+async def test_a_local_checkpoint_is_looked_for_on_the_org_s_clusters_alone(tmp_path):
+    """Workers on clusters shared with the Org via ClusterAccess are excluded
+    from local-path checkpoint probing; only the Org's own workers are queried."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
     from gpustack.routes import custom_recipes as routes
-    from gpustack.schemas.clusters import Cluster
+    from gpustack.schemas.workers import Worker, WorkerStateEnum
 
-    workers = [SimpleNamespace(cluster_id=1), SimpleNamespace(cluster_id=2)]
-    monkeypatch.setattr(routes, "cluster_workers", AsyncMock(return_value=workers))
-    monkeypatch.setattr(
-        Cluster, "all_by_fields", AsyncMock(return_value=[SimpleNamespace(id=1)])
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/workers.sqlite")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all, tables=[Worker.__table__])
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        session.add_all(
+            [
+                Worker(
+                    id=1,
+                    name="org7-worker",
+                    hostname="org7-host",
+                    ip="10.0.0.1",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="uuid-1",
+                    cluster_id=10,
+                    owner_principal_id=7,
+                    state=WorkerStateEnum.READY,
+                ),
+                Worker(
+                    id=2,
+                    name="shared-platform-worker",
+                    hostname="shared-platform-host",
+                    ip="10.0.0.2",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="uuid-2",
+                    cluster_id=20,
+                    owner_principal_id=1,
+                    state=WorkerStateEnum.READY,
+                ),
+                Worker(
+                    id=3,
+                    name="other-org-shared-worker",
+                    hostname="other-org-host",
+                    ip="10.0.0.3",
+                    ifname="eth0",
+                    port=10150,
+                    worker_uuid="uuid-3",
+                    cluster_id=30,
+                    owner_principal_id=8,
+                    state=WorkerStateEnum.READY,
+                ),
+            ]
+        )
+        await session.commit()
+
+        # Org 7 has ClusterAccess visibility on clusters 20 and 30, but only owns
+        # cluster 10's worker.
+        org7_ctx = tenant(7)
+        org7_ctx.accessible_cluster_ids = {10, 20, 30}
+        assert [w.id for w in await routes._visible_workers(session, org7_ctx)] == [1]
+
+        # Platform admin acting in Org 7 is scoped to Org 7's workers; unscoped
+        # platform admin sees all eligible workers.
+        assert [
+            w.id for w in await routes._visible_workers(session, tenant(7, admin=True))
+        ] == [1]
+        assert sorted(
+            w.id for w in await routes._visible_workers(session, tenant(admin=True))
+        ) == [1, 2, 3]
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_non_admin_cannot_probe_server_local_path_in_custom_recipe(
+    monkeypatch, tmp_path
+):
+    """Server-host local paths are readable only by platform admins; Org owners
+    cannot probe local directories on the server host."""
+    import json
+
+    from gpustack.api.exceptions import BadRequestException
+    from gpustack.routes import custom_recipes as routes
+    from gpustack.server.recipes import read_model_file as real_read_model_file
+
+    model_dir = tmp_path / "server-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+
+    monkeypatch.setattr(service, "read_model_file", real_read_model_file)
+    monkeypatch.setattr(routes, "cluster_workers", AsyncMock(return_value=[]))
+
+    submitted = recipe_in(
+        variant("local", repo=str(model_dir), source=SourceEnum.LOCAL_PATH),
+        name=str(model_dir),
     )
 
-    assert await routes._visible_workers(None, tenant(7)) == workers[:1]
-    assert await routes._visible_workers(None, tenant(admin=True)) == workers
+    with pytest.raises(BadRequestException) as exc_info:
+        await routes._stored(None, tenant(7), submitted)
+    assert "no config.json could be read" in exc_info.value.message
+
+    admin_stored = await routes._stored(None, tenant(admin=True), submitted)
+    assert admin_stored["models"][0]["fingerprint"] == model_fingerprint(CONFIG)
 
 
 @pytest.mark.asyncio

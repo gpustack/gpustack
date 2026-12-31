@@ -20,7 +20,19 @@ Kubernetes ベースの GPUStack は、`helm upgrade` でアップグレード�
 
     外部データベース（`server.externalDatabaseURL`）を使用する場合は、そのデータベースプロバイダーのバックアップ手順に従ってください。
 
+!!! note
+
+    Helm の values と `GPUSTACK_SYSTEM_SETTINGS_KEY` を含む Secret は、データベースとは別にバックアップしてください。
+
+    現在のバージョンが設定画面に対応している場合は、まず現在のチャートバージョンと既存の設定で `helm upgrade` を実行し、[`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) を指定します。すべてのサーバー Pod が読み取り専用モードで再起動してからバージョンを更新してください。
+
+    全レプリカで同じキーとデプロイ設定を維持してください。デプロイ設定が停止されていないオンライン設定グループを上書きする場合、新しいレプリカは準備完了になる前に起動を中止します。競合する設定を元に戻して再試行してください。アップグレード中は読み取り専用を維持します。全サーバーの更新後に UI を更新し、上記のフラグを `false` に設定して、サーバー Pod のローリング更新が完了するまで待ちます。
+
+    Loki のクエリ URL だけに対応するバージョンに戻す場合、書き込み可能な状態で現行バージョンの設定画面からクエリ用の認証情報を削除してください。設定画面に対応しないバージョンに戻す場合は、ロールバック前に必要な連携をデプロイ設定に戻してください。
+
 ## Helm アップグレード時のトレースストレージ { #trace-storage-on-helm-upgrades }
+
+組み込み Tempo を使用する場合は、各サーバー Pod 内で Worker のトレース受信用に TCP ポート `30082` を確保してください。ポートが競合するとサーバーは起動できません。内部ポートを変更するには、アップグレード前に values ファイルで `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT` を設定します。トレースを無効にするには `tracing.enabled=false` を設定します。
 
 組み込み Tempo は独立したワークロードで実行されます。サーバー Pod 内で Tempo が稼働していたリリースをアップグレードすると、新しい Tempo ワークロードは独自のボリュームを使用します。Helm は、サーバーのデータボリュームにある既存の `<data_dir>/tempo` ファイルをそのまま残します。過去のトレースを保持する必要がある場合は、そのファイルを別途バックアップしてください。
 

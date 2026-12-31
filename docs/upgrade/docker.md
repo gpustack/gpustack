@@ -26,19 +26,32 @@ For installations prior to v0.7, please refer to the [migration guide](../migrat
 
 Upgrade the **server** first, then upgrade the **workers**. The server is upgraded by pulling a new image (either a specific version tag or the `latest` tag), removing the old container, and starting a new one with the updated image using the **same arguments and volumes** as before.
 
+!!! note
+
+    Back up the deployment configuration and `GPUSTACK_SYSTEM_SETTINGS_KEY` separately from the database. If Docker generated the key, preserve `<data_dir>/system_settings_key` on the data volume.
+
+    During a rolling upgrade, set [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) on all Servers that support Settings. Keep the same key and deployment options across replicas. If a deployment option would override an unsuspended settings group, the new replica stops before becoming ready. Revert the conflicting option and retry. Upgrade all Servers before updating the UI and lifting the freeze.
+
+    Before rolling back to a version that only supports a Loki query URL, clear the query credential in the current UI while writes are enabled. For versions without Settings, restore the required integrations in the deployment before rollback.
+
 ## Upgrade the Server
+
+With the embedded gateway and built-in Tempo, the Server needs TCP port `30082` on loopback for Worker trace uploads. If another process is listening there, the Server refuses to start to protect Worker credentials. In that case, set `GPUSTACK_TRACE_INGEST_PORT` to a free port or set `GPUSTACK_DISABLE_TRACING=true` to disable managed tracing. Do not publish the receiver port.
 
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+Existing containers created without `--stop-timeout 60` do not inherit the 60-second stop timeout automatically; pass `docker stop -t 60` when stopping them and include `--stop-timeout 60` when recreating the container.
 
 ## Upgrade the Workers
 
@@ -65,3 +78,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    The bundled `docker-compose.server.yaml` configures `stop_grace_period: 60s` on the GPUStack server service so embedded services have enough time to shut down cleanly; custom Docker Compose files should set `stop_grace_period: 60s` as well, and standalone `docker run` deployments should pass `--stop-timeout 60`. Inside the container, the embedded PostgreSQL service is capped by an s6 `timeout-kill` limit of `40s`, so raising `--stop-timeout`, `docker stop -t`, or `stop_grace_period` alone does not extend that 40-second PostgreSQL shutdown limit.

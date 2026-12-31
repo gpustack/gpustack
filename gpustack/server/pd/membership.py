@@ -76,6 +76,10 @@ from gpustack.schemas.pd_modes import (
     PDRouterMembershipUpdateEnum,
 )
 from gpustack.utils.pd_router_command import router_peer_url_host
+from gpustack.utils.url_security import (
+    allow_proxy_target,
+    create_worker_tcp_connector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -410,24 +414,26 @@ async def _read_registry(
         return RegistryRead()
     method, url = resolved
     try:
-        async with client.request(
-            method,
-            url,
-            proxy=proxy,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
-        ) as response:
-            if response.status in (404, 405):
-                logger.debug(
-                    "The router at %s serves no membership API (%s); "
-                    "its peers come from the command line",
-                    url,
-                    response.status,
-                )
-                return RegistryRead(absent=True)
-            if response.status != 200:
-                return RegistryRead()
-            payload = await response.json()
+        with allow_proxy_target(proxy):
+            async with client.request(
+                method,
+                url,
+                proxy=proxy,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
+                allow_redirects=False,
+            ) as response:
+                if response.status in (404, 405):
+                    logger.debug(
+                        "The router at %s serves no membership API (%s); "
+                        "its peers come from the command line",
+                        url,
+                        response.status,
+                    )
+                    return RegistryRead(absent=True)
+                if response.status != 200:
+                    return RegistryRead()
+                payload = await response.json()
     except Exception as e:
         logger.debug("Could not read the router's registry at %s: %s", url, e)
         return RegistryRead()
@@ -488,17 +494,21 @@ async def _add_missing(
         if url in current:
             continue
         try:
-            async with client.request(
-                method,
-                endpoint,
-                json=_body(api, url, role, model_name, (ports or {}).get(url)),
-                proxy=proxy,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
-            ) as response:
-                if response.status >= 400:
-                    body = (await response.text())[:200]
-                    logger.warning("Router refused member %s (%s): %s", url, role, body)
+            with allow_proxy_target(proxy):
+                async with client.request(
+                    method,
+                    endpoint,
+                    json=_body(api, url, role, model_name, (ports or {}).get(url)),
+                    proxy=proxy,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status >= 400:
+                        body = (await response.text())[:200]
+                        logger.warning(
+                            "Router refused member %s (%s): %s", url, role, body
+                        )
         except Exception as e:
             logger.warning("Could not add member %s: %s", url, e)
 
@@ -546,21 +556,23 @@ async def _remove_stale(
             "{id}", quote(entry.id or url, safe="")
         )
         try:
-            async with client.request(
-                method,
-                endpoint,
-                proxy=proxy,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
-            ) as response:
-                if response.status >= 400:
-                    kept.append(f"{url} (status {response.status})")
-                    logger.info(
-                        "Router kept stale member %s (status %s); its removal "
-                        "gate waits for in-flight requests",
-                        url,
-                        response.status,
-                    )
+            with allow_proxy_target(proxy):
+                async with client.request(
+                    method,
+                    endpoint,
+                    proxy=proxy,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=_TIMEOUT_SECONDS),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status >= 400:
+                        kept.append(f"{url} (status {response.status})")
+                        logger.info(
+                            "Router kept stale member %s (status %s); its removal "
+                            "gate waits for in-flight requests",
+                            url,
+                            response.status,
+                        )
         except Exception as e:
             kept.append(f"{url} ({e})")
             logger.info("Could not remove stale member %s: %s", url, e)
@@ -723,7 +735,7 @@ async def reconcile(  # noqa: C901
             # registered and the group parked in PARTIAL with a message that
             # blamed registration rather than the connection.
             client = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(force_close=True)
+                connector=create_worker_tcp_connector(force_close=True)
             )
 
         reconcile_deadline = (

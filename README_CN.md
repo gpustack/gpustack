@@ -73,12 +73,13 @@ GPUStack 支持多种 AI 推理加速器：
 - **AMD GPU**
 - **Ascend NPU**
 - **Hygon DCU**
+- **T-Head PPU**
+- **MetaX GPU**
 - **MThreads GPU**
 - **Iluvatar GPU**
-- **MetaX GPU**
 - **Cambricon MLU**
-- **T-Head PPU**
 - **Intel GPU**
+- **Denglin GPU**
 
 有关详细的要求和设置说明，请参阅[安装要求](https://docs.gpustack.ai/latest/installation/requirements/)文档。
 
@@ -98,6 +99,7 @@ GPUStack 支持多种 AI 推理加速器：
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -111,6 +113,7 @@ sudo docker run -d --name gpustack \
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     quay.io/gpustack/gpustack \

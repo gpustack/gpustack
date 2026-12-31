@@ -41,6 +41,7 @@ data:
       disableAlpnH2: false
       discoveryAddress: 127.0.0.1:15012
       controlPlaneAuthPolicy: MUTUAL_TLS
+      terminationDrainDuration: 5s
       proxyStatsMatcher:
         inclusionRegexps:
         - .*

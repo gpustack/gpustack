@@ -71,6 +71,7 @@ gpustack start [OPTIONS]
 | `--database-port` 値                          | `5432`                                           | 組み込みPostgresSQLデータベースのポート。 |
 | `--metrics-port` 値                           | `10161`                                          | サーバーメトリクスを公開するポート。 |
 | `--disable-metrics`                              | `False`                                          | サーバーメトリクスを無効にします。 |
+| `--trace-ingest-port` 値                          | `30082`                                          | 認証済みの Worker からトレースを受信する trace-ingest プロセスの内部 HTTP ポートです。 |
 | `--disable-worker`                               | （空）                                          | （非推奨）GPUStackサーバーの組み込みワーカーを無効にします。新規インストールでは、デフォルトで組み込みワーカーは存在しません。必要な場合は'--enable-worker'で有効にしてください。どちらのフラグも設定されていない場合、後方互換性のため、v2.0.1より前の既存インストールでは組み込みワーカーがデフォルトで有効になります。 |
 | `--enable-worker`                                | `False`                                          | GPUStackサーバーの組み込みワーカーを有効にします。 |
 | `--bootstrap-password` 値                     | 自動生成。                                  | デフォルトの管理者ユーザーの初期パスワード。 |
@@ -110,8 +111,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` 値                    | （空）                                          | SAML Identity ProviderのSingle LogoutエンドポイントURL。 |
 | `--saml-sp-slo-url` 値                        | （空）                                          | SAML Service ProviderのSingle Logout ServiceコールバックURL（例：`<server-url>/auth/saml/logout/callback`）。 |
 | `--saml-security` 値                          | （空）                                          | JSON形式のSAMLセキュリティー設定。 |
-| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になります。 |
-| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。未設定の場合は`<server-url>/auth/cas/callback`を使用します。 |
+| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になり、`--cas-callback-url`または`--server-external-url`の設定が必要です。 |
+| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。CASを有効にする場合、`--server-external-url`を設定していない限り必須です（`--server-external-url`を設定している場合は`<server-external-url>/auth/cas/callback`を使用します）。 |
 | `--cas-validate-endpoint` 値                  | `/p3/serviceValidate`                            | `--cas-server-url`を基準とするCASチケット検証エンドポイント。CAS 3.0より前のサーバーでは`/serviceValidate`を使用してください（属性はサポートされません）。 |
 | `--cas-username-attribute` 値                 | （空）                                          | GPUStackのユーザー名に使用するCAS XML属性名。未設定の場合はCASの`cas:user`要素を使用します。 |
 | `--cas-full-name-attribute` 値                | （空）                                          | ユーザーの氏名に使用するCAS XML属性名。 |
@@ -179,6 +180,10 @@ gpustack start [OPTIONS]
 [環境変数のドキュメント](../environment-variables.md)を参照してください。
 
 ## 設定ファイル { #config-file }
+
+!!! warning "ゲートウェイの使用量報告の認証"
+
+    サーバー、`gpustack-token-usage` 1.7.0 モジュール、生成された設定を同時に更新してください。カスタム URL も同じバージョンを指定します。報告用の認証情報は `report_header_add` のみに設定し、`header_add` や外部認証ヘッダーには含めないでください。バージョンが混在すると再試行の上限に達して使用量の記録が失われる場合があります。ロールバック時は推論を停止し、内部報告先への外部アクセスを遮断してから、3 つを一緒に戻します。データベースの移行は不要です。
 
 GPUStackのサーバーまたはワーカーの起動時に、YAML形式の設定ファイルで起動オプションを指定できます。
 以下は完全な設定例です。

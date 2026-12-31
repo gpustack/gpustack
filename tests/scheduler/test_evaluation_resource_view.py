@@ -468,6 +468,41 @@ def _cached_metadata_check(monkeypatch, config, model, *, cached):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skip", [False, True])
+async def test_vllm_catalog_outage_retries_before_caching_verdict(
+    monkeypatch, config, skip
+):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        backend_version="custom",
+        categories=["llm"],
+        gpu_selector={"gpu_ids": ["w:cuda:0", "w:cuda:1"]},
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"} if skip else {},
+    )
+    check = _cached_metadata_check(monkeypatch, config, model, cached=True)
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "_evaluate_pretrained_config_core",
+        AsyncMock(return_value=False),
+    )
+    lookup = AsyncMock(side_effect=[TimeoutError("catalog unavailable"), None])
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+
+    unavailable = await check()
+    assert unavailable.error and not unavailable.compatible
+    assert "vLLM backend version" in unavailable.error_message
+    assert not evaluator.evaluate_cache
+    assert model.gpu_selector.gpus_per_replica is None
+
+    verdict = await check()
+    assert not verdict.error and verdict.compatibility_messages == ["No GPU"]
+    assert await check() is verdict
+    assert lookup.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [408, 429, 503, "exhausted", 403, 404])
 async def test_modelscope_auth_cache(monkeypatch, config, tmp_path, status):
     sdk = pytest.importorskip("modelscope_hub.config")
@@ -818,6 +853,9 @@ async def test_replacement_preview_reuses_only_retiring_ports(
 
     mode = "external" if pd else "multi-port-external"
     model, worker = _local_vllm_evaluation(monkeypatch, tmp_path, mode, pd, True, False)
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     monkeypatch.setattr(
         evaluator.WorkerFilesystemClient,
         "path_exists",

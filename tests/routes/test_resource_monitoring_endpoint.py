@@ -8,6 +8,7 @@ import pytest
 
 from gpustack.api.auth import get_current_user
 from gpustack.api.tenant import get_tenant_context
+from gpustack.policies.base import Allocated
 from gpustack.routes import resource_monitoring as routes
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.principals import OrgRole, PrincipalType
@@ -60,7 +61,7 @@ def resource_api(management_app, monkeypatch):
         'one_by_id',
         AsyncMock(return_value=Cluster(id=1, name='cluster', owner_principal_id=17)),
     )
-    allocated = AsyncMock(return_value=(0, {}))
+    allocated = AsyncMock(return_value=Allocated(ram=0, vram={}))
     monkeypatch.setattr(routes.worker_routes, '_lookup_allocated', allocated)
     metrics = AsyncMock(
         return_value=ResourceMetrics(

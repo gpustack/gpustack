@@ -56,9 +56,10 @@ def _devices(instance):
 
 def exclude_peer_devices(
     workers: Iterable[Worker], blocked: Set[Tuple[int, int]]
-) -> List[Worker]:
-    """Ascend P2P cannot transfer KV from a device to itself, even with free VRAM."""
+) -> Tuple[List[Worker], List[str]]:
+    """Explain the P2P constraint only when it removes a candidate NPU."""
     result = []
+    removed = False
     for worker in workers:
         devices = (worker.status and worker.status.gpu_devices) or []
         available = [
@@ -69,9 +70,11 @@ def exclude_peer_devices(
         ]
         if len(available) == len(devices):
             result.append(worker)
-        elif available:
+            continue
+        removed = True
+        if available:
             result.append(copy_worker_with_gpu_devices(worker, available))
-    return result
+    return result, [MOONCAKE_SEPARATION] if removed else []
 
 
 def conflicts_after_lock(

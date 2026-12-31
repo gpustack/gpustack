@@ -3,12 +3,9 @@
 `route` mode has to enter where client traffic enters — same route resolution,
 same load balancer — but the caller is a container this server asked a worker
 to start, holding a worker token rather than anyone's account. So the door is
-its own prefix: worker-authenticated, and carrying the one exemption the
-OpenAI handler honours.
-
-What these pin is the shape of that exemption, because the failure mode is
-silent: an exemption reachable from `/v1` would let any authenticated caller
-skip the per-user model access list.
+its own prefix: worker-authenticated, and marking its requests as internal so
+the OpenAI handler keeps their trace context. The marker does not relax model
+access; that rule is covered in `tests/server/test_system_principal_model_access.py`.
 """
 
 from types import SimpleNamespace
@@ -85,7 +82,7 @@ class TestTheDoorIsGuarded:
         )
         assert get_worker_principal in self._dependency_calls(proxy)
 
-    def test_the_exemption_is_carried_by_this_prefix_only(self):
+    def test_the_marker_is_carried_by_this_prefix_only(self):
         proxy = next(
             r
             for r in _routes_under("/v2/benchmark-proxy")
@@ -97,8 +94,7 @@ class TestTheDoorIsGuarded:
             if r.path == "/v1/chat/completions"
         )
         assert routes_module.mark_internal_inference in self._dependency_calls(proxy)
-        # The load-bearing half: a request that did not come through the proxy
-        # never has the flag, so `/v1` keeps its per-user access list.
+        # A request that did not come through the proxy never has the flag.
         assert routes_module.mark_internal_inference not in self._dependency_calls(
             public
         )

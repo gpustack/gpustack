@@ -1223,7 +1223,9 @@ async def test_bound_non_router_retry_stays_eligible_after_vram_conflict(monkeyp
         )
 
     monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
-    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[w1, w2]))
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_fields", AsyncMock(return_value=[w1, w2])
+    )
     monkeypatch.setattr(
         scheduler.Worker,
         "all_by_ids",

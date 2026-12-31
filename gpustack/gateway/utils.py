@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import re
 import logging
 import copy
@@ -23,8 +24,9 @@ from typing import (
     Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
-from fastapi import HTTPException
+from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlmodel import col, select
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -82,6 +84,7 @@ from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
     maintenance_inference_path_unavailable,
+    model_instance_assigned_worker_ids,
     model_instance_endpoints,
     parse_model_instance_target,
     resolve_model_instance_endpoint,
@@ -98,12 +101,20 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
 from gpustack.utils.network import is_ipaddress
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
 from gpustack.envs import GATEWAY_MIRROR_INGRESS_NAME
+from gpustack.api import auth as api_auth, tenant as api_tenant
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
+from gpustack.schemas.principals import PrincipalType
 from gpustack.websocket_proxy.message import ServerInfo, RegisteredClientInfo
+from gpustack.websocket_proxy.proxy_server import ProxyTarget
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +183,8 @@ class ModelAIProxyGroup:
     token of the deployment's cluster — so one provider per Model is both
     necessary and sufficient, and it is shared by every route pointing at
     that Model. Model names the deployment serves (LoRA aliases, overrides)
-    are not services: they are expressed on the mapper/lb CR, so they never
-    enter the group.
+    are not services: they are expressed on the mapper/lb CR, and they enter
+    the group only as the identity keys of the entry's ``modelMapping``.
 
     The match rule is service-only: a deployment's service names are globally
     unique (``model-<id>-<inst>.<type>``), so one rule per Model selects its
@@ -187,6 +198,12 @@ class ModelAIProxyGroup:
     model_id: int
     api_tokens: List[str] = dataclass_field(default_factory=list)
     service_names: Set[str] = dataclass_field(default_factory=set)
+    # The names this deployment serves, and the base name every other name
+    # falls back to: the entry's ``modelMapping``, which makes the name a
+    # function of the deployment a request was actually delivered to. See
+    # :func:`ai_proxy_deployment_model_mapping`.
+    base_model_name: Optional[str] = None
+    served_names: Set[str] = dataclass_field(default_factory=set)
     # Declared on the deployment (``Model.native_anthropic_api``). One answer
     # per Model is not a simplification but a constraint: the provider entry is
     # per Model, while the image -- and so the API surfaces actually served --
@@ -437,7 +454,10 @@ def _sglang_engines(engines: List[_Engine], inverted: bool) -> List[_Engine]:
         engine
         for engine in engines
         if engine.family == "sglang"
-        and sglang_low_priority_values_first(engine.parameters, engine.argv) is inverted
+        and sglang_low_priority_values_first(
+            engine.parameters, engine.argv, tokenized=True
+        )
+        is inverted
     ]
 
 
@@ -569,7 +589,7 @@ def _state(engine: _Engine) -> Optional[bool]:
     nothing and GPUStack's own flag is what would turn it on.
     """
     kind = _PRIORITY_ENGINES[engine.family]
-    return kind.state(engine.parameters, engine.argv)
+    return kind.state(engine.parameters, engine.argv, tokenized=True)
 
 
 def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
@@ -1037,6 +1057,28 @@ async_video_regexes: List[Dict[str, str]] = [
     },
 ]
 
+# The follow-ups above as the instance receives them, with the native id.
+_video_job_path = re.compile(r"/v1/videos/[^/]+(?:/content)?")
+
+
+def unavailable_instance_status(method: str, path: str) -> int:
+    """The status for a request whose target instance is not available.
+
+    The gateway picks an instance before the request arrives, and an instance
+    that stops in between leaves requests with a target nobody serves. Another
+    replica can answer them, so they get 503: the gateway re-selects on it and
+    clients retry it. A video job lives only on the instance that created it,
+    so its follow-ups get 404 instead.
+
+    Args:
+        method: The HTTP method.
+        path: The request path as sent to the instance, without a query.
+    """
+    if method.upper() != "POST" and _video_job_path.fullmatch(path):
+        return status.HTTP_404_NOT_FOUND
+    return status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 # The model category of a deployment that serves the OpenAI video protocol
 # (SGLang Diffusion, vLLM-Omni). A route of such a deployment takes part in
 # self-routing video job IDs whether or not generic proxy is on: a follow-up
@@ -1239,7 +1281,7 @@ def model_instance_registry(
         elif worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return _worker_tunnel_proxy_registry(worker, name)
     address = model_instance.worker_advertise_address or model_instance.worker_ip
-    if address is None or address == "" or model_instance.port is None:
+    if not _is_valid_worker_endpoint(address, model_instance.port):
         return None
     domain = address
     port = model_instance.port
@@ -1257,6 +1299,25 @@ def model_instance_registry(
     )
 
 
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if not address or port is None:
+        return False
+    try:
+        validate_host_address(
+            address,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+        validate_port(port, field_name="worker port")
+    except URLSecurityError:
+        return False
+    return True
+
+
 def _worker_reserve_proxy_registry(
     worker: Worker, name_override: Optional[str] = None
 ) -> McpBridgeRegistry:
@@ -1270,7 +1331,7 @@ def _worker_reserve_proxy_registry(
     Returns ``None`` if the worker has no resolvable address or port.
     """
     address = worker.advertise_address or worker.ip
-    if address is None or address == "" or worker.port is None:
+    if not _is_valid_worker_endpoint(address, worker.port):
         return None
     domain = address
     port = worker.port
@@ -1452,6 +1513,44 @@ def provider_proxy_plugin_spec(
             **provider.config.model_dump_with_default_override(),
             "type": provider.config.type.value,
         }
+        # The entry is selected by the cluster the request is delivered to, so
+        # its mapping is what decides the name that reaches the provider: every
+        # model GPUStack declares for this provider maps to itself, and any
+        # other name is refused at the gateway instead of being forwarded for
+        # the provider to reject with a 404 that names a model the caller never
+        # asked for.
+        #
+        # A passthrough entry (``protocol: original``) is left alone: the
+        # plugin skips the whole body transform there, so neither a mapping nor
+        # a deny could ever fire, and whatever the provider config carries for
+        # those two keys stays as the operator wrote it. On every other entry
+        # the server owns them, so a config that carries its own mapping or
+        # sentinel cannot survive into the CR -- not even when the provider
+        # declares no model at all.
+        #
+        # One provider's refusal stays that provider's: the entries of every
+        # provider are rendered in this one pass, so a declared model that
+        # resolves to this provider's sentinel costs this provider its gate
+        # (back to forwarding undeclared names upstream) and leaves the rest
+        # of the catalogue reconciled.
+        if default_config_data.get("protocol") != "original":
+            default_config_data.pop("modelMapping", None)
+            default_config_data.pop("modelDenySentinel", None)
+            sentinel = ai_proxy_model_deny_sentinel(provider.id)
+            try:
+                default_config_data["modelMapping"] = ai_proxy_provider_model_mapping(
+                    [model.name for model in provider.models or []],
+                    sentinel,
+                )
+                default_config_data["modelDenySentinel"] = sentinel
+            except ValueError as e:
+                logger.error(
+                    "Model provider %s: no ai-proxy model gating rendered, so "
+                    "a model this provider does not declare is forwarded "
+                    "upstream instead of being refused at the gateway: %s",
+                    provider.id,
+                    e,
+                )
         accessible_llm_model = next(
             (model.name for model in provider.models or [] if model.category == "llm"),
             None,
@@ -2161,7 +2260,7 @@ def _prospective_registry_service_name(
         registry = _worker_tunnel_proxy_registry(worker, name)
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
-    if not address:
+    if not _is_valid_worker_endpoint(address, endpoint.port):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 
@@ -2526,6 +2625,10 @@ class AnchorIngressSettings:
     hostname: Optional[str] = None
     tls: Optional[List[V1IngressTLS]] = None
     tls_protocol_annotations: Dict[str, str] = dataclass_field(default_factory=dict)
+    # One entry per rule of the anchor, None for a rule without a host: the
+    # exact set of hosts (and host-less rules) a sibling Ingress has to serve
+    # to shadow the anchor on one path without widening what the anchor exposes.
+    hosts: List[Optional[str]] = dataclass_field(default_factory=list)
 
 
 async def mirror_from_anchor_ingress(
@@ -2567,10 +2670,11 @@ async def mirror_from_anchor_ingress(
     spec = getattr(ingress, 'spec', None)
     tls = getattr(spec, 'tls', None)
     hostname = None
+    hosts: List[Optional[str]] = []
     for rule in getattr(spec, 'rules', None) or []:
-        if rule.host:
+        hosts.append(getattr(rule, 'host', None))
+        if rule.host and hostname is None:
             hostname = rule.host
-            break
     anchor_annotations = getattr(metadata, 'annotations', None) or {}
     tls_protocol_annotations = {
         key: anchor_annotations[key]
@@ -2581,6 +2685,148 @@ async def mirror_from_anchor_ingress(
         hostname=hostname,
         tls=tls,
         tls_protocol_annotations=tls_protocol_annotations,
+        hosts=hosts,
+    )
+
+
+# The server's /v2 API route: a sibling of the anchor Ingress on one path, so
+# the gateway builds that route's filter chain without the inference Wasm
+# plugins.
+#
+# Every Worker watch stream to the server rides the anchor's ``/`` route, and
+# Envoy creates a context per request in every Wasm plugin in the chain. A
+# context pins the VM generation it was created in, and Higress' proactive
+# rebuild refuses to reclaim a generation that still has a live context -- so
+# for as long as the stream stays open, that worker thread's old VMs pile up.
+# A route-level ``FilterConfig{disabled: true}`` keeps a plugin out of the
+# chain entirely: no context, nothing pinned. Higress 2.2.8 (Envoy 1.36) is
+# the first release whose gateway honors it; older builds carry the field but
+# were never verified to act on it.
+API_ROUTE_PATH = "/v2"
+API_INGRESS_SUFFIX = "-api"
+API_ENVOYFILTER_SUFFIX = "-disable-wasm"
+MINIMUM_HIGRESS_VERSION = (2, 2, 8)
+# The label the Higress chart stamps on everything it deploys.
+HIGRESS_VERSION_LABEL = "app.kubernetes.io/version"
+# The plugins the /v2 route keeps. ext-auth answers for the gateway token and
+# API keys, and the header transformer strips the identity headers a client
+# must never be able to assert. The MCP provider is kept too: its source is
+# not in this repository, so "inert on /v2" could not be verified here, and
+# one more context is the cheaper mistake. Every other plugin the server
+# publishes is inert on /v2 (it matches model-route paths) and costs a context
+# per request for nothing. Literals, because ext_auth imports this module;
+# tests pin the two to the names the plugin builders return.
+WATCH_ISOLATION_RETAINED_PLUGINS = frozenset(
+    {"gpustack-llm-ext-auth", "gpustack-header-transformer", "gpustack-mcp-provider"}
+)
+
+
+def api_ingress_name() -> str:
+    return f"{GATEWAY_MIRROR_INGRESS_NAME}{API_INGRESS_SUFFIX}"
+
+
+def api_envoyfilter_name() -> str:
+    return f"{api_ingress_name()}{API_ENVOYFILTER_SUFFIX}"
+
+
+def api_route_name(cfg: Config) -> str:
+    """The Istio route name of the /v2 Ingress: namespaced when the Ingress
+    lives outside the gateway's namespace, bare otherwise (Higress qualifies
+    an Ingress name with its namespace only in the former case)."""
+    if cfg.get_namespace() == cfg.gateway_namespace:
+        return api_ingress_name()
+    return f"{cfg.get_namespace()}/{api_ingress_name()}"
+
+
+def disableable_watch_isolation_plugins(plugin_names: Iterable[str]) -> List[str]:
+    """The published WasmPlugin resource names the /v2 route turns off.
+
+    ``plugin_names`` are the resource names the server publishes (not the
+    manifest names), so the mapping from one to the other -- ext-auth and the
+    router are published under different names than their modules -- has
+    already happened. Sorted, so the EnvoyFilter spec is the same whatever
+    order the publication pass produced.
+    """
+    return sorted(
+        {name for name in plugin_names if name not in WATCH_ISOLATION_RETAINED_PLUGINS}
+    )
+
+
+def parse_higress_version(value: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """``2.2.8`` or ``v2.2.8`` as ``(2, 2, 8)``; None for anything else.
+
+    A pre-release or build suffix (``2.2.8-rc.1``) is accepted and ignored.
+    """
+    if not value:
+        return None
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?", value.strip())
+    if match is None:
+        return None
+    return (int(match[1]), int(match[2]), int(match[3]))
+
+
+def higress_supports_watch_isolation(version: str) -> bool:
+    parsed = parse_higress_version(version)
+    return parsed is not None and parsed >= MINIMUM_HIGRESS_VERSION
+
+
+def generate_api_ingress(
+    name: str,
+    namespace: str,
+    registry: McpBridgeRegistry,
+    ingress_class_name: str,
+    hosts: List[Optional[str]],
+    tls: Optional[List[V1IngressTLS]],
+    tls_protocol_annotations: Mapping[str, str],
+) -> k8s_client.V1Ingress:
+    """The /v2 Ingress: one ``Prefix`` rule per rule of the anchor.
+
+    Higress turns ``pathType: Prefix`` on a path other than ``/`` into an exact
+    match on the path plus a prefix match on ``<path>/``, so ``/v2`` covers
+    ``/v2`` and ``/v2/...`` and leaves ``/v2x`` to the anchor. Being longer,
+    it wins over the anchor's ``/`` route.
+
+    The backend and the ``higress.io/destination`` annotation are the anchor's
+    own McpBridge route, so both Ingresses deliver to the same place and differ
+    only in the filter chain. Hosts, TLS and the TLS protocol bounds are the
+    anchor's, read off it by the caller: the two share a listener.
+    """
+    if not hosts:
+        raise ValueError("hosts must not be empty")
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **tls_protocol_annotations,
+    }
+    rules = [
+        k8s_client.V1IngressRule(
+            host=host,
+            http=k8s_client.V1HTTPIngressRuleValue(
+                paths=[
+                    k8s_client.V1HTTPIngressPath(
+                        path=API_ROUTE_PATH,
+                        path_type="Prefix",
+                        backend=k8s_client.V1IngressBackend(
+                            resource=get_default_mcpbridge_ref()
+                        ),
+                    )
+                ]
+            ),
+        )
+        for host in hosts
+    ]
+    return k8s_client.V1Ingress(
+        metadata=k8s_client.V1ObjectMeta(
+            name=name,
+            namespace=namespace,
+            annotations=annotations,
+            labels=managed_labels,
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=ingress_class_name,
+            rules=rules,
+            tls=tls,
+        ),
     )
 
 
@@ -2592,22 +2838,21 @@ def get_expected_match_list(
     model_name_to_registries: Optional[Dict[str, List[str]]] = None,
 ) -> List[WasmPluginMatchRule]:
     """Match rules the mapper sync owns: fallback traffic always, and —
-    only when ``model_name_to_registries`` is passed (the LB module is
-    unavailable, degraded mode) — the legacy main-path model rewrite.
-    With the LB module present the main-path rewrite is the LB rule's
-    job: its candidates carry one model name per cluster, which a
-    route-name-keyed ``modelMapping`` cannot express when a single
-    upstream serves several models and the rewrite must follow the LB
-    selection."""
+    when ``model_name_to_registries`` is passed (the route is not using
+    LB, either because the LB module is unavailable or the route opted
+    out) — the legacy main-path model rewrite. With LB active on the
+    route the main-path rewrite is the LB rule's job: its candidates
+    carry one model name per cluster, which a route-name-keyed
+    ``modelMapping`` cannot express when a single upstream serves several
+    models and the rewrite must follow the LB selection."""
     match_list: List[WasmPluginMatchRule] = []
     ingress_name = f"{ingress_prefix}{ingress_name}"
     for model_name, service_names in (model_name_to_registries or {}).items():
         if route_name == model_name:
             # Skip self mapping
             continue
-        # Degraded mode: the LB module is unavailable, so the legacy
-        # per-route main-path rewrite keeps the upstream model name
-        # correct until the plugins manifest is upgraded.
+        # LB is not active for this route, so the legacy per-route
+        # main-path rewrite keeps the upstream model name correct.
         match_list.append(
             WasmPluginMatchRule(
                 config={"modelMapping": {route_name: model_name}},
@@ -2808,6 +3053,205 @@ ai_proxy_model_provider_type = "gpustack-model"
 # Protocol families the plugin's ``upstreamProtocols`` names.
 _ai_proxy_protocol_openai = "openai"
 _ai_proxy_protocol_anthropic = "anthropic"
+
+# The wildcard key of an ai-proxy ``modelMapping``, and the two shapes the
+# plugin reads a key as besides an exact name: a ``k*`` prefix and a ``~``
+# regex. A prefix rule is never generated -- it maps a whole family of names
+# to one value, which could manufacture a name the entry never declared, the
+# deny sentinel most of all. A regex rule is generated only in the anchored
+# ``~^<escaped name>$`` form that matches one name and replaces it with
+# itself, which is how a name the plugin could not read as an exact key is
+# still expressed exactly.
+ai_proxy_model_mapping_wildcard = "*"
+_ai_proxy_model_mapping_prefix_suffix = "*"
+_ai_proxy_model_mapping_regex_prefix = "~"
+
+# The stem of the name an external provider entry maps every undeclared model
+# to, and the value the plugin answers a local 404 for. Deliberately
+# implausible as a real model id, and the plugin compares the *mapped* name
+# against it, so a client can never reach it by asking for it. Per provider
+# (see :func:`ai_proxy_model_deny_sentinel`) so that one provider's model list
+# can never collide with another provider's gate.
+ai_proxy_model_deny_sentinel_stem = "__gpustack_model_not_found"
+
+
+def ai_proxy_model_deny_sentinel(provider_id: int) -> str:
+    """The deny sentinel of one provider's entry.
+
+    Scoped by provider id: a single shared sentinel would make one provider
+    that declares a model by that name unusable for every other provider too,
+    because the entries are rendered in one pass. The id keeps the value
+    implausible as a real model id and keeps any collision confined to the
+    provider that declared it.
+    """
+    return f"{ai_proxy_model_deny_sentinel_stem}_{provider_id}__"
+
+
+def _ai_proxy_name_entry(name: str) -> Tuple[str, str]:
+    """The ``modelMapping`` entry that maps one served name to itself.
+
+    A name the plugin reads as a prefix (``k*``) or regex (``~``) rule cannot
+    be a plain key, so it is written as an anchored regex key that matches
+    that name and nothing else. ``$`` is doubled in the replacement because
+    the plugin expands it as a template (``re.ReplaceAllString``): an
+    unescaped one would drop or rewrite part of the name, and a crafted name
+    could then resolve to the deny sentinel.
+    """
+    if name.endswith(_ai_proxy_model_mapping_prefix_suffix) or name.startswith(
+        _ai_proxy_model_mapping_regex_prefix
+    ):
+        return f"~^{re.escape(name)}$", name.replace("$", "$$")
+    return name, name
+
+
+def _ai_proxy_identity_model_mapping(
+    names: Iterable[str],
+) -> Dict[str, str]:
+    """Identity entries -- ``name -> name`` -- for the names an upstream serves.
+
+    Every name the plugin could read as a prefix or regex rule is expressed
+    exactly instead (see :func:`_ai_proxy_name_entry`), so a name an
+    administrator declared is never handed to the backstop. Two names are
+    skipped with a warning because no key can express them: an empty name is
+    not a requestable model id, and ``*`` is the wildcard slot itself, which
+    the plugin's exact lookup answers with the backstop before any rule is
+    consulted.
+    """
+    mapping: Dict[str, str] = {}
+    for name in names:
+        if not name:
+            logger.warning(
+                "Skipping an empty model name while rendering the ai-proxy "
+                "modelMapping: it is not a requestable model id."
+            )
+            continue
+        if name == ai_proxy_model_mapping_wildcard:
+            logger.warning(
+                "Model name %r cannot be gated: it is the ai-proxy "
+                "modelMapping wildcard, which the entry's backstop answers, "
+                "so the entry skips it.",
+                name,
+            )
+            continue
+        key, value = _ai_proxy_name_entry(name)
+        mapping[key] = value
+    return mapping
+
+
+def _ai_proxy_regex_replacement_is_literal(value: str) -> bool:
+    """Whether the plugin would expand ``value`` as a replacement template.
+
+    The plugin calls ``re.ReplaceAllString(model, value)``, which expands
+    ``$name`` / ``${name}`` / ``$1`` and treats ``$$`` as a literal dollar.
+    """
+    index = 0
+    while index < len(value):
+        if value[index] == "$":
+            if index + 1 < len(value) and value[index + 1] == "$":
+                index += 2
+                continue
+            return False
+        index += 1
+    return True
+
+
+def _ai_proxy_resolved_names(mapping: Dict[str, str]) -> Dict[str, str]:
+    """The name each rendered entry resolves a request to, keyed by its key.
+
+    The exact branch returns the value as written; the regex branch expands it
+    as a replacement template, so ``$$`` collapses back to ``$``. Raises for
+    an entry shape the generators must never produce: a prefix rule, an
+    unanchored regex, or a regex whose replacement is not literal. Any of them
+    could resolve a request to a name the entry never declared -- the deny
+    sentinel above all.
+    """
+    resolved: Dict[str, str] = {}
+    for key, value in mapping.items():
+        if key == ai_proxy_model_mapping_wildcard:
+            continue
+        if key.endswith(_ai_proxy_model_mapping_prefix_suffix):
+            raise ValueError(
+                f"ai-proxy modelMapping key {key!r} is a prefix rule, which "
+                "can map a family of names onto a value the entry never "
+                "declared."
+            )
+        if key.startswith(_ai_proxy_model_mapping_regex_prefix):
+            if not (key.startswith("~^") and key.endswith("$")):
+                raise ValueError(
+                    f"ai-proxy modelMapping key {key!r} is not an anchored "
+                    "regex, so it can match names other than the one it "
+                    "declares."
+                )
+            if not _ai_proxy_regex_replacement_is_literal(value):
+                raise ValueError(
+                    f"ai-proxy modelMapping value {value!r} is expanded as a "
+                    "replacement template, so it can resolve to a name the "
+                    "entry never declared."
+                )
+            resolved[key] = value.replace("$$", "$")
+            continue
+        resolved[key] = value
+    return resolved
+
+
+def ai_proxy_deployment_model_mapping(
+    base_model_name: str,
+    served_names: Iterable[str],
+) -> Dict[str, str]:
+    """The ``modelMapping`` of a self-hosted deployment's provider entry.
+
+    Every name the deployment serves -- its base name and each LoRA adapter's
+    ``<base>:<lora>`` name -- maps to itself, so the name the gateway already
+    wrote for the candidate it selected reaches the engine untouched. Anything
+    else, the route alias of a request that arrived before any rewrite ran
+    included, takes the base name: the deployment serves it whatever the
+    caller asked for, which is why a self-hosted entry carries no deny
+    sentinel.
+
+    The keys are the names ai-proxy sees *after* the gateway's own rewrite --
+    the LB finisher's per-candidate ``modelName`` or the legacy mapper's
+    target name -- because ai-proxy runs behind both (AUTHN/325 and AUTHN/340
+    against its own UNSPECIFIED/100).
+    """
+    mapping = _ai_proxy_identity_model_mapping(served_names)
+    _ai_proxy_resolved_names(mapping)
+    mapping[ai_proxy_model_mapping_wildcard] = base_model_name
+    return mapping
+
+
+def ai_proxy_provider_model_mapping(
+    declared_names: Iterable[str],
+    sentinel: str,
+) -> Dict[str, str]:
+    """The ``modelMapping`` of an external provider's entry.
+
+    Every model the provider declares in GPUStack maps to itself; every other
+    name maps to ``sentinel``, which the plugin answers with a local 404
+    naming the model the client asked for. Exact entries beat the wildcard in
+    ai-proxy's lookup, so a declared model is never denied -- which is also
+    why a provider that declares a model literally named like its own
+    sentinel is refused here rather than rendered: its entry would map the
+    name to itself and the deny check would then fire on it.
+
+    Raises when a declared name resolves to this provider's sentinel, and for
+    an entry shape the generators must never produce (see
+    :func:`_ai_proxy_resolved_names`). The caller decides what one provider's
+    refusal costs, because the entries of every provider are rendered in one
+    pass.
+    """
+    declared = list(declared_names)
+    mapping = _ai_proxy_identity_model_mapping(declared)
+    resolved = _ai_proxy_resolved_names(mapping)
+    # Every rendered entry resolves to the name it declares, and the sentinel
+    # must not be one of them: a declared model that resolved to the sentinel
+    # would be denied by the very entry that maps it to itself.
+    if sentinel in resolved.values() or sentinel in mapping:
+        raise ValueError(
+            f"A model resolves to {sentinel!r}, which is this provider's "
+            "ai-proxy model deny sentinel; rename the model."
+        )
+    mapping[ai_proxy_model_mapping_wildcard] = sentinel
+    return mapping
 
 
 # Manifest name, which is also the ``gateway_plugin`` key -- the same name
@@ -3011,6 +3455,8 @@ def ai_proxy_model_provider_config(
     native_anthropic_api: bool = False,
     engine: Optional[str] = None,
     request_priority_target: Optional[str] = None,
+    base_model_name: Optional[str] = None,
+    served_names: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Build the ``gpustack-model`` provider entry for a self-hosted upstream.
 
@@ -3039,7 +3485,30 @@ def ai_proxy_model_provider_config(
     ``request_priority_target`` names the engine the upstream runs, which is
     what lets ai-proxy turn the caller's request priority into that engine's
     scheduling input. Omitted, ai-proxy leaves the priority alone.
+
+    ``base_model_name`` and ``served_names`` render the entry's
+    ``modelMapping`` (see :func:`ai_proxy_deployment_model_mapping`), which
+    makes the name a function of the deployment the request was actually
+    delivered to. Both omitted leaves the mapping off, which is what an entry
+    that predates the mapping -- or one written before the deployment's names
+    were read -- carries. A mapping that cannot be rendered costs this
+    deployment its mapping and nothing else: the entry keeps the credential
+    and priority it exists for, and the failure is logged.
     """
+    model_mapping = None
+    if base_model_name:
+        try:
+            model_mapping = ai_proxy_deployment_model_mapping(
+                base_model_name, served_names or []
+            )
+        except ValueError as e:
+            logger.error(
+                "Deployment %s: no ai-proxy modelMapping rendered, so a name "
+                "the gateway rewrote for another deployment reaches this one "
+                "unchanged: %s",
+                id,
+                e,
+            )
     dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
@@ -3051,6 +3520,7 @@ def ai_proxy_model_provider_config(
         ),
         engine=engine,
         requestPriorityTarget=request_priority_target,
+        modelMapping=model_mapping,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,
@@ -3089,6 +3559,8 @@ def model_ai_proxy_plugin_spec(
                 native_anthropic_api=group.native_anthropic_api,
                 engine=group.engine,
                 request_priority_target=group.request_priority_target,
+                base_model_name=group.base_model_name,
+                served_names=group.served_names,
             )
         )
         match_rules.append(
@@ -3463,20 +3935,22 @@ def ai_proxy_diff_spec(
 
 async def resolve_instance_address_from_model_header(
     headers: Dict[str, str],
+    method: str = "POST",
+    uri: str = "",
 ) -> Tuple[Optional[str], int]:
     """Resolve a model identity; recognized invalid targets never use URI fallback.
 
     Non-model requests retain URI-based routing. Model targets require internal
     credentials and are rechecked against the current endpoints and Worker.
+    A target that cannot serve the request now, whether missing, not visible to
+    the caller or stopped, gets ``unavailable_instance_status``.
     The read session closes before any tunnel connection or response stream.
     """
     destination = Headers(headers).get(router_header_key)
     if not destination or not destination.startswith("model-"):
         return None, 0
-    from gpustack.api.auth import authenticate_worker_by_request_headers
-    from gpustack.schemas.principals import PrincipalType
 
-    principal = await authenticate_worker_by_request_headers(headers)
+    principal = await api_auth.authenticate_worker_by_request_headers(headers)
     if principal is None or principal.kind != PrincipalType.SYSTEM:
         raise HTTPException(
             status_code=403, detail="Model routing requires internal credentials"
@@ -3487,17 +3961,24 @@ async def resolve_instance_address_from_model_header(
         raise HTTPException(
             status_code=404, detail="Invalid model destination"
         ) from exc
+    unavailable_status = unavailable_instance_status(method, urlparse(uri).path)
     async with async_session() as session:
         instance = await ModelInstance.one_by_id(
             session, target.instance_id, refresh=True
         )
-        await _assert_rank_destination_visible(session, principal, instance)
+        await _assert_rank_destination_visible(
+            session, principal, instance, unavailable_status
+        )
         if instance.model_id != target.model_id:
-            raise HTTPException(status_code=404, detail="Model destination not found")
+            raise HTTPException(
+                status_code=unavailable_status, detail="Model destination not found"
+            )
         try:
             endpoint = resolve_model_instance_endpoint(instance, target)
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=unavailable_status, detail=str(exc)
+            ) from exc
         worker = await Worker.one_by_id(session, endpoint.worker_id, refresh=True)
         if (
             worker is None
@@ -3510,69 +3991,302 @@ async def resolve_instance_address_from_model_header(
             or maintenance_inference_path_unavailable(worker)
         ):
             raise HTTPException(
-                status_code=404, detail="Destination Worker is unavailable"
+                status_code=unavailable_status,
+                detail="Destination Worker is unavailable",
             )
         await _assert_rank_destination_binding(session, principal, instance, worker)
         return worker.ip, endpoint.port
 
 
-async def _assert_rank_destination_visible(session, principal, instance):
+async def _assert_rank_destination_visible(
+    session, principal, instance, unavailable_status
+):
     """Check tenant visibility before resolving endpoints or Worker state."""
-    from fastapi import Request
-    from gpustack.api.tenant import resolve_tenant_context, assert_resource_visible
-
     request = Request({"type": "http", "headers": []})
     try:
-        ctx = await resolve_tenant_context(request, principal, session=session)
-        assert_resource_visible(
+        ctx = await api_tenant.resolve_tenant_context(
+            request, principal, session=session
+        )
+        api_tenant.assert_resource_visible(
             ctx, instance, not_found_message="Model destination not found"
         )
     except NotFoundException as exc:
-        raise HTTPException(status_code=404, detail=exc.message) from exc
+        raise HTTPException(status_code=unavailable_status, detail=exc.message) from exc
     except ForbiddenException as exc:
         raise HTTPException(status_code=403, detail=exc.message) from exc
 
 
 async def _assert_rank_destination_binding(session, principal, instance, worker):
     """Fence model routing to the current internal principal binding."""
-    if principal.worker is not None and (
-        principal.worker.id != worker.id or worker.system_principal_id != principal.id
-    ):
-        raise HTTPException(
-            status_code=403, detail="Destination belongs to another Worker"
-        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != worker.id
+            or worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
     if principal.cluster is not None:
         cluster = await Cluster.one_by_id(session, instance.cluster_id, refresh=True)
         if cluster is None or cluster.system_principal_id != principal.id:
             raise HTTPException(
                 status_code=403, detail="Cluster credential binding changed"
             )
+        return
+    if not api_auth.is_server_token_principal(principal):
+        raise HTTPException(
+            status_code=403, detail="System principal has no worker or cluster binding"
+        )
+
+
+def _same_ip_address(candidate: str, expected: Optional[str]) -> bool:
+    """Compare two IP strings by parsed address, rejecting non-IP values."""
+    if not candidate or not expected:
+        return False
+    try:
+        return ipaddress.ip_address(candidate) == ipaddress.ip_address(expected)
+    except ValueError:
+        return False
+
+
+def _matches_worker_address(host: str, worker: Worker) -> bool:
+    """Whether ``host`` matches one of ``worker``'s registered IP addresses."""
+    return any(
+        _same_ip_address(host, address)
+        for address in (worker.ip, worker.advertise_address)
+        if address
+    )
+
+
+def _distributed_worker_ports(distributed, worker_id: int) -> Set[int]:
+    """Return subordinate and managed-workload ports assigned to ``worker_id``."""
+    ports: Set[int] = set()
+    if distributed is None:
+        return ports
+    for subordinate in distributed.subordinate_workers or []:
+        if subordinate.worker_id == worker_id:
+            ports.update(subordinate.ports or [])
+    for workload in distributed.workloads or []:
+        if workload.worker_id != worker_id:
+            continue
+        component = workload.component
+        if component is not None:
+            ports.update(
+                p for p in (component.api_port, component.metrics_port) if p is not None
+            )
+        ports.update(
+            p.api_port
+            for p in (workload.dp_rank_placements or [])
+            if p.api_port is not None
+        )
+    return ports
+
+
+def _instance_worker_ports(instance: ModelInstance, worker_id: int) -> Set[int]:
+    """Return every serving or control port allocated to ``worker_id`` on ``instance``."""
+    ports: Set[int] = set()
+    if worker_id not in model_instance_assigned_worker_ids(instance):
+        return ports
+    if instance.worker_id == worker_id:
+        if instance.port is not None:
+            ports.add(instance.port)
+        ports.update(instance.ports or [])
+    for band in (instance.named_ports or {}).values():
+        base = getattr(band, "base", None)
+        if base is not None:
+            count = max(getattr(band, "count", 1) or 1, 1)
+            ports.update(range(base, base + count))
+    ports.update(_distributed_worker_ports(instance.distributed_servers, worker_id))
+    return ports
+
+
+async def _allowed_worker_proxy_ports(session, worker: Worker) -> Set[int]:
+    """Return all ports reachable on ``worker`` via a Worker-authenticated proxy hop."""
+    allowed: Set[int] = set()
+    if worker.port is not None:
+        allowed.add(worker.port)
+    stmt = select(ModelInstance).where(
+        ModelInstance.cluster_id == worker.cluster_id,
+        col(ModelInstance.deleted_at).is_(None),
+    )
+    instances = (await session.exec(stmt)).all()
+    for instance in instances:
+        allowed.update(_instance_worker_ports(instance, worker.id))
+    return allowed
+
+
+async def _authorize_model_routed_tunnel(session, principal, target: ProxyTarget):
+    """Verify the tunnel client matched for a model-routed destination belongs to the caller."""
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+        # Leave disconnected tunnels to the proxy's 502 Bad Gateway response.
+        return
+    target_worker = (
+        await session.exec(
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(target.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+        )
+    ).first()
+    if target_worker is None or not _matches_worker_address(target.host, target_worker):
+        raise HTTPException(
+            status_code=403, detail="Tunnel target does not match destination Worker"
+        )
+    if principal.worker is not None:
+        if (
+            principal.worker.id != target_worker.id
+            or target_worker.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Worker"
+            )
+        return
+    if principal.cluster is not None:
+        cluster = await Cluster.one_by_id(
+            session, target_worker.cluster_id, refresh=True
+        )
+        if (
+            cluster is None
+            or cluster.id != principal.cluster.id
+            or cluster.system_principal_id != principal.id
+        ):
+            raise HTTPException(
+                status_code=403, detail="Destination belongs to another Cluster"
+            )
+        return
+    raise HTTPException(
+        status_code=403, detail="System principal has no worker or cluster binding"
+    )
+
+
+async def _authorize_worker_uri_target(session, principal, target: ProxyTarget):
+    """Bind non-model URI-routed requests to the Worker's own tunnel and allowed ports."""
+    if principal.worker is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Non-model proxy routing requires a Worker credential",
+        )
+    worker = await Worker.one_by_field(session, "system_principal_id", principal.id)
+    if (
+        worker is None
+        or worker.deleted_at is not None
+        or worker.id != principal.worker.id
+    ):
+        raise HTTPException(
+            status_code=403, detail="Worker credential binding is no longer active"
+        )
+    if not _matches_worker_address(target.host, worker):
+        raise HTTPException(
+            status_code=403, detail="Destination belongs to another Worker"
+        )
+    if target.client_id is None:
+        if target.has_tunnel:
+            raise HTTPException(
+                status_code=403,
+                detail="Tunnel target has no bound client identity",
+            )
+    elif str(target.client_id) != worker.worker_uuid:
+        raise HTTPException(
+            status_code=403, detail="Tunnel target belongs to another Worker"
+        )
+    if worker.port is not None and target.port == worker.port:
+        return
+    allowed_ports = await _allowed_worker_proxy_ports(session, worker)
+    if target.port not in allowed_ports:
+        raise HTTPException(
+            status_code=403, detail="Target port is not allowed for this Worker"
+        )
+
+
+async def authorize_proxy_request_target(
+    auth_context: Any, target: ProxyTarget
+) -> None:
+    """Enforce caller-to-tunnel binding and port restrictions on forward-proxy requests.
+
+    * The derived gateway token may reach any tunnel target over HTTP (used by
+      the built-in Prometheus scraper).
+    * Model-routed requests (``X-GPUStack-Model-Instance``) have already passed
+      tenant visibility and model/worker binding checks; the matched tunnel
+      client is additionally verified against the caller's worker or cluster.
+    * Non-model HTTP requests require a Worker SYSTEM principal and may only
+      reach that exact Worker's tunnel on its management port or a port
+      allocated to an active ModelInstance on that Worker. Cluster registration
+      tokens are rejected on non-model paths.
+    * ``CONNECT`` is rejected for all non-gateway principals even if enabled.
+    """
+    if not isinstance(auth_context, api_auth.ProxyAuthContext):
+        raise HTTPException(status_code=403, detail="Proxy target authorization failed")
+    if auth_context.is_gateway:
+        if target.routed_by_header:
+            raise HTTPException(
+                status_code=403, detail="Model routing requires internal credentials"
+            )
+        return
+    principal = auth_context.principal
+    if principal is None or principal.kind != PrincipalType.SYSTEM:
+        raise HTTPException(
+            status_code=403, detail="Proxy target requires internal credentials"
+        )
+    if target.method == "CONNECT":
+        raise HTTPException(
+            status_code=403,
+            detail="CONNECT tunneling is not allowed for this credential",
+        )
+    async with async_session() as session:
+        if target.routed_by_header:
+            await _authorize_model_routed_tunnel(session, principal, target)
+            return
+        await _authorize_worker_uri_target(session, principal, target)
 
 
 async def worker_websocket_connect_callback(
     _server: Optional[ServerInfo],
     client: Optional[RegisteredClientInfo],
     proxy_address: Optional[str] = None,
+    expected_proxy_address: Optional[str] = None,
 ) -> None:
     """Update ``worker.proxy_address`` in the database when a tunnel connects or disconnects.
 
     Called by ``MessageServerHandler`` as the ``callback_on_connect`` /
     ``callback_on_disconnect`` hook. On connect, ``proxy_address`` is the
     server-side HTTP proxy URL the gateway should route to; on disconnect it is
-    ``None``, clearing the field so the worker is no longer reachable via tunnel.
+    ``None``, clearing the field only when the stored address still matches
+    ``expected_proxy_address`` so a delayed disconnect on one process or
+    replica cannot erase a newer tunnel registered on another.
 
-    The worker is looked up by matching ``client.client_id`` against
-    ``Worker.worker_uuid``. If no matching worker is found the callback logs an
-    error and returns without modifying the database.
+    The live worker row is looked up by matching ``client.client_id`` against
+    ``Worker.worker_uuid`` with ``deleted_at IS NULL`` under a row lock. If no
+    matching live worker is found the callback logs an error and returns
+    without modifying the database.
     """
     if client is None:
         return
     async with async_session() as session:
-        worker = await Worker.one_by_field(
-            session=session, field="worker_uuid", value=str(client.client_id)
+        stmt = (
+            select(Worker)
+            .where(
+                col(Worker.worker_uuid) == str(client.client_id),
+                col(Worker.deleted_at).is_(None),
+            )
+            .order_by(Worker.id)
+            .with_for_update()
         )
+        worker = (await session.exec(stmt)).first()
         if worker is None:
             logger.error(f"Worker with UUID {client.client_id} not found.")
+            return
+        if (
+            expected_proxy_address is not None
+            and worker.proxy_address != expected_proxy_address
+        ):
             return
         if worker.proxy_address == proxy_address:
             return

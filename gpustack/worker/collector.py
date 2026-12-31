@@ -1,11 +1,17 @@
 import socket
 import logging
-from typing import Callable, List
+import threading
+import time
+from typing import Callable, List, Optional
 from gpustack.config.config import Config
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.detectors.base import GPUDetectExepction
 from gpustack.detectors.custom.custom import Custom
 from gpustack.detectors.detector_factory import DetectorFactory
+from gpustack.detectors.runtime.runtime import (
+    gather_node_topology,
+    gather_rdma_ports,
+)
 from gpustack.envs import WORKER_STATUS_COLLECTION_LOG_SLOW_SECONDS
 from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import (
@@ -13,8 +19,10 @@ from gpustack.schemas.workers import (
     PD_FROZEN_BACKEND_FAMILY,
     PD_SGLANG_TOKENIZER_ONLY,
     MountPoint,
+    RDMAPortStatus,
     WorkerStatusPublic,
     WorkerStatus,
+    WorkerTopology,
     SystemReserved,
     GPUDevicesStatus,
     SystemInfo,
@@ -23,6 +31,7 @@ from gpustack.utils.profiling import time_decorator
 from gpustack.worker.topology_facts import facts_from_devices
 
 logger = logging.getLogger(__name__)
+TOPOLOGY_CACHE_TTL_SECONDS = 60.0
 
 
 class WorkerStatusCollector:
@@ -74,6 +83,13 @@ class WorkerStatusCollector:
             )
         else:
             self._detector_factory = DetectorFactory()
+        self._topology_cache_lock = threading.Lock()
+        self._topology_refresh_lock = threading.Lock()
+        self._topology_cache_valid = False
+        self._topology_cache_fingerprint = None
+        self._topology_cache_at = 0.0
+        self._cached_rdma_ports: Optional[List[RDMAPortStatus]] = None
+        self._cached_topology: Optional[WorkerTopology] = None
 
     """A class for collecting worker status information."""
 
@@ -120,6 +136,7 @@ class WorkerStatusCollector:
         self._inject_unified_memory(status)
         self._inject_computed_filesystem_usage(status)
         self._inject_topology_facts(status)
+        self._inject_topology_and_rdma(status, initial=initial)
         self._inject_kv_transfer_ifname(status)
         status.supports_router_cpu_recovery = True
         status.pd_execution_versions = [PD_EXECUTION_SCHEMA_VERSION]
@@ -156,6 +173,80 @@ class WorkerStatusCollector:
         """
         facts = facts_from_devices(status.gpu_devices or [])
         status.topology_facts = facts or None
+
+    @staticmethod
+    def _gpu_hardware_fingerprint(gpu_devices: Optional[GPUDevicesStatus]) -> tuple:
+        return tuple(
+            (
+                d.vendor,
+                d.index,
+                d.device_index,
+                d.device_chip_index,
+                d.uuid,
+                d.name,
+            )
+            for d in (gpu_devices or [])
+        )
+
+    def _get_cached_topology_and_rdma(self, fingerprint: tuple, now: float):
+        with self._topology_cache_lock:
+            if (
+                self._topology_cache_valid
+                and self._topology_cache_fingerprint == fingerprint
+                and (now - self._topology_cache_at) < TOPOLOGY_CACHE_TTL_SECONDS
+            ):
+                rdma_ports = (
+                    list(self._cached_rdma_ports)
+                    if self._cached_rdma_ports is not None
+                    else None
+                )
+                return True, rdma_ports, self._cached_topology
+        return False, None, None
+
+    def _inject_topology_and_rdma(
+        self, status: WorkerStatus, initial: bool = False
+    ) -> None:
+        """Populate cached static RDMA inventory and single-node topology.
+
+        Decoupled from 5-second Prometheus scrapes via GPU hardware fingerprint
+        and TTL caching; errors never block status reporting.
+        """
+        if initial or self._gpu_devices:
+            return
+
+        fingerprint = self._gpu_hardware_fingerprint(status.gpu_devices)
+        hit, rdma_ports, topology = self._get_cached_topology_and_rdma(
+            fingerprint, time.monotonic()
+        )
+        if hit:
+            status.rdma_ports = rdma_ports
+            status.topology = topology
+            return
+
+        with self._topology_refresh_lock:
+            hit, rdma_ports, topology = self._get_cached_topology_and_rdma(
+                fingerprint, time.monotonic()
+            )
+            if hit:
+                status.rdma_ports = rdma_ports
+                status.topology = topology
+                return
+
+            rdma_ports = gather_rdma_ports()
+            topology = gather_node_topology(
+                rdma_ports=rdma_ports,
+                gpu_devices=status.gpu_devices,
+            )
+
+            with self._topology_cache_lock:
+                self._topology_cache_fingerprint = fingerprint
+                self._topology_cache_at = time.monotonic()
+                self._topology_cache_valid = True
+                self._cached_rdma_ports = list(rdma_ports)
+                self._cached_topology = topology
+
+            status.rdma_ports = list(rdma_ports)
+            status.topology = topology
 
     def _inject_kv_transfer_ifname(self, status: WorkerStatus):
         """The KV-transfer NIC this worker was told to use, if it was told one.

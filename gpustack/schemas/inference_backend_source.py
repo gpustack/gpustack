@@ -23,6 +23,7 @@ from gpustack.schemas.source import (
     SourceTypeEnum,
     validate_icon,
 )
+from gpustack.utils.yaml_error import describe_yaml_error
 
 logger = logging.getLogger(__name__)
 
@@ -165,8 +166,8 @@ def _parse_backend_yaml(
     """
     try:
         data = yaml.safe_load(raw or "")
-    except yaml.YAMLError as e:
-        raise ValueError(f"content is not valid YAML: {e}")
+    except Exception as e:
+        raise ValueError(f"content is not valid YAML: {describe_yaml_error(e)}")
     if data is None:
         return []
     if not isinstance(data, list):

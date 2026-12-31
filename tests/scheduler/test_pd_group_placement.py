@@ -52,8 +52,8 @@ from gpustack.schemas.clusters import GatherStrategyEnum
 from gpustack.schemas.models import (
     BackendEnum,
     DisaggregationSpec,
-    GPUSelector,
     GatherSpec,
+    GPUSelector,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
@@ -63,7 +63,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, KernelInfo
-from gpustack.scheduler import calculator, group_schedule
+from gpustack.scheduler import calculator, group_schedule, scheduler
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
@@ -332,6 +332,66 @@ def _cards(placed: Placement) -> List[Tuple[int, int]]:
 
 
 # --- A. basic placement ----------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cards,remote,remaining",
+    [(2, True, [0, 1]), (2, False, [1]), (1, False, [])],
+)
+async def test_mooncake_notes_only_when_peer_limits_eligible_devices(
+    config, cards, remote, remaining
+):
+    model = _pd_model()
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    worker = _fleet("910Bx8", 1, cards=cards)[0]
+    peer = SimpleNamespace(
+        model_id=model.id,
+        group_id="g1",
+        role="prefill",
+        worker_id=worker.id + 1 if remote else worker.id,
+        gpu_indexes=[0],
+        distributed_servers=None,
+    )
+    cap = GroupCapacity(config, model, [worker], [], resource_view=ResourceView([]))
+    cap._eligible["decode"] = {worker.id: worker}
+    eligible, _ = await cap._placement_inputs("decode", [peer])
+    selected, notes = scheduler._filter_mooncake_peer_devices(
+        model, "decode", "g1", [worker], [peer]
+    )
+
+    for pool in (list(eligible.values()), selected):
+        assert len(pool) == (1 if remaining else 0)
+        if remaining:
+            assert [d.index for d in pool[0].status.gpu_devices] == remaining
+    assert cap.notes_for("decode") == notes
+    assert notes == ([] if remote else [scheduler.MOONCAKE_SEPARATION])
+    assert [d.index for d in worker.status.gpu_devices] == list(range(cards))
+
+
+@pytest.mark.asyncio
+async def test_mooncake_retry_keeps_only_current_peer_constraint(config):
+    model = _pd_model()
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    worker = _fleet("910Bx8", 1, cards=2)[0]
+    cap = GroupCapacity(config, model, [worker], [], resource_view=ResourceView([]))
+    cap._eligible["decode"] = {worker.id: worker}
+    cap._remember_notes("decode", ["Port unavailable"])
+    peer = SimpleNamespace(
+        role="prefill", worker_id=worker.id, gpu_indexes=[0], distributed_servers=None
+    )
+    # One solver attempt can probe a role both with and without its peer.
+    for peers in ([peer], [peer], []):
+        await cap._placement_inputs("decode", peers)
+    assert cap.notes_for("decode") == [
+        "Port unavailable",
+        scheduler.MOONCAKE_SEPARATION,
+    ]
+
+    cap.reset_peer_notes()
+    peer.worker_id += 1
+    await cap._placement_inputs("decode", [peer])
+    assert cap.notes_for("decode") == ["Port unavailable"]
 
 
 @pytest.mark.asyncio
@@ -1285,6 +1345,60 @@ async def test_f_a_role_wider_than_one_machine_spans_several(config):
     assert prefill_cards == list(range(8))
     assert decode_cards == list(range(8))
     assert prefill_host != decode_host
+
+
+@pytest.mark.asyncio
+async def test_f_manual_sglang_decode_replicas_take_disjoint_worker_pairs(
+    config, monkeypatch
+):
+    monkeypatch.setattr(
+        "gpustack.schemas.inference_backend.InferenceBackend.cached_all",
+        AsyncMock(return_value=[]),
+    )
+    decode_workers = _fleet("H100x8", 4)
+    prefill_workers = _fleet("H100x8", 4)
+    for worker in prefill_workers:
+        worker.id += 100
+        worker.name = f"prefill-{worker.id}"
+        worker.ip = f"192.0.2.{worker.id}"
+
+    model = _pd_model(prefill=4, decode=2, router=0)
+    model.backend = BackendEnum.SGLANG.value
+    for role, workers, tp in zip(
+        model.roles, (prefill_workers, decode_workers), (8, 16)
+    ):
+        role.backend_parameters = [f"--tp={tp}", "--mem-fraction-static=0.8"]
+        role.gpu_selector = GPUSelector(
+            gpus_per_replica=tp,
+            gpu_ids=[
+                f"{worker.name}:cuda:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+        )
+
+    placed, messages = await _place(
+        config, model, prefill_workers + decode_workers, raw=True
+    )
+
+    assert placed is not None, messages
+    rows = _members(model)
+    assert placed.keys() == {row.id for row in rows}
+
+    prefill_ids = set()
+    decode_ids = set()
+    for row in rows:
+        candidate = placed[row.id]
+        assert candidate.gpu_indexes == list(range(8))
+        if row.role == "prefill":
+            assert not candidate.subordinate_workers
+            prefill_ids.add(candidate.worker.id)
+        else:
+            [subordinate] = candidate.subordinate_workers
+            assert subordinate.gpu_indexes == list(range(8))
+            decode_ids.update((candidate.worker.id, subordinate.worker_id))
+    assert prefill_ids == {worker.id for worker in prefill_workers}
+    assert decode_ids == {worker.id for worker in decode_workers}
 
 
 @pytest.mark.asyncio

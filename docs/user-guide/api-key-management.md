@@ -14,8 +14,8 @@ GPUStack supports authentication using API keys. Each GPUStack user can generate
 
 5. In the `Access Permissions` section, select the permissions for the API key:
 
-   - **Platform Management**: Grants access to platform management endpoints (users, models, workers, etc.).
-   - **Model Access**: Grants access to inference APIs. When selected, choose either `All models` or `Allowed models`, and if choosing `Allowed models`, select which models this API key can access from the list.
+   - **Platform Management**: Grants access to platform management endpoints (users, models, workers, etc.). When an API key manages other API keys, it cannot grant a wider scope, model list, expiration, or request priority class than its own.
+   - **Model Access**: Grants access to inference APIs. When selected without **Platform Management**, choose either `All models` or `Allowed models`, and if choosing `Allowed models`, select which models this API key can access from the list. Model allowlists cannot be combined with **Platform Management** (or wildcard `*` scope).
 
    If no permission is selected, the API key has no access permissions.
 6. Click the `Save` button.
@@ -60,7 +60,7 @@ GPUStack supports authentication using API keys. Each GPUStack user can generate
 5. In the `Access Permissions` section, adjust the selected permissions:
 
    - **Platform Management**: Grants access to platform management endpoints (users, models, workers, etc.).
-   - **Model Access**: Grants access to inference APIs. When selected, choose either `All models` or `Allowed models`, and if choosing `Allowed models`, select which models this API key can access from the list.
+   - **Model Access**: Grants access to inference APIs. When selected without **Platform Management**, choose either `All models` or `Allowed models`, and if choosing `Allowed models`, select which models this API key can access from the list.
 
 6. Click the `Save` button.
 

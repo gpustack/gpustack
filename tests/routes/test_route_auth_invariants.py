@@ -15,6 +15,7 @@ from starlette.routing import Route
 from starlette.websockets import WebSocketDisconnect
 
 from gpustack.api.auth import (
+    gateway_metrics_token_auth,
     gateway_token_auth,
     get_admin_user,
     get_cluster_principal,
@@ -65,6 +66,7 @@ CORE_AUTH_DEPENDENCIES: FrozenSet[Callable] = frozenset(
         get_admin_user,
         get_cluster_principal,
         get_worker_principal,
+        gateway_metrics_token_auth,
         gateway_token_auth,
     }
 )
@@ -136,7 +138,6 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("PUT", "/v2/api-keys/{id}"),
         ("DELETE", "/v2/api-keys/{id}"),
         # Read-only POST query / export endpoints (tenant-scoped inside handlers).
-        ("POST", "/v2/clusters/{id}/topology/preview"),
         ("POST", "/v2/usage/breakdown"),
         ("POST", "/v2/usage/breakdown/export"),
         ("POST", "/v2/usage/breakdown/export/estimate"),
@@ -163,14 +164,12 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/v2/organizations/{org_id}/members"),
         ("PUT", "/v2/organizations/{org_id}/members/{principal_id}"),
         ("DELETE", "/v2/organizations/{org_id}/members/{principal_id}"),
-        ("POST", "/v2/cloud-credentials"),
-        ("PUT", "/v2/cloud-credentials/{id}"),
-        ("DELETE", "/v2/cloud-credentials/{id}"),
         ("POST", "/v2/clusters"),
         ("PUT", "/v2/clusters/{id}"),
         ("DELETE", "/v2/clusters/{id}"),
         ("POST", "/v2/clusters/{id}/set-default"),
         ("POST", "/v2/clusters/{id}/worker-pools"),
+        ("POST", "/v2/clusters/{id}/topology/preview"),
         ("POST", "/v2/clusters/{id}/topology/locations"),
         ("DELETE", "/v2/clusters/{id}/proxy/{path:path}"),
         ("PATCH", "/v2/clusters/{id}/proxy/{path:path}"),
@@ -1048,11 +1047,17 @@ async def test_principal_tiers_are_confined_to_their_route_boundaries(
     ],
     ids=["missing", "bearer-api-key", "x-api-key", "wrong-bearer"],
 )
-@pytest.mark.parametrize("auth_dep", [worker_request_auth, worker_proxy_auth])
+@pytest.mark.parametrize(
+    "auth_dep, registration_status",
+    [
+        (worker_request_auth, 401),
+        (worker_proxy_auth, 200),
+    ],
+)
 async def test_worker_auth_rejects_arbitrary_api_keys_and_missing_credentials(
-    auth_dep, headers
+    auth_dep, registration_status, headers
 ):
-    """Worker auth dependencies accept only the worker or registration token."""
+    """Worker management auth requires worker token; proxy auth also allows registration token."""
     app = FastAPI()
     register_handlers(app)
     app.state.token = "worker-secret-token"
@@ -1073,7 +1078,7 @@ async def test_worker_auth_rejects_arbitrary_api_keys_and_missing_credentials(
         )
         assert allowed_worker.status_code == 200
 
-        allowed_reg = await client.get(
+        reg_response = await client.get(
             "/check", headers={"X-API-Key": "registration-secret-token"}
         )
-        assert allowed_reg.status_code == 200
+        assert reg_response.status_code == registration_status

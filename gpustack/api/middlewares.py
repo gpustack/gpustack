@@ -40,11 +40,23 @@ from gpustack.schemas.images import (
     finished_image_indexes,
     terminal_image_count,
 )
+from gpustack.schemas.audio import (
+    compute_audio_speech_usage,
+    compute_audio_transcription_usage,
+    parse_audio_subtitle_duration_ms,
+    parse_audio_transcription_duration_ms,
+)
+from gpustack.schemas.videos import compute_video_usage
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
+from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.users import User
-from gpustack.security import JWTManager
+from gpustack.security import (
+    JWTManager,
+    parse_session_jwt_claims,
+    session_revocation_key,
+)
 from gpustack.api.auth import (
     GATEWAY_HOP_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -57,6 +69,8 @@ from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
 )
+from gpustack.server.services import RevokedSessionService, UserService
+from gpustack.server.worker_request import is_event_stream
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 from gpustack.utils.asgi import get_route_path
 
@@ -72,6 +86,9 @@ _VLLM_PD_RESPONSE_ID = re.compile(
 )
 
 
+_GATEWAY_HOP_HEADER_BYTES = GATEWAY_HOP_HEADER.lower().encode("latin-1")
+
+
 class GatewayHopMiddleware:
     """Trust and remove the gateway tracing marker at the server boundary."""
 
@@ -84,6 +101,18 @@ class GatewayHopMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # Fast path: skip Starlette Header/MutableHeaders allocation when the
+        # gateway hop header is absent (the common case for direct worker traffic).
+        raw_headers = scope.get("headers") or ()
+        has_hop_header = any(
+            k == _GATEWAY_HOP_HEADER_BYTES or k.lower() == _GATEWAY_HOP_HEADER_BYTES
+            for k, _ in raw_headers
+        )
+        if not has_hop_header:
+            scope.setdefault("state", {})[GATEWAY_HOP_TRUSTED_STATE] = False
+            await self.app(scope, receive, send)
+            return
+
         # Decide trust before removing every copy so no downstream forwarding
         # path can expose the tracing-only secret to workers or providers.
         trusted = is_trusted_gateway_hop(scope, self.cfg)
@@ -92,11 +121,19 @@ class GatewayHopMiddleware:
         await self.app(scope, receive, send)
 
 
-def _prepare_inference_headers(scope: Scope, gateway_downstream: bool) -> str:
+def _prepare_inference_headers(
+    scope: Scope,
+    gateway_downstream: bool,
+    *,
+    rewrite_request_headers: bool = True,
+) -> str:
+    headers = MutableHeaders(scope=scope)
+    if not rewrite_request_headers:
+        del headers[GPUSTACK_REQUEST_ID_HEADER]
+        return str(uuid4())
     trusted_gateway = gateway_downstream and bool(
         scope.get("state", {}).get(GATEWAY_HOP_TRUSTED_STATE, False)
     )
-    headers = MutableHeaders(scope=scope)
     request_id = headers.get("X-Request-Id") if trusted_gateway else None
     request_id = request_id or str(uuid4())
     # Only a marked gateway hop may choose the trace parent and request ID.
@@ -122,11 +159,13 @@ class InferenceAccessMiddleware:
         *,
         log_access: bool = False,
         gateway_downstream: bool = False,
+        rewrite_request_headers: bool = True,
     ):
         self.app = app
         self.paths = paths
         self.log_access = log_access
         self.gateway_downstream = gateway_downstream
+        self.rewrite_request_headers = rewrite_request_headers
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -137,7 +176,11 @@ class InferenceAccessMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = _prepare_inference_headers(scope, self.gateway_downstream)
+        request_id = _prepare_inference_headers(
+            scope,
+            self.gateway_downstream,
+            rewrite_request_headers=self.rewrite_request_headers,
+        )
         access = {"request_id": request_id, "method": "POST", "path": path}
         state = scope.setdefault("state", {})
         state["inference_request_id"] = request_id
@@ -148,10 +191,7 @@ class InferenceAccessMiddleware:
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 access["response_code"] = message["status"]
-                if not self.gateway_downstream:
-                    MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = (
-                        request_id
-                    )
+                MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = request_id
             await send(message)
 
         async def record_access(scope: Scope, receive: Receive, send: Send) -> None:
@@ -240,8 +280,14 @@ _MODEL_USAGE_PATHS = {
         OperationEnum.AUDIO_TRANSCRIPTION,
     ),
     "/v1/audio/transcriptions": (Transcription, OperationEnum.AUDIO_TRANSCRIPTION),
+    "/v1-openai/audio/translations": (
+        Transcription,
+        OperationEnum.AUDIO_TRANSCRIPTION,
+    ),
+    "/v1/audio/translations": (Transcription, OperationEnum.AUDIO_TRANSCRIPTION),
     "/v1/rerank": (RerankResponse, OperationEnum.RERANK),
 }
+_VIDEO_SYNC_PATHS = frozenset({"/v1/videos/sync", "/v1-openai/videos/sync"})
 
 
 class RequestTimeMiddleware:
@@ -312,27 +358,46 @@ async def _record_non_streaming_usage(
     try:
         usage = None
         generated_image_count = None
+        audio_duration_ms = None
         response_id = None
         if content_type.lower().startswith("application/json"):
             response_dict = json.loads(response_body)
             _capture_pd_coordinator_id(request, response_dict)
             response_id = _response_id(response_dict)
+            if operation == OperationEnum.AUDIO_TRANSCRIPTION:
+                audio_duration_ms = parse_audio_transcription_duration_ms(response_dict)
             response_instance = response_class(**response_dict)
             if hasattr(response_instance, "usage"):
                 usage = response_instance.usage
             if isinstance(response_instance, ImagesResponse):
                 if response_instance.data is not None:
                     generated_image_count = len(response_instance.data)
+        elif operation == OperationEnum.AUDIO_TRANSCRIPTION and response_body:
+            # SRT / WebVTT subtitle responses carry timestamps from which we can
+            # approximate duration when the caller did not request verbose_json.
+            tail_bytes = response_body[-16384:]
+            audio_duration_ms = parse_audio_subtitle_duration_ms(
+                tail_bytes.decode("utf-8", errors="ignore")
+            )
 
         await record_model_usage(
             request,
             usage,
             operation,
             generated_image_count=generated_image_count,
+            audio_duration_ms=audio_duration_ms,
             upstream_response_id=response_id,
         )
     except Exception as e:
         # Parser and validation errors can include the model response.
+        logger.error("Error processing model usage (%s)", type(e).__name__)
+
+
+async def _record_raw_stream_usage(request: Request, operation: OperationEnum) -> None:
+    """Record a streamed response that carries no usage of its own."""
+    try:
+        await record_model_usage(request, None, operation)
+    except Exception as e:
         logger.error("Error processing model usage (%s)", type(e).__name__)
 
 
@@ -380,6 +445,7 @@ class _ModelUsageResponder:
         self._request: Optional[Request] = None
         self._passthrough = False
         self._is_stream = False
+        self._is_raw_stream = False
         self._status_code = 200
         self._stream_response_class = response_class
         self._start_message: Optional[Message] = None
@@ -442,8 +508,20 @@ class _ModelUsageResponder:
             return
 
         self._request = Request(self._scope)
-        self._is_stream = bool(getattr(self._request.state, "stream", False))
-        if self._is_stream:
+        content_type = Headers(raw=message.get("headers", ())).get("content-type")
+        stream = bool(getattr(self._request.state, "stream", False))
+        self._is_stream = stream and is_event_stream(content_type)
+        # Streamed audio is neither SSE to parse nor a body to buffer. A JSON
+        # answer to a streaming request is complete and carries its usage, so
+        # it takes the buffered path.
+        self._is_raw_stream = (
+            stream
+            and not self._is_stream
+            and not content_type.lower().startswith("application/json")
+        )
+        if self._is_raw_stream:
+            await self._send(message)
+        elif self._is_stream:
             self._stream_response_class = _stream_response_class_for(
                 self._response_class
             )
@@ -455,6 +533,15 @@ class _ModelUsageResponder:
     async def _handle_body(self, message: Message) -> None:
         chunk = message.get("body", b"")
         more_body = message.get("more_body", False)
+        if self._is_raw_stream:
+            if chunk and not hasattr(self._request.state, "first_token_time"):
+                self._request.state.first_token_time = datetime.now(timezone.utc)
+            # Record before the terminal frame, like streamed images below.
+            if not more_body:
+                await _record_raw_stream_usage(self._request, self._operation)
+            await self._send(message)
+            return
+
         if self._is_stream:
             out_message = message
             if chunk:
@@ -482,6 +569,44 @@ class _ModelUsageResponder:
             await self._finish_non_streaming(send_body=True)
 
 
+class _VideoSyncUsageResponder:
+    """Pass through a sync video stream without buffering its binary payload.
+
+    Usage is recorded right before forwarding the terminal ASGI body frame
+    (``more_body=False``) on 2xx responses, mirroring streamed image metering:
+    a mid-stream client disconnect or non-2xx response never reaches the
+    terminal frame and is therefore not metered.
+    """
+
+    def __init__(self, scope: Scope, send: Send):
+        self._scope = scope
+        self._send = send
+        self._track = False
+
+    async def __call__(self, message: Message) -> None:
+        msg_type = message["type"]
+        if msg_type == "http.response.start":
+            status_code = message.get("status", 0)
+            self._track = 200 <= status_code < 300
+            await self._send(message)
+            return
+        if msg_type == "http.response.body":
+            if self._track and not message.get("more_body", False):
+                self._track = False
+                try:
+                    await record_model_usage(
+                        Request(self._scope),
+                        None,
+                        OperationEnum.VIDEO_GENERATION,
+                        completed=True,
+                    )
+                except Exception:
+                    logger.exception("Error recording sync video usage")
+            await self._send(message)
+            return
+        await self._send(message)
+
+
 class ModelUsageMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -491,7 +616,13 @@ class ModelUsageMiddleware:
             await self.app(scope, receive, send)
             return
 
-        route_info = _MODEL_USAGE_PATHS.get(get_route_path(scope))
+        path = get_route_path(scope)
+        if scope.get("method", "").upper() == "POST" and path in _VIDEO_SYNC_PATHS:
+            responder = _VideoSyncUsageResponder(scope, send)
+            await self.app(scope, receive, responder)
+            return
+
+        route_info = _MODEL_USAGE_PATHS.get(path)
         if route_info is None:
             await self.app(scope, receive, send)
             return
@@ -562,6 +693,7 @@ async def record_model_usage(
     usage: Union[CompletionUsage, EmbeddingUsage, RerankUsage, None],
     operation: OperationEnum,
     generated_image_count: Optional[int] = None,
+    audio_duration_ms: Optional[int] = None,
     completed: bool = True,
     upstream_response_id: Optional[str] = None,
 ):
@@ -671,10 +803,23 @@ async def record_model_usage(
         organization_id=organization_id,
     )
     if operation == OperationEnum.IMAGE_GENERATION:
-        metric.image_count, metric.image_pixel_count = compute_image_usage(
+        metric.media_count, metric.media_pixels = compute_image_usage(
             getattr(request.state, "image_request_params", None),
             generated_image_count,
         )
+    elif operation == OperationEnum.VIDEO_GENERATION:
+        (
+            metric.media_count,
+            metric.output_duration_ms,
+            metric.media_width,
+            metric.media_height,
+        ) = compute_video_usage(getattr(request.state, "video_request_params", None))
+    elif operation == OperationEnum.AUDIO_SPEECH:
+        metric.input_characters = compute_audio_speech_usage(
+            getattr(request.state, "audio_speech_characters", None)
+        )
+    elif operation == OperationEnum.AUDIO_TRANSCRIPTION:
+        metric.input_duration_ms = compute_audio_transcription_usage(audio_duration_ms)
     await accumulate_gateway_metrics([metric])
 
 
@@ -918,7 +1063,39 @@ def _response_sets_cookie(set_cookies: list[str], name: str) -> bool:
     return any(value.lstrip().startswith(prefix) for value in set_cookies)
 
 
-def _maybe_refresh_session_cookies(
+_LOGOUT_PATHS = frozenset({"/auth/logout", "/auth/saml/logout/callback"})
+
+
+def _is_renewable_session_user(user: Optional[User], uid: int, username: str) -> bool:
+    return (
+        user is not None
+        and user.id == uid
+        and user.kind == PrincipalType.USER
+        and user.deleted_at is None
+        and user.is_active
+        and user.name == username
+    )
+
+
+async def _verify_refreshable_session(
+    revocation_key: str, uid: int, username: str
+) -> Optional[User]:
+    try:
+        if await RevokedSessionService().is_revoked(revocation_key):
+            return None
+        user = await UserService().get_by_id(uid)
+    except Exception:
+        logger.warning(
+            "Failed to verify session state during cookie refresh; skipping renewal",
+            exc_info=True,
+        )
+        return None
+    if not _is_renewable_session_user(user, uid, username):
+        return None
+    return user
+
+
+async def _maybe_refresh_session_cookies(
     scope: Scope, cookies: dict[str, str], token: str
 ) -> Optional[list[tuple[str, bytes]]]:
     app = scope.get("app")
@@ -929,7 +1106,11 @@ def _maybe_refresh_session_cookies(
         return None
     try:
         payload = jwt_manager.decode_jwt_token(token)
-        if not payload:
+        parsed = parse_session_jwt_claims(payload)
+        if parsed is None:
+            return None
+        username, uid, purpose = parsed
+        if purpose is not None or uid is None:
             return None
         # Renew once remaining lifetime falls below 15 minutes, or half the
         # configured lifetime for shorter sessions so fresh tokens are not
@@ -937,8 +1118,16 @@ def _maybe_refresh_session_cookies(
         max_age = jwt_manager.expires_in_seconds
         renewal_window = min(15 * 60, max_age / 2)
         if payload['exp'] - time.time() < renewal_window:
+            revocation_key = session_revocation_key(payload, token)
+            user = await _verify_refreshable_session(revocation_key, uid, username)
+            if user is None:
+                return None
             secure = scope.get("scheme") == "https"
-            new_token = jwt_manager.create_jwt_token(username=payload['sub'])
+            new_token = jwt_manager.create_jwt_token(
+                username=user.name,
+                sid=revocation_key,
+                user_id=user.id,
+            )
             refreshed = [
                 (
                     SESSION_COOKIE_NAME,
@@ -981,6 +1170,11 @@ class RefreshTokenMiddleware:
             await self.app(scope, receive, send)
             return
 
+        raw_headers = scope.get("headers") or ()
+        if not any(k == b"cookie" or k.lower() == b"cookie" for k, _ in raw_headers):
+            await self.app(scope, receive, send)
+            return
+
         cookie_values = Headers(scope=scope).getlist("cookie")
         if not cookie_values:
             await self.app(scope, receive, send)
@@ -998,16 +1192,27 @@ class RefreshTokenMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if get_route_path(scope).rstrip("/") in _LOGOUT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
         async def send_with_refreshed_cookie(message: Message) -> None:
             if message["type"] == "http.response.start":
+                status_code = message.get("status", 500)
+                state = scope.get("state") or {}
                 raw_headers = message.get("headers", ())
                 set_cookies = Headers(raw=raw_headers).getlist("set-cookie")
-                # The endpoint owns the session when it sets or clears its cookie.
-                # Evaluate renewal when response headers are emitted so
-                # long-running requests use the remaining lifetime at response
-                # time rather than request entry.
-                if not _response_sets_cookie(set_cookies, SESSION_COOKIE_NAME):
-                    refreshed_cookies = _maybe_refresh_session_cookies(
+                # Renew only when the request authenticated via the session
+                # cookie, succeeded, and the endpoint did not set or clear the
+                # session cookie itself. Evaluate renewal when response headers
+                # are emitted so long-running requests use remaining lifetime
+                # at response time rather than request entry.
+                if (
+                    200 <= status_code < 400
+                    and state.get("session_authenticated") is True
+                    and not _response_sets_cookie(set_cookies, SESSION_COOKIE_NAME)
+                ):
+                    refreshed_cookies = await _maybe_refresh_session_cookies(
                         scope, cookies, token
                     )
                     if refreshed_cookies:

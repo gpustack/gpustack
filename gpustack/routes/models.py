@@ -14,6 +14,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -74,6 +75,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstancesPublic,
     BackendEnum,
+    member_worker_ids,
     canonical_builtin_backend_name,
     canonicalize_changed_role_backends,
     canonicalize_model_backend_names,
@@ -122,10 +124,11 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
     assert_resource_visible,
+    cluster_scoped_system,
     tenant_list_conditions,
 )
 from gpustack.server.db import async_session
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType, changed_scalar
 from gpustack.server.deps import (
     ListParamsDep,
     SessionDep,
@@ -179,7 +182,6 @@ from gpustack.schemas.model_routes import (
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
 from gpustack.server.services import (
-    ModelRouteService,
     ModelInstanceService,
     ModelService,
     WorkerService,
@@ -207,14 +209,26 @@ from gpustack.server.scaling_scheduler import compute_desired_replicas
 from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.server.lora_adapters_discovery import list_adapters_for_base
 from gpustack.server.lora_model_routes import (
-    cleanup_orphan_lora_routes,
     create_lora_model_routes,
+    delete_deployment_route,
+    has_primary_route,
     is_lora_list_stale,
+    is_primary_route,
+    load_deployment_routes as _own_model_routes,
+    load_model_routes,
+    plan_lora_routes,
+    reconcile_lora_model_routes,
+    serves_other_targets,
 )
 from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
-from gpustack.utils.command import find_last_parameter, find_parameter
+from gpustack.utils.command import (
+    GGUF_GPU_LAYER_ALIASES,
+    BackendSeed,
+    find_last_parameter,
+    find_parameter,
+)
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
@@ -223,7 +237,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
 )
-from gpustack.utils.command import BackendSeed
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -245,6 +258,7 @@ from gpustack.utils.lora_model_source import (
 )
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
+    SGLANG_UNKNOWN_COMMAND_ROUTER,
     is_motor_metrics_router,
     get_model_instance_workloads,
     requires_model_instance_stop_barrier,
@@ -298,6 +312,9 @@ async def get_models(
         fields["backend"] = backend
 
     if params.watch:
+        stream_kwargs = {}
+        if cluster_scoped_system(ctx):
+            stream_kwargs["event_filter"] = _worker_model_watch_event_filter
         return StreamingResponse(
             tenant_streaming(
                 Model,
@@ -306,6 +323,7 @@ async def get_models(
                 fuzzy_fields=fuzzy_fields,
                 filter_func=_make_model_watch_filter(categories, state),
                 event_transform=_add_watch_fingerprint,
+                **stream_kwargs,
             ),
             media_type="text/event-stream",
         )
@@ -396,9 +414,53 @@ def _with_fingerprint(public: ModelPublic) -> ModelPublic:
 ModelWriteResponse = Annotated[ModelPublic, AfterValidator(_with_fingerprint)]
 
 
+_MODEL_UI_ONLY_WATCH_FIELDS = frozenset(
+    {
+        "ready_replicas",
+        "state",
+        "state_message",
+        "role_status",
+        "degradations",
+        "has_stale_lora_instances",
+        "pd_revision_state",
+        "updated_at",
+    }
+)
+
+
+def _worker_model_watch_event_filter(event: Event) -> bool:
+    """Skip UI-only model status updates on worker watch streams.
+
+    Workers only consume model specification fields, creation, and deletion;
+    skipping controller-maintained status counter updates avoids fanning out
+    every deployment state transition to every worker watch connection.
+    """
+    if event.type != EventType.UPDATED:
+        return True
+    changed = event.changed_fields
+    if not changed:
+        return bool(event.changes_unknown)
+    for field, delta in changed.items():
+        if field in _MODEL_UI_ONLY_WATCH_FIELDS:
+            continue
+        if field == "stale" and isinstance(delta, tuple) and len(delta) == 2:
+            old_val = changed_scalar(delta[0])
+            new_val = changed_scalar(delta[1])
+            if not old_val and not new_val:
+                continue
+        return True
+    return False
+
+
+_worker_model_watch_event_filter._cacheable = True
+
+
 async def _add_watch_fingerprint(event: Event) -> None:
     if isinstance(event.data, ModelPublic):
         _with_fingerprint(event.data)
+
+
+_add_watch_fingerprint._cacheable = True
 
 
 def _check_configuration(request: Optional[Request], model: Model) -> None:
@@ -944,6 +1006,74 @@ def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
                 )
 
 
+async def _sglang_validation_template(
+    session, model, family, owner, stopping_only, *, backend_families, pd_plan
+):
+    """Read launch templates in the deployment owner's scope before validation."""
+    if stopping_only or pd_plan is not None or is_image_or_video_model(model):
+        return None
+
+    from gpustack.scheduler.evaluator import sglang_launch_template
+    from gpustack.validation.pd.common import validation_role_model
+
+    # A catalog read failure leaves the deployment's own command available.
+    # Scheduling retries the lookup before choosing a placement.
+    try:
+        if model.roles:
+            return {
+                role.name: await sglang_launch_template(
+                    session,
+                    validation_role_model(model, role.name),
+                    role.name,
+                    owner_principal_id=owner,
+                )
+                for role in model.roles
+                if not role_takes_no_accelerator(model, role.name)
+                and get_backend_family(model, backend_families, role)
+                == BackendEnum.SGLANG
+            }
+        if family == BackendEnum.SGLANG:
+            return await sglang_launch_template(
+                session, model, None, owner_principal_id=owner
+            )
+        return None
+    except ValueError as exc:
+        raise BadRequestException(message=f"Invalid SGLang entrypoint: {exc}") from exc
+
+
+def _sglang_validation_view(
+    model: ModelSpecBase, role, template, pd_plan: Optional[PDDeploymentPlan]
+) -> Tuple[ModelSpecBase, List[str]]:
+    """Read the launch prefix without substituting an assumed allocation."""
+    from gpustack.utils.command import sglang_run_command_args
+    from gpustack.validation.pd.effective import role_parameter_rows
+
+    entrypoint = []
+    command, env = model.run_command, model.env
+    if role and pd_plan is not None and (resolved := pd_plan.roles.get(role.name)):
+        # A bound role owns its command and must not inherit a newer catalog.
+        entrypoint = resolved.entrypoint
+        command, env = resolved.run_command, resolved.env
+        model = model.model_copy(
+            update={
+                "backend_version": resolved.backend_version,
+                "image_name": resolved.pull_reference,
+                "backend_parameters": role_parameter_rows(resolved.backend_parameters),
+            }
+        )
+        if resolved.image_source == "runner":
+            model._frozen_pd_runner_image = resolved.pull_reference
+    elif role and isinstance(template, Mapping) and (launch := template.get(role.name)):
+        entrypoint = launch.entrypoint_args
+        command, env = launch.run_command, launch.render_env
+    elif role:
+        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role.name)
+    elif template is not None:
+        model, args = template.sglang_view(model)
+        return model, [*template.entrypoint_args, *args]
+    return model, [*(entrypoint or []), *sglang_run_command_args(command, env)]
+
+
 def _validate_sglang_smg_policy(
     model: ModelSpecBase,
     *,
@@ -951,6 +1081,8 @@ def _validate_sglang_smg_policy(
     backend_families=None,
     validation_warnings=None,
     stopping_only: bool = False,
+    launch_template=None,
+    pd_plan: Optional[PDDeploymentPlan] = None,
 ) -> None:
     from gpustack.utils.model_instance_workers import (
         validate_sglang_smg_policy,
@@ -961,7 +1093,6 @@ def _validate_sglang_smg_policy(
     from gpustack.validation.pd.common import validation_role_model
 
     try:
-        validate_sglang_smg_policy(model, backend_family=backend_family)
         if stopping_only:
             return
         for role in model.roles or [None]:
@@ -976,11 +1107,27 @@ def _validate_sglang_smg_policy(
                 continue
             effective = validation_role_model(model, role.name) if role else model
             validation = EngineValidation.for_model(effective)
+            view = effective
+            command_prefix = []
             if is_image_or_video_model(effective):
                 validate_sglang_diffusion_version(effective, validation)
-            validate_sglang_dpa_version(
-                effective, backend_family=family, validation=validation
-            )
+            else:
+                view, command_prefix = _sglang_validation_view(
+                    effective, role, launch_template, pd_plan
+                )
+                validate_sglang_dpa_version(
+                    view,
+                    backend_family=family,
+                    validation=validation,
+                    command_prefix=command_prefix,
+                )
+            if role is None:
+                validate_sglang_smg_policy(
+                    view,
+                    backend_family=family,
+                    command_prefix=command_prefix,
+                    validation_warnings=validation.warnings,
+                )
             if validation_warnings is not None:
                 validation_warnings.extend(
                     f"{role.name}: {msg}" if role else msg
@@ -1175,6 +1322,16 @@ async def validate_model_in(
 
     _validate_sglang_smg_policy(
         effective,
+        launch_template=await _sglang_validation_template(
+            session,
+            effective,
+            family,
+            owner,
+            stopping_only,
+            backend_families=backend_families,
+            pd_plan=pd_plan,
+        ),
+        pd_plan=pd_plan,
         backend_family=family,
         backend_families=backend_families,
         validation_warnings=validation_warnings,
@@ -1213,16 +1370,7 @@ async def validate_model_in(
 def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
     if model_in.backend_parameters:
         param_gpu_layers = find_last_parameter(
-            model_in.backend_parameters,
-            [
-                "ngl",
-                "gpu-layers",
-                "gpu_layers",
-                "n-gpu-layers",
-                "n_gpu_layers",
-                "n-gpu_layers",
-                "n_gpu-layers",
-            ],
+            model_in.backend_parameters, GGUF_GPU_LAYER_ALIASES
         )
 
         if param_gpu_layers:
@@ -1967,6 +2115,73 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
         ext.ram_ratio = None
 
 
+def _extract_frameworks_from_raw_statuses(raw_statuses: Sequence[Any]) -> Set[str]:
+    frameworks: Set[str] = set()
+    for raw_status in raw_statuses:
+        if raw_status is None:
+            continue
+        if isinstance(raw_status, (str, bytes, bytearray)):
+            try:
+                raw_status = json.loads(raw_status)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(raw_status, dict):
+            devices = raw_status.get("gpu_devices") or []
+        else:
+            devices = getattr(raw_status, "gpu_devices", None) or []
+        if not isinstance(devices, list):
+            continue
+        for device in devices:
+            dev_type = (
+                device.get("type")
+                if isinstance(device, dict)
+                else getattr(device, "type", None)
+            )
+            if dev_type:
+                frameworks.add(dev_type)
+    return frameworks
+
+
+async def _cluster_accelerator_frameworks(
+    session: AsyncSession, cluster_id: Optional[int]
+) -> Set[str]:
+    from gpustack.server.cluster_load import (
+        resolve_worker_statuses,
+        session_dialect_name,
+    )
+
+    if session_dialect_name(session) is not None:
+        res = await session.exec(
+            select(Worker.id, Worker.updated_at)
+            .where(Worker.cluster_id == cluster_id, Worker.deleted_at.is_(None))
+            .execution_options(autoflush=False)
+        )
+        light_rows = res.all() if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(session, light_rows)
+        raw_statuses = [statuses_by_id.get(row[0]) for row in light_rows]
+        if len(raw_statuses) > 100:
+            return await asyncio.to_thread(
+                _extract_frameworks_from_raw_statuses, raw_statuses
+            )
+        return _extract_frameworks_from_raw_statuses(raw_statuses)
+
+    workers = await Worker.all_by_fields(
+        session,
+        fields={"cluster_id": cluster_id},
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    return {
+        device.type
+        for worker in workers
+        for device in (
+            worker.status.gpu_devices
+            if worker.status and worker.status.gpu_devices
+            else []
+        )
+        if device.type
+    }
+
+
 async def _validate_one_cache_declaration(
     session: AsyncSession,
     declaration: _CacheDeclaration,
@@ -2034,21 +2249,9 @@ async def _validate_one_cache_declaration(
     # pass the framework-less check above and then degrade on every
     # instance. Pre-check against the cluster's actual accelerators;
     # accelerator-less clusters are left to scheduling.
-    workers = await Worker.all_by_fields(
-        session,
-        fields={"cluster_id": cache_service.cluster_id},
-        extra_conditions=[Worker.deleted_at.is_(None)],
+    frameworks = await _cluster_accelerator_frameworks(
+        session, cache_service.cluster_id
     )
-    frameworks = {
-        device.type
-        for worker in workers
-        for device in (
-            worker.status.gpu_devices
-            if worker.status and worker.status.gpu_devices
-            else []
-        )
-        if device.type
-    }
     if frameworks and not any(
         provider.integration_for(backend, framework) for framework in frameworks
     ):
@@ -2252,7 +2455,7 @@ async def _validate_model_spec(
     plan_verified: bool = False,
     for_evaluation: bool = False,
     pd_plan: Optional[object] = None,
-) -> None:
+) -> List[str]:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
 
@@ -2267,11 +2470,13 @@ async def _validate_model_spec(
         validation["for_evaluation"] = True
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
+    warnings = []
     backend_families = await validate_model_in(
         session,
         model_in,
         owner_principal_id=target_org_id,
         backend_families=backend_families,
+        validation_warnings=warnings,
         **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
@@ -2284,6 +2489,7 @@ async def _validate_model_spec(
         model_in.cluster_id,
         backend_families=backend_families,
     )
+    return warnings
 
 
 async def _check_model_create(
@@ -2295,7 +2501,7 @@ async def _check_model_create(
     *,
     plan: Optional[PDDeploymentPlan] = None,
     for_evaluation: bool = False,
-) -> None:
+) -> List[str]:
     """Run every pre-insert check for a new model without writing anything.
 
     Mutates ``model_in`` in place, via :func:`_validate_model_spec`.
@@ -2311,7 +2517,7 @@ async def _check_model_create(
     validation = {"plan_verified": True, "pd_plan": plan} if plan is not None else {}
     if for_evaluation:
         validation["for_evaluation"] = True
-    await _validate_model_spec(session, model_in, target_org_id, **validation)
+    return await _validate_model_spec(session, model_in, target_org_id, **validation)
 
 
 async def _persist_model_create(
@@ -2373,16 +2579,20 @@ async def _persist_model_create(
         )
     if not model_in.enable_model_route:
         return model
-    await _create_model_route(session, model, grant_owning_org=org_scoped_default)
+    await _create_primary_route(session, model, grant_owning_org=org_scoped_default)
+    await create_lora_model_routes(
+        session,
+        model,
+        access_policy=model.access_policy,
+        generic_proxy=model.generic_proxy,
+    )
     return model
 
 
-async def _create_model_route(
+async def _create_primary_route(
     session: AsyncSession, model: Model, *, grant_owning_org: bool
 ) -> None:
-    """Create the deployment's primary route, its target and its LoRA child
-    routes. Never commits.
-    """
+    """Create the deployment's primary route and its target without committing."""
     model_route = ModelRoute(
         name=model.name,
         description=model.description,
@@ -2461,12 +2671,13 @@ async def _create_model_route(
                 principal_id=model.owner_principal_id,
             )
         )
-    await create_lora_model_routes(
-        session,
-        model,
-        access_policy=model.access_policy,
-        generic_proxy=model.generic_proxy,
-    )
+
+
+def _set_sglang_router_warning(
+    response: Optional[Response], warnings: List[str]
+) -> None:
+    if response is not None and SGLANG_UNKNOWN_COMMAND_ROUTER in warnings:
+        response.headers["Warning"] = f'299 GPUStack "{SGLANG_UNKNOWN_COMMAND_ROUTER}"'
 
 
 @router.post(
@@ -2478,6 +2689,7 @@ async def create_model(
     ctx: TenantContextDep,
     model_in: ModelCreate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.create", request) as audit:
         if model_in.cluster_id is None:
@@ -2518,9 +2730,10 @@ async def create_model(
                 probe=pd_probe,
             )
         plan_options = {"plan": plan} if plan is not None else {}
-        await _check_model_create(
+        warnings = await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
+        _set_sglang_router_warning(response, warnings)
 
         try:
             model = await _persist_model_create(
@@ -2591,25 +2804,17 @@ async def _models_to_export(
 async def _route_backed_model_ids(
     session: AsyncSession, models: List[Model]
 ) -> Set[int]:
-    """Ids among ``models`` whose primary model route still exists.
-
-    LoRA child routes carry ``created_model_id`` too, so only the live route
-    named after the model counts: that is the one ``enable_model_route``
-    re-creates on import.
-    """
-    names_by_id = {model.id: model.name for model in models}
-    if not names_by_id:
+    """Ids among the single-Org export whose primary route still exists."""
+    models_by_id = {model.id: model for model in models if model.id is not None}
+    if not models_by_id:
         return set()
-    result = await session.exec(
-        select(ModelRoute.created_model_id, ModelRoute.name).where(
-            ModelRoute.created_model_id.in_(list(names_by_id)),
-            ModelRoute.deleted_at.is_(None),
-        )
+    routes = await load_model_routes(
+        session, list(models_by_id), models[0].owner_principal_id
     )
     return {
-        created_model_id
-        for created_model_id, name in result.all()
-        if names_by_id.get(created_model_id) == name
+        route.created_model_id
+        for route in routes
+        if is_primary_route(models_by_id[route.created_model_id], route)
     }
 
 
@@ -2682,32 +2887,55 @@ def _apply_replica_override(model_in: ModelCreate, replicas: int) -> None:
         model_in.scaling_schedule.baseline_replicas = replicas
 
 
-async def _own_model_routes(session: AsyncSession, model: Model) -> List[ModelRoute]:
-    """The live routes this deployment created -- its primary route and its
-    LoRA children. The same test the export reads ``enable_model_route`` off,
-    so what a document says about routes and what an import settles agree."""
-    return list(
-        await ModelRoute.all_by_fields(
-            session, {"created_model_id": model.id, "deleted_at": None}
+def _resolve_scheduled_replicas(model_in: ModelCreate) -> Optional[str]:
+    """Settle the count of an entry whose scaling schedule is enabled.
+
+    Validation replaces ``replicas`` with the count the schedule computes from
+    ``baseline_replicas``, so a count that reached only ``replicas`` was
+    previewed as applied and then dropped (#7806). The count is settled here,
+    before the snapshot, from the two fields the document may carry:
+
+    - only ``baseline_replicas``: it is the count, which is what the schedule
+      would compute anyway.
+    - both, equal: accepted.
+    - both, different: reported, because either edit would silently revert the
+      other. ``baseline_replicas`` is required while the schedule is enabled,
+      so a document cannot keep only ``replicas``.
+
+    Returns the message for a document that names two counts, else None.
+    """
+    schedule = model_in.scaling_schedule
+    if schedule is None or not schedule.enabled:
+        return None
+    baseline = schedule.baseline_replicas
+    # ``replicas`` carries a default, so only the fields the document actually
+    # set tell a count apart from an omitted one.
+    if "replicas" not in model_in.model_fields_set or baseline is None:
+        if baseline is not None:
+            model_in.replicas = baseline
+        return None
+    if baseline != model_in.replicas:
+        return (
+            f"replicas {model_in.replicas} and scaling_schedule.baseline_replicas "
+            f"{baseline} disagree; set them to the same count, or omit replicas"
         )
-    )
+    return None
 
 
-async def _routes_serving_others(
-    session: AsyncSession, routes: List[ModelRoute], model_id: int
-) -> List[str]:
-    """Names of ``routes`` that also target a deployment other than this one."""
-    if not routes:
-        return []
-    targets = await ModelRouteTarget.all_by_fields(
-        session,
-        {"deleted_at": None},
-        extra_conditions=[
-            ModelRouteTarget.route_id.in_([route.id for route in routes])
-        ],
-    )
-    shared = {target.route_id for target in targets if target.model_id != model_id}
-    return sorted(route.name for route in routes if route.id in shared)
+def _settle_replica_count(
+    model_in: ModelCreate, import_in: DeploymentImportRequest
+) -> Optional[str]:
+    """Apply the caller's override and the document's own count, in that order.
+
+    Both have to run before the snapshot the diff is taken from: validation
+    replaces ``replicas`` afterwards, so anything settled later is previewed
+    but never written.
+
+    Returns the message for a document that names two counts, else None.
+    """
+    if model_in.name in import_in.replica_overrides:
+        _apply_replica_override(model_in, import_in.replica_overrides[model_in.name])
+    return _resolve_scheduled_replicas(model_in)
 
 
 async def _overwrite_blockers(
@@ -2749,15 +2977,14 @@ async def _overwrite_blockers(
                 "shutting down; wait for them to stop before overwriting"
             )
 
-    primary = next((route for route in own_routes if route.name == existing.name), None)
     if model_in.enable_model_route:
-        if primary is None:
+        if not has_primary_route(existing, own_routes):
             try:
                 await _assert_route_name_available(session, model_in, target_org_id)
             except AlreadyExistsException as e:
                 blockers.append(e.message)
         # Keeping the route still reaps the children the document drops.
-        doomed = _dropped_lora_routes(own_routes, existing, model_in)
+        doomed = [route for route, _ in plan_lora_routes(own_routes, model_in).removals]
         detach_before = "removing the adapter(s)"
     else:
         # Disabling it drops every route this deployment owns.
@@ -2765,10 +2992,19 @@ async def _overwrite_blockers(
 
     # Deleting these is safe only because this deployment is stopped; another
     # one attached to the same route need not be.
-    shared = await _routes_serving_others(session, doomed, existing.id)
-    if shared:
+    shared = [route for route in doomed if serves_other_targets(route)]
+    # Never disclose platform route names to a deployment's Org.
+    if any(route.owner_principal_id != target_org_id for route in shared):
         blockers.append(
-            f"model route(s) {', '.join(shared)} also target other "
+            f"a shared platform route still serves this deployment; "
+            f"detach it before {detach_before}"
+        )
+    local = sorted(
+        route.name for route in shared if route.owner_principal_id == target_org_id
+    )
+    if local:
+        blockers.append(
+            f"model route(s) {', '.join(local)} also target other "
             f"deployments; detach them before {detach_before}"
         )
     return blockers
@@ -2791,25 +3027,6 @@ def _pd_cluster_move_blocker(
     ):
         return None
     return "Preview the PD deployment before changing its cluster."
-
-
-def _dropped_lora_routes(
-    own_routes: List[ModelRoute], existing: Model, model_in: ModelCreate
-) -> List[ModelRoute]:
-    """The LoRA child routes :func:`cleanup_orphan_lora_routes` would reap once
-    this entry is written: those whose adapter the new ``lora_list`` drops.
-
-    ``lora_route_name_for`` is idempotent, so this reads the same before and
-    after LoRA names are normalized in place.
-    """
-    desired = {
-        lora_route_name_for(existing.name, entry.lora_name)
-        for entry in (model_in.lora_list or [])
-        if entry.lora_name
-    }
-    return [
-        route for route in own_routes if ":" in route.name and route.name not in desired
-    ]
 
 
 class _ClusterMaps(NamedTuple):
@@ -3055,7 +3272,7 @@ async def _plan_import(
         if existing is not None:
             plan.current = deployment_entry(
                 existing,
-                any(route.name == existing.name for route in existing_routes),
+                has_primary_route(existing, existing_routes),
                 clusters.names_by_id.get(existing.cluster_id),
             )
 
@@ -3079,10 +3296,9 @@ async def _plan_import(
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same
         # request.
-        if model_in.name in import_in.replica_overrides:
-            _apply_replica_override(
-                model_in, import_in.replica_overrides[model_in.name]
-            )
+        count_error = _settle_replica_count(model_in, import_in)
+        if count_error is not None:
+            plan.errors.append(count_error)
         backend_families = await load_model_backend_families(
             session, model_in, target_org_id, cached=False
         )
@@ -3326,30 +3542,23 @@ async def _persist_model_update(
     await _settle_pd_revision_state(session, existing, saved, stopped=True)
 
     own = await _own_model_routes(session, existing)
-    primary = next((route for route in own if route.name == existing.name), None)
     if not model_in.enable_model_route:
         # Safe because an overwrite only reaches a stopped deployment, so
         # nothing is being served through these.
         for route in own:
-            await ModelRouteService(session).delete(route, auto_commit=False)
+            await delete_deployment_route(session, route)
         return existing
-    if primary is None:
-        await _create_model_route(
+    if not has_primary_route(existing, own):
+        await _create_primary_route(
             session,
             existing,
             grant_owning_org=existing.access_policy
             == AccessPolicyEnum.ALLOWED_PRINCIPALS,
         )
-    else:
-        await create_lora_model_routes(
-            session,
-            existing,
-            access_policy=existing.access_policy,
-            generic_proxy=existing.generic_proxy,
-        )
-    # Either way the new lora_list decides which child routes survive: a
-    # rebuilt primary route can still have children left from the old one.
-    await cleanup_orphan_lora_routes(session, existing)
+    # A rebuilt primary may still have children from the original deployment.
+    await reconcile_lora_model_routes(
+        session, existing, plan=plan_lora_routes(own, existing)
+    )
     return existing
 
 
@@ -3508,6 +3717,7 @@ async def update_model(
     id: int,
     model_in: ModelUpdate,
     request: Request = None,
+    response: Response = None,
 ):
     with ManagementAudit(ctx, "model.update", request, id) as audit:
         pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
@@ -3534,9 +3744,14 @@ async def update_model(
                 message="Model changed after the proposal. Request a new proposal."
             )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
-        return await save_model_update(
+        warnings = []
+        if response is not None:
+            options["validation_warnings"] = warnings
+        updated = await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
         )
+        _set_sglang_router_warning(response, warnings)
+        return updated
 
 
 # The words an engine is finally started with. Under a priority mode other
@@ -3611,6 +3826,7 @@ async def save_model_update(
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -3669,12 +3885,16 @@ async def save_model_update(
                 )
             )
         )
-        planned = effective_plan is not None
-        runtime_options = (
-            {"plan_verified": True, "pd_plan": effective_plan} if planned else {}
-        )
-        if preserve_backend_names:
-            runtime_options["preserve_backend_names"] = True
+        runtime_options = {
+            **(
+                {"plan_verified": True, "pd_plan": effective_plan}
+                if effective_plan is not None
+                else {}
+            ),
+            **({"preserve_backend_names": True} if preserve_backend_names else {}),
+        }
+        if validation_warnings is not None:
+            runtime_options["validation_warnings"] = validation_warnings
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -3814,7 +4034,9 @@ async def _save_worker_metadata(
     """
     worker = getattr(user, "worker", None)
     if not is_server_token_principal(user) and (
-        worker is None or worker.cluster_id != model.cluster_id
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
     ):
         raise ForbiddenException(
             message="A bound Worker in the model's cluster must report metadata."
@@ -3824,6 +4046,15 @@ async def _save_worker_metadata(
     model._assert_immutable_update(
         {name: getattr(update, name) for name in update.model_fields_set}
     )
+    if not is_server_token_principal(user):
+        members = await ModelInstance.all_by_fields(
+            session,
+            fields={"model_id": model.id, "deleted_at": None},
+        )
+        if not any(worker.id in member_worker_ids(member) for member in members):
+            raise ForbiddenException(
+                message="The Worker has no active instance of this model."
+            )
     if not _worker_update_matches_backend(model, update):
         await session.commit()
         return model
@@ -3881,7 +4112,11 @@ async def _save_pd_worker_metadata(
     """Record observations without letting a Worker alter the desired plan."""
     worker = getattr(user, "worker", None)
     state = model.pd_revision_state
-    if worker is None or worker.cluster_id != model.cluster_id:
+    if (
+        worker is None
+        or getattr(worker, "deleted_at", None) is not None
+        or worker.cluster_id != model.cluster_id
+    ):
         raise ForbiddenException(
             message="A bound Worker must report its PD model metadata."
         )
@@ -4179,6 +4414,20 @@ def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
     return backend_canonicalized_only
 
 
+def _preserve_lora_on_rename(model: Model, model_in: ModelUpdate) -> None:
+    """Carry omitted adapters through normalization under the new base name."""
+    if (
+        "name" in model_in.model_fields_set
+        and model_in.name != model.name
+        and "lora_list" not in model_in.model_fields_set
+        and model.lora_list
+    ):
+        model_in.lora_list = [
+            entry.model_copy(update={"lora_name": entry.lora_name.rsplit(":", 1)[-1]})
+            for entry in normalized_lora_list(model)
+        ]
+
+
 async def _apply_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -4188,6 +4437,7 @@ async def _apply_model_update(
     preserve_backend_names: bool = False,
     plan_verified: bool = False,
     pd_plan: Optional[object] = None,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
     await _assert_model_update_name_available(session, model, model_in)
@@ -4200,6 +4450,7 @@ async def _apply_model_update(
     )
     _validate_categories_update(model_in, model)
     _validate_scaling_schedule_update(model_in, model)
+    _preserve_lora_on_rename(model, model_in)
 
     # Runtime settings belong to their backend. Validate a backend switch
     # against its replacement settings, while preserving fields explicitly
@@ -4264,7 +4515,11 @@ async def _apply_model_update(
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(
-        session, model_in, stored=model, **validation
+        session,
+        model_in,
+        stored=model,
+        validation_warnings=validation_warnings,
+        **validation,
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
@@ -4280,6 +4535,7 @@ async def _apply_model_update(
     )
 
     model_in.model_fields_set.discard("pd_plan_commit")
+    previous_name, previous_loras = model.name, model.lora_list
     await ModelService(session).update(model, model_in, auto_commit=False)
     if backend_switched and model.meta:
         cleaned_meta = strip_backend_context_meta(model.meta)
@@ -4294,17 +4550,10 @@ async def _apply_model_update(
     # into the mixed one target validation forbids; checked here, the one
     # write that can change the declaration after creation.
     await assert_model_routes_accept_contract(session, model)
-    base_route = await ModelRoute.one_by_fields(
-        session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
-    )
-    if base_route:
-        await create_lora_model_routes(
-            session,
-            model,
-            access_policy=model.access_policy,
-            generic_proxy=model.generic_proxy,
-        )
-        await cleanup_orphan_lora_routes(session, model)
+    if previous_loras != model.lora_list or (
+        model.lora_list and previous_name != model.name
+    ):
+        await reconcile_lora_model_routes(session, model)
     return model
 
 

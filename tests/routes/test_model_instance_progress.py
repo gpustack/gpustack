@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     PDRevisionState,
     RouterCPURejection,
+    SGLangRoutingPlan,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -211,9 +212,38 @@ async def _apply_report(instance, report):
         current_principal_id=None,
         org_role=None,
     )
+    worker_ids = {
+        wid
+        for wid in [
+            instance.worker_id,
+            *(
+                sw.worker_id
+                for sw in (
+                    (instance.distributed_servers.subordinate_workers or [])
+                    if instance.distributed_servers
+                    else []
+                )
+            ),
+        ]
+        if wid is not None
+    }
+    workers = [
+        SimpleNamespace(
+            id=wid,
+            name=f"worker-{wid}",
+            ip=f"10.0.0.{wid}",
+            advertise_address=None,
+            ifname="eth0",
+        )
+        for wid in sorted(worker_ids)
+    ]
     with (
         patch.object(ModelInstance, "one_by_id", AsyncMock(return_value=instance)),
         patch.object(ModelInstance, "save", AsyncMock()),
+        patch(
+            "gpustack.routes.model_instances.Worker.all_by_fields",
+            AsyncMock(return_value=workers),
+        ),
         patch(
             "gpustack.routes.model_instances.ModelInstanceService", return_value=service
         ),
@@ -227,6 +257,7 @@ async def test_state_report_preserves_controller_download_progress(progress):
     instance = new_model_instance(
         13, "qwen3-8b", 2, worker_id=2, state=ModelInstanceStateEnum.DOWNLOADING
     )
+    instance.cluster_id = 1
     instance.source = SourceEnum.HUGGING_FACE
     instance.huggingface_repo_id = "Qwen/Qwen3-8B"
     instance.download_progress = 97.95
@@ -256,10 +287,24 @@ async def test_state_report_preserves_controller_download_progress(progress):
     )
     service = MagicMock()
     service.update = AsyncMock()
+    workers = [
+        SimpleNamespace(
+            id=wid,
+            name=f"worker-{wid}",
+            ip=f"10.0.0.{wid}",
+            advertise_address=None,
+            ifname="eth0",
+        )
+        for wid in (1, 2, 3)
+    ]
     with (
         patch.object(
             ModelInstance, "one_by_id", AsyncMock(return_value=instance)
         ) as get,
+        patch(
+            "gpustack.routes.model_instances.Worker.all_by_fields",
+            AsyncMock(return_value=workers),
+        ),
         patch(
             "gpustack.routes.model_instances.ModelInstanceService", return_value=service
         ),
@@ -444,7 +489,14 @@ def test_missing_workloads_keeps_legacy_contract():
     ],
 )
 def test_manifest_round_trips_through_existing_json_column(dialect, workloads):
-    servers = DistributedServers(workloads=workloads)
+    servers = DistributedServers(
+        workloads=workloads,
+        sglang_routing_plan=(
+            {"ranks": 2, "attention": True, "router": "native"}
+            if workloads == []
+            else None
+        ),
+    )
     column_type = ModelInstance.__table__.c.distributed_servers.type
     stored = column_type.bind_processor(dialect)(servers)
     restored = column_type.result_processor(dialect, None)(stored)
@@ -503,6 +555,7 @@ def test_headless_report_can_arrive_before_main():
         {'observations': []},
         {'preparation': {'pid': 123}},
         {'backend_version': '0.32.0'},
+        {'smg_create_attempt': 0},
     ],
 )
 def test_flat_workload_report_accepts_each_reporting_phase(fields):
@@ -517,6 +570,10 @@ def test_flat_workload_report_accepts_each_reporting_phase(fields):
         {'workloads': [], 'observations': []},
         {'preparation': {'pid': 123}, 'workloads': []},
         {'preparation': {'pid': 123}, 'observations': []},
+        {'smg_create_attempt': 0, 'observations': []},
+        {'smg_create_attempt': 1, 'workloads': []},
+        {'smg_create_attempt': 0, 'state_message': 'starting'},
+        {'smg_create_attempt': 0, 'preparation': {'pid': 123}},
     ],
 )
 def test_flat_workload_report_rejects_mixed_phases(fields):
@@ -1200,10 +1257,12 @@ async def test_member_report_uses_shared_preparation_for_each_legacy_member(
             json={
                 'restart_count': 0,
                 'state': 'starting',
+                'smg_create_attempt': None,
                 'preparation': preparation,
             },
         )
     assert response.status_code == 200, response.text
+    assert 'smg_create_attempt' not in api.service.update.await_args.args[1]
     member = (
         api.instance
         if worker_id == 1
@@ -1248,7 +1307,7 @@ async def test_member_report_keeps_managed_instance_authority(report_api, fields
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('field', ['workloads', 'observations'])
+@pytest.mark.parametrize('field', ['workloads', 'observations', 'smg_create_attempt'])
 async def test_member_report_cannot_register_managed_tasks_for_legacy(
     report_api, field
 ):
@@ -1259,7 +1318,10 @@ async def test_member_report_cannot_register_managed_tasks_for_legacy(
     ) as client:
         response = await client.put(
             '/model-instances/7/workload-report',
-            json={'restart_count': 0, field: []},
+            json={
+                'restart_count': 0,
+                field: 0 if field == 'smg_create_attempt' else [],
+            },
         )
     assert response.status_code == 400, response.text
     api.service.update.assert_not_awaited()
@@ -1867,6 +1929,9 @@ async def test_legacy_update_cannot_enable_managed_path(report_api):
 @pytest.mark.asyncio
 async def test_create_cannot_bypass_manifest_registration(report_api):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -2579,7 +2644,7 @@ def test_sglang_component_has_no_fake_gpu_placements(fields):
         ('sglang_engine', {'attempt': 1}),
         ('sglang_engine', {'stop_requested': True}),
         ('sglang_engine', {'metrics_port': 40001}),
-        ('sglang_smg', {'api_port': 40000}),
+        ('sglang_smg', {'metrics_port': 40001}),
         ('sglang_smg', {'api_port': 40000, 'metrics_port': 40000}),
         ('sglang_smg', {'api_port': 40000, 'metrics_port': 40001, 'dp_size': 2}),
     ],
@@ -2587,6 +2652,19 @@ def test_sglang_component_has_no_fake_gpu_placements(fields):
 def test_sglang_component_rejects_invalid_shape(kind, fields):
     with pytest.raises(ValidationError):
         _sg_component(kind, **fields)
+
+
+@pytest.mark.parametrize(
+    'router_version,metrics_port',
+    [(None, None), ('0.3.2', None), ('0.1.0', 40002)],
+)
+def test_sglang_smg_metrics_must_match_local_router(router_version, metrics_port):
+    engine = _sg_component(
+        api_port=40000, dp_size=2, image='runner', router_version=router_version
+    )
+    smg = _sg_component('sglang_smg', api_port=40001, metrics_port=metrics_port)
+    with pytest.raises(ValidationError, match='SMG metrics'):
+        DistributedServers(workloads=[smg, engine])
 
 
 def test_sglang_component_cannot_mix_rank_placements_or_ports():
@@ -2641,6 +2719,125 @@ def test_component_report_preserves_server_recovery_state(report_api):
                 report_api.instance, report_api.ctx.user.worker.id, payload
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
+    ]
+    plan = SGLangRoutingPlan(ranks=2, attention=True, router='legacy')
+    api.instance.distributed_servers.sglang_routing_plan = plan
+    payload = api.instance.model_dump(mode='json')
+    payload['distributed_servers'].pop('smg_create_attempt', None)
+    payload['distributed_servers'].pop('sglang_routing_plan')
+    claim = {'restart_count': 0, 'smg_create_attempt': 0}
+    path = '/model-instances/7/workload-report'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        first = await client.put(path, json=claim)
+        assert first.status_code == 200, first.text
+        assert first.json()['distributed_servers']['smg_create_attempt'] == 0
+        assert (await client.put(path, json=claim)).status_code == 409
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 200
+        payload['distributed_servers']['sglang_routing_plan'] = {
+            **plan.model_dump(),
+            'ranks': 4,
+        }
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 409
+        payload['distributed_servers'].pop('sglang_routing_plan')
+        payload['distributed_servers']['smg_create_attempt'] = 1
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 409
+    tasks = api.instance.distributed_servers.workloads
+    assert (await put(api, tasks)).status_code == 200
+    assert api.instance.distributed_servers.smg_create_attempt == 0
+    assert api.instance.distributed_servers.sglang_routing_plan == plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'message,expected',
+    [
+        ('SMG creation is blocked. Upgrade the Server to support Router attempts.', ''),
+        ('Engine diagnostic', 'Engine diagnostic'),
+    ],
+)
+async def test_smg_create_claim_clears_only_upgrade_message(
+    report_api, message, expected
+):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    api.instance.state_message = message
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put(
+            '/model-instances/7/workload-report',
+            json={'restart_count': 0, 'smg_create_attempt': 0},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()['state_message'] == expected
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+
+
+@pytest.mark.parametrize(
+    'changed',
+    [
+        'generation',
+        'attempt',
+        'owner',
+        'stop',
+        'drain',
+        'running',
+        'instance_running',
+        'instance_error',
+        'instance_stop',
+        'deleted',
+    ],
+)
+def test_smg_create_claim_requires_current_pending_attempt(report_api, changed):
+    api = report_api
+    api.instance.state = ModelInstanceStateEnum.STARTING
+    smg = _sg_component('sglang_smg', api_port=40001, metrics_port=40002)
+    api.instance.distributed_servers.workloads = [
+        _sg_component(api_port=40000, dp_size=2),
+        smg,
+    ]
+    if changed == 'generation':
+        api.instance.restart_count = 1
+    elif changed == 'attempt':
+        smg.component.attempt = 1
+    elif changed == 'owner':
+        api.ctx.user.worker.id = 2
+    elif changed == 'stop':
+        smg.component.stop_requested = True
+    elif changed == 'drain':
+        api.instance.draining_since = datetime.now(timezone.utc)
+    elif changed == 'instance_running':
+        api.instance.state = ModelInstanceStateEnum.RUNNING
+    elif changed == 'instance_error':
+        api.instance.state = ModelInstanceStateEnum.ERROR
+    elif changed == 'instance_stop':
+        api.instance.distributed_servers.stop_requested = True
+    elif changed == 'deleted':
+        api.instance.deleted_at = datetime.now(timezone.utc)
+    else:
+        smg.state = ModelInstanceWorkloadStateEnum.RUNNING
+    with pytest.raises(ConflictException):
+        routes._merge_workload_report(
+            api.instance,
+            api.ctx,
+            ModelInstanceMemberReport(restart_count=0, smg_create_attempt=0),
+        )
+    assert api.instance.distributed_servers.smg_create_attempt is None
 
 
 @pytest.mark.parametrize(
@@ -2934,37 +3131,42 @@ def test_engine_component_image_evidence_is_optional_and_never_on_cpu():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('router_version', [None, '0.3.2'])
+@pytest.mark.parametrize(
+    'router_version,metrics_port', [(None, 40002), ('0.3.2', 40002), ('0.1.0', None)]
+)
 async def test_engine_registration_persists_image_with_optional_router_version(
-    report_api, monkeypatch, router_version
+    report_api, monkeypatch, router_version, metrics_port
 ):
     api = report_api
-    image = 'vendor/sglang:ppu'
+    native = router_version == '0.1.0'
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0' if native else 'vendor/sglang:ppu'
     model = new_model(
         1,
         'sg',
         huggingface_repo_id='org/sg',
         backend='SGLang',
-        image_name=image,
+        image_name=None if native else image,
+        backend_version='1.0.0' if native else None,
         owner_principal_id=api.instance.owner_principal_id,
         backend_parameters=['--dp=4'],
     )
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
     api.instance.port = 40000
-    api.instance.ports = [40000, 40001, 40002]
+    api.instance.ports = [40000, 40001] + ([metrics_port] if metrics_port else [])
     items = [
         _sg_component(
             api_port=40000, dp_size=4, image=image, router_version=router_version
         ).model_dump(mode='json'),
-        _sg_component('sglang_smg', api_port=40001, metrics_port=40002).model_dump(
-            mode='json'
-        ),
+        _sg_component(
+            'sglang_smg', api_port=40001, metrics_port=metrics_port
+        ).model_dump(mode='json'),
     ]
     response = await put(api, items)
     assert response.status_code == 200, response.text
-    component = api.instance.distributed_servers.workloads[0].component
-    assert component.image == image
-    assert component.router_version == router_version
+    engine, smg = api.instance.distributed_servers.workloads
+    assert engine.component.image == image
+    assert engine.component.router_version == router_version
+    assert smg.component.metrics_port == metrics_port
 
 
 @pytest.mark.parametrize('change', ['image', 'version', 'erase'])
@@ -3494,6 +3696,8 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
     'intent',
     [
         {'stop_requested': True},
+        {'smg_create_attempt': 0},
+        {'sglang_routing_plan': {'ranks': 2, 'attention': True, 'router': 'native'}},
         {'group_recovery': False},
         {'group_recovery': True},
         {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},
@@ -3501,6 +3705,9 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     payload["distributed_servers"]["workloads"] = None
     payload['distributed_servers'].update(intent)
@@ -3516,6 +3723,10 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
 @pytest.mark.parametrize('method', ['POST', 'PUT'])
 async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
     api = report_api
+    if method == 'POST':
+        api.ctx.user.kind = PrincipalType.USER
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode='json')
     payload['name'] = 'router-7-1-rr'
     payload['distributed_servers'] = None
@@ -3557,6 +3768,21 @@ def router_report_api(report_api, monkeypatch):
     model.replicas = 1
     model.restart_on_error = True
     monkeypatch.setattr(routes.Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        routes.Worker,
+        'all_by_fields',
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    id=1,
+                    name='worker-1',
+                    ip='10.0.0.1',
+                    advertise_address=None,
+                    ifname='eth0',
+                )
+            ]
+        ),
+    )
     monkeypatch.setattr(
         routes.ModelInstance, 'all_by_field', AsyncMock(return_value=[row])
     )

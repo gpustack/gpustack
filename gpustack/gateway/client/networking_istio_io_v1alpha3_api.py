@@ -248,8 +248,20 @@ DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 # does carry such pins -- its self-routing id resolves through the route's
 # alias and its ingress name matches videoIdRewriteOnRouteNamePrefix.
 # Re-entering would only miss the pin again.
+#
+# "model_denied" is not gpustack-lb's but ai-proxy's: the model the request
+# named is not one the delivered entry declares, and re-entering the route
+# would only re-select and be denied again. Listed here before the plugin
+# that emits it ships, so the predicate already excludes it when that plugin
+# is pinned; with the plugin this server ships against the reason never
+# appears and the entry is inert.
 LB_REJECTION_HEADER = "x-gpustack-lb-reject"
-LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
+LB_REJECTION_REASONS = (
+    "no_candidate",
+    "max_inflight",
+    "pin_miss",
+    "model_denied",
+)
 
 # Response predicates take a status class ("4xx") or an exact code ("503").
 # Exact codes exist because the LB re-selection trigger is one connectivity
@@ -498,6 +510,73 @@ def get_ingress_fallback_envoyfilter(
     return envoyfilter
 
 
+def wasm_plugin_filter_name(namespace: str, resource_name: str) -> str:
+    """The HTTP filter name Envoy gives one WasmPlugin resource.
+
+    Higress names the filter after the CR: ``<namespace>.<resource name>``
+    under the ``extensions.istio.io/wasmplugin/`` prefix. This is the key a
+    route's ``typed_per_filter_config`` has to use to address it.
+    """
+    return f"extensions.istio.io/wasmplugin/{namespace}.{resource_name}"
+
+
+def get_route_wasm_disable_envoyfilter(
+    name: str,
+    namespace: str,
+    route_name: str,
+    plugin_names: List[str],
+    gateway_namespace: str,
+    labels: Optional[Dict[str, str]] = None,
+) -> EnvoyFilter:
+    """Build the EnvoyFilter that turns Wasm filters off on one route.
+
+    ``route_name`` is the Istio route name the patch matches: the
+    namespace-qualified ingress name when the ingress lives outside the
+    gateway namespace, as in :func:`get_ingress_fallback_envoyfilter`.
+    ``plugin_names`` are WasmPlugin resource names published in
+    ``gateway_namespace``; the caller decides which ones to spare. Each gets
+    an ``envoy.config.route.v3.FilterConfig`` with ``disabled: true``, which
+    makes Envoy skip the filter when it builds the chain for a request on
+    that route -- no filter context is created at all, so the request holds
+    no Wasm VM generation open.
+    """
+    if not plugin_names:
+        raise ValueError("plugin_names must not be empty")
+    typed_per_filter_config = {
+        wasm_plugin_filter_name(gateway_namespace, plugin): {
+            "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig",
+            "disabled": True,
+        }
+        for plugin in plugin_names
+    }
+    return EnvoyFilter(
+        metadata={
+            "name": name,
+            "namespace": namespace,
+            "labels": labels or {},
+        },
+        spec=EnvoyFilterSpec(
+            configPatches=[
+                EnvoyConfigPatchObject(
+                    applyTo=ApplyToStringEnum.HTTP_ROUTE,
+                    match=EnvoyConfigObjectMatch(
+                        context=MatchContextEnum.GATEWAY,
+                        routeConfiguration=RouteConfigurationMatch(
+                            vhost=VirtualHostMatch(
+                                route=VirtualHostMatchRoute(name=route_name),
+                            ),
+                        ),
+                    ),
+                    patch=Patch(
+                        operation=OperationStringEnum.MERGE,
+                        value={"typed_per_filter_config": typed_per_filter_config},
+                    ),
+                )
+            ]
+        ),
+    )
+
+
 def configure_higress_access_log_context(
     mesh: dict,
     defaults: dict,
@@ -543,6 +622,11 @@ def get_ingress_tracing_envoyfilter(
             "type.googleapis.com/envoy.extensions.filters.network."
             "http_connection_manager.v3.HttpConnectionManager"
         ),
+        # Treat this public listener as an edge even for private client IPs so
+        # Envoy always assigns a fresh X-Request-Id (avoiding duplicate client
+        # IDs collapsing usage records) and strips internal-only headers before
+        # extracting trace context.
+        "internal_address_config": {"cidr_ranges": []},
         # Local replies can leave the filter chain before the gateway plugin runs.
         "local_reply_config": {
             "mappers": [
@@ -594,9 +678,6 @@ def get_ingress_tracing_envoyfilter(
             }
         )
         hcm["tracing"] = tracing
-        # Treat this public listener as an edge even for private client IPs.
-        # HCM removes internal-only headers before the tracer extracts context.
-        hcm["internal_address_config"] = {"cidr_ranges": []}
 
     patches.append(
         _merge_http_filter(

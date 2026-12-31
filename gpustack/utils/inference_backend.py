@@ -13,6 +13,7 @@ from gpustack.schemas.inference_backend import (
 from gpustack.utils.command import BackendSeed
 from gpustack.schemas.models import (
     BackendEnum,
+    BackendSourceEnum,
     ModelSpecBase,
     RoleNameEnum,
     frozen_backend_family,
@@ -94,6 +95,48 @@ def merge_backend_definitions(
     return merged
 
 
+def versioned_run_command(
+    definition: InferenceBackend,
+    version: Optional[str],
+    *,
+    family_backend: bool,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Select the launch command and version when the model has no override."""
+    if not version and not family_backend:
+        return None, version
+
+    try:
+        config, version = definition.get_version_config(version)
+    except Exception:
+        # Preserve the Worker's exact-key fallback for unavailable versions.
+        config = definition.version_configs.root.get(version)
+
+    command = None
+    if config and (
+        config.built_in_frameworks is None
+        or family_backend
+        or definition.backend_source == BackendSourceEnum.COMMUNITY
+    ):
+        command = config.run_command
+    if not command and family_backend:
+        command = definition.default_run_command
+    return command, version
+
+
+async def cached_backend_definition(
+    backend_name: str, owner_principal_id: Optional[int]
+) -> Optional[InferenceBackend]:
+    """Merge cached platform and owner definitions for one backend."""
+    scopes = {
+        backend.owner_principal_id: backend
+        for backend in await InferenceBackend.cached_all()
+        if backend.backend_name == backend_name
+        and backend.owner_principal_id in (None, owner_principal_id)
+    }
+    owner = scopes.get(owner_principal_id) if owner_principal_id is not None else None
+    return merge_backend_definitions(scopes.get(None), owner)
+
+
 async def load_backend_definition(
     session: AsyncSession,
     backend_name: str,
@@ -103,16 +146,7 @@ async def load_backend_definition(
 ) -> Optional[InferenceBackend]:
     """Load a Platform definition and its override for the given owner."""
     if cached:
-        scopes = {
-            backend.owner_principal_id: backend
-            for backend in await InferenceBackend.cached_all()
-            if backend.backend_name == backend_name
-            and backend.owner_principal_id in (None, owner_principal_id)
-        }
-        platform = scopes.get(None)
-        owner = (
-            scopes.get(owner_principal_id) if owner_principal_id is not None else None
-        )
+        return await cached_backend_definition(backend_name, owner_principal_id)
     else:
         platform = await InferenceBackend.one_by_fields(
             session, {'backend_name': backend_name, 'owner_principal_id': None}

@@ -6,7 +6,10 @@ import os
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
-from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.client.worker_filesystem_client import (
+    WorkerFilesystemClient,
+    probe_workers_until_first,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.base import (
     Allocatable,
@@ -829,10 +832,12 @@ async def get_local_model_weight_size(
     if not workers:
         raise FileNotFoundError(f"The specified path '{local_path}' does not exist.")
 
-    async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
-        """Try to get model weight size from a single worker."""
-        try:
-            async with WorkerFilesystemClient() as fs_client:
+    logger.info(f"Probing model weight size across {len(workers)} workers")
+    async with WorkerFilesystemClient() as fs_client:
+
+        async def try_get_size_from_worker(worker: Worker) -> Optional[int]:
+            """Try to get model weight size from a single worker."""
+            try:
                 size = await fs_client.get_model_weight_size(worker, local_path)
                 if isinstance(size, int):
                     logger.info(
@@ -840,19 +845,17 @@ async def get_local_model_weight_size(
                     )
                     return size
                 return None
-        except Exception as e:
-            logger.debug(
-                f"Failed to get model weight size from worker {worker.id}: {e}"
-            )
-            return None
+            except Exception as e:
+                logger.debug(
+                    f"Failed to get model weight size from worker {worker.id}: {e}"
+                )
+                return None
 
-    # Concurrently try all workers and return the first successful result
-    logger.info(f"Broadcasting model weight size request to {len(workers)} workers")
-    tasks = [try_get_size_from_worker(worker) for worker in workers]
-
-    # Use as_completed to get results as they finish
-    for completed_task in asyncio.as_completed(tasks):
-        result = await completed_task
+        result = await probe_workers_until_first(
+            workers,
+            try_get_size_from_worker,
+            lambda r: r is not None,
+        )
         if result is not None:
             return _store_weight_size(cache_key, result)
 
@@ -866,6 +869,7 @@ def group_worker_gpu_by_memory(
     resource_view: ResourceView,
     ram_claim: int = 0,
     gpu_type: Optional[str] = None,
+    min_allocatable_ratio: float = 0,
 ) -> List[List[WorkerGPUInfo]]:
     """
     Group GPU devices from multiple workers by allocatable memory size with the constraint
@@ -876,6 +880,9 @@ def group_worker_gpu_by_memory(
         resource_view: Resource view for this scheduling pass
         workers: List of workers containing GPU devices
         ram_claim: RAM claim in bytes to filter out workers that do not have enough RAM
+        min_allocatable_ratio: Leave out GPUs whose allocatable share of total VRAM is
+            below this. They are dropped before grouping, so an unusable GPU never
+            decides which of the others belong together.
 
     Returns:
         List of GPU device groups, where each group is a list of WorkerGPUInfo objects
@@ -915,7 +922,10 @@ def group_worker_gpu_by_memory(
             allocatable_vram = allocatable.vram.get(gpu_index, 0)
 
             # Only include GPUs with positive allocatable VRAM
-            if allocatable_vram > 0:
+            if (
+                allocatable_vram > 0
+                and allocatable_vram / gpu_device.memory.total >= min_allocatable_ratio
+            ):
                 worker_gpu_info = WorkerGPUInfo(
                     worker_id=worker.id,
                     worker_name=worker.name,

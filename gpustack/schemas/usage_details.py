@@ -18,7 +18,9 @@ from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_DETAILS_STATUSES,
-    USAGE_STATUS_CODES,
+    USAGE_STATUS_CODE_MAX,
+    USAGE_STATUS_CODE_MIN,
+    USAGE_STATUS_OK,
 )
 from gpustack.schemas.usage import (
     USAGE_EXPORT_FORMAT_XLSX,
@@ -93,10 +95,15 @@ class RequestAttributeValidators:
     @field_validator("status_code")
     @classmethod
     def validate_status_code(cls, value: Optional[int]) -> Optional[int]:
-        if value is not None and value not in USAGE_STATUS_CODES:
+        if (
+            value is not None
+            and value != USAGE_STATUS_OK
+            and not (USAGE_STATUS_CODE_MIN <= value <= USAGE_STATUS_CODE_MAX)
+        ):
             raise ValueError(
-                f"Unsupported status_code: {value}. Expected one of: "
-                f"{', '.join(str(code) for code in USAGE_STATUS_CODES)}"
+                f"Unsupported status_code: {value}. Expected "
+                f"{USAGE_STATUS_OK} or an HTTP error status between "
+                f"{USAGE_STATUS_CODE_MIN} and {USAGE_STATUS_CODE_MAX}."
             )
         return value
 
@@ -182,7 +189,17 @@ class UsageDetailsFilters(UsageDetailsScopeParams, RequestAttributeValidators):
     # Exact match on the gateway's ``x-request-id`` — the id a user quotes
     # to ask about one request.
     request_id: Optional[str] = None
-    operation: Optional[OperationEnum] = None
+    operation: Optional[List[OperationEnum]] = None
+
+    @field_validator("operation", mode="before")
+    @classmethod
+    def _coerce_operation_list(cls, value):
+        if value is None or isinstance(value, list):
+            return value
+        if isinstance(value, (tuple, set)):
+            return list(value)
+        return [value]
+
     status_code: Optional[int] = None
     # The outcome by class rather than by code: ``success`` is 2xx,
     # ``failure`` anything from 4xx up. Intersects with ``status_code``.
@@ -286,6 +303,15 @@ class UsageDetailsItem(BaseModel):
     # over the images). Zero on every other request.
     image_count: int = 0
     image_pixels: int = 0
+    # Video generation units (total clips, total duration in seconds, and raw
+    # pixel dimensions without baked-in resolution tiers).
+    video_count: int = 0
+    video_seconds: Optional[float] = None
+    video_width: Optional[int] = None
+    video_height: Optional[int] = None
+    # Audio units (TTS input characters and STT audio duration in seconds).
+    audio_characters: int = 0
+    audio_seconds: Optional[float] = None
     ttft_ms: Optional[int] = None
     # Whether the row was read from the archive table — i.e. it is past the
     # hot-table retention window.
@@ -306,9 +332,15 @@ class UsageDetailsSummary(BaseModel):
     input_cached_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    # The image units over the same set, named as the breakdown names them.
+    # Media units over the same set, named as the breakdown names them.
     image_count: int = 0
     image_pixels: int = 0
+    video_count: int = 0
+    video_seconds: float = 0.0
+    video_unknown_duration_requests: int = 0
+    audio_characters: int = 0
+    audio_seconds: float = 0.0
+    audio_unknown_duration_requests: int = 0
 
 
 class UsageDetailsResponse(BaseModel):

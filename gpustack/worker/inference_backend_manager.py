@@ -8,6 +8,7 @@ from typing import Dict, Optional, Set, Tuple
 from gpustack.client import ClientSet
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.server.bus import EventType, Event
+from gpustack.utils.task import watch_reconnect_delay
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ class InferenceBackendManager:
                 logger.error(f"Error watching InferenceBackend changes: {e}")
                 if self._running:
                     # Wait before retrying
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(watch_reconnect_delay())
 
     def _merge_version_configs(
         self,

@@ -97,10 +97,18 @@ def managed(manager, monkeypatch):
         model_update = report
         assert isinstance(model_update, ModelInstanceMemberReport)
         assert model_update.restart_count == state.instance.restart_count
-        from gpustack.routes.model_instances import _apply_workload_observations
+        from gpustack.routes.model_instances import (
+            _apply_workload_observations,
+            _claim_smg_create,
+        )
         from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
         local = get_model_instance_workloads(state.instance, serve._worker_id)
+        if model_update.smg_create_attempt is not None:
+            state.instance.distributed_servers = _claim_smg_create(
+                state.instance, serve._worker_id, local, model_update.smg_create_attempt
+            )
+            return state.instance.model_copy(deep=True)
         if model_update.workloads is not None:
             local = [
                 ModelInstanceWorkload.model_validate(w.model_dump())
@@ -339,7 +347,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -347,7 +355,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def check_health():
         try:
             state.serve._sync_managed_rank_health(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -514,7 +522,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
     def retry():
         try:
             state.serve._retry_managed_stops()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
 
     def write():
@@ -525,7 +533,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
                 state.serve._stop_model_instance(other)
             else:
                 state.serve._stop_smg(other, item)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             written.set()
@@ -579,7 +587,7 @@ def test_slow_smg_lifecycle_does_not_block_reconciliation(smg, monkeypatch, oper
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -798,7 +806,7 @@ def test_deleted_instance_reaping_does_not_wait_for_background_stop(
     def reconcile():
         try:
             state.serve.sync_model_instances_state()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()
@@ -988,7 +996,7 @@ def test_instance_snapshot_survives_background_teardown(smg, monkeypatch, entryp
                 state.serve.sync_model_instances_state()
             else:
                 state.serve.sync_model_instances_inference_health()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
 
     caller = threading.Thread(target=reconcile, daemon=True)
@@ -1029,7 +1037,7 @@ def test_slow_managed_stop_keeps_reconciliation_free_and_ports_reserved(
         try:
             state.serve._sync_managed_model_instance(state.instance)
             getattr(state.serve, entrypoint)()
-        except BaseException as exc:
+        except Exception as exc:
             errors.append(exc)
         finally:
             returned.set()

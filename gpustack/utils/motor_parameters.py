@@ -4,8 +4,6 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, TypedDict
 
-from gpustack.utils.command import flatten_to_argv
-
 _LOG_LEVEL = '--log-level'
 _HIT_RATE_THRESHOLD = '--kv-affinity-hit-rate-threshold'
 MOTOR_TUNING_FLAGS = (_LOG_LEVEL, _HIT_RATE_THRESHOLD)
@@ -32,11 +30,9 @@ def _parse_hit_rate_threshold(value: str) -> float:
 
 
 def parse_motor_parameters(parameters: Optional[List[str]]) -> MotorTuningArgs:
-    """Validate one layer of Motor flags and normalize its values."""
-    try:
-        argv = iter(flatten_to_argv(parameters))
-    except ValueError:
-        raise ValueError('Invalid Motor backend parameter syntax.') from None
+    """Validate and normalize the resolved Motor Router arguments."""
+    # Saved plans may contain padding around a value. Keep token boundaries.
+    argv = map(str.strip, parameters or [])
     tuning: MotorTuningArgs = {}
     seen = set()
     for token in argv:
@@ -94,7 +90,9 @@ def validate_motor_environment(env: Dict[str, str]) -> None:
         )
 
 
-def validate_motor_engine_parameters(parameters: Optional[List[str]]) -> None:
+def validate_motor_engine_parameters(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> None:
     """Accept one engine endpoint on one Worker for each Motor member."""
     from gpustack.utils.command import find_last_parameter
 
@@ -102,6 +100,6 @@ def validate_motor_engine_parameters(parameters: Optional[List[str]]) -> None:
         ["data-parallel-size", "data_parallel_size", "dp", "dp-size"],
         ["pipeline-parallel-size", "pipeline_parallel_size", "pp", "pp-size"],
     ):
-        value = find_last_parameter(parameters or [], names)
+        value = find_last_parameter(parameters or [], names, tokenized=tokenized)
         if value is not None and value != "1":
             raise ValueError("Motor requires DP1 and PP1 per engine.")

@@ -4,6 +4,22 @@ GPUStack は OIDC、SAML、CAS などのシングルサインオン（SSO）認�
 
 同時に有効になる SSO 方式は 1 つです。ログインページの SSO ボタンには、`Log in with OIDC` など、使用中のプロトコル名を表示します。代わりに `Log in with Okta` のように ID プロバイダー名を表示するには、`--external-auth-provider-name` を設定します。
 
+プラットフォーム管理者は **設定 > 認証と SSO** で OIDC、SAML、CAS のいずれかを選び、認証プロバイダーと属性のマッピングを設定できます。認証プロバイダーに登録した HTTPS コールバック先を使用してください。SSH トンネル経由で接続している場合は、ループバックアドレスを避け、登録済みのドメインを入力してください。CAS ではサービス URL の動的な `gpustack_cas_state` パラメーターを許可します。クライアントシークレットや秘密鍵の保存には[設定の暗号化キー（自動生成または `GPUSTACK_SYSTEM_SETTINGS_KEY` で指定）](../environment-variables.md#authentication-security)が必要です。
+
+SSO の有効化や切り替えの前に、別のブラウザーセッションでローカル管理者としてログインできることを確認してください。設定をテストして保存し、ログインとログアウトを確認します。接続確認だけでは本人確認や権限を検証できません。既存アカウントがある場合、認証元やユーザー名のマッピングの変更が制限されます。デプロイ時に SSO を指定するとグループ全体が読み取り専用になります。指定を解除しても停止されたオンライン設定は自動で復元されません。
+
+## デプロイ時の SSO 設定を設定画面に移行する { #move-sso-from-deployment-options-to-settings }
+
+移行前に、グループ同期、TLS 証明書の検証のスキップ（`--external-auth-insecure-skip-tls-verify`）、独自の SAML セキュリティ設定（`--saml-security`）、またはログアウト後のリダイレクト先を指定する独自のパラメーター名（`--external-auth-post-logout-redirect-key`）を使用しているか確認してください。設定画面ではこれらのオプションを引き継げません。認証プロバイダーの URL にはクエリパラメーターのない HTTPS が必要です。これらのオプションや HTTP、クエリパラメーターが必要な場合は、引き続きデプロイ時のオプションで SSO を管理してください。
+
+読み取り専用でのアップグレード中は、認証プロバイダー、ユーザー名のマッピング、OIDC クライアント ID（`--oidc-client-id`）、UserInfo の取得をスキップする設定（`--oidc-skip-userinfo`）、SAML SP エンティティ ID（`--saml-sp-entity-id`）を変更しないでください。いずれかが記録された認証元の情報と一致しない場合、Server は起動しません。元のオプションを復元して Server を再起動してから、アップグレードを続けてください。変更が必要な場合は、先にアップグレードを完了し、読み取り専用モードを解除してください。
+
+1. **SSO オプションを削除する前に**、既存のオプションを維持したまま新しいバージョンの GPUStack を少なくとも 1 回起動します。ローリングアップグレードの場合は、すべての Server の更新を完了し、オプションを維持したまま `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` を解除します。GPUStack は有効な認証プロバイダーとユーザー名のマッピングを記録します。デプロイ時のシークレットはコピーしません。
+2. ローカル管理者としてログインします。デプロイからすべての SSO オプションを削除し、各 Server を再起動します。設定画面で SSO を有効にするまで、新たな SSO ログインはできません。
+3. **設定 > 認証と SSO** で元の設定を入力または確認し、不足している認証情報を入力して、有効にして保存します。既存のアカウントでログインを確認します。
+
+このプロトコルの既存アカウントがある場合、認証元の情報が記録と異なるか、記録がないと、GPUStack は HTTP 409 を返します。手順 1 を省略した場合は、元のオプションを復元して再起動し、手順をやり直してください。デプロイが一時的に設定を上書きしていた場合、再度有効にするには、デプロイが最後に使用した認証元の情報と一致する必要があります。
+
 ## OIDC { #oidc }
 
 OIDC に対応する認証プロバイダーであれば構成できます。存在する場合は `email`、`name`、`picture` クレームを使用します。許可するリダイレクト URI に `<server-url>/auth/oidc/callback` を含めてください。
@@ -14,13 +30,13 @@ OIDC の構成には、次の CLI フラグを使用できます。
 
 | <div style="width:180px">フラグ</div> | 説明 |
 | --- | --- |
-| `--oidc-issuer` | OIDC 発行者 URL。`<issuer>/.well-known/openid-configuration` で OIDC 構成を検出します。 |
+| `--oidc-issuer` | テナント固有の OIDC 発行者 URL（Microsoft Entra ID の場合は `https://login.microsoftonline.com/<tenant-id>/v2.0` など）。`<issuer>/.well-known/openid-configuration` で OIDC 構成を検出します。`{tenantid}` テンプレートを含むマルチテナント発行者（`/common/` など）は拒否されます。 |
 | `--oidc-client-id` | OIDC クライアント ID。 |
 | `--oidc-client-secret` | OIDC クライアントシークレット。 |
 | `--oidc-redirect-uri` | OIDC アプリケーションに設定したリダイレクト URI。`<server-url>/auth/oidc/callback` に設定する必要があります。 |
 | `--oidc-pkce`（任意） | プロバイダーが PKCE を要求する場合は、`S256` 方式の PKCE を有効にします。互換性のため、デフォルトでは無効です。クライアントシークレットの設定はそのままにしてください。 |
 | `--external-auth-provider-name`（任意） | ログインページの SSO ボタンに表示する ID プロバイダー名（`Okta` など）。未設定時は `OIDC` です。 |
-| `--external-auth-name`（任意） | OIDC ユーザー情報からユーザー名へのマッピング（`preferred_username` など）。既定では、存在する場合は `email` クレームを使用します。 |
+| `--external-auth-name`（任意） | OIDC ユーザー情報からユーザー名へのマッピング（`preferred_username` など）。既定では、存在する場合は `email` クレームを使用します（ない場合は `sub` にフォールバックします）。`email` をユーザー名として使用する場合、プロバイダーが未検証の `email_verified` または `xms_edov` クレームを返すとログインは拒否されます。 |
 | `--external-auth-full-name`（任意） | OIDC ユーザー情報から氏名へのマッピング。`name` や `firstName+lastName` のように複数の要素を組み合わせられます。既定では `name` クレームを使用します。 |
 | `--external-auth-avatar-url`（任意） | OIDC ユーザー情報からアバター URL へのマッピング。既定では、存在する場合は `picture` クレームを使用します。 |
 | `--external-auth-default-inactive`（任意） | 新しい SSO ユーザーが既定で有効になることを防ぎます。 |
@@ -195,6 +211,8 @@ sudo docker run -d --name gpustack \
 
 ## CAS { #cas }
 
+設定画面で CAS を構成した場合は、コールバックを受け取るホストに HTTPS でアクセスしてログインを開始します。サーバーの外部 URL に有効な HTTPS URL を設定した場合のみ、CAS のコールバック先を空欄にできます。それ以外の場合は、画面に表示された HTTPS コールバック URL を確認して保存するか、CAS サーバーに登録した URL を入力してください。
+
 !!! note
 
     最近の Apereo CAS Server は、ネイティブな CAS プロトコルに加え、OIDC と SAML2 のモジュールを提供しています。どちらかを有効にしている場合は、上の [OIDC](#oidc) または [SAML](#saml) の手順で連携することもできます。機能は同じなので、Server が実際に公開しているものに合わせて選択してください。以下のネイティブ CAS プロトコルは、CAS だけが利用可能な場合（古い Apereo、教育機関、行政機関の環境で一般的）や、連携範囲を最小限にしたい場合に適しています。
@@ -207,8 +225,8 @@ CAS の構成には、次の CLI フラグを使用できます。
 
 | <div style="width:200px">フラグ</div> | 説明 |
 | --- | --- |
-| `--cas-server-url` | CAS Server のベース URL（`https://cas.example.com/cas` など）。設定すると CAS ログインが有効になります。 |
-| `--cas-callback-url`（任意） | CAS Server に登録する CAS コールバック URL。未設定時は、リクエスト時に `<server-url>/auth/cas/callback` を使用します。 |
+| `--cas-server-url` | CAS Server のベース URL（`https://cas.example.com/cas` など）。設定すると CAS ログインが有効になり、`--cas-callback-url` または `--server-external-url` の設定が必要です。 |
+| `--cas-callback-url`（条件付き必須） | CAS Server に登録する CAS コールバック URL。CAS を有効にする場合、`--server-external-url` を設定していない限り必須です（`--server-external-url` を設定している場合は `<server-external-url>/auth/cas/callback` を使用します）。 |
 | `--cas-validate-endpoint`（任意） | `--cas-server-url` を基準とする、CAS チケット検証エンドポイント。既定は `/p3/serviceValidate`（CAS 3.0、ユーザー属性を返す）です。CAS 3.0 より前の Server を対象とする場合だけ、`/serviceValidate` を使用してください。 |
 | `--cas-username-attribute`（任意） | GPUStack のユーザー名に使用する CAS XML 属性名。未設定時は CAS の `cas:user` 要素を使用します。 |
 | `--cas-full-name-attribute`（任意） | ユーザーの氏名に使用する CAS XML 属性名（`displayName` など）。その属性がない場合は、`displayName` 属性があれば使用し、なければユーザー名を使用します。 |
@@ -220,6 +238,8 @@ CLI フラグの代わりに、環境変数でこれらのオプションを設�
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

@@ -54,6 +54,33 @@ def _custom_execution(topology, prefill):
     )
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--chat-template=it's one --tp=4"],
+        ["--chat-template", "   two words  "],
+        ["--chat-template", ""],
+        ["--chat-template", "-not a flag it's"],
+        ["--tokenizer", "/models/tokenizer with spaces"],
+        ['--config={"key": "quoted value"}'],
+        ['--label=prefix ={"key": "it\'s"}'],
+        ["--lora-modules", "a=/a", " b=/b ", "c=/c", "--tp=4"],
+    ],
+)
+def test_frozen_pd_parameters_reach_worker_as_argv(argv):
+    from gpustack.worker.backends.base import InferenceServer
+
+    bound = _custom_execution("pd", {"backend_parameters": argv})
+    server = SimpleNamespace(
+        _model=role_effective_model(bound, "prefill"),
+        _pd_injection=lambda: None,
+        _template_variables=dict,
+        _parameter_format=lambda: None,
+    )
+
+    assert InferenceServer._flatten_backend_param(server) == argv
+
+
 @pytest.mark.parametrize("live_family", ["SGLang", None])
 def test_bound_family_controls_worker_launch_after_backend_edit(live_family):
     from gpustack.schemas.inference_backend import InferenceBackend
@@ -589,8 +616,9 @@ def test_frozen_run_command_renders_pd_injection_and_template_variables():
             "run_command": (
                 "--model {{model_path}} --port {{port}} --nic {{net_device}} "
                 "--kv-rank {{kv_rank}} --decode-tp {{roles.decode.tensor_parallel_size}} "
-                "--host {{VLLM_NIXL_SIDE_CHANNEL_HOST}}"
+                "--host {{VLLM_NIXL_SIDE_CHANNEL_HOST}} --endpoint {{ENDPOINT}}"
             ),
+            "env": {"ENDPOINT": "{{worker_ip}}:{{port}}"},
         },
     )
     server = object.__new__(VLLMServer)
@@ -634,6 +662,8 @@ def test_frozen_run_command_renders_pd_injection_and_template_variables():
         "4",
         "--host",
         "10.0.0.1",
+        "--endpoint",
+        "10.0.0.1:9100",
     ]
     server._pd_injection.assert_called_once_with(port=9100)
     server._pd_template_variables.assert_not_called()

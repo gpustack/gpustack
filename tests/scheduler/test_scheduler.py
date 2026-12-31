@@ -156,6 +156,9 @@ async def test_diffusion_detection_precedes_text_architecture_check(config, back
 async def test_unselected_backend_sizes_manual_pool_after_classification(
     config, monkeypatch, repo_id, pool_size, tp, category
 ):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     worker = linux_nvidia_4_4080_16gx4()
     worker.cluster_id = 1
     model = ModelSpec(
@@ -781,6 +784,10 @@ async def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(
 async def test_unselected_backend_sizes_pool_when_architecture_check_is_skipped(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        "gpustack.scheduler.evaluator.load_backend_definition",
+        AsyncMock(return_value=None),
+    )
     model = make_model(
         gpu_ids=_MANUAL_8_GPU_IDS[:4],
         gpus_per_replica=None,
@@ -963,10 +970,18 @@ async def test_schedule_backend_resolution_preserves_placement_boundaries(
     )
     update = AsyncMock()
     monkeypatch.setattr(scheduler, "async_session", MagicMock())
+    ready_worker = SimpleNamespace(
+        id=1, name="w1", state=scheduler.WorkerStateEnum.READY, labels={}
+    )
     monkeypatch.setattr(
         scheduler.Worker,
-        "all",
-        AsyncMock(return_value=[] if case == "no-workers" else [object()]),
+        "all_by_fields",
+        AsyncMock(return_value=[] if case == "no-workers" else [ready_worker]),
+    )
+    monkeypatch.setattr(
+        scheduler.Worker,
+        "all_by_ids",
+        AsyncMock(return_value=[] if case == "no-workers" else [ready_worker]),
     )
     monkeypatch.setattr(
         Model,
@@ -1281,7 +1296,12 @@ async def test_mindie_engine_refusal_is_retryable_for_all_gpu_selections(
     monkeypatch.setattr(
         scheduler.ModelInstance, "all", AsyncMock(return_value=[instance])
     )
-    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[worker]))
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
     monkeypatch.setattr(
         scheduler,
         "prioritize_workers_with_model_files",

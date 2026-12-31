@@ -116,6 +116,7 @@ Gerektiğinde GPUStack, geniş bağlamlı modeller için çeşitli parametreleri
 - `--tp-size`: Tensör paralel boyutu. Açıkça sağlanmadığında, GPUStack bu parametreyi seçilen GPU'lara göre çıkarır ve ayarlar.
 - `--pp-size`: Boru hattı paralel boyutu. Çok düğümlü dağıtımlarda GPUStack, modele ve küme yapılandırmasına göre `--tp-size` ve `--pp-size` kombinasyonunu belirler.
 - Çok düğümlü bağımsız değişkenler: `--nnodes`, `--node-rank`, `--dist-init-addr`. Dağıtılmış çıkarım etkinleştirildiğinde GPUStack, çok düğümlü iletişimi başlatmak için bu bağımsız değişkenleri enjekte eder.
+- GPU bellek dengesi: Tensör paralelliğinde, herhangi bir GPU'nun boş VRAM'i bir diğerininkinin %90'ının altındaysa SGLang başlamayı reddeder; bu, farklı Worker'lar için de geçerlidir. Otomatik zamanlama bu tür Worker'ları yalnızca bu denetim kapalıyken birleştirir. Kapatmak için modelin `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` ortam değişkenini ayarlayın.
 
 Daha fazla ayrıntı için lütfen [SGLang belgelerine](https://docs.sglang.ai/index.html) bakın.
 
@@ -126,6 +127,47 @@ Desteklenen modeller için lütfen SGLang [belgelerine](https://docs.sglang.ai/s
 SGLang Diffusion ayrıca görüntü ve video üretimini destekler. Doğrulanmış görüntü modelleri arasında Qwen-Image ve Flux 1 Dev bulunur. Video üretim dağıtımları `video` kategorisini kullanır; video anlama modelleri `llm` kategorisinde kalır. Asenkron görev akışı için [Video üretimi](../integrations/inference-apis.md#video-generation) bölümüne bakın. Referans görseli ve video desteği seçilen modele ve motor sürümüne bağlıdır.
 
 ### Desteklenen Özellikler { #supported-features_1 }
+
+!!! note "SGLang 1.0.0 API ve izleme sınırlamaları"
+
+    Yerel `sgl-router`, `/v1/responses` ve `/v1/conversations` için HTTP 501 döndürür. GPUStack, standart DP yönlendirmesinde ve KV Event Routing özelliğinin kapalı olduğu PD yönlendirmesinde varsayılan olarak `--no-tokenizer` kullanır. Bu durumda `/v1/tokenize` ve `/v1/detokenize` kullanılamaz. `/v1/embeddings` ve `/v1/rerank` için PD kullanmayan bir dağıtım seçin. PD yönlendiricisi her iki uç nokta için de HTTP 400 döndürür.
+
+    Motorun yerleşik Rust ön yüzünü `SGLANG_RUST_SERVER=1` ile etkinleştirdiğinizde GPUStack otomatik motor izleme ayarlarını atlar, çünkü bu ön yüz `--enable-trace` seçeneğini reddeder. İstek günlüğü kullanılabilir durumda kalır.
+
+#### Veri paralelliğinde yönlendirme { #data-parallel-routing }
+
+PD ayrımı kullanmayan bir dil modelinin birden fazla DP rank'i olduğunda ağ geçidi önce bir replika seçer. GPUStack her replikanın birincil çalışanında CPU kullanan bir yönlendirici başlatır. Tüm rank'ler tek bir motor API'sini paylaşır. Yerel `sgl-router`, `/metrics` için yönlendiricinin API bağlantı noktasını kullanır.
+
+SGLang 1.0 ve üzeri Runner sürümlerinde tek çalışanda `--dp-size=2`, bir veya iki çalışanda Attention DP için `--tp-size=2 --attn-dp-size=2` kullanın. İki DP seçeneğinden yalnızca birini kullanın. Eski `--dp-size=N --enable-dp-attention` yerine `--attn-dp-size=N` belirtin.
+
+GPUStack, DP boyutlarını sırasıyla sürümün `entrypoint` alanından, başlatma komutundan ve arka uç parametrelerinden okur. Her seçenek için son değer geçerlidir. Modelin `run_command` alanı sürümün `run_command` alanının yerini alır. `--policy` ve `--dp-rank-policy` gibi yönlendirici seçeneklerini arka uç parametrelerinde belirtin.
+
+Özel sürümlerde GPUStack imajı Runner kataloğuyla karşılaştırır. Modelde açıkça belirtilen imaj önceliklidir. İmaj tanınmıyorsa ve birden fazla rank yalnızca komutta belirtilmişse GPUStack uyarı verir ve yönlendirmeyi motora bırakır. Bu durumda yönetilen yönlendiricinin seçenekleri ve metrikleri kullanılamaz.
+
+Uyumlu GPUStack Runner görüntülerinde `--policy` motor seçim ilkesini belirler. Eşleşme olmadığında veya birden çok rank eşit olduğunda `--dp-rank-policy` ile rank seçilir.
+
+- `--policy=session_aware`, aynı boş olmayan `x-session-id` değerini taşıyan istekleri replika içinde aynı rank'e yönlendirir. Yalnızca bu ilke `--session-id-header=session-id` gibi özel bir başlık ayarını destekler.
+- `--policy=cache_aware`, `x-session-id` başlığına öncelik verir. Bu başlık yoksa yönlendirici, önbellekte eşleşen en uzun ön eke sahip rank'i tercih eder. GPUStack, tokenizer'ın bir kopyasını salt okunur olarak bağlar. Model dizininde `tokenizer.json` ve `tokenizer_config.json` dosyalarının normal dosyalar olması gerekir.
+- Varsayılan rank ilkesi `least_in_flight` olur. Rank'leri sırayla seçmek için `--dp-rank-policy=round_robin`, token yükünü dengelemek için `--dp-rank-policy=least_tokens` kullanın. Yük raporları eksik veya güncelliğini yitirmişse `least_in_flight` devreye girer. `--policy=round_robin` ve `--policy=least_in_flight` takma adları hâlâ kullanılabilir.
+
+Yerel `cache_aware` ve `least_tokens` ilkeleri için her replika tek bir çalışanda çalışmalıdır. GPUStack her rank için geri döngü adresinde bir KV olay bağlantı noktası ayırır. `least_tokens` etkin olduğunda, önbellek yönlendirmesi kapalı olsa bile her rank için ek bir yük raporu bağlantı noktası ayırır. Yük raporu bağlantı noktaları tüm ağ arayüzlerinde dinleme yapar. Bu bağlantı noktalarına erişimi kısıtlayın ve her iki yayın ayarını da GPUStack'e bırakın.
+
+İki katmanda aynı anahtarı kullanmak için `--dp-size=2 --policy=cache_aware` ayarını yapın, [ilke tabanlı yönlendirmeyi](../tutorials/routing-with-lb-policies.md) aşağıdaki gibi yapılandırın ve her istekte `x-session-id: conversation-42` gönderin. Ağ geçidi ilkeleri konuşmayı ayrı bir önbelleğe sahip başka bir replikaya taşıyabilir.
+
+```json
+{
+  "plugins": {
+    "session-affinity": {
+      "enabled": true,
+      "sessionKeys": [{"header": "x-session-id"}]
+    }
+  }
+}
+```
+
+`sglang-router` `0.3.2` içeren SGLang `0.5.23`, varsayılan olarak eski `cache_aware` ilkesini kullanır. Ayrıca `random`, `power_of_two`, `round_robin` ve `manual` ilkelerini destekler. GPUStack açıkça belirtilen uyumsuz ilkeleri reddeder.
+
+Önce sunucuyu ve dağıtıma katılan tüm çalışanları yükseltin. Mevcut replikalar iş yüklerini ve bağlantı noktalarını korur. Yönetilen yönlendirmeyi etkinleştirmek için **Restart Model** ile replikaları yeniden oluşturun. Yönetilen yönlendirici kullanan çok rank’lı her yeni veya yeniden oluşturulan replika, birincil çalışanda bir ek iş yükü ve 2 GiB ek RAM gerektirir.
 
 #### Çalışanlar Arasında Dağıtılmış Çıkarım (Deneysel) { #distributed-inference-across-workers-experimental_1 }
 

@@ -747,6 +747,160 @@ async def test_explicit_tp_flag_derives_gpu_count_for_omni_selector(config):
     assert c2[0].gpu_indexes == [0, 1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,env,parameters,width",
+    [
+        ("--tp={{TP}}", {"TP": "2"}, [], 2),
+        ("--tp {{TP}}", {"TP": "2"}, ["--tp=1"], 1),
+        ("--tp={{gpu_count}}", {"gpu_count": "2"}, [], None),
+        ("--chat-template='text --tp=2'", {}, [], None),
+    ],
+)
+async def test_omni_command_placement(config, command, env, parameters, width):
+    from gpustack.scheduler.scheduler import model_gpus_per_replica
+
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", *parameters],
+        env=env,
+    )
+    model.run_command = "serve {{model_path}} " + command
+    assert model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) == width
+
+    worker = _make_worker(1, "worker", [24 * GiB, 24 * GiB])
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=8 * GiB
+    )
+    assert candidates
+    assert all(len(c.gpu_indexes) == (width or 1) for c in candidates)
+
+
+@pytest.mark.parametrize("text", ["--ulysses-degree=4", "--deploy-config=custom"])
+def test_omni_placement_keeps_quoted_options_inside_values(text):
+    from gpustack.scheduler.scheduler import model_gpus_per_replica
+
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        backend_parameters=["--omni", "--tp=2", f"--chat-template='text {text}'"],
+        gpu_ids=[f"worker:cuda:{i}" for i in range(4)],
+    )
+    assert model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) == 2
+
+    model.backend_parameters = ["--omni", f"--tp=2 {text}"]
+    assert model_gpus_per_replica(model, backend_family=BackendEnum.VLLM) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,env,width",
+    [
+        (None, {}, 2),
+        (None, {"TP": "1"}, 1),
+        ("serve {{model_path}} --tp=1", {}, 1),
+    ],
+)
+async def test_omni_version_command_placement(config, command, env, width):
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = _make_model("black-forest-labs/FLUX.2-dev", [CategoryEnum.IMAGE], env=env)
+    model.backend = "vendor-vllm"
+    model.backend_version = "nightly"
+    model.run_command = command
+    model.owner_principal_id = 42
+    definition = InferenceBackend.model_validate(
+        {
+            "backend_name": model.backend,
+            "backend_family": BackendEnum.VLLM,
+            "owner_principal_id": 42,
+            "version_configs": {
+                "nightly": {
+                    "image_name": "vendor/vllm:nightly",
+                    "run_command": "serve {{model_path}} --tp={{TP}}",
+                    "env": {"TP": "2"},
+                }
+            },
+        }
+    )
+    worker = _make_worker(1, "worker", [24 * GiB, 24 * GiB])
+    other = definition.model_copy(deep=True)
+    other.owner_principal_id = 43
+    other.version_configs.root["nightly"].env = {"TP": "4"}
+    with patch.object(InferenceBackend, "cached_all", return_value=[definition, other]):
+        _, candidates = await _run_omni_selector(
+            config, model, [worker], weight_vram=8 * GiB
+        )
+        assert candidates
+        assert all(len(c.gpu_indexes) == width for c in candidates)
+
+        model.gpu_selector = GPUSelector(gpu_ids=[f"worker:cuda:{i}" for i in range(4)])
+        with patch.object(
+            scheduler, "_evaluate_pretrained_config_core", return_value=False
+        ):
+            await scheduler.evaluate_pretrained_config(
+                model, backend_families={model.backend: BackendEnum.VLLM}
+            )
+        assert model.gpu_selector.gpus_per_replica == width
+    assert model.run_command == command
+    assert model.env == env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag", ["GPUSTACK_MANUAL_DP", "GPUSTACK_SKIP_GPU_COUNT_CHECK"]
+)
+@pytest.mark.parametrize("on_model,expected", [(False, 2), (True, 4)])
+async def test_omni_pool_policy_uses_only_model_env(flag, on_model, expected):
+    from gpustack.scheduler.scheduler import set_placement_gpus_per_replica
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = _make_model(
+        "black-forest-labs/FLUX.2-dev",
+        [CategoryEnum.IMAGE],
+        env={flag: "1"} if on_model else {},
+        gpu_ids=[f"worker:cuda:{i}" for i in range(4)],
+    )
+    model.backend = "vendor-vllm"
+    model.run_command = "serve {{model_path}} --tp={{TP}}"
+    definition = InferenceBackend(
+        backend_name=model.backend,
+        backend_family=BackendEnum.VLLM,
+        default_env={"TP": "2"} if on_model else {"TP": "2", flag: "1"},
+    )
+    with patch.object(InferenceBackend, "cached_all", return_value=[definition]):
+        await set_placement_gpus_per_replica(model, backend_family=BackendEnum.VLLM)
+    assert model.gpu_selector.gpus_per_replica == expected
+
+
+@pytest.mark.asyncio
+async def test_omni_builtin_version_command_requires_a_custom_version():
+    from gpustack.policies.omni_profiles import omni_placement_model
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    model = _make_model("black-forest-labs/FLUX.2-dev", [CategoryEnum.IMAGE])
+    model.backend_version = "nightly"
+    definition = InferenceBackend.model_validate(
+        {
+            "backend_name": BackendEnum.VLLM,
+            "version_configs": {
+                "nightly": {
+                    "image_name": "test/vllm:nightly",
+                    "run_command": "serve {{model_path}} --tp=2",
+                    "built_in_frameworks": ["cuda"],
+                }
+            },
+        }
+    )
+    with patch.object(InferenceBackend, "cached_all", return_value=[definition]):
+        assert (await omni_placement_model(model)).run_command is None
+        config = definition.version_configs.root["nightly"]
+        config.built_in_frameworks = None
+        assert (await omni_placement_model(model)).run_command == config.run_command
+
+
 @pytest.fixture(scope="module")
 def wan_recipe():
     document = load_recipe_document(read_packaged_recipes())

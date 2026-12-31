@@ -64,7 +64,7 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolume,
 )
 from gpustack.schemas.gpu_instances import GPUInstance
-from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.principals import (
     Principal,
     PrincipalType,
@@ -1652,12 +1652,15 @@ async def _run_breakdown(
     # ActiveRecordMixin.page_query): the trend chart needs every bucket, so an
     # order-by-metric page would drop low-usage (often most recent) buckets and
     # leave gaps. Replaces the old ``perPage=10000`` workaround on the client.
-    items_stmt = grouped
-    if request.page > 0:
-        items_stmt = items_stmt.offset((request.page - 1) * request.perPage).limit(
-            request.perPage
-        )
-    rows = (await session.exec(items_stmt)).all()
+    if request.page > 0 and (request.page - 1) * request.perPage >= total:
+        rows = []
+    else:
+        items_stmt = grouped
+        if request.page > 0:
+            items_stmt = items_stmt.offset((request.page - 1) * request.perPage).limit(
+                request.perPage
+            )
+        rows = (await session.exec(items_stmt)).all()
 
     def metrics_of(row) -> Dict[str, Any]:
         return _metrics_of(row, metric_keys)
@@ -2234,6 +2237,7 @@ async def _resource_export_response(
                 prefix=prefix,
                 context=context,
                 limit=envs.USAGE_EXPORT_MAX_ROWS,
+                export_format=request.format,
             )
         sheet, total = over_limit
         members = sum(export_split_plan(totals, envs.USAGE_EXPORT_MAX_ROWS).values())
@@ -2403,6 +2407,7 @@ async def usage_summary(
     creator_ids: Optional[str] = None,
     organization_ids: Optional[str] = None,
     user_group_ids: Optional[str] = None,
+    exclude_operations: Optional[str] = None,
 ):
     effective_scope = _resolve_effective_scope(user, ctx, scope)
     org_id = ctx.current_principal_id if ctx is not None else None
@@ -2465,6 +2470,25 @@ async def usage_summary(
         tu = tu.where(ModelUsage.consumer_principal_id.in_(organization_id_list))
     if group_member_ids is not None:
         tu = tu.where(ModelUsage.user_id.in_(group_member_ids))
+    if exclude_operations:
+        excluded_ops: List[OperationEnum] = []
+        for raw_op in exclude_operations.split(","):
+            raw_op = raw_op.strip()
+            if not raw_op:
+                continue
+            try:
+                excluded_ops.append(OperationEnum(raw_op))
+            except ValueError as exc:
+                raise InvalidException(
+                    message=f"Invalid exclude_operations value: {raw_op}"
+                ) from exc
+        if excluded_ops:
+            tu = tu.where(
+                or_(
+                    ModelUsage.operation.is_(None),
+                    ModelUsage.operation.notin_(excluded_ops),
+                )
+            )
     tu = tu.where(ModelUsage.date >= start_date).where(ModelUsage.date <= end_date)
     tu_row = (
         await session.exec(

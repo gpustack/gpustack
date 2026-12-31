@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
+from pathlib import Path
 import re
-from typing import Dict, Iterable, List, Optional, Set, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Union
 
+from gpustack_runner.runner import Runner, list_runners
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.validation.scheduler import EngineValidation
@@ -26,6 +28,8 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadObservation,
     ModelInstancePreparation,
     ModelInstanceStateEnum,
+    ModelSpecBase,
+    SGLangRoutingPlan,
     find_role,
     get_backend,
     get_engine_version,
@@ -38,8 +42,13 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.utils.command import (
+    SGLangPDLaunch,
     find_bool_parameter,
+    find_last_int_parameter,
+    find_last_parameter,
     find_parameter,
+    flatten_to_argv,
+    sglang_run_command_args,
 )
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 
@@ -53,6 +62,9 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum
 
 WORKLOAD_RESTART_COUNT_LABEL = "gpustack.ai/restart-count"
 INFERENCE_HEALTH_CHECK_FAILED_MESSAGE = "Inference health check failed."
+SMG_SERVER_UPGRADE_MESSAGE = (
+    "SMG creation is blocked. Upgrade the Server to support Router attempts."
+)
 
 
 def maintenance_inference_path_unavailable(
@@ -104,6 +116,65 @@ def managed_worker_observed_ready(
         and all(task.state == ModelInstanceWorkloadStateEnum.RUNNING for task in local)
         and all(api.ready for api in apis)
     )
+
+
+def _int_worker_id(value: Any) -> Optional[int]:
+    return value if type(value) is int else None
+
+
+def distributed_servers_worker_ids(servers: Any) -> Set[int]:
+    """Return all subordinate and managed-workload worker IDs in ``servers``."""
+    if servers is None:
+        return set()
+    ids: Set[int] = set()
+    if isinstance(servers, dict):
+        subordinates = servers.get("subordinate_workers")
+        workloads = servers.get("workloads")
+    else:
+        subordinates = getattr(servers, "subordinate_workers", None)
+        workloads = getattr(servers, "workloads", None)
+    for item in subordinates or ():
+        wid = (
+            item.get("worker_id")
+            if isinstance(item, dict)
+            else getattr(item, "worker_id", None)
+        )
+        wid = _int_worker_id(wid)
+        if wid is not None:
+            ids.add(wid)
+    for item in workloads or ():
+        wid = (
+            item.get("worker_id")
+            if isinstance(item, dict)
+            else getattr(item, "worker_id", None)
+        )
+        wid = _int_worker_id(wid)
+        if wid is not None:
+            ids.add(wid)
+    return ids
+
+
+def model_instance_assigned_worker_ids(instance: Any) -> FrozenSet[int]:
+    """Return every worker ID that owns a workload on ``instance``.
+
+    Covers primary ``worker_id`` plus any subordinate or managed-workload
+    entries inside ``distributed_servers``.
+    """
+    if instance is None:
+        return frozenset()
+    ids: Set[int] = set()
+    if isinstance(instance, dict):
+        worker_id = instance.get("worker_id")
+        servers = instance.get("distributed_servers")
+    else:
+        worker_id = getattr(instance, "worker_id", None)
+        servers = getattr(instance, "distributed_servers", None)
+    worker_id = _int_worker_id(worker_id)
+    if worker_id is not None:
+        ids.add(worker_id)
+    if servers is not None:
+        ids.update(distributed_servers_worker_ids(servers))
+    return frozenset(ids)
 
 
 @dataclass(frozen=True)
@@ -915,7 +986,7 @@ def model_instance_endpoints(
             ]
         # Engine failure retires the full generation; SMG-only recovery retains
         # the Engines but withholds the router until its complete set is ready.
-        engines = _sglang_engine_workloads(instance)
+        engines = ready_sglang_engine_workloads(instance)
         smgs = [
             w
             for w in workloads
@@ -1010,12 +1081,43 @@ def resolve_model_instance_endpoint(
 SGLANG_SMG_POLICIES = frozenset(
     ('random', 'round_robin', 'cache_aware', 'power_of_two', 'manual')
 )
+_SGLANG_RANK_ALIASES = frozenset(('least_in_flight', 'round_robin'))
+SGLANG_NATIVE_RANK_POLICIES = _SGLANG_RANK_ALIASES | {'least_tokens'}
+_SGLANG_ENGINE_POLICIES = frozenset(('cache_aware', 'session_aware'))
+_SGLANG_ROUTER_OPTIONS = frozenset(
+    ('--policy', '--dp-rank-policy', '--chat-routing', '--session-id-header')
+)
+SGLANG_ROUTING_PUBLISHER_NODE_ERROR = (
+    'SGLang cache_aware and least_tokens routing require all publishing ranks '
+    'on one worker. Use a single worker per instance or choose a rank policy '
+    'without KV Events.'
+)
+SGLANG_MULTI_NODE_DP_ERROR = (
+    'SGLang does not support multi-node data parallelism with independent DP ranks. '
+    'Use one worker per instance or set --dp-size=1 and increase the replica count.'
+)
+SGLANG_UNKNOWN_COMMAND_ROUTER = (
+    'GPUStack cannot identify the Router in this custom SGLang image. '
+    'With DP ranks declared only in the command, the Engine handles routing '
+    'without a managed Router or Router metrics. Select a known GPUStack Runner '
+    'image to use managed routing.'
+)
 
 
 def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]:
     """Read routing-rank count, EP size and DPA intent from native options."""
-    from gpustack.utils.command import flatten_to_argv
+    return _sglang_parallelism(flatten_to_argv(parameters), include_ep=True)
 
+
+def sglang_routing_ranks(argv: List[str]) -> tuple[int, bool]:
+    """Read only the routing dimensions of an already tokenized launch command."""
+    ranks, _, attention = _sglang_parallelism(argv, include_ep=False)
+    return ranks, attention
+
+
+def _sglang_parallelism(
+    tokens: List[str], *, include_ep: bool, allow_placeholders: bool = False
+) -> tuple[int, int, bool]:
     aliases = {
         '--data-parallel-size': 'dp',
         '--dp-size': 'dp',
@@ -1026,9 +1128,8 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
         '--ep-size': 'ep',
         '--ep': 'ep',
     }
-    values = {'dp': 1, 'attention_dp': 1, 'ep': 1}
+    options = []
     attention = False
-    tokens = flatten_to_argv(parameters)
     index = 0
     while index < len(tokens):
         key, separator, value = tokens[index].partition('=')
@@ -1036,18 +1137,30 @@ def sglang_parallelism(parameters: Optional[List[str]]) -> tuple[int, int, bool]
             if not separator:
                 index += 1
                 value = tokens[index] if index < len(tokens) else ''
-            try:
-                number = int(value)
-            except ValueError as exc:
-                raise ValueError(f'{key} requires a positive integer') from exc
-            if number < 1:
-                raise ValueError(f'{key} requires a positive integer')
-            values[aliases[key]] = number
+            options.append((aliases[key], (key, value)))
         elif key == '--enable-dp-attention':
             if separator:
                 raise ValueError('--enable-dp-attention is a flag without a value')
             attention = True
         index += 1
+    # Validate every explicit size for ordinary callers. When sizing a publisher
+    # band, only the effective DP widths must be known before placement.
+    if not include_ep:
+        effective = dict(options)
+        effective.pop('ep', None)
+        options = effective.items()
+    values = {'dp': 1, 'attention_dp': 1, 'ep': 1}
+    for name, (key, value) in options:
+        if allow_placeholders and '{{' in value:
+            # Worker-local variables have no value before GPU selection.
+            continue
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise ValueError(f'{key} requires a positive integer') from exc
+        if number < 1:
+            raise ValueError(f'{key} requires a positive integer')
+        values[name] = number
     return (
         values['dp'] * values['attention_dp'],
         values['ep'],
@@ -1077,8 +1190,6 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     where user parameters are appended last. Returns an uppercased algorithm
     name, or ``None`` when speculative decoding is not enabled.
     """
-    from gpustack.utils.command import find_last_parameter
-
     algorithm = find_last_parameter(model.backend_parameters, ["speculative-algorithm"])
     if algorithm:
         return algorithm.upper()
@@ -1088,8 +1199,50 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     return sglang_algorithm_name(speculative_config.algorithm)
 
 
-def _sglang_runner_version(model: Model) -> Optional[str]:
-    """A frozen PD Runner pins its image without replacing the catalog version."""
+def explicit_sglang_runner(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[Runner]:
+    """Use an exact catalog image only when platforms agree on SMG support."""
+    if (
+        not model.image_name
+        or (backend_family or get_backend(model)).lower() != BackendEnum.SGLANG.lower()
+        or model.disaggregation is not None
+        or is_image_or_video_model(model)
+    ):
+        return None
+    return sglang_runner_for_image(model.image_name)
+
+
+def sglang_runner_for_image(image: str) -> Optional[Runner]:
+    """Match an original image reference before the Worker maps its registry."""
+    reference = image.removeprefix("docker.io/")
+    matches = [
+        row
+        for row in list_runners(service="sglang")
+        if row.docker_image and row.docker_image.removeprefix("docker.io/") == reference
+    ]
+    # An unprobed image (None) differs from a probe with no Router package.
+    packages = ("sglang", "sgl-router", "sglang-router")
+    signatures = {
+        (
+            row.service_version,
+            (
+                None
+                if row.dependencies is None
+                else tuple(row.dependencies.get(k) for k in packages)
+            ),
+        )
+        for row in matches
+    }
+    return matches[0] if len(signatures) == 1 else None
+
+
+def sglang_runner_version(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[str]:
+    """Use the explicit image's version without changing the deployment spec."""
+    if runner := explicit_sglang_runner(model, backend_family=backend_family):
+        return runner.service_version
     version = get_engine_version(model)
     if not version:
         return None
@@ -1101,16 +1254,93 @@ def _sglang_runner_version(model: Model) -> Optional[str]:
     return version
 
 
+def is_native_sglang_version(version: Optional[str]) -> bool:
+    """SGLang 1.0 Runner images bundle the standalone sgl-router binary."""
+    from gpustack.utils.version import version_in_range
+
+    return bool(version) and version_in_range(version, '>=1.0.0') is True
+
+
+def uses_native_sglang_router(
+    model: Model, *, backend_family: Optional[str] = None
+) -> bool:
+    """Plan for native routing only for a known Runner version."""
+    return (
+        model.disaggregation is None
+        and not is_image_or_video_model(model)
+        and is_native_sglang_version(
+            sglang_runner_version(model, backend_family=backend_family)
+        )
+    )
+
+
 def validate_sglang_diffusion_version(
     model: Model, validation: EngineValidation
 ) -> None:
     from gpustack.utils.version import version_in_range
 
-    version = _sglang_runner_version(model)
+    version = sglang_runner_version(model)
     if version is not None and version_in_range(version, "<0.5.5") is True:
         validation.check(
             "SGLang versions before 0.5.5 do not support Diffusion models."
         )
+
+
+def _sglang_attention_sizes(
+    argv: List[str], *, native: bool, validation: EngineValidation
+) -> tuple[int, int, int]:
+    """Read independent replicas and the attention DP and CP widths within TP."""
+    dp = (
+        find_last_int_parameter(
+            argv, ['dp', 'dp-size', 'data-parallel-size'], tokenized=True
+        )
+        or 1
+    )
+    attn_dp = find_last_int_parameter(
+        argv, ['attn-dp-size', 'attention-data-parallel-size'], tokenized=True
+    )
+    if attn_dp is None:
+        attn_dp = 1
+    if any(arg.partition('=')[0] == '--enable-dp-attention' for arg in argv):
+        if native:
+            hint = (
+                f'Replace --dp-size {dp} --enable-dp-attention with --attn-dp-size {dp}.'
+                if dp > 1 and attn_dp == 1
+                else 'Remove --enable-dp-attention.'
+            )
+            validation.check(f'SGLang 1.0 no longer accepts this flag. {hint}')
+        elif attn_dp == 1:
+            # Before 1.0 the legacy flag moves replicas into the TP group.
+            dp, attn_dp = 1, dp
+
+    # With prefill CP, model-specific Engine hooks may replace the supplied
+    # CP width. Only attention DP is then known to constrain TP.
+    if find_bool_parameter(argv, ['enable-prefill-cp'], tokenized=True):
+        return dp, attn_dp, 1
+    attn_cp = find_last_int_parameter(
+        argv, ['attn-cp-size', 'attention-context-parallel-size'], tokenized=True
+    )
+    return dp, attn_dp, attn_cp if attn_cp is not None else 1
+
+
+def sglang_attention_tp_error(
+    tp: Optional[int], attention_dp: int, attention_cp: int
+) -> Optional[str]:
+    """Check a declared or allocated TP against the Engine's attention groups."""
+    if attention_dp < 1 or attention_cp < 1:
+        return 'SGLang --attn-dp-size and --attn-cp-size must be positive.'
+    if tp and tp % (attention_dp * attention_cp):
+        divisor = f'--attn-dp-size ({attention_dp})'
+        if attention_cp > 1:
+            divisor += f' × --attn-cp-size ({attention_cp})'
+        return f'SGLang --tp-size ({tp}) must be divisible by {divisor}.'
+    return None
+
+
+def bound_sglang_pd_launch(model: ModelSpecBase) -> Optional[SGLangPDLaunch]:
+    """Read the projected PD launch even when SQLAlchemy skipped private defaults."""
+    private = getattr(model, '__pydantic_private__', None) or {}
+    return private.get('_sglang_pd_launch')
 
 
 def validate_sglang_dpa_version(
@@ -1118,35 +1348,142 @@ def validate_sglang_dpa_version(
     *,
     backend_family: Optional[str] = None,
     validation: Optional[EngineValidation] = None,
-) -> None:
-    """Check new DPA syntax against a known Engine version."""
-    from packaging.version import InvalidVersion, Version
-    from gpustack.utils.command import find_last_parameter
+    distributed: bool = False,
+    launch_args: Optional[List[str]] = None,
+    command_prefix: Optional[List[str]] = None,
+) -> tuple[int, int]:
+    """Validate the Engine arguments and return attention divisors for TP search.
+
+    Admission supplies the entrypoint and command before user parameters.
+    The Worker supplies the full launch argv including its inferred widths.
+    """
+    from gpustack.utils.template import deployment_variables, placeholders
+    from gpustack.utils.version import version_in_range
 
     family = require_backend_family(get_backend(model), backend_family)
-    if family != BackendEnum.SGLANG:
-        return
-    engine_version = _sglang_runner_version(model)
-    if not engine_version:
-        return
-    try:
-        version = Version(engine_version)
-    except InvalidVersion:
-        return
-    if (
-        version < Version('0.5.22')
-        and find_last_parameter(
-            model.backend_parameters, ['attn-dp-size', 'attention-data-parallel-size']
-        )
-        is not None
+    if family != BackendEnum.SGLANG or is_image_or_video_model(model):
+        return 1, 1
+    version = sglang_runner_version(model, backend_family=family)
+    validation = validation or EngineValidation.for_model(model)
+    template_args = command_prefix
+    if launch_args is not None:
+        argv = launch_args
+    elif command_prefix is None and (launch := bound_sglang_pd_launch(model)):
+        # The selector can carry inferred widths and graph options. Validate
+        # the role's actual flags in their original override order.
+        argv = launch.argv
+        template_args = argv
+    else:
+        argv = [*(command_prefix or []), *flatten_to_argv(model.backend_parameters)]
+    dp, attn_dp, attn_cp = _sglang_attention_sizes(
+        argv, native=is_native_sglang_version(version), validation=validation
+    )
+    # The independent replica count constrains placement even before Auto
+    # resolves an image. Legacy attention DP has already moved inside TP.
+    if dp > 1 and (
+        distributed
+        or (find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1) > 1
     ):
-        (validation or EngineValidation.for_model(model)).check(
-            '--attn-dp-size and --attention-data-parallel-size require SGLang '
-            '0.5.22 or later; use --dp-size N --enable-dp-attention on older Runners.'
+        validation.check(SGLANG_MULTI_NODE_DP_ERROR)
+    if not version:
+        return 1, 1
+    supports_attention_dp = version_in_range(version, '>=0.5.22')
+    if not supports_attention_dp:
+        value = find_last_parameter(
+            argv, ['attn-dp-size', 'attention-data-parallel-size'], tokenized=True
         )
+        if (
+            supports_attention_dp is False
+            and value is not None
+            and (launch_args is not None or not placeholders(value))
+        ):
+            validation.check(
+                '--attn-dp-size and --attention-data-parallel-size require SGLang '
+                '0.5.22 or later; use --dp-size N --enable-dp-attention on older Runners.'
+            )
+        return 1, 1
+    if dp > 1 and attn_dp > 1:
+        validation.check('SGLang cannot combine --dp-size > 1 with --attn-dp-size > 1.')
+    tp_aliases = ['tp', 'tp-size', 'tensor-parallel-size']
+    tp = find_last_int_parameter(argv, tp_aliases, tokenized=True)
+    # TP is still undecided before placement. Once the Worker has rendered
+    # its command, omission means the Engine default of one.
+    if launch_args is not None and tp is None:
+        tp = 1
+    # A not-yet-expanded option may enable prefill CP. Ordinary deployment
+    # variables such as model_path cannot change the CP strategy.
+    if template_args and any(
+        name not in deployment_variables()
+        for arg in template_args
+        if arg.startswith('{{')
+        for name in placeholders(arg)
+    ):
+        attn_cp = 1
+    if message := sglang_attention_tp_error(tp, attn_dp, attn_cp):
+        validation.check(message)
+    return attn_dp, attn_cp
 
 
-def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
+def bound_sglang_routing_plan(model: Model) -> Optional[SGLangRoutingPlan]:
+    """Read a launch projection, including on rows hydrated by SQLAlchemy."""
+    private = getattr(model, '__pydantic_private__', None) or {}
+    return private.get('_sglang_routing_plan')
+
+
+def sglang_routing_plan(
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    command_prefix: Optional[List[str]] = None,
+    instance: Optional[ModelInstanceBase] = None,
+    native_router: Optional[bool] = None,
+) -> SGLangRoutingPlan:
+    """Use the instance's allocation or resolve an ordinary launch in argv order."""
+    if is_image_or_video_model(model):
+        return SGLangRoutingPlan(ranks=1, attention=False, router=None)
+    if instance is not None:
+        plan = getattr(instance.distributed_servers, 'sglang_routing_plan', None)
+        if plan is not None:
+            return plan
+    if plan := bound_sglang_routing_plan(model):
+        return plan
+    if command_prefix is None:
+        command_prefix = sglang_run_command_args(
+            getattr(model, 'run_command', None), getattr(model, 'env', None)
+        )
+    parameters = flatten_to_argv(model.backend_parameters)
+    ranks, _, attention = _sglang_parallelism(
+        [*command_prefix, *parameters],
+        include_ep=False,
+        allow_placeholders=True,
+    )
+    router = None
+    if ranks > 1:
+        if native_router is None:
+            native_router = sglang_native_router_mode(
+                model, backend_family=backend_family
+            )
+            # A custom image might have only the standalone binary. Preserve
+            # explicit legacy SMG deployments, but never introduce a Python
+            # Router solely from command flags without identifying the image.
+            if (
+                native_router is False
+                and command_prefix
+                and sglang_runner_version(model, backend_family=backend_family) is None
+                and sglang_routing_ranks(parameters)[0] == 1
+            ):
+                return SGLangRoutingPlan(ranks=ranks, attention=attention, router=None)
+        router = {None: 'auto', True: 'native', False: 'legacy'}[native_router]
+    return SGLangRoutingPlan(ranks=ranks, attention=attention, router=router)
+
+
+def sglang_smg_mode(
+    model,
+    *,
+    backend_family: Optional[str] = None,
+    instance: Optional[ModelInstanceBase] = None,
+    command_prefix: Optional[List[str]] = None,
+) -> bool:
     """Use a DP-aware SMG only when the Engine has multiple routing ranks."""
     family = require_backend_family(get_backend(model), backend_family)
     if (
@@ -1155,57 +1492,212 @@ def sglang_smg_mode(model, *, backend_family: Optional[str] = None) -> bool:
         or is_image_or_video_model(model)
     ):
         return False
-    dp, _, _ = sglang_parallelism(model.backend_parameters)
-    return dp > 1
+    plan = sglang_routing_plan(
+        model, instance=instance, command_prefix=command_prefix, backend_family=family
+    )
+    return plan.router is not None
 
 
-def sglang_policy_parameters(
+def sglang_native_router_mode(
+    model: Model, *, backend_family: Optional[str] = None
+) -> Optional[bool]:
+    """Return None while Auto can still select either Router generation."""
+    if (
+        is_built_in_backend(get_backend(model))
+        and not model.backend_version
+        and not model.image_name
+    ):
+        return None
+    return uses_native_sglang_router(model, backend_family=backend_family)
+
+
+@dataclass(frozen=True)
+class SGLangRouting:
+    """Separate Engine selection from the fallback among its logical ranks."""
+
+    policy: Optional[str] = None
+    rank_policy: Optional[str] = None
+    session_id_header: Optional[str] = None
+    chat_routing: Optional[str] = None
+    requested: bool = False
+
+    @property
+    def needs_tokenizer(self) -> bool:
+        # Legacy SMG uses the same policy name without an Engine event feed.
+        return self.rank_policy is not None and self.policy == 'cache_aware'
+
+    @property
+    def needs_load(self) -> bool:
+        return self.rank_policy == 'least_tokens'
+
+    @property
+    def needs_kv_events(self) -> bool:
+        # /server_info advertises load sockets inside its kv_events block.
+        return self.needs_tokenizer or self.needs_load
+
+
+def _native_sglang_routing(options: List[tuple[str, str]]) -> SGLangRouting:
+    settings = dict(options)
+    policy = None
+    rank_policy = 'least_in_flight'
+    alias = False
+    for key, value in options:
+        if key == '--policy':
+            if value in _SGLANG_RANK_ALIASES:
+                alias = True
+                rank_policy = value
+            elif value in _SGLANG_ENGINE_POLICIES:
+                if policy and policy != value:
+                    raise ValueError('Choose only one SGLang --policy for the Engine')
+                policy = value
+            elif value == 'least_tokens':
+                raise ValueError('Use --dp-rank-policy=least_tokens for token routing')
+            else:
+                raise ValueError(
+                    f'SGLang 1.0+ managed routing does not support --policy={value}. '
+                    'Use cache_aware or session_aware, or select SGLang 0.5.23 '
+                    'for legacy SMG policies.'
+                )
+        elif key == '--dp-rank-policy':
+            if value in _SGLANG_ENGINE_POLICIES:
+                raise ValueError(f'Use --policy={value} for Engine selection')
+            if value not in SGLANG_NATIVE_RANK_POLICIES:
+                raise ValueError(f'Unsupported SGLang --dp-rank-policy={value}')
+            rank_policy = value
+    if alias and policy:
+        raise ValueError(
+            'Use --dp-rank-policy for the rank fallback alongside an Engine --policy'
+        )
+    header = settings.get('--session-id-header')
+    if header and policy != 'session_aware':
+        raise ValueError('--session-id-header requires --policy=session_aware')
+    if header and not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", header):
+        raise ValueError('--session-id-header requires a valid HTTP header name')
+    chat = settings.get('--chat-routing')
+    if chat not in (None, 'legacy', 'reorg') or (policy and chat == 'legacy'):
+        raise ValueError('Use --chat-routing=reorg for managed SGLang routing')
+    if policy or rank_policy == 'least_tokens':
+        chat = chat or 'reorg'
+    return SGLangRouting(
+        policy=policy,
+        rank_policy=rank_policy,
+        session_id_header=header,
+        chat_routing=chat,
+        requested=bool(options),
+    )
+
+
+def parse_sglang_routing(
     parameters: Optional[List[str]],
     *,
+    native: Optional[bool],
     tokenized: bool = False,
-) -> tuple[List[str], str, bool]:
-    """Separate native policy options without mutating the input.
-
-    Set tokenized for launch argv; saved parameters still need shell parsing.
-    """
-    from gpustack.utils.command import flatten_to_argv
-
-    tokens = list(parameters or []) if tokenized else flatten_to_argv(parameters)
-    engine, policy, found = [], 'cache_aware', False
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
+) -> tuple[List[str], SGLangRouting]:
+    """Extract managed Router options without re-splitting launch argv."""
+    tokens = iter((parameters or []) if tokenized else flatten_to_argv(parameters))
+    engine, options = [], []
+    for token in tokens:
         key, separator, value = token.partition('=')
-        if key != '--policy':
+        if key not in _SGLANG_ROUTER_OPTIONS:
             engine.append(token)
-            index += 1
             continue
-        found = True
         if not separator:
-            index += 1
-            value = tokens[index] if index < len(tokens) else ''
+            value = next(tokens, '')
         if not value or value.startswith('-'):
-            raise ValueError('--policy requires a nonempty value')
+            raise ValueError(f'{key} requires a nonempty value')
+        options.append((key, value))
+
+    if native is None:
+        # Auto budgets the native event feed for explicit cache_aware, but
+        # must still admit complete legacy-only sets of --policy overrides.
+        legacy = all(
+            key == '--policy' and value in SGLANG_SMG_POLICIES for key, value in options
+        )
+        native = not legacy or all(value == 'cache_aware' for _, value in options)
+    if native:
+        return engine, _native_sglang_routing(options)
+    policy = 'cache_aware'
+    for key, value in options:
+        if key != '--policy':
+            raise ValueError(f'{key} requires a SGLang 1.0+ Runner')
         if value not in SGLANG_SMG_POLICIES:
             raise ValueError(f'Unsupported SGLang SMG policy: {value}')
         policy = value
-        index += 1
-    return engine, policy, found
+    return engine, SGLangRouting(policy=policy, requested=bool(options))
 
 
-def validate_sglang_smg_policy(model, *, backend_family: Optional[str] = None) -> None:
+def validate_sglang_routing_engine(
+    routing: SGLangRouting, argv: List[str], *, model_path: Optional[str] = None
+) -> None:
+    """Check the tokenized Engine command before injecting managed publishers."""
+    flags = {token.partition('=')[0] for token in argv}
+    if misplaced := flags & _SGLANG_ROUTER_OPTIONS:
+        raise ValueError(f'Move {min(misplaced)} to SGLang Backend Parameters')
+    if not routing.needs_kv_events:
+        return
+    if (find_last_int_parameter(argv, ['nnodes'], tokenized=True) or 1) > 1:
+        raise ValueError(SGLANG_ROUTING_PUBLISHER_NODE_ERROR)
+    if overlap := flags & {'--kv-events-config', '--load-publish-endpoint'}:
+        raise ValueError(
+            f'GPUStack manages {min(overlap)} for SGLang routing. '
+            'Remove the explicit publisher configuration or disable managed event routing.'
+        )
+    incompatible = flags & {
+        '--disable-radix-cache',
+        '--skip-tokenizer-init',
+        '--tokenizer',
+        '--tokenizer-path',
+        '--tokenizer-revision',
+        '--no-tokenizer',
+    }
+    if routing.needs_tokenizer and incompatible:
+        raise ValueError(
+            'SGLang --policy=cache_aware requires the deployment tokenizer and radix '
+            f'cache. Remove {min(incompatible)} or select another routing policy.'
+        )
+    if routing.needs_tokenizer and model_path:
+        actual = find_last_parameter(argv, ['model-path', 'model'], tokenized=True)
+        if actual is not None and Path(actual) != Path(model_path):
+            raise ValueError(
+                'SGLang cache_aware routing requires the Engine and Router to use '
+                'the same deployment model path. Remove the --model-path or --model override.'
+            )
+
+
+def validate_sglang_smg_policy(
+    model,
+    *,
+    backend_family: Optional[str] = None,
+    command_prefix: Optional[List[str]] = None,
+    validation_warnings: Optional[List[str]] = None,
+) -> None:
     """Reject a policy without an ordinary paired SMG; PD retains its own argv."""
     family = require_backend_family(get_backend(model), backend_family)
     if family != BackendEnum.SGLANG or model.disaggregation is not None:
         return
-    _, _, found = sglang_policy_parameters(model.backend_parameters)
-    if found and not sglang_smg_mode(model, backend_family=family):
+    plan = sglang_routing_plan(
+        model, command_prefix=command_prefix, backend_family=family
+    )
+    engine, routing = parse_sglang_routing(
+        model.backend_parameters, native=plan.native_router if plan.router else None
+    )
+    if plan.ranks > 1 and plan.router is None:
+        if routing.requested:
+            raise ValueError(
+                'Router options in backend_parameters require a known SGLang Runner '
+                'when DP ranks are declared only in the command.'
+            )
+        if validation_warnings is not None:
+            validation_warnings.append(SGLANG_UNKNOWN_COMMAND_ROUTER)
+    if routing.requested and plan.router is None:
         raise ValueError(
-            '--policy requires an ordinary multi-rank SGLang DP/DPA SMG component'
+            'Router options such as --policy and --dp-rank-policy require an '
+            'ordinary multi-rank SGLang DP/DPA SMG component'
         )
+    validate_sglang_routing_engine(routing, [*(command_prefix or []), *engine])
 
 
-def _sglang_engine_workloads(
+def ready_sglang_engine_workloads(
     instance: ModelInstanceBase,
 ) -> List[ModelInstanceWorkload]:
     """Require all allocated Engine tasks, including their shared main API."""

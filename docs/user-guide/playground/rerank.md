@@ -1,10 +1,16 @@
 # Rerank Playground
 
-The Rerank Playground allows you to test reranker models that reorder multiple texts based on their relevance to a query. Experiment with various input texts, customize parameters, and review code examples for API integration.
+The Rerank Playground allows you to test reranker models that reorder multiple documents—text, images, or mixed text and images—based on their relevance to a query. Experiment with various inputs, customize parameters, and review code examples for API integration.
 
 ## Add Text
 
 Add multiple text entries to the document for reranking.
+
+## Image Input
+
+For multimodal reranker models, you can attach up to one image to the query and to each document by uploading a file, pasting from the clipboard, or entering an image URL (`PNG`, `JPG`, `JPEG`, or `WEBP`, up to `1 MB`).
+
+When images are included, the Playground sends the multimodal payload format described in [Multimodal Rerank](../../integrations/inference-apis.md#multimodal-rerank) (requires vLLM `>= 0.16.0`, or SGLang through the GPUStack gateway).
 
 ## Batch Input Text
 

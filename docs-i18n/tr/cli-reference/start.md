@@ -71,6 +71,7 @@ gpustack start [OPTIONS]
 | `--database-port` değer                          | `5432`                                           | Yerleşik PostgresSQL veritabanının portu. |
 | `--metrics-port` değer                           | `10161`                                          | Sunucu metriklerinin yayımlanacağı port. |
 | `--disable-metrics`                              | `False`                                          | Sunucu metriklerini devre dışı bırakır. |
+| `--trace-ingest-port` değer                      | `30082`                                          | Kimliği doğrulanmış Worker'lardan izleri alan trace-ingest işleminin dahili HTTP portu. |
 | `--usage-ingest-port` değer                       | `30081`                                          | Ağ geçidi kullanım alma servisinin bağlandığı port. |
 | `--usage-ingest-address` değer                    | (boş)                                            | Alma servisi bu ana makinenin dışında çalıştığında ağ geçidinin kullanım raporlarını gönderdiği `host:port` (örneğin Kubernetes'te bir Service). Belirtilmezse gömülü ağ geçidi için loopback servisi, aksi halde API sunucusu kullanılır. |
 | `--disable-usage-ingest`                         | `False`                                          | Ağ geçidi kullanım raporlarını ayrı bir alma servisi yerine API sunucusunda işler. |
@@ -113,8 +114,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` değer                    | (boş)                                          | SAML kimlik sağlayıcısının Single Logout uç noktası URL'si. |
 | `--saml-sp-slo-url` değer                        | (boş)                                          | SAML servis sağlayıcısının Single Logout Service geri çağrı URL'si (örneğin `<server-url>/auth/saml/logout/callback`). |
 | `--saml-security` değer                          | (boş)                                          | JSON biçiminde SAML güvenlik ayarları. |
-| `--cas-server-url` değer                         | (boş)                                          | CAS (Central Authentication Service) sunucusunun temel URL'si, örneğin `https://cas.example.com/cas`. Ayarlanması CAS girişini etkinleştirir. |
-| `--cas-callback-url` değer                       | (boş)                                          | CAS sunucusuna kaydedilmiş CAS geri çağrı URL'si. Ayarlanmazsa `<server-url>/auth/cas/callback` kullanılır. |
+| `--cas-server-url` değer                         | (boş)                                          | CAS (Central Authentication Service) sunucusunun temel URL'si, örneğin `https://cas.example.com/cas`. Ayarlanması CAS girişini etkinleştirir ve `--cas-callback-url` veya `--server-external-url` ayarlanmasını gerektirir. |
+| `--cas-callback-url` değer                       | (boş)                                          | CAS sunucusuna kaydedilmiş CAS geri çağrı URL'si. CAS etkinleştirildiğinde `--server-external-url` ayarlanmadığı sürece gereklidir (ayarlandığında varsayılan olarak `<server-external-url>/auth/cas/callback` kullanılır). |
 | `--cas-validate-endpoint` değer                  | `/p3/serviceValidate`                            | `--cas-server-url` değerine göre CAS bilet doğrulama uç noktası. CAS 3.0 öncesi sunucularda `/serviceValidate` kullanın (öznitelikler desteklenmez). |
 | `--cas-username-attribute` değer                 | (boş)                                          | GPUStack kullanıcı adı olarak kullanılacak CAS XML öznitelik adı. Ayarlanmazsa CAS `cas:user` öğesi kullanılır. |
 | `--cas-full-name-attribute` değer                | (boş)                                          | Kullanıcının tam adı olarak kullanılacak CAS XML öznitelik adı. |
@@ -129,6 +130,7 @@ gpustack start [OPTIONS]
 | `--trusted-hosts` değer                          | (boş)                                          | Ters proxy arkasındaki `the X-Forwarded-Host` başlığı için izin listesi. Ayarlanmazsa `--server-external-url` üzerinden türetilir. İkisi de ayarlanmazsa tüm ana makinelere güvenmek için `*` kullanılır (sunucuya yalnızca güvenilir bir proxy üzerinden erişilemiyorsa önerilmez). |
 | `--saml-sp-attribute-prefix` değer               | (boş)                                          | --external-auth-\* ile belirtilen öznitelikleri almak için SAML servis sağlayıcısı öznitelik öneki. |
 | `--gateway-concurrency` değer                    | `16`                                             | Yerleşik ağ geçidinin eş zamanlı bağlantı sayısı. |
+| `--gateway-watch-isolation` değer                    | `auto`                                           | Sunucunun `/v2` API rotasını çıkarım Wasm filtrelerinin dışında tutar; böylece uzun süre açık Watch akışları eski Wasm VM'leri sabitlemez. Seçenekler: auto (varsayılan: ağ geçidi Higress >= 2.2.8 ise açık), on, off. |
 | `--disable-builtin-observability`                | `False`                                          | Yerleşik Grafana ve Prometheus servislerini devre dışı bırakır. |
 | `--trace-query-url` value | (boş) | Dağıtım ayrıntılarından Tempo'yu sorgulamak için HTTP(S) temel URL'si. |
 | `--log-query-url` değer | (boş) | `/v2/system/logs` ve platform tanılama araçları üzerinden aktarılan sistem günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. HTTPS kimlik doğrulaması için `GPUSTACK_LOG_QUERY_AUTHORIZATION` ayarlayın. |
@@ -182,6 +184,10 @@ Yukarıdaki komut satırı parametreleri dışında kalan ortam değişkenleri i
 [ortam değişkenleri belgesine](../environment-variables.md) bakın.
 
 ## Yapılandırma dosyası { #config-file }
+
+!!! warning "Ağ geçidi kullanım raporlarının kimlik doğrulaması"
+
+    Sunucuyu, `gpustack-token-usage` 1.7.0 modülünü ve oluşturulan yapılandırmayı birlikte güncelleyin. Özel URL de aynı sürümü göstermelidir. Rapor kimlik bilgilerini yalnızca `report_header_add` içine koyun, `header_add` veya harici kimlik doğrulama başlıklarına eklemeyin. Farklı sürümler birlikte kullanılırsa yeniden denemeler tükendiğinde kullanım kayıtları kaybolabilir. Geri almak için çıkarım trafiğini durdurun, dahili raporlama uç noktasına dış erişimi engelleyin ve üç bileşeni birlikte geri yükleyin. Veritabanı geçişi gerekmez.
 
 GPUStack sunucusu veya worker başlatılırken başlangıç seçeneklerini YAML biçimindeki bir yapılandırma dosyasında belirtebilirsiniz. Aşağıda
 eksiksiz bir örnek verilmiştir:

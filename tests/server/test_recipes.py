@@ -2914,3 +2914,66 @@ def test_encoder_omits_speculative_settings_shared_by_prefill_and_decode(
         and decode["speculative_config"]["enabled"]
     )
     assert router == {"name": "router", "replicas": 1}
+
+
+@pytest.mark.asyncio
+async def test_read_model_file_restricts_server_local_path_unless_allowed(tmp_path):
+    """Server-host local path reads are disabled by default and require explicit
+    opt-in for platform-admin callers."""
+    import json
+
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+    source = ModelSource(source=SourceEnum.LOCAL_PATH, local_path=str(model_dir))
+
+    assert await service.read_model_file(source, []) is None
+    assert (
+        await service.read_model_file(source, [], allow_server_local_path=True)
+        == CONFIG
+    )
+
+
+@pytest.mark.asyncio
+async def test_identify_recipes_disallows_server_local_path_for_non_admin(
+    monkeypatch, tmp_path
+):
+    import json
+    from unittest.mock import MagicMock
+
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import recipes as recipe_routes
+    from gpustack.schemas.principals import OrgRole, PrincipalType
+    from gpustack.schemas.recipes import RecipeIdentifyRequest
+
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+
+    monkeypatch.setattr(
+        service,
+        "load_recipe_index",
+        AsyncMock(return_value=service.RecipeIndex.build([RECIPE])),
+    )
+
+    request_in = RecipeIdentifyRequest(
+        source=SourceEnum.LOCAL_PATH, local_path=str(model_dir)
+    )
+    org_ctx = TenantContext(
+        user=MagicMock(id=99, is_admin=False, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=7,
+        org_role=OrgRole.OWNER,
+    )
+    admin_ctx = TenantContext(
+        user=MagicMock(id=1, is_admin=True, kind=PrincipalType.USER),
+        is_platform_admin=True,
+        current_principal_id=None,
+        org_role=None,
+    )
+
+    non_admin_resp = await recipe_routes.identify_recipes(None, org_ctx, request_in)
+    assert non_admin_resp.matches == []
+
+    admin_resp = await recipe_routes.identify_recipes(None, admin_ctx, request_in)
+    assert len(admin_resp.matches) == 1

@@ -39,12 +39,13 @@ GPUStack 支持多种通用加速器作为推理后端，包括：
 - [x] AMD GPU
 - [x] 昇腾 NPU
 - [x] 海光 DCU
+- [x] 平头哥 PPU
 - [x] 沐曦 GPU
 - [x] 摩尔线程 GPU（实验性）
 - [x] 天数智芯 GPU（实验性）
 - [x] 寒武纪 MLU（实验性）
-- [x] 平头哥 PPU（实验性）
 - [x] Intel GPU（实验性）
+- [x] 登临 GPU（实验性）
 
 运行 GPUStack 前，请确保已安装所有所需驱动和工具包。
 
@@ -162,6 +163,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] 自定义
 
+### 平头哥 PPU { #t-head-ppu }
+
+#### 要求 { #requirements_8 }
+
+- 平头哥 PPU Driver
+- 平头哥 PPU SDK
+
+运行以下命令验证：
+
+```bash
+sudo ppu-smi
+```
+
+#### 支持的推理后端 { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] 自定义
+
 ### 沐曦 GPU { #metax-gpu }
 
 #### 要求 { #requirements_4 }
@@ -257,25 +277,6 @@ sudo cnmon
 
 - [x] 自定义
 
-### 平头哥 PPU { #t-head-ppu }
-
-#### 要求 { #requirements_8 }
-
-- 平头哥 PPU Driver
-- 平头哥 PPU SDK
-
-运行以下命令验证：
-
-```bash
-sudo ppu-smi
-```
-
-#### 支持的推理后端 { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
-- [x] 自定义
-
 ### Intel GPU { #intel-gpu }
 
 已在 Intel Arc Pro B60（Battlemage）上完成 Docker 和 Kubernetes 部署验证。
@@ -320,6 +321,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 - [x] [vLLM](https://github.com/vllm-project/vllm)（需要自定义镜像；暂无内置 runner 镜像）
 - [x] 自定义
 
+### Denglin GPU { #denglin-gpu }
+
+#### 要求 { #requirements_10 }
+
+- 登临宿主机驱动套件，包括 DL-SMI（`dlsmi`）和 DLML（`libdlml.so`）。
+- 登临容器运行时（DLRT），在 Docker 或 containerd 中注册为 OCI 运行时 `dlrt`。
+- **Docker**：使用 `--runtime dlrt` 启动 Worker。GPUStack Worker 镜像声明了 `DENGLIN_DEVICES=all`，使 DLRT 能注入 DLML 和全部设备用于检测。模型容器仅获得其授权的设备。
+- **Kubernetes**：在每个登临节点的 containerd 中注册 `dlrt` 处理器。GPUStack Operator 发布 `dlrt` RuntimeClass，当 `worker.gpuVendors` 包含 `denglin` 时，Worker DaemonSet 会使用该 RuntimeClass。安装和冲突检查请参阅[登临厂商前提条件](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin)。
+
+宿主机驱动和 DLRT 是厂商提供的前置组件，GPUStack 不会将它们打包到镜像中。
+
+运行以下命令验证宿主机驱动和 Docker 运行时：
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+对于 Kubernetes，验证 RuntimeClass 是否存在：
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### 支持的推理后端 { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)（需要登临自定义镜像；暂无内置 runner 镜像）
+- [x] 自定义
+
 ## 网络要求 { #networking-requirements }
 
 ### 连通性要求 { #connectivity-requirements }
@@ -344,6 +377,7 @@ GPUStack 使用以下端口进行通信：
 | TCP 443 | 启用 TLS 时，GPUStack UI 和 API 端点的默认端口 |
 | TCP 10161 | GPUStack Server 指标端点的默认端口 |
 | TCP 30080 | GPUStack Server 内部 API 的默认端口 |
+| TCP 30082 | Worker 追踪上报的内部接收端口，请勿对外开放。 |
 | TCP 5432 | 内嵌 Postgres 数据库的默认端口 |
 
 #### Worker 端口 { #worker-ports }

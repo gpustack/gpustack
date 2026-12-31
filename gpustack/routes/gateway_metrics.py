@@ -4,10 +4,10 @@ from typing import Annotated, List, Union
 from fastapi import APIRouter, Depends
 from pydantic import Field
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
-    accumulate_gateway_metrics,
+    ingest_gateway_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ router = APIRouter()
 @router.post(
     "/gateway-metrics",
     include_in_schema=False,
-    dependencies=[Depends(gateway_token_auth)],
+    dependencies=[Depends(gateway_metrics_token_auth)],
 )
 async def report_gateway_metrics(
     payload: Union[
@@ -45,8 +45,8 @@ async def report_gateway_metrics(
                 logger.debug(
                     "usage ingest received report: request_id=%s "
                     "upstream_response_id=%s model=%s model_id=%s model_route_id=%s "
-                    "user_id=%s completed=%s input_token=%s output_token=%s "
-                    "total_token=%s ttft_ms=%s",
+                    "user_id=%s completed=%s status_code=%s input_token=%s "
+                    "output_token=%s total_token=%s ttft_ms=%s",
                     item.request_id,
                     item.upstream_response_id,
                     item.model,
@@ -54,9 +54,10 @@ async def report_gateway_metrics(
                     item.model_route_id,
                     item.user_id,
                     item.completed,
+                    item.status_code,
                     item.input_token,
                     item.output_token,
                     item.total_token,
                     item.ttft_ms,
                 )
-        await accumulate_gateway_metrics(items)
+        await ingest_gateway_metrics(items)

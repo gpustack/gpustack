@@ -53,14 +53,28 @@ fi
 echo "[INFO] Waiting for the GPUStack API on 127.0.0.1:${GPUSTACK_API_PORT} before starting Envoy."
 GATEWAY_WAIT_START=$(date +%s)
 readinessCheck "GPUStack API server" "$GPUSTACK_API_PORT"
+if [ "${GPUSTACK_USAGE_INGEST_ENABLED}" = "true" ]; then
+    USAGE_INGEST_READY_URL="http://127.0.0.1:${GPUSTACK_USAGE_INGEST_PORT}/readyz"
+    USAGE_INGEST_WAIT_TIMEOUT="${GATEWAY_USAGE_INGEST_WAIT_TIMEOUT:-30}"
+    echo "[INFO] Waiting up to ${USAGE_INGEST_WAIT_TIMEOUT}s for GPUStack usage-ingest at ${USAGE_INGEST_READY_URL} before starting Envoy."
+    USAGE_WAIT_START=$(date +%s)
+    if httpReadinessCheck "GPUStack usage-ingest" "$USAGE_INGEST_READY_URL" "$USAGE_INGEST_WAIT_TIMEOUT"; then
+        echo "[INFO] GPUStack usage-ingest is ready $(($(date +%s) - USAGE_WAIT_START))s after wait began."
+    else
+        echo "[ERROR] GPUStack usage-ingest was not ready after ${USAGE_INGEST_WAIT_TIMEOUT}s; starting Envoy anyway." >&2
+    fi
+fi
 echo "[INFO] Starting Envoy $(($(date +%s) - GATEWAY_WAIT_START))s after the wait began."
 
 cd /
 
-exec /usr/local/bin/pilot-agent proxy router \
+set +e
+runGatewayWithDrain "${GATEWAY_ENVOY_ADMIN_PORT}" \
+    /usr/local/bin/pilot-agent proxy router \
     --concurrency="${GATEWAY_CONCURRENCY}" \
     --domain=higress-system.svc.cluster.local \
     --proxyLogLevel=warning \
     --proxyComponentLogLevel=misc:error \
     --log_output_level=all:info \
     --serviceCluster=higress-gateway
+exit $?

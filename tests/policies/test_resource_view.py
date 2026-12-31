@@ -230,6 +230,51 @@ async def test_group_slot_simulation_retains_cache_reservations():
     assert capacity._resource_view.allocatable(worker).ram == 50
 
 
+@pytest.mark.parametrize(
+    "reserved,expected_ram,expected_vram",
+    [
+        (None, 90, 60),
+        (SystemReserved(ram=5), 85, 60),
+        (SystemReserved(vram=7), 90, 53),
+        (SystemReserved(ram=5, vram=7), 85, 53),
+    ],
+)
+def test_allocatable_with_optional_system_reservations(
+    reserved, expected_ram, expected_vram, caplog
+):
+    worker = _worker()
+    worker.system_reserved = reserved
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=100),
+        gpu_devices=[{"index": 0, "type": "cuda", "memory": {"total": 80}}],
+    )
+    view = ResourceView([_instance(1, ram=10, vram=20)])
+
+    with caplog.at_level("DEBUG", logger="gpustack.policies.resource_view"):
+        available = view.allocatable(worker, "cuda")
+
+    assert available.ram == expected_ram
+    assert available.vram == {0: expected_vram}
+    assert worker.system_reserved == reserved
+    assert f"allocatable memory: {expected_ram}," in caplog.text
+
+
+def test_allocatable_skips_debug_formatting_when_disabled(caplog):
+    class WorkerName(str):
+        def __format__(self, spec):
+            raise AssertionError("Worker name formatted with debug logging disabled")
+
+    worker = _worker()
+    worker.name = WorkerName("worker")
+    worker.system_reserved = None
+
+    with caplog.at_level("WARNING", logger="gpustack.policies.resource_view"):
+        available = ResourceView([]).allocatable(worker)
+
+    assert available.ram == 100
+    assert worker.system_reserved is None
+
+
 @pytest.mark.parametrize("ram_claim, expected_groups", [(40, 1), (50, 0)])
 def test_gpu_grouping_uses_shared_memory_after_reservations(ram_claim, expected_groups):
     from gpustack.policies.utils import group_worker_gpu_by_memory
@@ -426,3 +471,23 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+def test_vram_holders_lists_every_instance_on_a_gpu():
+    main = _instance(1, vram=20)
+    subordinate = _instance(2, vram=90)
+    subordinate.worker_id = 2
+    subordinate.distributed_servers = SimpleNamespace(
+        subordinate_workers=[
+            SimpleNamespace(
+                worker_id=1,
+                gpu_type="cuda",
+                computed_resource_claim=ComputedResourceClaim(vram={0: 10}),
+            )
+        ]
+    )
+    view = ResourceView([main, subordinate])
+
+    assert view.vram_holders(1, "cuda") == {0: [(main, 20), (subordinate, 10)]}
+    assert view.vram_holders(1, "rocm") == {}
+    assert view.vram_holders(3) == {}

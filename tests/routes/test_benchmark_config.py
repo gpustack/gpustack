@@ -14,6 +14,7 @@ from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import benchmarks as route
 from gpustack.schemas.benchmark import Benchmark, BenchmarkSnapshot, BenchmarkStateEnum
+from gpustack.schemas.principals import OrgRole
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
@@ -55,8 +56,11 @@ def client(monkeypatch, session):
         cluster_id=3,
         owner_principal_id=10,
     )
-    monkeypatch.setattr(Model, "one_by_fields", AsyncMock(return_value=model))
+    monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=[model]))
     monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
+    )
     monkeypatch.setattr(
         ModelInstance, "all_by_field", AsyncMock(return_value=[instance])
     )
@@ -303,13 +307,117 @@ def test_batch_limits(client, count):
     Benchmark.create.assert_not_awaited()
 
 
-def test_missing_and_hidden_destination(client):
-    Model.one_by_fields.return_value = None
-    response = client.post("/benchmarks/import-config", json=_config())
+@pytest.mark.parametrize(
+    "target, lookup_setup, expected_message",
+    [
+        (
+            {"model_id": 6},
+            lambda: setattr(Model.one_by_id, "return_value", None),
+            "Model 6 not found",
+        ),
+        (
+            {"model_id": 6},
+            lambda: setattr(
+                Model.one_by_id,
+                "return_value",
+                Model(id=6, name="other-org-model", owner_principal_id=11),
+            ),
+            "Model 6 not found",
+        ),
+        (
+            {"model_name": "destination"},
+            lambda: setattr(Model.all_by_fields, "return_value", []),
+            "Model 'destination' not found",
+        ),
+        (
+            {"model_name": "destination"},
+            lambda: setattr(
+                Model.all_by_fields,
+                "return_value",
+                [Model(id=6, name="destination", owner_principal_id=11)],
+            ),
+            "Model 'destination' not found",
+        ),
+        (
+            {"model_instance_name": "other-1"},
+            lambda: setattr(ModelInstance.all_by_fields, "return_value", []),
+            "Model instance 'other-1' not found",
+        ),
+        (
+            {"model_instance_name": "other-1"},
+            lambda: setattr(
+                ModelInstance.all_by_fields,
+                "return_value",
+                [
+                    ModelInstance(
+                        id=8,
+                        name="other-1",
+                        model_id=6,
+                        model_name="other-org-model",
+                        owner_principal_id=11,
+                    )
+                ],
+            ),
+            "Model instance 'other-1' not found",
+        ),
+    ],
+)
+def test_missing_and_hidden_destination_return_identical_errors(
+    client, target, lookup_setup, expected_message
+):
+    lookup_setup()
+    response = client.post("/benchmarks/import-config", json=_config(target=target))
     assert response.status_code == 400
-    assert "Model 'destination' not found" in response.json()["message"]
-    Model.one_by_fields.return_value = Model(id=6, owner_principal_id=11)
-    assert client.post("/benchmarks/import-config", json=_config()).status_code == 404
+    assert response.json()["message"] == expected_message
+    assert "other-org-model" not in response.text
+    Benchmark.create.assert_not_awaited()
+
+
+def test_create_benchmark_hides_other_org_models_with_identical_error(client):
+    Model.one_by_id.return_value = None
+    missing = client.post(
+        "/benchmarks",
+        json={
+            "name": "probe-missing",
+            "model_id": 9999,
+            "model_instance_name": "",
+        },
+    )
+    Model.one_by_id.return_value = Model(
+        id=9999, name="secret-org-model", owner_principal_id=11
+    )
+    hidden = client.post(
+        "/benchmarks",
+        json={
+            "name": "probe-hidden",
+            "model_id": 9999,
+            "model_instance_name": "",
+        },
+    )
+    assert missing.status_code == hidden.status_code == 400
+    assert (
+        missing.json()["message"] == hidden.json()["message"] == "Model 9999 not found"
+    )
+    assert "secret-org-model" not in hidden.text
+    Benchmark.create.assert_not_awaited()
+
+
+def test_hidden_target_rejected_before_name_conflict_check(client):
+    Model.one_by_id.return_value = Model(
+        id=6, name="secret-org-model", owner_principal_id=11
+    )
+    Benchmark.one_by_field.return_value = _source(name="taken", owner_principal_id=11)
+    response = client.post(
+        "/benchmarks",
+        json={
+            "name": "taken",
+            "model_id": 6,
+            "model_instance_name": "",
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["message"] == "Model 6 not found"
+    Benchmark.one_by_field.assert_not_awaited()
     Benchmark.create.assert_not_awaited()
 
 
@@ -399,3 +507,84 @@ def test_write_failure_logs_traceback_without_sql_parameters(client, caplog):
         record.exc_info and record.exc_info[1] is error for record in caplog.records
     )
     assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "driver, key, status, message",
+    [
+        (
+            "asyncpg",
+            "ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        ("asyncpg", "other_key", 500, "Failed to update benchmark"),
+        (
+            "asyncmy",
+            "ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        (
+            "asyncmy",
+            "benchmarks.ix_benchmarks_name",
+            409,
+            "Benchmark with name 'taken' already exists.",
+        ),
+        ("asyncmy", "other_key", 500, "Failed to update benchmark"),
+    ],
+)
+def test_update_benchmark_maps_name_conflict_to_409_and_hides_db_errors(
+    client, monkeypatch, session, caplog, driver, key, status, message
+):
+    client.app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user=None,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+    if driver == "asyncpg":
+        cause = UniqueViolationError()
+        cause.constraint_name = key
+        original = Exception()
+        original.__cause__ = cause
+    else:
+        original = Exception(1062, f"Duplicate entry 'taken' for key '{key}'")
+    error = IntegrityError("UPDATE benchmarks ...", {"env": "secret"}, original)
+    row = _source(id=1, name="original", owner_principal_id=10)
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(Benchmark, "update", AsyncMock(side_effect=error))
+
+    response = client.put("/benchmarks/1", json={"name": "taken"})
+    assert response.status_code == status
+    assert response.json()["message"] == message
+    assert "UPDATE benchmarks" not in response.text
+    assert "secret" not in response.text and "secret" not in caplog.text
+    session.rollback.assert_awaited_once()
+
+
+def test_update_benchmark_hides_generic_error_and_rolls_back(
+    client, monkeypatch, session, caplog
+):
+    client.app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user=None,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+    error = StatementError(
+        "db exploded", "UPDATE benchmarks ...", {"env": "secret"}, None
+    )
+    row = _source(id=1, name="original", owner_principal_id=10)
+    monkeypatch.setattr(Benchmark, "one_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(Benchmark, "update", AsyncMock(side_effect=error))
+
+    response = client.put("/benchmarks/1", json={"name": "renamed"})
+    assert response.status_code == 500
+    assert response.json()["message"] == "Failed to update benchmark"
+    assert "db exploded" not in response.text
+    assert "secret" not in caplog.text
+    assert any(
+        record.exc_info and record.exc_info[1] is error for record in caplog.records
+    )
+    session.rollback.assert_awaited_once()

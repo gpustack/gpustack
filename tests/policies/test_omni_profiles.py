@@ -571,12 +571,18 @@ def test_generic_base_architectures_do_not_falsely_match_specialized_omni_profil
     assert match_omni_profile(model, pretrained_config=cfg) is None
 
 
-def test_advanced_bool_flag_respects_last_wins_negation():
-    assert has_advanced_omni_parallel_flags(["--use-hsdp"])
-    assert not has_advanced_omni_parallel_flags(["--use-hsdp", "--no-use-hsdp"])
-    assert has_advanced_omni_parallel_flags(
-        ["--use-hsdp", "--no-use-hsdp", "--use-hsdp"]
-    )
+@pytest.mark.parametrize(
+    "flags,expected",
+    [
+        (["--use-hsdp"], True),
+        (["--use-hsdp", "--no-use-hsdp"], False),
+        (["--use-hsdp", "--no-use-hsdp", "--use-hsdp"], True),
+        (["--use-hsdp", "--no_use_hsdp"], False),
+        (["--no-use-hsdp", "--use_hsdp"], True),
+    ],
+)
+def test_advanced_bool_flag_respects_last_wins_negation(flags, expected):
+    assert has_advanced_omni_parallel_flags(flags) is expected
 
 
 @pytest.mark.parametrize(

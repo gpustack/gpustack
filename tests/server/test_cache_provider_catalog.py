@@ -491,7 +491,7 @@ def test_lmcache_provider_declaration():
     assert server.run_command == (
         "lmcache server --host {{host}} --port {{port}} "
         "--l1-size-gb {{ram_size}} --chunk-size {{chunk_size}} "
-        "--http-host {{host}} --http-port {{metrics_port}} "
+        "--http-host 127.0.0.1 --http-port {{metrics_port}} "
         "--supported-transfer-mode auto --worker-reap-timeout-seconds 60 "
         "--eviction-policy {{eviction_policy}} "
         "--eviction-trigger-watermark {{eviction_trigger_watermark}} "

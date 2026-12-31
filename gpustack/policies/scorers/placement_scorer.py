@@ -2,7 +2,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
 import logging
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence
+
+from sqlalchemy.orm import defer
 
 from gpustack import envs
 from gpustack.policies.base import (
@@ -76,9 +78,15 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         max_score: Optional[float] = None,
         *,
         resource_view: ResourceView,
+        workers: Optional[Sequence[Worker]] = None,
     ):
         self._model_instances = model_instances
         self._resource_view = resource_view
+        self._worker_map: Optional[Dict[int, Worker]] = (
+            {w.id: w for w in workers if getattr(w, "id", None) is not None}
+            if workers is not None
+            else None
+        )
         self._model = model
         self._resource_weight = resource_weight or ResourceWeight()
         self._model_weight = model_weight or ModelWeight()
@@ -113,6 +121,28 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
                 f"Invalid placement strategy {self._model.placement_strategy}"
             )
 
+    async def _load_workers_by_ids(
+        self,
+        worker_ids: Sequence[int],
+        *,
+        defer_status: bool = False,
+    ) -> Dict[int, Worker]:
+        unique_ids = sorted({wid for wid in worker_ids if wid is not None})
+        if not unique_ids:
+            return {}
+        if self._worker_map is not None and all(
+            wid in self._worker_map for wid in unique_ids
+        ):
+            return {wid: self._worker_map[wid] for wid in unique_ids}
+        options = [defer(Worker.status)] if defer_status else None
+        async with async_session() as session:
+            workers = (
+                await Worker.all_by_ids(session, unique_ids, options=options)
+                if options
+                else await Worker.all_by_ids(session, unique_ids)
+            )
+        return {worker.id: worker for worker in workers}
+
     async def score_instances(
         self, instances: List[ModelInstance]
     ) -> List[ModelInstanceScore]:
@@ -124,18 +154,28 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
             f"model {self._model.name}, score instances with {self._scale_type} placement policy"
         )
 
-        async with async_session() as session:
-            workers = await Worker.all(session)
-            worker_map = {worker.id: worker for worker in workers}
+        worker_ids: List[int] = []
+        for instance in instances:
+            if instance.worker_id is not None:
+                worker_ids.append(instance.worker_id)
+            if (
+                instance.distributed_servers
+                and instance.distributed_servers.subordinate_workers
+            ):
+                for sw in instance.distributed_servers.subordinate_workers:
+                    if sw.worker_id is not None:
+                        worker_ids.append(sw.worker_id)
 
-            if self._model.placement_strategy == PlacementStrategyEnum.SPREAD:
-                return await self.score_spread_instances(instances, worker_map)
-            elif self._model.placement_strategy == PlacementStrategyEnum.BINPACK:
-                return await self.score_binpack_instances(instances, worker_map)
-            else:
-                raise ValueError(
-                    f"Invalid placement strategy {self._model.placement_strategy}"
-                )
+        if self._model.placement_strategy == PlacementStrategyEnum.SPREAD:
+            worker_map = await self._load_workers_by_ids(worker_ids, defer_status=True)
+            return await self.score_spread_instances(instances, worker_map)
+        elif self._model.placement_strategy == PlacementStrategyEnum.BINPACK:
+            worker_map = await self._load_workers_by_ids(worker_ids)
+            return await self.score_binpack_instances(instances, worker_map)
+        else:
+            raise ValueError(
+                f"Invalid placement strategy {self._model.placement_strategy}"
+            )
 
     async def score_binpack(  # noqa: C901
         self, candidates: List[ModelInstanceScheduleCandidate]
@@ -214,7 +254,7 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
                 subordinate_workers = instance.distributed_servers.subordinate_workers
                 subordinate_worker_score = (
                     await self._score_binpack_subordinate_workers(
-                        subordinate_workers, self._scale_type
+                        subordinate_workers, self._scale_type, worker_map=worker_map
                     )
                 )
                 final_score = (
@@ -499,7 +539,10 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         )
 
     async def _score_binpack_subordinate_workers(
-        self, subordinate_workers: List[ModelInstanceSubordinateWorker], scale_type: str
+        self,
+        subordinate_workers: List[ModelInstanceSubordinateWorker],
+        scale_type: str,
+        worker_map: Optional[Dict[int, Worker]] = None,
     ) -> float:
         """The mean binpack score of the subordinate workers.
 
@@ -509,24 +552,26 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
         if not subordinate_workers:
             return 0
 
-        async with async_session() as session:
-            workers = await Worker.all(session)
-            worker_map = {worker.id: worker for worker in workers}
+        if worker_map is None:
+            sub_ids = [
+                sw.worker_id for sw in subordinate_workers if sw.worker_id is not None
+            ]
+            worker_map = await self._load_workers_by_ids(sub_ids)
 
-            score = 0
-            for subordinate_worker in subordinate_workers:
-                allocatable = self._resource_view.allocatable(
-                    worker_map.get(subordinate_worker.worker_id)
-                )
+        score = 0
+        for subordinate_worker in subordinate_workers:
+            allocatable = self._resource_view.allocatable(
+                worker_map.get(subordinate_worker.worker_id)
+            )
 
-                score += await self._score_binpack_item(
-                    subordinate_worker.gpu_indexes,
-                    subordinate_worker.computed_resource_claim,
-                    allocatable,
-                    scale_type,
-                )
+            score += await self._score_binpack_item(
+                subordinate_worker.gpu_indexes,
+                subordinate_worker.computed_resource_claim,
+                allocatable,
+                scale_type,
+            )
 
-            return score / len(subordinate_workers)
+        return score / len(subordinate_workers)
 
     async def _get_worker_model_instance_count(self) -> dict:
         """

@@ -302,6 +302,18 @@ worker:
 
 Тогда шлюз несёт только клиентский инференс-трафик, и его перезапуск больше не затрагивает регистрацию, хартбиты и watch воркеров. О самих режимах прокси см. [Режимы подключения воркеров](../user-guide/cluster-management.md#worker-connection-modes).
 
+### Изоляция запросов Watch в Higress { #isolating-watch-requests-in-higress }
+
+Длительные потоки Watch к API сервера `/v2` раньше шли по маршруту `/` шлюза, где каждый запрос создаёт контекст в каждом Wasm-фильтре инференса. Контекст удерживает поколение Wasm VM, в котором был создан, поэтому Higress не мог освобождать старые VM, пока поток оставался открыт. Теперь сервер по умолчанию изолирует весь префикс `/v2` от этих фильтров: рядом с основным Ingress он создаёт Ingress `<release>-api` (`/v2`, `pathType: Prefix`) и EnvoyFilter, отключающий Wasm-фильтры инференса на этом маршруте. Аутентификация и очистка заголовков запросов остаются включёнными; существующие потоки используют прежний маршрут до переподключения.
+
+Этим управляет настройка сервера `gateway_watch_isolation` (`--gateway-watch-isolation`, `GPUSTACK_GATEWAY_WATCH_ISOLATION`):
+
+- `auto` (по умолчанию): включено, если шлюз — Higress 2.2.8 или новее. Версия читается из метки `app.kubernetes.io/version` на ConfigMap `higress-config`, затем на Deployment `higress-gateway`, в пространстве имён шлюза; встроенный шлюз использует свою версию из образа. Если версию определить не удалось, изоляция выключена, и сервер записывает причину в журнал.
+- `on`: включено независимо от версии шлюза. Используйте только на шлюзе, для которого известно, что он учитывает `FilterConfig.disabled` для отдельного маршрута; старый Envoy отклоняет всю конфигурацию маршрутов.
+- `off`: ресурсы не создаются, а созданные ранее удаляются.
+
+Для более старых версий сервера ручным переключателем остаётся `gateway.watchIsolation.enabled=true` в Helm-релизе сервера. Требуется `higress-core.global.enableIstioAPI=true`; создаётся Ingress `<release>-watch`, который匹配 только новые запросы `GET` с `watch=true` по точным путям `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` и `/v2/cache-service-instances`, а также EnvoyFilter `<release>-watch-disable-ai-wasm`, пропускающий десять Wasm-фильтров инференса. Перед включением проверьте принадлежность этих ресурсов в Helm, если вы создавали их вручную.
+
 ### Получение образов из частного реестра { #pulling-images-from-a-private-registry }
 
 Чтобы загружать образы сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core (gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`:
@@ -363,6 +375,7 @@ global:
 | `server.environmentConfig`             | `{}`                     | Дополнительные переменные среды для сервера GPUStack. |
 | `server.nodeSelector`                  | `{}`                     | Серверный модуль nodeSelector; заменяет `global.nodeSelector`, если не пусто. |
 | `gateway.ingressClassname`             | `higress`                | Higress Имя IngressClass; при обнаружении включает режим шлюза внутри кластера. |
+| `gateway.watchIsolation.enabled`       | `false`                  | Ручная изоляция Watch для версий сервера, которые не изолируют маршрут `/v2` самостоятельно; см. [Изоляция запросов Watch в Higress](#isolating-watch-requests-in-higress). |
 | `higress-core.enabled`                 | `true`                   | Разверните входящий в комплект шлюз Higress; отключить, если он уже установлен. |
 | `higress-core.gateway.replicas`        | `2`                      | Число реплик шлюза Higress; держите >= 2 для доступности. |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ресурсы шлюза; limits повышены относительно значений субчарта. См. [Настройка ресурсов шлюза Higress](#sizing-the-higress-gateway). |

@@ -109,9 +109,9 @@ Zaten harici bir Prometheus/Grafana yığınınız varsa, bunu manuel olarak yap
 
 ## Çıkarım Günlükleri ve İzleri { #inference-logs-and-traces }
 
-Çıkarım günlüklerini ve izlerini bulmak için `X-GPUStack-Request-Id` yanıt başlığını kullanın. Günlük veya izleme yapılandırıldığında paketle gelen ağ geçidi bu başlığı ekler. Docker sunucuları varsayılan olarak izleri gömülü Tempo'ya aktarır. Helm sunucu sürümleri varsayılan olarak ayrı bir Tempo iş yükü dağıtır. Günlük aktarımı ayrı yapılandırılır ve bir günlük uç noktası gerektirir.
+Çıkarım günlüklerini, izlerini ve kullanım kayıtlarını bulmak için `X-GPUStack-Request-Id` yanıt başlığını kullanın. Paketle gelen ağ geçidi bu başlığı her zaman ekler. Docker sunucuları varsayılan olarak izleri gömülü Tempo'ya aktarır. Helm sunucu sürümleri varsayılan olarak ayrı bir Tempo iş yükü dağıtır. Günlük aktarımı ayrı yapılandırılır ve bir günlük uç noktası gerektirir.
 
-Yerel modda (ağ geçidi devre dışıyken) iz veya günlük aktarımı etkinleştirildiğinde GPUStack her çıkarım isteği için bir platform UUID değeri üretir. Alt bileşenlere iletilen istekte istemcinin gönderdiği `X-Request-Id` değerini değiştirir ve aynı UUID değerini `X-GPUStack-Request-Id` yanıt başlığında döndürür. Bu kimlik Worker ve motor günlüklerini, izleri ve kullanım kayıtlarını ilişkilendirir. İstemci tarafında döndürülen platform kimliğini kendi iş isteği kimliğinizle eşleştirin. Her iki aktarım da devre dışıysa GPUStack istemcinin `X-Request-Id` değerini korur ve bu platform yanıt başlığını üretmez.
+Yerel modda (ağ geçidi devre dışıyken) GPUStack her çıkarım isteği için her zaman bir platform UUID değeri üretir, bunu `X-GPUStack-Request-Id` yanıt başlığında döndürür ve kullanım kayıtlarına işler. İz veya günlük aktarımı etkinleştirildiğinde, Worker ve motor günlükleri, izler ve kullanım kayıtlarının aynı kimliği paylaşması için alt bileşenlere iletilen istekte istemcinin gönderdiği `X-Request-Id` değerini de değiştirir. İstemci tarafında döndürülen platform kimliğini kendi iş isteği kimliğinizle eşleştirin. Her iki aktarım da devre dışıysa GPUStack alt bileşenlere iletilen istemci `X-Request-Id` değerini korur ancak `X-GPUStack-Request-Id` yanıt başlığını döndürmeye devam eder.
 
 | İz hedefi veya ayarı | Docker | Helm |
 | --- | --- | --- |
@@ -124,9 +124,11 @@ Tempo, saklama süresi dolan blokları düzenli temizlik sırasında siler. Sakl
 
 Saklanan blokların kaplayacağı alanı hesaplamak için saniyede alınan iz sayısını, iz başına diskteki ortalama blok baytı ve saniye cinsinden saklama süresiyle çarpın. Örnek hesapta saniyede 10 istek, %100 örnekleme, örneklenen istek başına bir iz ve iz başına diskte 1.000 blok baytı varsayın. Bu, günde yaklaşık 864 MB ve yedi günde yaklaşık 6,05 GB blok alanı demektir. Örnek olarak %50 ek alan ayrıldığında toplam yaklaşık 9,1 GB olur. Gerekli birim kapasitesini ve ek alanı belirlemek için temsili bir iş yükünde iz başına blok baytını ve WAL, blok birleştirme ve silinmeyi bekleyen blokların en yüksek alan kullanımını ölçün.
 
-Dağıtım ayrıntılarındaki `Request Tracing` sekmesi başlangıçta son 24 saati arar. İzleri görüntülemek için kuruluş sahibi rolü veya platform yöneticisi yetkisi gerekir. GPUStack, dağıtım metrikleriyle aynı model görünürlüğü kurallarını uygular. Sonuçlar arasında gezinin veya İstek Kimliğini ya da İz Kimliğini GPUStack veya Tempo'da göründüğü biçimde yapıştırın. Tüm hedefleri aynı modeli gösteren bir rotadan gelen 503 yanıtı burada motor metrikleri olmadan hata olarak görünür. Günlük aktarımı yapılandırılmışsa istek ayrıntılarındaki İstek Kimliğini kopyalayıp günlük arka ucunuzda arayın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
+Dağıtım ayrıntılarındaki `Request Tracing` sekmesi ilk sorguda varsayılan olarak son 24 saatten eşleşen en fazla 20 platform isteğini gösterir. Kuruluş sahipleri ve platform yöneticileri, erişebildikleri modellerin izlerini görüntüleyebilir. Zaman aralığını seçin ve örneğe, HTTP durumuna veya minimum istek süresine göre filtreleyin. Belirli bir isteği bulmak için `X-GPUStack-Request-Id` değerinin tamamını yapıştırın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
 
-Varsayılan **Platform istekleri** kapsamında her satır bir modele gelen bir isteği gösterir. Yedek modele geçildiğinde her iki modelde de bir kayıt görünebilir. Ayrı Prefill ve Decode işlemleri dahil her çağrıyı incelemek için **Yönlendirici çağrıları** veya **Motor çağrıları** seçeneğini kullanın. Platform ve yönlendirici isteklerini HTTP durumuna göre filtreleyebilirsiniz. HTTP 200 alındıktan sonra akış kesilirse istek hem 2xx hem de bağlantısı kesilen istekler filtresiyle eşleşir. Nihai sonucu, yeniden denemeleri ve motor sürelerini görmek için satırı açın.
+Aynı filtrelerle sonuç eklemek için **Daha fazla yükle** düğmesini kullanın. Her tıklama tek bir arama yapar. Yoğun zamanlarda bazı istekler örnekleme girmeyebilir. Yedek modele geçildiğinde iki modelin altında da birer kayıt görünebilir. HTTP 200 alındıktan sonra bağlantısı kesilen bir akış hem **2xx** hem de **Bağlantı kesildi** filtresiyle eşleşebilir. Nihai sonucu, yeniden denemeleri ve kaydedilen Router, Prefill ve Decode span'lerini görmek için istek ayrıntılarını açın. Doğrudan örneğe yapılan çağrılar listede gösterilmez.
+
+`GET /v2/models/{id}/request-traces` API’si `q` (platform isteğinin tam kimliği), `window` veya `start` ve `end` (Unix saniyesi), `instance_id` (platform giriş örneği), `http_status`, `min_duration_ms` ve `page_size` (1–200) parametrelerini kabul eder. Devam etmek için filtreleri koruyup `window` yerine `next_query` alanlarını kullanın. Yinelenen kayıtları `trace_id` ve `entry_span_id` çiftine göre ayıklayın. `truncated` değeri `true` ise yoğun bir zaman aralığının bir kısmı atlandığı veya Tempo tüm arama görevlerini tamamlamadığı için sonuçlar eksiktir. Tempo aramanın tamamlanmadığını bildirirse ve eşleşme yoksa API, isteğin yeniden denenebilmesi için HTTP 503 döndürür.
 
 Harici Tempo kullanırken her GPUStack kurulumu için ayrı bir Tempo kiracısı veya ayrı bir Tempo örneği gerekir. Bir kuruluma ait tüm iz yazma ve sorgulama işlemlerini aynı kiracıya yönlendirin. Model kimlikleri yalnızca ilgili GPUStack kurulumu içinde benzersizdir. Kiracı paylaşılırsa kullanıcılar başka bir kurulumda aynı model kimliğine ait istekleri görebilir.
 
@@ -136,11 +138,19 @@ Standart vLLM ve SGLang başlatmalarında GPUStack, etkinleştirilen günlük ak
 
 Tek bir dağıtımın motorları ve yönetilen PD Router için otomatik izlemeyi kapatmak üzere dağıtımın ortam değişkenlerine `GPUSTACK_DISABLE_ENGINE_TRACING=1` ekleyip örnekleri yeniden başlatın. Ağ geçidi ve Worker genel izleme ayarlarını kullanmaya devam eder. Değişkeni kaldırdığınızda bir sonraki başlatmada otomatik izleme geri gelir.
 
-Yönetilen motorlar, örneğe özel kimlik bilgileriyle Worker'ın yerel iz proxy'sine bağlanır. Yerleşik Tempo kullanıldığında Worker, iş yükü sahipliğini doğrulayan kimlik doğrulamalı Sunucu API'si üzerinden iletir. Tempo'ya yazma karşılıklı TLS gerektirir; istemci kimlik bilgileri yalnızca platform bileşenlerine verilir. Genel çıkarım girişleri yeni bir trace ID oluşturur ve çağıranın iz bağlamını devralmaz.
+Yönetilen motorlar, örneğe özel kimlik bilgileriyle Worker'ın yerel iz proxy'sine bağlanır. Yerleşik Tempo kullanıldığında yerleşik ağ geçidi ve Helm Ingress, `POST /v2/traces/otlp` isteklerini ayrı bir `trace-ingest` işlemine yönlendirir. Bu işlem veritabanında Worker kimliğini ve örnek atamalarını doğrular, kabul edilen kayıtları Tempo’ya iletir. Higress kendi izlerini doğrudan Tempo’ya gönderir. Tempo'ya yazma karşılıklı TLS gerektirir; istemci kimlik bilgileri yalnızca platform bileşenlerine verilir. Genel çıkarım girişleri yeni bir trace ID oluşturur ve çağıranın iz bağlamını devralmaz.
+
+Alıcı aynı anda en fazla 16 yükleme işler ve en fazla dört veritabanı bağlantısı kullanır. Alıcı ve ana API, tüm yükleme yuvaları dolduğunda veya yükleme 4 saniyeyi aştığında HTTP 503 döndürür. Alıcı, istekler arasında paylaşılan Worker kimlik bilgisi sorgusunu da 2 saniyeyle sınırlar. Alıcının durumunu Server API’den ayrı olarak dahili alıcı portunda (varsayılan `30082`) `GET /healthz` ile kontrol edin. Bu kontrol, verilerin Tempo’ya ulaştığını doğrulamaz.
 
 Worker kayıt sırasında yeni bir API anahtarı alırsa, o Worker'ın yerel proxy'si üzerinden iz gönderen çalışan model örneklerini yeniden başlatın. Böylece örnekler yeni iz kimlik bilgilerini alır. Worker aynı API anahtarıyla yeniden başlatıldığında mevcut iz kimlik bilgileri geçerliliğini korur.
 
-Harici alıcının kimlik doğrulaması ve ağ yalıtımı operatörün sorumluluğundadır. İş yükü kapsayıcılarının doğrulama girişini atlayarak ortak alıcıya doğrudan yazmasını engelleyin. Erişilebilir fakat kimlik doğrulamasız bir alıcı kiracı yalıtımı sağlamaz. Platform kimlik bilgilerini ve Worker veri dizinini kapsayıcılara açmayın. Ana makine yetkilerine sahip kapsayıcılar ayrı güvenilir Worker'lar gerektirir. Harici alıcıya geçmek veya izlemeyi kapatmak yerleşik Tempo'yu durdurur.
+Harici alıcının kimlik doğrulaması ve ağ yalıtımı operatörün sorumluluğundadır. İş yükü kapsayıcılarının doğrulama girişini atlayarak ortak alıcıya doğrudan yazmasını engelleyin. Erişilebilir fakat kimlik doğrulamasız bir alıcı kiracı yalıtımı sağlamaz. Platform kimlik bilgilerini ve Worker veri dizinini kapsayıcılara açmayın. Ana makine yetkilerine sahip kapsayıcılar ayrı güvenilir Worker'lar gerektirir. Dağıtım sırasında izleri doğrudan harici bir alıcıya yönlendirmek veya izlemeyi devre dışı bırakmak yerleşik Tempo’yu durdurur.
+
+Platform yöneticileri **Ayarlar > Gözlemlenebilirlik** bölümünde iz ve günlük dışa aktarımını ayrı ayrı etkinleştirebilir. Her iki özellik de **deneyseldir**. İlk kullanımda Docker için `GPUSTACK_MANAGED_TRACE_EXPORT=true` veya `GPUSTACK_MANAGED_LOG_EXPORT=true` ayarlayıp sunucu kapsayıcısını yeniden oluşturun. Helm için `tracing.managedExport` veya `logging.managedExport` seçeneğini etkinleştirip sunucu sürümünü yükseltin. Yönetilen izleme yerleşik Tempo’yu korur ve izlerin bir kopyasını harici alıcıya gönderir. Aynı sinyal için doğrudan hedef belirtmeyin. Günlük toplama kaynaklara erişim gerektirir.
+
+Ayrı bir Docker Worker için günlük toplamayı etkinleştirmek üzere o Worker üzerinde de `GPUSTACK_MANAGED_LOG_EXPORT=true` ayarlayın. Sunucu URL’si doğrulanabilir sertifikalı HTTPS kullanmalıdır. Harici toplayıcının kimlik bilgilerini yalnızca sunucuda saklayın. Yalnızca Worker içeren Helm sürümü kendi günlük hedefini kullanır.
+
+OTLP/gRPC iz adresini (`host:port`) ve tam OTLP/HTTP günlük URL’sini ayrı ayrı belirtin. `Authorization` değerini kaydetmek için [ayar şifreleme anahtarı (otomatik oluşturulan veya `GPUSTACK_SYSTEM_SETTINGS_KEY` ile belirtilen)](../environment-variables.md#authentication-security) gerekir. İzler için TLS, günlükler için HTTPS kullanın. İsteğe bağlı test, ayarları kaydetmeden sunucudan tek bir örnek gönderir. Başarılı sonuç, toplayıcının örneği kabul ettiğini gösterir. Sunucu, kaydedilen değişiklikleri birkaç saniye içinde yükler. Dışa aktarım tüm kuruluşları kapsar. Aşırı yük veya alıcıdaki arızalar veri kaybına yol açabileceğinden gerçek verilerin ulaştığını alıcıda doğrulayın.
 
 ### Docker'ı Yapılandırma { #configure-docker }
 
@@ -149,6 +159,8 @@ Harici alıcının kimlik doğrulaması ve ağ yalıtımı operatörün sorumlul
 3. `<collector-host>` yerine bu konteynerlerin erişebildiği bir ad veya adres yazın. Değişkenleri `docker run -e` ile ya da Compose dosyanızdaki `environment` altında iletin, ardından konteynerleri yeniden oluşturun.
 
 Docker, Tempo ve Alloy'u GPUStack kapsayıcısında çalıştırır. Tempo, WAL ve blokları `<data_dir>/tempo` altında saklar ve varsayılan olarak hem sorguları hem OTLP alımını yalnızca loopback (`127.0.0.1`) üzerinden dinler. Ayrı Docker Worker'ları, `4317` portunu açmadan yerel Worker ve motor span'lerini Sunucu'nun kimlik doğrulamalı iz alım API'si üzerinden otomatik olarak iletir. İz dosyaları sunucu veri biriminin yaşam döngüsünü izler. Blok saklama süresini değiştirmek için Sunucu'da `GPUSTACK_BUILTIN_TEMPO_RETENTION` değerini ayarlayıp kapsayıcıyı yeniden oluşturun.
+
+Tek bir GPUStack kurulumunda yükü Docker üzerinde çalışan birden fazla sunucu replikasına dağıtıyorsanız her replikada `GPUSTACK_TRACE_OTLP_ENDPOINT` ve `GPUSTACK_TRACE_QUERY_URL` değerlerini aynı harici Tempo örneğini veya kiracısını kullanacak şekilde yapılandırın. Her replika kendi yerleşik Tempo örneğini kullanırsa replikalar farklı iz listeleri döndürebilir veya listedeki bazı izlerin ayrıntılarını getiremeyebilir.
 
 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` değişikliği karşılıklı TLS'yi kapatmaz. Worker'lar Tempo istemci sertifikaları yerine Sunucu API'sini kullanır. Tempo yapılandırması hazırlanamazsa kapsayıcı başlatma hata ile durur.
 
@@ -171,7 +183,7 @@ Tempo ve Alloy imajları, varsayılan değeri `docker.io` olan `global.hub` ayar
 
 Chart, Tempo'yu Sunucu Pod'larından ayrı çalıştırır ve varsayılan olarak `/var/tempo` yoluna bir `emptyDir` bağlar. Tempo Pod'u değiştirildiğinde bu birimde saklanan izler kaybolur. Pod değişimlerinde izleri korumak için `tracing.tempo.existingClaim` değerini sürümün ad alanındaki mevcut bir PVC'ye ayarlayın. Birim, `10001` UID'si veya grubu tarafından yazılabilir olmalıdır. Blok saklama süresini değiştirmek için `tracing.tempo.retention` değerini ayarlayın ve sürümü yükseltin. Saklama süresi boş veya geçersizse `168h` kullanılır.
 
-Worker'lar ve motorlar kimlik doğrulamalı Sunucu alım API'sini kullanır. Sunucu ve yerleşik Higress, Tempo'ya karşılıklı TLS ile yazar; çıkarım kapsayıcıları Tempo istemci kimlik bilgilerini almaz.
+Aynı sürümdeki Worker'lar varsayılan olarak dahili Sunucu hizmetinin özel bağlantı noktasına bağlanır. Ingress adresini kullanan uzak Worker’lar verileri bu sunucudaki `POST /v2/traces/otlp` yoluna gönderir. Ingress bu yolu aynı alıcıya yönlendirir. Alıcı bir yükleme yuvası ayırmadan önce Worker kimlik bilgilerini ve kimlik doğrulama ilkelerini denetler. Alıcı portunu (varsayılan `30082`) yalnızca iç ağda erişime açın. API bağlantı noktasına doğrudan gelen istekleri ana işlem karşılar. Sunucu ve yerleşik Higress, Tempo'ya karşılıklı TLS ile yazar; çıkarım kapsayıcıları Tempo istemci kimlik bilgilerini almaz.
 
 GitOps dağıtımlarında, Sunucu sürümünün ad alanında bir Secret oluşturun ve adını `tracing.tempo.queryTLSSecretName` olarak ayarlayın. `ca.crt`, `server.crt`, `server.key`, `client.crt` ve `client.key` dosyalarını ekleyin. Sunucu sertifikası `<release>-tempo.<namespace>.svc.<cluster-domain>` adını kapsamalıdır. Sunucu ve istemci sertifikalarını yenilerken aynı CA'yı kullanın. Tempo ve Sunucu Pod'larını yenilenen sertifikalarla yeniden başlatmak için yeni bir Secret oluşturun ve Helm değerlerindeki adını güncelleyin. Higress'in SDS üzerinden alabilmesi için `client.crt` ve `client.key` ile aynı içerikleri sırasıyla `tls.crt` ve `tls.key` olarak da ekleyin. Yükseltmeden sonra iz kimlik bilgilerini sağlamak için mevcut model örneklerini yeniden başlatın.
 
@@ -243,7 +255,9 @@ Platform yöneticileri, GPUStack'in REST API'si, yerleşik [Asistan](assistant.m
 - **Kontrol düzlemi sağlığı** (`GET /v2/system/health`, `inspect_system_health` aracı): Veritabanı yoklama gecikmesini, Event Bus abone kuyruğu doygunluğunu, sağlıksız worker'ları ve model örneklerini ve günlük aktarımı, günlük sorgulama, izleme ve iz sorgulamanın yapılandırılıp yapılandırılmadığını döndürür. Günlük sorgu arka ucu olmadan da çalışır.
 - **Aktarılan sistem günlükleri** (`GET /v2/system/logs`, `query_system_logs` aracı): Sınırlı yapılandırılmış filtrelerle Loki'den aktarılan günlükleri sorgular (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress` veya `gpustack.engine`; en düşük önem düzeyi `severity` (`ERROR`, `WARNING` veya `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; en fazla 24 saatlik zaman penceresi, varsayılan `15m`; `limit` en fazla 100). Döndürülen tanılama metninde bulunan kimlik bilgileri maskelenir.
 
-`/v2/system/logs` ve `query_system_logs` özelliklerini etkinleştirmek için GPUStack Sunucusunda Loki temel URL'sini yapılandırın:
+`/v2/system/logs` ve `query_system_logs` ile mevcut günlükleri aramak için **Ayarlar > Gözlemlenebilirlik > Loki sorgusu** bölümünde Loki temel URL’sini günlük dışa aktarımından ayrı olarak yapılandırın. İsteğe bağlı `Authorization` başlığı HTTPS gerektirir. Sorgu kimlik bilgileri dışa aktarım kimlik bilgilerinden bağımsızdır. URL’yi değiştirirken sorgu kimlik bilgilerini yeniden girin veya temizleyin. Test ayarları kaydetmez ve eşleşme olmasa da başarılı olabilir. Ayarlar sayfası özel ağ adreslerine izin verir ancak geri döngü ve meta veri hizmeti adreslerini engeller.
+
+Sorguları dağıtım sırasında da yapılandırabilirsiniz. Aşağıdaki seçeneklerden birini belirtirseniz Ayarlar sayfasındaki Loki sorgu grubunun tamamı salt okunur olur.
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) temel URL'si (örneğin `https://loki.example.com:3100`).
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Kimlik doğrulamalı HTTPS Loki uç noktaları için isteğe bağlı `Authorization` başlık değeri.
@@ -371,8 +385,9 @@ Bu ölçümler, metrics_config.yaml'da tanımlandığı gibi çeşitli çalışm
 | gpustack:cluster                            | Info  | Küme bilgisi (kimlik, ad, sağlayıcı).                     |
 | gpustack:cluster_status                     | Gauge | Küme durumu (durum etiketiyle).                            |
 | gpustack:model                              | Info  | Model bilgisi (kimlik, ad, çalışma zamanı, kaynak, kategori).      |
-| gpustack:model_desired_instances            | Gauge | İstenilen model örneği sayısı.                            |
-| gpustack:model_running_instances            | Gauge | Çalışan model örneklerinin sayısı.                            |
+| gpustack:model_desired_instances            | Gauge | Tüm rollerin toplam hedef örnek sayısı. Dağıtım durdurulduğunda sıfırdır. |
+| gpustack:model_running_instances            | Gauge | Yönlendiriciler ve mevcut isteklerini tamamlayan örnekler dahil çalışan örnek sayısı. |
+| gpustack:model_unready_instances            | Gauge | Her rol için hesaplanan hazır örnek açığının toplamı. |
 | gpustack:model_instance_status              | Gauge | Her model örneğinin durumu (durum etiketiyle).             |
 | gpustack:model_instance_restart_count       | Gauge | Model örneği yeniden başlatma sayısı.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Unix zaman damgası saniyesi olarak model örneği en son yeniden başlatma süresi. |
@@ -395,3 +410,100 @@ Sunucu varsayılan olarak Python'un çöp toplama eşiklerini korur. Tam çöp t
 | gpustack:bus_events_total           | Counter | `topic`+`source` paylaşımı yapan aboneler arasında toplanan kümülatif olay sayıları. Ekstra etiketler: `kind`, `event_type`.  |
 
 > **Not**: Ayrıntılı izleme ve filtreleme için tüm ölçümler ilgili tanımlayıcılarla (küme, çalışan, model, örnek, kullanıcı) etiketlenmiştir.
+
+## Yüksek Hızlı Ağ (InfiniBand / RoCE) Bağlantı Sağlığı { #high-speed-network-infiniband-roce-link-health }
+
+Linux GPUStack Çalışanları, `10151` bağlantı noktasındaki yerleşik Worker `MetricExporter` aracılığıyla adaptör ve bağlantı noktası bazında InfiniBand ve RoCE bağlantı sağlığı telemetrisi toplar. Hem yerleşik Prometheus yığını hem de harici Prometheus toplayıcıları (`tunnel` proxy modundaki Çalışanlar dahil), harici bir `node_exporter` olmadan bu metrikleri otomatik olarak toplar.
+
+### RDMA Bağlantı Sağlığı Metrikleri { #rdma-link-health-metrics }
+
+#### Bağlantı Noktası Meta Verileri ve Çalışma Durumu { #port-metadata-and-operational-state }
+
+| Metrik Adı | Tür | Açıklama |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | Her fiziksel RDMA bağlantı noktası için meta veri serisi. Değişmez etiketleri (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) ve değişken meta veri etiketlerini (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`) taşır. |
+| `gpustack:worker_rdma_port_state` | Gauge | Her fiziksel RDMA bağlantı noktasının çalışma durumu kodu: `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER`. Yalnızca değişmez etiketlerle (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) anahtarlanır. |
+
+Kümülatif RDMA sayaçları ve `gpustack:worker_rdma_port_state`, yalnızca altı değişmez bağlantı noktası kimlik etiketini (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) taşır. Değişken alanlar (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`) yalnızca `gpustack:worker_rdma_port_info` üzerinde bulunur. Değişken öznitelikleri sayaç serilerinin dışında tutmak, ağ arayüzü yeniden adlandırmalarının, bağlantı hızı yeniden anlaşmalarının veya çalışan yeniden adlandırmalarının kümülatif `_total` zaman serilerini bölmesini önler.
+
+#### Kümülatif Bağlantı Sağlığı ve Aktarım Hızı Sayaçları { #cumulative-link-health-and-throughput-counters }
+
+Aşağıdaki her sayaç yalnızca `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)` ile anahtarlanır:
+
+| Metrik Adı | Tür | Birim | Açıklama |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | Kümülatif RDMA bağlantı noktası bağlantı kesilmesi geçiş sayısı. |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | Kümülatif RDMA bağlantı noktası PCS sembol hataları. |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | Kümülatif RDMA bağlantı noktası FEC düzeltilmiş bit sayısı. |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | Kümülatif RDMA bağlantı noktası FEC düzeltilmiş blok sayısı. |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | Kümülatif RDMA bağlantı noktası FEC düzeltilemeyen blok sayısı. |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | Kümülatif RDMA bağlantı noktası alım hataları. |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | Kümülatif RDMA bağlantı noktası iletim atılan paket sayısı. |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | Kümülatif RDMA bağlantı noktası aşırı arabellek taşması hataları. |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | Kümülatif RoCE bildirim noktası gönderilen CNP sayısı. |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | Kümülatif RoCE tepki noktası işlenen CNP sayısı. |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | Kümülatif RDMA bağlantı noktası arabellek yetersizliği olayları. |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes` (hız sorgularında `bytes_per_second`) | Kümülatif RDMA bağlantı noktası alınan bayt sayısı. |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes` (hız sorgularında `bytes_per_second`) | Kümülatif RDMA bağlantı noktası iletilen bayt sayısı. |
+
+Sayaç toplama aşağıdaki kuralları izler:
+
+- **64 bit sayaç önceliği:** GPUStack, dar InfiniBand PMA `counters/` sayaçları (`255` veya `65535` değerinde doyuma ulaşan 8 bit `link_downed` veya 16 bit `symbol_error` gibi) yerine 64 bit satıcı `hw_counters/`, genişletilmiş sayaçlar (`counters_ext/`), netdev sayaçları ve Linux Generic Netlink `ethtool` istatistiklerine öncelik verir.
+- **Ayrı FEC serileri:** `gpustack:worker_rdma_fec_corrected_bits_total`, `gpustack:worker_rdma_fec_corrected_blocks_total` ve `gpustack:worker_rdma_fec_uncorrectable_blocks_total` ayrı metrikler olarak kalır. GPUStack düzeltilmiş bitleri hiçbir zaman düzeltilmiş bloklara eklemez.
+- **Bayt dönüşümü:** InfiniBand ve RoCE `port_rcv_data` ile `port_xmit_data` sayaçları 4 baytlık sözcükler bildirir ve bayt olarak dışa aktarmak için 4 ile çarpılır; Ethernet `netdev` yedek sayaçları (`statistics/rx_bytes`, `statistics/tx_bytes`) doğrudan bayt olarak dışa aktarılır.
+- **`Unavailable` ve `0` anlamı:** Bir sürücü, ağ kartı veya çekirdek bir sayacı sunmadığında ya da `UINT64_MAX` işaret değerini döndürdüğünde GPUStack, `0` yaymak yerine o metrik örneğini `/metrics` çıktısından çıkarır ve arayüzde sayacı `Unavailable` olarak işaretler.
+
+### Toplama Gereksinimleri, Kapsayıcı Notları ve Kapsam Sınırları { #collection-requirements-container-notes-and-scope-boundaries }
+
+- **Otomatik Çalışan sunumu:** Worker `MetricExporter` (`:10151`), hem yerleşik Prometheus hem de harici Prometheus (`tunnel` yönlendirme proxy'si üzerinden toplanan Çalışanlar dahil) için tüm RDMA bağlantı noktası metriklerini doğrudan sunar. `node_exporter` dağıtmayın veya ana bilgisayar-çalışan yeniden etiketleme kuralları eklemeyin.
+- **Yalnızca fiziksel PCIe adaptörleri:** GPUStack `/sys/class/infiniband` dizinini inceler ve arızalı ya da gidip gelen bağlantı noktalarının görünür kalması için tüm çalışma durumlarındaki (`DOWN`, `INIT`, `ARMED`, `ACTIVE`, `ACTIVE_DEFER`, `UNKNOWN`) fiziksel ana bilgisayar PCIe InfiniBand ve RoCE bağlantı noktalarını korur. SR-IOV sanal işlevleri (`device/physfn`) ve sanal yazılım RDMA cihazları (PCI `device` sembolik bağlantısı olmayan `rxe`, `siw`) hariç tutulur.
+- **Kapsayıcılaştırılmış Çalışanlar:** Ana bilgisayar ağıyla (Docker'da `--network=host` veya Kubernetes'te `hostNetwork: true`) çalışan Linux Çalışanları, etkin ağ ad alanında eşleşen `ifindex` kimliğini doğruladıktan sonra sysfs sayaçlarını okur ve Linux `>= 5.13` Generic Netlink `ethtool` (`ETHTOOL_MSG_FEC_GET`, `ETHTOOL_MSG_STATS_GET`) istatistiklerini doğrudan işlem içinden sorgular. Ne `ethtool` CLI ikili dosyası ne de `CAP_NET_ADMIN` gereklidir. Bir Çalışan yalıtılmış bir ağ ad alanında veya Generic Netlink istatistiklerinin erişilemediği daha eski bir çekirdekte çalıştığında GPUStack desteklenmeyen sayaçları hariç tutar ve arayüzde `0` yerine `Unavailable` gösterir.
+
+!!! note "Kapsam sınırları"
+
+    Ascend NPU yerleşik ürün yazılımı RoCE bağlantı noktaları (Linux `/sys/class/infiniband` dışında yönetilenler) ile Windows veya macOS ana bilgisayarları, Linux ana bilgisayar HCA bağlantı sağlığı toplama kapsamının dışındadır.
+
+### Prometheus Uyarı Kuralları { #prometheus-alerting-rules }
+
+Tekrarlanan RDMA bağlantı kesilmeleri ve yeni gözlemlenen düzeltilemeyen FEC blokları için uyarı almak üzere aşağıdaki kopyalamaya hazır `groups:` kural dosyasını Prometheus yapılandırmanıza ekleyin.
+
+Her iki ifade de `group_left(worker_name, netdev)` kullanarak altı değişmez bağlantı noktası kimlik etiketinin tümü (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) üzerinden `gpustack:worker_rdma_port_info` ile birleştirilir. Tam 6 etiketli bağlantı noktası anahtarı üzerinden birleştirme, her fiziksel bağlantı noktası için kesin 1'e 1 eşleşme sağlar ve çok bağlantı noktalı veya çok adaptörlü Çalışanlarda Prometheus çoktan çoğa birleştirme hatalarını önler.
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

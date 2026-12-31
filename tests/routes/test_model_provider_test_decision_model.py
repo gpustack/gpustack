@@ -352,6 +352,7 @@ class TestTypeTransition:
                 "name": "openai",
                 "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
                 "models": [{"name": "gpt-x"}],
+                "api_tokens": [{"input": "decision-token"}],
             }
         )
         updated = await route_module.update_model_provider(
@@ -487,6 +488,7 @@ class TestTypeTransition:
                 "name": "openai",
                 "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
                 "models": [{"name": "gpt-x"}],
+                "api_tokens": [{"input": "decision-token"}],
             }
         )
         updated = await route_module.update_model_provider(
@@ -646,6 +648,7 @@ class TestTypeTransition:
                 "name": "openai",
                 "config": {"type": ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE.value},
                 "models": [{"name": "gpt-x"}],
+                "api_tokens": [{"input": "decision-token"}],
             }
         )
         session = SimpleNamespace(commit=AsyncMock())

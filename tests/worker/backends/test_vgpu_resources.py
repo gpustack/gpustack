@@ -589,6 +589,7 @@ def test_vllm_create_workload_shares_pid_namespace_for_ray_head_sidecar(
 
 def test_sglang_create_workload_enables_rdma_while_smg_stays_disabled(monkeypatch):
     from gpustack.schemas.models import ModelInstanceComponent
+    from gpustack.utils.model_instance_workers import SGLangRouting
     from gpustack.worker.backends.sglang import SGLangServer, build_sglang_smg_workload
 
     backend = SGLangServer.__new__(SGLangServer)
@@ -642,7 +643,7 @@ def test_sglang_create_workload_enables_rdma_while_smg_stays_disabled(monkeypatc
     smg_plan = build_sglang_smg_workload(
         name="smg-w1",
         image="lmsysorg/sglang:latest",
-        policy="round_robin",
+        routing=SGLangRouting(policy="round_robin"),
         component=ModelInstanceComponent(
             kind="sglang_smg", api_port=40002, metrics_port=40003
         ),

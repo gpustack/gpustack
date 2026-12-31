@@ -107,6 +107,79 @@ def test_registration_denies_other_cluster_before_database_access(
 
 
 @pytest.mark.parametrize(
+    "overrides",
+    [
+        {"advertise_address": "127.0.0.1:15000/config_dump#"},
+        {"advertise_address": "127.0.0.1"},
+        {"advertise_address": "::1"},
+        {"advertise_address": "localhost"},
+        {"advertise_address": "169.254.169.254"},
+        {"advertise_address": "::ffff:127.0.0.1"},
+        {"ip": "127.0.0.1"},
+        {"ip": "169.254.169.254"},
+        {"ip": "10.0.0.5:10150/path#"},
+        {"port": 0},
+        {"port": 65536},
+        {"port": True},
+        {"metrics_port": 0},
+        {"metrics_port": -2},
+        {"metrics_port": 65536},
+        {"metrics_port": True},
+    ],
+)
+def test_registration_rejects_disallowed_network_fields(registration, overrides):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    payload = _payload(100, existing=False)
+    payload.update(overrides)
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 422
+    registration.open_session.assert_not_called()
+    registration.persist.assert_not_awaited()
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "reregister"])
+def test_registration_rejects_null_status(registration, existing):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    payload = {**_payload(100, existing), "status": None}
+
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 422
+    assert response.json()["message"] == "status must not be null"
+    registration.persist.assert_not_awaited()
+
+
+def test_registration_accepts_disabled_metrics_port_and_empty_advertise_address(
+    registration,
+):
+    registration.app.dependency_overrides[get_current_user] = lambda: _principal(
+        "cluster"
+    )
+    registration.get_cluster.return_value = Cluster(
+        id=100,
+        name="cluster-100",
+        provider=ClusterProvider.Docker,
+        state=ClusterStateEnum.READY,
+    )
+    payload = _payload(100, existing=False)
+    payload.update({"metrics_port": -1, "advertise_address": ""})
+    with TestClient(registration.app) as client:
+        response = client.post("/v2/workers", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["metrics_port"] == -1
+    assert response.json()["advertise_address"] is None
+    registration.persist.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
     "principal_kind,requested_cluster_id,target_cluster_id",
     [
         ("worker", 100, 100),

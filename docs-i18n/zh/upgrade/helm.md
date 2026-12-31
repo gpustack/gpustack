@@ -16,7 +16,19 @@
 
     如果使用外部数据库（`server.externalDatabaseURL`），请改用数据库提供方的备份流程。
 
+!!! note
+
+    请将 Helm values 和包含 `GPUSTACK_SYSTEM_SETTINGS_KEY` 的 Secret 与数据库分开备份。
+
+    如果当前版本已支持设置页，请先使用当前 Chart 版本和原有配置执行一次 `helm upgrade`，加上 [`--set-string server.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security)。等待所有 Server Pod 重启并进入只读模式后，再升级版本。
+
+    保持各副本使用相同的密钥和部署参数。如果部署参数将覆盖尚未挂起的在线配置组，新副本会在就绪前停止启动。撤销冲突参数后重试。升级期间保持只读。所有 Server 都升级完成后，更新 UI，再将该参数设为 `false`，等待所有 Server Pod 滚动更新完成。
+
+    若要回退到仅支持 Loki 查询 URL 的版本，请先在当前版本允许写入时，通过设置页清除查询凭据。若目标版本不支持设置页，请在回退前通过部署参数恢复必要的集成。
+
 ## Helm 升级中的追踪存储 { #trace-storage-on-helm-upgrades }
+
+使用内置 Tempo 时，请在每个 Server Pod 内为 Worker 的追踪上报预留 TCP 端口 `30082`。端口冲突会导致 Server 启动失败。如需更换内部端口，请在升级前修改 values 文件中的 `server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT`。如需关闭追踪，请设置 `tracing.enabled=false`。
 
 内置 Tempo 作为独立工作负载运行。升级原先在 Server Pod 内运行 Tempo 的 release 时，新 Tempo 工作负载会使用自己的存储卷。Helm 将旧的 `<data_dir>/tempo` 文件留在 Server 数据卷上。若需保留历史 Trace，请单独备份这些文件。
 

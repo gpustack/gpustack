@@ -133,6 +133,8 @@ version_configs:
 - 版本 `v1` 将 `LOG_LEVEL` 覆盖为 `debug`。
 - 命令通过 `{{VAR_NAME}}` 语法引用这两个变量。
 
+从 GPUStack v2.4.0 起，环境变量的值也可以包含部署占位符。例如，在部署环境中将 `TP_SIZE` 设为 `{{gpu_count}}`，并在 `run_command` 中使用 `--tp-size {{TP_SIZE}}`。如果某个 Worker 分配到两张 GPU，命令收到的参数就是 `--tp-size 2`。环境变量的值不能引用其他环境变量。部署变量与环境变量同名时，优先使用部署变量。
+
 ### 自定义 Entrypoint { #custom-entrypoint }
 
 镜像需要自定义初始化时，可以覆盖容器默认 Entrypoint。后端和版本层级都可以配置 Entrypoint：

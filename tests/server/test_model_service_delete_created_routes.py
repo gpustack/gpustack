@@ -889,6 +889,71 @@ async def test_commit_payload_includes_later_changes_to_loaded_related_rows(
 
 
 @pytest.mark.asyncio
+async def test_sequential_updates_in_one_transaction_snapshot_linearly(
+    session, monkeypatch
+):
+    """Updating N rows across N flushes in one transaction must stay O(N) in
+    commit-event snapshots (never O(N^2)), and a single-flush batch_update
+    takes exactly N snapshots."""
+    from gpustack.mixins import active_record as ar
+
+    model = await _model_with_created_route(session, "linear-snapshots")
+    n = 20
+    created_ids = []
+    for idx in range(n):
+        inst = await ModelInstance.create(
+            session,
+            ModelInstance(
+                name=f"linear-inst-{idx}",
+                model_id=model.id,
+                model_name=model.name,
+                owner_principal_id=ORG_ID,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/repo",
+                worker_id=1,
+                cluster_id=1,
+                gpu_indexes=[0],
+                state=ModelInstanceStateEnum.RUNNING,
+            ),
+        )
+        created_ids.append(inst.id)
+    await asyncio.sleep(0)
+
+    published = AsyncMock()
+    monkeypatch.setattr(event_bus, "publish", published)
+
+    snapshot_calls = 0
+    original_snapshot = ar.CommitEvent.snapshot
+
+    def counting_snapshot(self):
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot(self)
+
+    monkeypatch.setattr(ar.CommitEvent, "snapshot", counting_snapshot)
+
+    # Sequential per-row flushes in a single transaction stay <= 2N snapshots.
+    instances = await ModelInstance.all_by_ids(session, created_ids)
+    for idx, inst in enumerate(instances):
+        await inst.update(session, {"state_message": f"seq-{idx}"}, auto_commit=False)
+    await session.commit()
+    await asyncio.sleep(0)
+    assert snapshot_calls <= 2 * n
+    assert published.await_count == n
+
+    # Single-flush batch_update takes exactly N snapshots.
+    snapshot_calls = 0
+    published.reset_mock()
+    instances = await ModelInstance.all_by_ids(session, created_ids)
+    for idx, inst in enumerate(instances):
+        inst.state_message = f"batch-{idx}"
+    await ModelInstance.batch_update(session, instances)
+    await asyncio.sleep(0)
+    assert snapshot_calls == n
+    assert published.await_count == n
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("newer_restart", [False, True])
 async def test_legacy_restart_failure_clears_guard_without_rolled_back_deletions(
     session, monkeypatch, newer_restart

@@ -248,7 +248,14 @@ async def test_proxy_enforces_management_role_and_workload_scope(
     monkeypatch.setattr(clusters_route, "stream_to_worker", forwarded)
     request = MagicMock(
         method=method,
-        headers={"X-GPUStack-Gateway-Hop": "gateway-hop-marker"},
+        headers={
+            "X-GPUStack-Gateway-Hop": "gateway-hop-marker",
+            "X-GPUStack-Auth-Token": "gateway-token",
+            "Cookie": "gpustack_session=jwt",
+            "X-API-Key": "gpustack_key",
+            "Connection": "X-Hop-Only",
+            "X-Hop-Only": "drop",
+        },
         query_params={},
     )
     request.body = AsyncMock(return_value=b'{}')
@@ -261,7 +268,12 @@ async def test_proxy_enforces_management_role_and_workload_scope(
         forwarded.assert_called_once()
         assert forwarded.call_args.kwargs["method"] == method
         assert forwarded.call_args.kwargs["path"] == f"cluster-proxy/{path}"
-        assert "X-GPUStack-Gateway-Hop" not in forwarded.call_args.kwargs["headers"]
+        forwarded_lower = {k.lower() for k in forwarded.call_args.kwargs["headers"]}
+        assert "x-gpustack-gateway-hop" not in forwarded_lower
+        assert "x-gpustack-auth-token" not in forwarded_lower
+        assert "cookie" not in forwarded_lower
+        assert "x-api-key" not in forwarded_lower
+        assert "x-hop-only" not in forwarded_lower
     else:
         with pytest.raises(ForbiddenException):
             await clusters_route.cluster_apiserver_proxy(

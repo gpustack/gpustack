@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from gpustack.api.exceptions import ConflictException, UnauthorizedException
+from gpustack.api.exceptions import (
+    ConflictException,
+    InternalServerErrorException,
+    UnauthorizedException,
+)
+from gpustack.config.config import Config
 from gpustack.routes import auth as auth_route
 
 
@@ -572,14 +577,9 @@ def _cas_request(
 
 
 def test_cas_service_url_uses_only_starlette_request_surface():
-    """Earlier we mocked ``request.url_path_for`` directly on the
-    Request, which silently faked an attribute that doesn't exist on
-    real Starlette ``Request`` objects — the only ``url_path_for``
-    lives on the router / app. Reproduce here without ``MagicMock``'s
-    permissive auto-attribute behaviour to lock in: ``_cas_service_url``
-    must only touch ``request.url_for`` / ``request.app.url_path_for``,
-    never a phantom ``request.url_path_for``.
-    """
+    """Verify ``_cas_service_url`` only touches ``request.app.url_path_for``
+    on the Starlette ``Request`` surface and never accesses ``request.url_for``
+    or a nonexistent ``request.url_path_for`` attribute."""
 
     class _StrictRequest:
         """Mimics Starlette's ``Request`` surface narrowly — accessing
@@ -589,9 +589,6 @@ def test_cas_service_url_uses_only_starlette_request_surface():
         def __init__(self, app, server_config):
             self.app = app
             self.app.state.server_config = server_config
-
-        def url_for(self, name):
-            return f"http://example.test/{name}"
 
     class _App:
         class state:  # noqa: D401 — namespace, not class
@@ -635,16 +632,284 @@ def test_cas_service_url_uses_server_external_url_when_no_override():
     )
 
 
-def test_cas_service_url_falls_back_to_request_when_neither_set():
+@pytest.mark.parametrize(
+    "cas_callback_url, server_external_url",
+    [
+        (None, None),
+        ("", None),
+        ("   ", "   "),
+    ],
+)
+def test_cas_service_url_fails_closed_when_neither_set(
+    cas_callback_url, server_external_url
+):
+    """CAS service URL resolution must never fall back to request headers."""
     request = _cas_request(
-        cas_callback_url=None,
-        server_external_url=None,
-        base_url="http://192.168.0.1:8080/",
+        cas_callback_url=cas_callback_url,
+        server_external_url=server_external_url,
+        base_url="http://evil.example/",
     )
-    assert (
+    with pytest.raises(InternalServerErrorException):
         auth_route._cas_service_url(request, request.app.state.server_config)
-        == "http://192.168.0.1:8080/auth/cas/callback"
+    request.url_for.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"cas_callback_url": "   "},
+        {"server_external_url": "   "},
+        {"cas_callback_url": "/auth/cas/callback"},
+        {"cas_callback_url": "javascript:alert(1)"},
+        {
+            "cas_callback_url": "https://user:pass@gpustack.example.com/auth/cas/callback"
+        },
+        {"cas_callback_url": "https://gpustack.example.com/auth/cas/callback#frag"},
+        {"server_external_url": "ftp://gpustack.example.com"},
+        {"server_external_url": "https://gpustack.example.com?x=1"},
+        {"server_external_url": "https://user:pass@gpustack.example.com"},
+        {
+            "cas_callback_url": "https://gpustack.example.com/auth/cas/callback",
+            "server_external_url": "ftp://gpustack.example.com",
+        },
+    ],
+)
+def test_config_cas_rejects_missing_or_invalid_callback_urls(tmp_path, kwargs):
+    """Enabling CAS requires a valid configured callback or external HTTP(S) URL."""
+    with pytest.raises(ValueError):
+        Config(
+            data_dir=str(tmp_path),
+            cas_server_url="https://cas.example.com/cas",
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected_callback",
+    [
+        (
+            {"cas_callback_url": " https://gpustack.example.com/auth/cas/callback "},
+            "https://gpustack.example.com/auth/cas/callback",
+        ),
+        (
+            {"server_external_url": "https://gpustack.example.com"},
+            None,
+        ),
+    ],
+)
+def test_config_cas_accepts_configured_callback_or_external_url(
+    tmp_path, kwargs, expected_callback
+):
+    cfg = Config(
+        data_dir=str(tmp_path),
+        cas_server_url="https://cas.example.com/cas",
+        **kwargs,
     )
+    assert cfg.external_auth_type == "CAS"
+    assert cfg.cas_callback_url == expected_callback
+
+
+def test_config_skips_cas_callback_requirement_when_higher_priority_sso_active(
+    tmp_path,
+):
+    """When SAML takes precedence over CAS, CAS is inactive and must not block startup."""
+    cfg = Config(
+        data_dir=str(tmp_path),
+        saml_idp_server_url="https://idp.example.com/sso",
+        cas_server_url="https://cas.example.com/cas",
+    )
+    assert cfg.external_auth_type == "SAML"
+
+
+@pytest.mark.parametrize(
+    "config_kwargs, expected_trusted_hosts, headers",
+    [
+        (
+            {
+                "server_external_url": "https://gpustack.internal",
+                "trusted_hosts": ["gpustack.internal"],
+            },
+            ["gpustack.internal"],
+            {"Host": "evil.example"},
+        ),
+        (
+            {
+                "server_external_url": "https://gpustack.internal",
+                "trusted_hosts": ["*"],
+            },
+            ["*"],
+            {"X-Forwarded-Host": "evil.example"},
+        ),
+        (
+            {
+                "cas_callback_url": "https://gpustack.internal/auth/cas/callback",
+            },
+            ["*"],
+            {"X-Forwarded-Host": "evil.example"},
+        ),
+        (
+            {
+                "cas_callback_url": "https://gpustack.internal/auth/cas/callback",
+            },
+            ["*"],
+            {"Host": "evil.example"},
+        ),
+        (
+            {
+                "cas_callback_url": "https://gpustack.internal/auth/cas/callback",
+            },
+            ["*"],
+            {"Host": "evil.example", "X-Forwarded-Host": "evil.example"},
+        ),
+    ],
+)
+def test_cas_routes_ignore_spoofed_host_headers(
+    monkeypatch, tmp_path, config_kwargs, expected_trusted_hosts, headers
+):
+    """Neither Host nor X-Forwarded-Host may influence the CAS service URL,
+    including when ForwardedHostPortMiddleware rewrites the ASGI scope under
+    wildcard trusted_hosts."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gpustack.api import exceptions
+    from gpustack.server.deps import get_session
+    from gpustack.utils.forwarded import ForwardedHostPortMiddleware
+
+    expected_service = "https://gpustack.internal/auth/cas/callback"
+    captured_services = []
+
+    async def fake_validate(client, ticket, service, config):
+        captured_services.append(service)
+        if ticket == "ST-victim" and service == "http://evil.example/auth/cas/callback":
+            return {"username": "victim-admin"}
+        raise UnauthorizedException(
+            message="CAS authentication failed: INVALID_SERVICE"
+        )
+
+    monkeypatch.setattr(auth_route, "validate_cas_ticket", fake_validate)
+    monkeypatch.setattr(auth_route, "use_proxy_env_for_url", lambda url: False)
+    monkeypatch.setattr(auth_route, "make_ssl_context", lambda: None)
+    monkeypatch.setattr(
+        auth_route.httpx, "AsyncClient", lambda **kw: _AsyncClientFake()
+    )
+
+    cfg = Config(
+        data_dir=str(tmp_path),
+        cas_server_url="https://cas.example.com/cas",
+        **config_kwargs,
+    )
+    assert cfg.get_trusted_hosts() == expected_trusted_hosts
+    app = FastAPI()
+    app.add_middleware(
+        ForwardedHostPortMiddleware, trusted_hosts=cfg.get_trusted_hosts()
+    )
+    app.include_router(auth_route.router, prefix="/auth")
+    exceptions.register_handlers(app)
+    app.state.server_config = cfg
+
+    async def _fake_session():
+        yield MagicMock()
+
+    app.dependency_overrides[get_session] = _fake_session
+    client = TestClient(app, base_url="http://gpustack.internal")
+
+    login_resp = client.get("/auth/cas/login", headers=headers, follow_redirects=False)
+    assert login_resp.status_code == 307
+    assert (
+        login_resp.headers["location"] == "https://cas.example.com/cas/login?service="
+        "https%3A%2F%2Fgpustack.internal%2Fauth%2Fcas%2Fcallback"
+    )
+
+    cb_resp = client.get(
+        "/auth/cas/callback?ticket=ST-victim", headers=headers, follow_redirects=False
+    )
+    assert cb_resp.status_code == 303
+    assert cb_resp.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    assert "gpustack_session" not in (cb_resp.headers.get("set-cookie") or "")
+    assert captured_services == [expected_service]
+
+
+def test_cas_routes_fail_closed_at_runtime_when_urls_cleared(monkeypatch, tmp_path):
+    """Defense in depth: even if config is mutated after startup, CAS fails closed."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from gpustack.api import exceptions
+    from gpustack.server.deps import get_session
+    from gpustack.utils.forwarded import ForwardedHostPortMiddleware
+
+    validate_mock = AsyncMock(return_value={"username": "victim-admin"})
+    monkeypatch.setattr(auth_route, "validate_cas_ticket", validate_mock)
+
+    cfg = Config(
+        data_dir=str(tmp_path),
+        cas_server_url="https://cas.example.com/cas",
+        server_external_url="https://gpustack.internal",
+    )
+    cfg.server_external_url = None
+    cfg.cas_callback_url = None
+
+    app = FastAPI()
+    app.add_middleware(ForwardedHostPortMiddleware, trusted_hosts=["*"])
+    app.include_router(auth_route.router, prefix="/auth")
+    exceptions.register_handlers(app)
+    app.state.server_config = cfg
+
+    async def _fake_session():
+        yield MagicMock()
+
+    app.dependency_overrides[get_session] = _fake_session
+    client = TestClient(app, base_url="http://gpustack.internal")
+
+    login_resp = client.get(
+        "/auth/cas/login",
+        headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example"},
+        follow_redirects=False,
+    )
+    assert login_resp.status_code == 500
+    assert "location" not in login_resp.headers
+
+    cb_resp = client.get(
+        "/auth/cas/callback?ticket=ST-victim",
+        headers={"Host": "evil.example", "X-Forwarded-Host": "evil.example"},
+        follow_redirects=False,
+    )
+    assert cb_resp.status_code == 303
+    assert cb_resp.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    assert "gpustack_session" not in (cb_resp.headers.get("set-cookie") or "")
+    validate_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "server_external_url, cas_callback_url, expected",
+    [
+        (
+            "https://gpustack.example.com",
+            "https://override.example.com/auth/cas/callback",
+            "https://cas.example.com/cas/logout?service=https%3A%2F%2Fgpustack.example.com",
+        ),
+        (
+            None,
+            "https://gpustack.example.com:8443/auth/cas/callback",
+            "https://cas.example.com/cas/logout?service=https%3A%2F%2Fgpustack.example.com%3A8443%2F",
+        ),
+        (
+            None,
+            None,
+            "https://cas.example.com/cas/logout",
+        ),
+    ],
+)
+def test_cas_logout_url_never_uses_request_host(
+    server_external_url, cas_callback_url, expected
+):
+    cfg = MagicMock()
+    cfg.cas_server_url = "https://cas.example.com/cas/"
+    cfg.server_external_url = server_external_url
+    cfg.cas_callback_url = cas_callback_url
+    assert auth_route._cas_logout_url(cfg) == expected
 
 
 @pytest.mark.asyncio

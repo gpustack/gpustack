@@ -4,7 +4,7 @@ import base64
 import uuid
 import logging
 import asyncio
-from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
+from typing import Annotated, Optional, List, Dict, Any, Set
 from sqlalchemy import and_, or_
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -12,8 +12,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
-from fastapi.responses import StreamingResponse, RedirectResponse
-from pydantic import StringConstraints
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
+from pydantic import StringConstraints, ValidationError
 
 from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
@@ -39,6 +40,7 @@ from gpustack.server.deps import (
     TenantContextDep,
 )
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.worker_status_buffer import (
     heartbeat_flush_buffer,
     heartbeat_flush_buffer_lock,
@@ -63,11 +65,13 @@ from gpustack.schemas.workers import (
     WorkerStatusStored,
     WorkerStateEnum,
 )
-from gpustack.server.bus import Event, EventType, event_field
+from gpustack.policies.base import Allocated
+from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
+from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_field
+from gpustack.server.cache import is_distributed_cache_enabled
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
-    vram_allocated_for_index,
 )
 from gpustack.schemas.clusters import (
     Cluster,
@@ -98,6 +102,11 @@ from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
 from gpustack.utils.network import is_heartbeat_offline
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    validate_host_address,
+    validate_port,
+)
 
 router = APIRouter()
 system_name_prefix = "system/worker"
@@ -109,60 +118,80 @@ logger = logging.getLogger(__name__)
 create_worker_semaphore = asyncio.Semaphore(10)
 
 
+def _strip_topology_from_status_dict(status: Optional[dict]) -> None:
+    """Drop the heavy single-node topology matrix from public worker status."""
+    if isinstance(status, dict):
+        status['topology'] = None
+
+
+def _strip_topology_from_worker_public(worker: Any) -> None:
+    """Clear status.topology on a WorkerPublic copy without mutating ORM state."""
+    if (
+        isinstance(worker, WorkerPublic)
+        and worker.status is not None
+        and worker.status.topology is not None
+    ):
+        worker.status = worker.status.model_copy(update={'topology': None})
+
+
 def to_worker_public(
     input: Worker,
     me: bool,
-    allocated: Tuple[int, Dict[int, int]] = (0, {}),
+    allocated: Optional[Allocated] = None,
 ) -> WorkerPublic:
     data = input.model_dump()
     if me:
         data['me'] = me
 
-    _inject_allocated_into_status(data.get('status'), allocated)
+    _strip_topology_from_status_dict(data.get('status'))
+    public = WorkerPublic.model_validate(data)
+    _inject_allocated(public, allocated or Allocated(ram=0, vram={}))
+    return public
 
-    return WorkerPublic.model_validate(data)
 
-
-def _inject_allocated_into_status(
-    status: Optional[dict],
-    allocated: Tuple[int, Dict[int, int]],
-):
-    """Override status.memory.allocated and gpu_devices[*].memory.allocated
-    with values aggregated server-side from current ModelInstance assignments.
+def _inject_allocated(worker: WorkerPublic, allocated: Allocated):
+    """Override the allocated and allocatable memory of the worker and its GPUs
+    with values computed server-side from current ModelInstance assignments.
 
     The worker's self-reported values are ignored: they can lag arbitrarily
     when the worker is offline or its cache is stale. Following the K8s
     Node.Allocated pattern, the orchestrator's view of "what's scheduled
     here" is what the UI shows.
     """
+    status = worker.status
     if status is None:
         return
-    ram, vram = allocated
-    memory = status.get('memory')
-    if memory is not None:
-        memory['allocated'] = ram
-    for device in status.get('gpu_devices') or []:
-        device_memory = device.get('memory')
-        if device_memory is None:
+    if status.memory is not None:
+        status.memory.allocated = allocated.ram
+        status.memory.allocatable = (
+            compute_allocatable(worker, allocated).ram
+            if status.memory.total is not None
+            else None
+        )
+    usage = gpu_vram_usage(worker, allocated)
+    for device in status.gpu_devices or []:
+        if device.memory is None:
             continue
-        device_memory['allocated'] = vram_allocated_for_index(vram, device.get('index'))
+        vram = usage[(device.type or "", device.index)]
+        device.memory.allocated = vram.allocated
+        device.memory.allocatable = vram.allocatable
 
 
-async def _lookup_allocated(worker_id: int) -> Tuple[int, Dict[int, int]]:
-    """Cache-backed (ram, vram) lookup for a worker. Per-worker cache key
+async def _lookup_allocated(worker_id: int) -> Allocated:
+    """Cache-backed lookup for a worker. Per-worker cache key
     invalidated by ModelInstanceService on writes that touch this worker
     (see server.worker_allocated_cache)."""
-    allocated = await get_worker_allocated(worker_id)
-    return (allocated.ram, allocated.vram)
+    return await get_worker_allocated(worker_id)
 
 
 async def _inject_allocated_into_event(event: Event):
-    """Mutate a Worker watch event so its WorkerPublic carries the same
-    server-computed allocated as the REST response. The persisted
-    worker.status.*.allocated is None (workers don't report it anymore),
-    so without this the UI would receive the watch event and flash to 0
-    right after the REST fetch showed the correct value.
+    """Mutate a Worker watch event so its WorkerPublic omits heavy topology
+    and carries the same server-computed allocated as the REST response.
+    The persisted worker.status.*.allocated is None (workers don't report it
+    anymore), so without this the UI would receive the watch event and flash
+    to 0 right after the REST fetch showed the correct value.
     """
+    _strip_topology_from_worker_public(event.data)
     # DELETED events arrive with data={"id": N} (ID-only) — nothing to mutate.
     if event.type == EventType.DELETED:
         return
@@ -174,13 +203,7 @@ async def _inject_allocated_into_event(event: Event):
     ):
         return
 
-    ram, vram = await _lookup_allocated(worker.id)
-    if worker.status.memory is not None:
-        worker.status.memory.allocated = ram
-    for device in worker.status.gpu_devices or []:
-        if device.memory is None:
-            continue
-        device.memory.allocated = vram_allocated_for_index(vram, device.index)
+    _inject_allocated(worker, await _lookup_allocated(worker.id))
 
 
 def _build_worker_list_filters(name, uuid, cluster_id, search):
@@ -239,6 +262,7 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
             return
         if event.type == EventType.DELETED:
             matched_ids.discard(worker_id)
+            _strip_topology_from_worker_public(event.data)
             return
         if worker_id not in matched_ids:
             event.type = EventType.CREATED
@@ -304,6 +328,8 @@ async def get_workers(
                 fuzzy_fields=fuzzy_fields,
                 filter_func=watch_filter,
                 event_transform=event_transform,
+                extra_topics=(WORKER_STATUS_TOPIC,),
+                use_cache=not is_distributed_cache_enabled(),
             ),
             media_type="text/event-stream",
         )
@@ -340,11 +366,7 @@ async def get_workers(
             worker.id for worker in worker_list.items
         )
         public_list = [
-            to_worker_public(
-                worker,
-                me_id == worker.id,
-                (allocations[worker.id].ram, allocations[worker.id].vram),
-            )
+            to_worker_public(worker, me_id == worker.id, allocations[worker.id])
             for worker in worker_list.items
         ]
         return WorkersPublic(items=public_list, pagination=worker_list.pagination)
@@ -417,21 +439,27 @@ async def update_worker_labels(
     return Response(status_code=204)
 
 
+def _allocated_key(allocated: Allocated) -> tuple:
+    """Identify the allocations that show in a projected ``WorkerPublic``."""
+    return (
+        allocated.ram,
+        frozenset(allocated.vram.items()),
+        frozenset(
+            (gpu_type, frozenset(vram.items()))
+            for gpu_type, vram in allocated.vram_by_type.items()
+        ),
+    )
+
+
 def _cached_worker_public(
     worker: Worker,
     me: bool,
-    allocated: Tuple[int, Dict[int, int]],
+    allocated: Allocated,
     cluster_kv_transfer_ifname: Optional[str] = None,
 ) -> WorkerPublic:
     """Reuse projected ``WorkerPublic`` on a detached cached ``Worker`` when
     the caller scope, allocated view, and cluster KV-transfer default match."""
-    ram, vram = allocated
-    cache_key = (
-        me,
-        ram,
-        tuple(sorted(vram.items())) if vram else (),
-        cluster_kv_transfer_ifname,
-    )
+    cache_key = (me, _allocated_key(allocated), cluster_kv_transfer_ifname)
     pub_cache = getattr(worker, "_public_view_cache", None)
     if pub_cache is not None and cache_key in pub_cache:
         return pub_cache[cache_key]
@@ -447,6 +475,30 @@ def _cached_worker_public(
     return public
 
 
+def _cached_worker_public_json(
+    worker: Worker,
+    me: bool,
+    allocated: Allocated,
+    cluster_kv_transfer_ifname: Optional[str] = None,
+) -> bytes:
+    """Reuse pre-serialized ``WorkerPublic`` JSON bytes on a detached cached
+    ``Worker`` so frequent worker identity polls avoid repeated Pydantic
+    projection and FastAPI ``jsonable_encoder`` work."""
+    cache_key = (me, _allocated_key(allocated), cluster_kv_transfer_ifname)
+    json_cache = getattr(worker, "_public_json_cache", None)
+    if json_cache is not None and cache_key in json_cache:
+        return json_cache[cache_key]
+    public = _cached_worker_public(worker, me, allocated, cluster_kv_transfer_ifname)
+    payload = public.model_dump_json(by_alias=True).encode("utf-8")
+    if json_cache is None:
+        json_cache = {}
+        worker._public_json_cache = json_cache
+    elif len(json_cache) >= 8:
+        json_cache.clear()
+    json_cache[cache_key] = payload
+    return payload
+
+
 @router.get("/{id}", response_model=WorkerPublic)
 async def get_worker(
     user: CurrentUserDep,
@@ -454,7 +506,8 @@ async def get_worker(
     id: int,
 ):
     # Served from WorkerService.get_by_id's 15s-TTL cache (evicted locally on
-    # ORM commit); concurrent delete/transfer fills have at most a 15s tail.
+    # ORM commit; status flushes write through with 15s TTL in HA / 35s on
+    # single-node).
     worker = await WorkerService().get_by_id(id)
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id
@@ -463,9 +516,10 @@ async def get_worker(
         cluster = await ClusterService().get_by_id(worker.cluster_id)
         if cluster is not None and cluster.deleted_at is None and cluster.worker_config:
             cluster_kv_transfer_ifname = cluster.worker_config.kv_transfer_ifname
-    return _cached_worker_public(
+    payload = _cached_worker_public_json(
         worker, me, await _lookup_allocated(worker.id), cluster_kv_transfer_ifname
     )
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/{id}/dashboard")
@@ -843,10 +897,9 @@ def _build_worker_config_dict(cluster: Cluster) -> Dict[str, Any]:
     # the existing PredefinedConfig channel.
     cfg = get_global_config()
     cluster_registry = (cluster.system_default_container_registry or "").strip()
-    cfg_registry = (cfg.system_default_container_registry or "").strip()
-    effective_registry = cluster_registry or cfg_registry
-    if effective_registry:
-        worker_config["system_default_container_registry"] = effective_registry
+    registry = cluster_registry or (effective_registry(cfg) or "").strip()
+    if registry:
+        worker_config["system_default_container_registry"] = registry
     # Standalone workers do not inherit the server process's Config. Resolve
     # the namespace fallback here so their inference images stay consistent
     # with the worker image named during registration.
@@ -1000,9 +1053,66 @@ async def _load_registration_candidate_workers(
     )
 
 
+def _validate_worker_network_fields(
+    worker_in: WorkerStatusStored,
+    *,
+    partial: bool = False,
+) -> None:
+    """Validate worker-reported network addresses and ports at API ingress."""
+    fields_set = worker_in.model_fields_set
+    try:
+        if not partial or "ip" in fields_set:
+            validate_host_address(
+                worker_in.ip,
+                field_name="ip",
+                block_metadata=True,
+                block_private=False,
+                block_loopback=True,
+                block_unspecified=True,
+                block_multicast=True,
+            )
+        if not partial or "advertise_address" in fields_set:
+            if worker_in.advertise_address == "":
+                worker_in.advertise_address = None
+            elif worker_in.advertise_address is not None:
+                validate_host_address(
+                    worker_in.advertise_address,
+                    field_name="advertise_address",
+                    block_metadata=True,
+                    block_private=False,
+                    block_loopback=True,
+                    block_unspecified=True,
+                    block_multicast=True,
+                )
+        if not partial or "port" in fields_set:
+            validate_port(worker_in.port, field_name="port")
+        if (
+            not partial or "metrics_port" in fields_set
+        ) and worker_in.metrics_port is not None:
+            validate_port(
+                worker_in.metrics_port,
+                field_name="metrics_port",
+                allow_disabled_sentinel=True,
+            )
+    except URLSecurityError as e:
+        raise InvalidException(message=str(e)) from None
+
+
+def _validate_worker_status(worker_in: WorkerStatusStored) -> None:
+    """Reject a null status at API ingress.
+
+    The scheduler reads the status of every candidate worker. The schema has to
+    keep allowing null, because it is also used to read stored workers.
+    """
+    if worker_in.status is None:
+        raise InvalidException(message="status must not be null")
+
+
 @router.post("", response_model=WorkerRegistrationPublic)
 async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
+    _validate_worker_network_fields(worker_in)
+    _validate_worker_status(worker_in)
     async with create_worker_semaphore:
         # End discovery before locking the Worker so MySQL repeatable reads
         # include assignments committed before that lock was acquired.
@@ -1074,11 +1184,16 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 else None
             )
             existing_api_key = _existing_api_key(existing_principal)
+            hashed_secret_key = (
+                await asyncio.to_thread(get_secret_hash, secret_key)
+                if existing_api_key is None
+                else None
+            )
             to_create_apikey = (
                 ApiKey(
                     name=f'{system_name_prefix}-{hashed_suffix}',
                     access_key=access_key,
-                    hashed_secret_key=get_secret_hash(secret_key),
+                    hashed_secret_key=hashed_secret_key,
                     secret_key_digest=new_secret_key_digest(
                         secret_key=secret_key, is_custom=False, access_key=access_key
                     ),
@@ -1100,6 +1215,7 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     cluster=cluster,
                 )
                 worker_dump = worker.model_dump()
+                _strip_topology_from_status_dict(worker_dump.get("status"))
                 worker_dump["token"] = worker.token
                 worker_dump["worker_config"] = (
                     PredefinedConfigNoDefaults.model_validate(worker_config)
@@ -1141,6 +1257,12 @@ async def update_worker(
         await WorkerService(session).update(worker, patch)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update worker: {e}")
+
+    status = getattr(worker, "status", None)
+    if getattr(status, "topology", None) is not None:
+        data = worker.model_dump()
+        _strip_topology_from_status_dict(data.get("status"))
+        return data
 
     return worker
 
@@ -1199,9 +1321,24 @@ async def delete_worker(
                 )
 
 
-async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):
+async def _parse_worker_status(request: Request) -> WorkerStatusStored:
+    """Validate worker status directly from JSON bytes via pydantic-core."""
+    body = await request.body()
+    try:
+        return WorkerStatusStored.model_validate_json(body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from None
+
+
+async def create_worker_status(
+    user: CurrentUserDep,
+    input: WorkerStatusStored = Depends(_parse_worker_status),
+    include_identity: bool = False,
+):
     if user.worker is None:
         raise ForbiddenException(message="Failed to find related worker")
+    _validate_worker_network_fields(input, partial=True)
+    _validate_worker_status(input)
 
     heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     # Buffer the typed attribute values for the set fields (mirroring
@@ -1224,6 +1361,22 @@ async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):
     # Add worker status to buffer for batch update
     async with worker_status_flush_buffer_lock:
         worker_status_flush_buffer[user.worker.id] = input_dict
+
+    if include_identity:
+        worker = await WorkerService().get_by_id(user.worker.id)
+        if worker is not None and worker.deleted_at is None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "id": worker.id,
+                    "name": worker.name,
+                    "ip": worker.ip,
+                    "cluster_id": worker.cluster_id,
+                    "owner_principal_id": worker.owner_principal_id,
+                    "system_principal_id": worker.system_principal_id,
+                    "me": True,
+                },
+            )
 
     return Response(status_code=204)
 

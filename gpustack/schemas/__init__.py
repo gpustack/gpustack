@@ -37,6 +37,9 @@ from gpustack.schemas.catalog_source import (  # noqa: F401  table registration
 from gpustack.schemas.inference_backend_source import (  # noqa: F401  table registration
     InferenceBackendSource,
 )
+from gpustack.schemas.system_settings import (  # noqa: F401  table registration
+    SystemSetting,
+)
 from gpustack.schemas.custom_recipes import (  # noqa: F401  table registration
     CustomRecipe,
 )
@@ -94,12 +97,21 @@ from gpustack.schemas.user_passwords import (  # noqa: F401  table registration
     PasswordAlgorithm,
     UserPassword,
 )
+from gpustack.schemas.revoked_sessions import (  # noqa: F401  table registration
+    RevokedSession,
+)
+from gpustack.schemas.metrics_config import (  # noqa: F401  table registration
+    MetricsConfig,
+)
 from gpustack.schemas.api_keys import ApiKey, ApiKeyCreate, ApiKeyPublic, ApiKeysPublic
 from gpustack.schemas.system_load import SystemLoad
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import (
     ModelUsageDetails,
     ModelUsageDetailsArchive,
+)
+from gpustack.schemas.videos import (  # noqa: F401  table registration
+    VideoUsageJob,
 )
 from gpustack.schemas.metered_usage import (  # noqa: F401  table registration
     MeteredUsage,
@@ -400,6 +412,7 @@ __all__ = [
     "ModelRouteTargetsPublic",
     "ModelUsageDetails",
     "ModelUsageDetailsArchive",
+    "VideoUsageJob",
     "Principal",
     "PrincipalMembership",
     "PrincipalPublic",

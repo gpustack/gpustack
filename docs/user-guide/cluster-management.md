@@ -383,3 +383,9 @@ To enable it, set the worker's `proxy_mode` to `tunnel`:
 ```yaml
 proxy_mode: tunnel
 ```
+
+If the worker needs an HTTP forward proxy, keep `--server-url` set to the GPUStack server (for example, `https://gpustack.example.com`) and set `HTTPS_PROXY=http://proxy.example.com:3128` in the worker's environment. The proxy must allow `CONNECT` to the server's HTTPS port.
+
+Both `wss://` and `ws://` tunnels use HTTP or HTTPS proxies configured in the worker's environment. For `wss://`, the worker checks `WSS_PROXY` then `HTTPS_PROXY`. For `ws://`, it checks `WS_PROXY`, `HTTPS_PROXY`, then `HTTP_PROXY`. It ignores system proxy settings, `SOCKS_PROXY`, and SOCKS URLs.
+
+**Before upgrading**, if you only use a proxy for downloads, add the server hostname or IP to `NO_PROXY` to keep the tunnel direct. IPv4 CIDR entries such as `10.0.0.0/8` apply only when `--server-url` contains a literal IP address.

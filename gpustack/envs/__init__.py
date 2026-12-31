@@ -12,6 +12,7 @@ DEBUG_ENABLE_TRACEMALLOC = (
 
 # Only the server parses this setting. Workers keep their interpreter thresholds.
 SERVER_GC_THRESHOLD2 = os.getenv("GPUSTACK_SERVER_GC_THRESHOLD2")
+SERVER_UVICORN_BACKLOG = int(os.getenv("GPUSTACK_SERVER_UVICORN_BACKLOG", 2048))
 
 # Database configuration
 DB_ECHO = os.getenv("GPUSTACK_DB_ECHO", "false").lower() == "true"
@@ -253,8 +254,9 @@ GATEWAY_AUTH_MAX_CR_BYTES = int(
 
 # Server Cache
 SERVER_CACHE_TTL_SECONDS = int(os.getenv("GPUSTACK_SERVER_CACHE_TTL_SECONDS", 600))
+AUTH_CACHE_TTL_SECONDS = int(os.getenv("GPUSTACK_AUTH_CACHE_TTL_SECONDS", 3600))
 SERVER_CACHE_LOCKS_MAX_SIZE = int(
-    os.getenv("GPUSTACK_SERVER_CACHE_LOCKS_MAX_SIZE", 10000)
+    os.getenv("GPUSTACK_SERVER_CACHE_LOCKS_MAX_SIZE", 60000)
 )
 
 # Server event bus queue capacity. Configurable via env so large clusters can tune the buffer.
@@ -776,3 +778,15 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
 # offloaded PLE / Engram lookup tables. When empty, GPUStack uses the built-in
 # vLLM lookup-table tensor pattern.
 LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")
+
+# Comma-separated directory paths that the worker /files/* endpoints may
+# inspect alongside the worker's own cache_dir. Empty -- the default --
+# preserves existing local_path deployments outside cache_dir while still
+# blocking worker runtime state under data_dir outside cache_dir. Once
+# non-empty, every /files/* request must resolve inside one of the configured
+# directories or cache_dir (following symlinks); anything else returns 403.
+WORKER_ALLOWED_MODEL_PATHS = [
+    entry.strip()
+    for entry in os.getenv("GPUSTACK_WORKER_ALLOWED_MODEL_PATHS", "").split(",")
+    if entry.strip()
+]

@@ -56,7 +56,6 @@ from gpustack.schemas.models import (
     role_container_resources,
     role_takes_no_accelerator,
     BackendEnum,
-    BackendSourceEnum,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -77,6 +76,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     format_backend_parameters,
     is_parameter_key,
+    safe_split,
     trust_remote_code_enabled,
 )
 from gpustack.utils.model_instance_workers import (
@@ -96,7 +96,12 @@ from gpustack.utils.redaction import (
     mask_env_values,
     redact_parameters,
 )
-from gpustack.utils.template import deployment_variables, render, render_values
+from gpustack.utils.template import (
+    command_variables,
+    deployment_variables,
+    render,
+    render_values,
+)
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
 from gpustack.utils.model_config import (
@@ -110,7 +115,10 @@ from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
-from gpustack.utils.inference_backend import backend_family_for_launch
+from gpustack.utils.inference_backend import (
+    backend_family_for_launch,
+    versioned_run_command,
+)
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
@@ -554,6 +562,7 @@ class InferenceServer(ABC):
             model.backend_parameters[i] = param.replace("{data_dir}", data_dir)
 
         self._model = model
+        _warn_removed_model_env(model)
 
     def _until_model_instance_starting(self):
         self._clientset.model_instances.watch(
@@ -1857,6 +1866,11 @@ class InferenceServer(ABC):
                 )
                 declared.add(model_dir)
 
+        chat_templates_mount = _chat_templates_mount(self, declared)
+        if chat_templates_mount is not None:
+            mounts.append(chat_templates_mount)
+            declared.add(chat_templates_mount.path)
+
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
         if pd_injection and pd_injection.host_mounts:
@@ -2247,12 +2261,12 @@ exec "$@"
             variables.update(injection.variables)
         variables["model_path"] = resolved_model_path
         variables["port"] = resolved_port
+        command = self._model.run_command
         return render(
-            self._model.run_command,
+            command,
             {
                 **(injection.env if injection and injection.env else {}),
-                **(self._model.env or {}),
-                **variables,
+                **command_variables(command, self._model.env, variables),
             },
             context="run command",
         )
@@ -2285,7 +2299,7 @@ exec "$@"
                 port=port,
             )
             if command:
-                return shlex.split(command), False
+                return safe_split(command), False
             return default_args, True
 
         if not self.inference_backend:
@@ -2297,27 +2311,9 @@ exec "$@"
         # a version config is shared by every deployment using that version.
         run_command = self._model.run_command
         if not run_command:
-            if not version and not family_backend:
-                return default_args, True
-
-            version_config = None
-            try:
-                version_config, version = self.inference_backend.get_version_config(
-                    version
-                )
-            except Exception:
-                version_config = self.inference_backend.version_configs.root.get(
-                    version
-                )
-
-            if version_config and (
-                version_config.built_in_frameworks is None
-                or family_backend
-                or self.inference_backend.backend_source == BackendSourceEnum.COMMUNITY
-            ):
-                run_command = version_config.run_command
-            if not run_command and family_backend:
-                run_command = self.inference_backend.default_run_command
+            run_command, version = versioned_run_command(
+                self.inference_backend, version, family_backend=family_backend
+            )
             if not run_command:
                 return default_args, True
 
@@ -2338,7 +2334,7 @@ exec "$@"
             env={**self._family_backend_env(), **(self._model.env or {})},
         )
         if command:
-            return shlex.split(command), False
+            return safe_split(command), False
 
         # Return original default_args by default
         return default_args, True
@@ -2572,6 +2568,9 @@ exec "$@"
         See _resolve_image for resolution details.
         """
         image_name, target_version = self._resolve_image(backend)
+        # Bundled programs are identified by the catalog reference before
+        # a registry or namespace override rewrites the pull address.
+        self._resolved_image_reference = image_name
         if image_name is None:
             return None
         # Update model backend service version at upper layer if we detected it
@@ -3243,3 +3242,40 @@ def _refuse_unrendered_router(
         "has no image on this worker: check that the model's backend version "
         "exists and, if it is a custom one, that its image is pullable here."
     )
+
+
+def _chat_templates_mount(server, declared: set) -> Optional[ContainerMount]:
+    """Mount the worker's bundled chat_templates directory read-only in
+    non-mirrored deployments when backend parameters reference it."""
+    import posixpath
+
+    if runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
+        return None
+    config = getattr(server, "_config", None)
+    data_dir = getattr(config, "data_dir", None)
+    if not data_dir:
+        return None
+    raw_dir = f"{data_dir}/chat_templates"
+    chat_templates_dir = posixpath.normpath(raw_dir)
+    if chat_templates_dir in declared:
+        return None
+    model = getattr(server, "_model", None)
+    params = getattr(model, "backend_parameters", None) or []
+    if not any(chat_templates_dir in p or raw_dir in p for p in params):
+        return None
+    return ContainerMount(
+        path=chat_templates_dir,
+        mode=ContainerMountModeEnum.ROX,
+    )
+
+
+def _warn_removed_model_env(model: Model) -> None:
+    model_env = getattr(model, "env", None) or {}
+    if to_bool(model_env.get("GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES")):
+        logger.warning(
+            "Model %s sets GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES, which is no "
+            "longer supported and has no effect. Configure vLLM (>= 0.14.0) with "
+            "--chat-template={data_dir}/chat_templates/qwen3_reranker.jinja "
+            "(or qwen3_vl_reranker.jinja) instead.",
+            getattr(model, "name", "<unknown>"),
+        )

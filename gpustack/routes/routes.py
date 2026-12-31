@@ -42,11 +42,13 @@ from gpustack.routes import (
     custom_recipes,
     source_probe,
     system_diagnostics,
+    system_settings,
     update,
     user_groups,
     users,
     models,
     openai,
+    worker_logs,
     workers,
     usage,
     usage_details,
@@ -107,7 +109,6 @@ SYSTEM_ROUTES = frozenset(
         ("GET", model_instances.get_model_instance),
         ("GET", model_instances.get_pd_execution_config),
         ("GET", model_instances.get_motor_router_launch_config),
-        ("POST", model_instances.create_model_instance),
         ("PUT", model_instances.update_model_instance),
         ("PUT", model_instances.report_model_instance_workloads),
         ("POST", model_instances.confirm_model_instance_stop),
@@ -137,6 +138,7 @@ SYSTEM_ROUTES = frozenset(
         ("GET", metrics.get_metrics_config),
         ("GET", metrics.get_default_metrics_config),
         ("POST", request_traces.ingest_worker_traces),
+        ("POST", worker_logs.ingest_worker_logs),
     }
 )
 # Cluster credentials serve bootstrap and controller Kubernetes operations.
@@ -191,6 +193,14 @@ management_router.include_router(
 # authed routes
 
 v1_base_router = APIRouter(dependencies=[Depends(get_current_user)])
+# Mount frequent worker polling routes first so Starlette's linear route scan
+# matches them before traversing user and management routers.
+v1_base_router.include_router(workers.router, prefix="/workers", tags=["Workers"])
+v1_base_router.include_router(
+    cache_providers.router,
+    prefix="/cache-providers",
+    tags=["Cache Providers"],
+)
 v1_base_router.include_router(users.me_router, prefix="/users", tags=["Users"])
 v1_base_router.include_router(users.directory_router, tags=["Users"])
 v1_base_router.include_router(api_keys.router, prefix="/api-keys", tags=["API Keys"])
@@ -238,11 +248,13 @@ v1_base_router.include_router(
     prefix="/my-models",
     tags=["My Models"],
 )
-# BYO cluster: clusters / cloud-credentials / worker-pools live on the
-# user-level router so Org owner / admin can CRUD their own infra. The
-# routes themselves enforce per-row ownership via assert_cluster_writable
-# and friends, so platform-only operations (e.g. set-default) still
-# require is_admin inside the handler.
+# BYO cluster: clusters / worker-pools live on the user-level router so
+# Org members can view visible cluster infrastructure, while mutations
+# enforce per-row ownership via assert_cluster_writable and friends
+# (platform-only operations like set-default still require is_admin).
+# Cloud credentials store provider secrets and bridge directly into cloud
+# APIs, so the entire router is restricted to Org owners and platform
+# admins via _org_management_only.
 v1_base_router.include_router(clusters.router, prefix="/clusters", tags=["Clusters"])
 # Same prefix, separate module: the topology preview is read-only and answers a
 # question about a declaration that has not been saved, which shares nothing
@@ -254,13 +266,11 @@ v1_base_router.include_router(
     cloud_credentials.router,
     prefix="/cloud-credentials",
     tags=["Cloud Credentials"],
+    dependencies=_org_management_only,
 )
 v1_base_router.include_router(
     worker_pools.router, prefix="/worker-pools", tags=["Worker Pools"]
 )
-# Worker reads are tenant-scoped. Mutations, including batch labels, enforce
-# visibility and organization ownership inside their handlers.
-v1_base_router.include_router(workers.router, prefix="/workers", tags=["Workers"])
 
 cluster_client_router = APIRouter(dependencies=[Depends(_system_route_access)])
 cluster_client_router.add_api_route(
@@ -391,9 +401,10 @@ worker_client_router.add_api_route(
     response_model=inference_backend.RunnerOverrideEntriesPublic,
     tags=["Inference Backend"],
 )
+worker_client_router.include_router(request_traces.worker_trace_router)
 worker_client_router.add_api_route(
-    path="/traces/otlp",
-    endpoint=request_traces.ingest_worker_traces,
+    path="/logs/otlp",
+    endpoint=worker_logs.ingest_worker_logs,
     methods=["POST"],
     include_in_schema=False,
 )
@@ -451,11 +462,6 @@ tenant_routers = model_routers + [
         "router": draft_models.router,
         "prefix": "/draft-models",
         "tags": ["Draft Models"],
-    },
-    {
-        "router": cache_providers.router,
-        "prefix": "/cache-providers",
-        "tags": ["Cache Providers"],
     },
     {
         "router": pd_modes.router,
@@ -517,6 +523,12 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        "router": system_settings.router,
+        "prefix": "/system/settings",
+        "tags": ["System Settings"],
+        "include_in_schema": _EXTENDED_API_IN_SCHEMA,
+    },
     {
         "router": system_diagnostics.router,
         "prefix": "/system",
@@ -632,11 +644,11 @@ inference_router.include_router(
 async def mark_internal_inference(request: Request):
     """Marks a request as coming from the benchmark proxy, not from a client.
 
-    The OpenAI handler gates on the caller's accessible model names, which a
-    load generator has none of: it authenticates with the worker token, which
-    is a cluster credential rather than anyone's account. The exemption lives
-    on this prefix rather than inside the check so it cannot be reached from
-    `/v1` -- a request that did not come through here never has the flag.
+    The OpenAI handler keeps the trace context of a marked request when it
+    forwards it to the worker. It does not relax model access: the caller is
+    still checked against the models it may call, and a worker may call only
+    the routes of its own live route-mode benchmarks. The marker lives on
+    this prefix, so a request to `/v1` never has it.
 
     This inference router has its own worker authentication and is outside
     the management endpoint allowlist. The marker does not grant access to
@@ -689,21 +701,20 @@ api_router.include_router(
     prefix="/token-auth",
     include_in_schema=False,
 )
-api_router.include_router(probes.router, tags=["Probes"])
+api_router.include_router(probes.server_router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
 api_router.include_router(
     cacerts.router, prefix=versioned_prefix, tags=["TLS"], include_in_schema=False
 )
 api_router.include_router(auth.router, prefix="/auth", tags=["Auth"])
+api_router.include_router(management_router)
 api_router.include_router(
     benchmark_proxy_router,
     prefix=f"{versioned_prefix}/benchmark-proxy",
 )
 # Only bundled public skill documentation is served here, with no cluster or tenant data.
 api_router.include_router(skills.router, include_in_schema=False)
-
-api_router.include_router(management_router)
 api_router.include_router(inference_router)
 api_router.include_router(higress_plugins_router, include_in_schema=False)
 api_router.include_router(

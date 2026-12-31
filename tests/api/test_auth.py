@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import re
 import ssl
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -16,12 +17,15 @@ from gpustack.api.exceptions import register_handlers
 from gpustack.api.auth import (
     GATEWAY_AUTH_TOKEN_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
+    ProxyAuthContext,
     SESSION_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
+    authenticate_proxy_request_headers,
     authenticate_request,
     authorize_login,
     client_ip_getter,
     get_current_user,
+    resolve_proxy_request_auth,
     worker_auth,
 )
 from gpustack.api.exceptions import (
@@ -38,6 +42,7 @@ from gpustack.security import JWTManager, LEGACY_TOKEN_ACCESS_KEY, generate_secr
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.routes import auth as auth_route
 from gpustack.routes.auth import oidc_callback
+from gpustack.websocket_proxy.proxy_server import _filter_headers
 
 
 class DummyWorkerConfig:
@@ -75,7 +80,7 @@ async def test_get_current_user_accepts_x_api_key(monkeypatch):
         x_api_key="sk_test_value",
     )
 
-    auth_mock.assert_awaited_once_with(session, "sk_test_value")
+    auth_mock.assert_awaited_once_with(None, "sk_test_value")
     assert user is expected_user
     assert request.state.user is expected_user
     assert request.state.api_key is expected_key
@@ -1096,6 +1101,31 @@ async def test_worker_auth_accepts_x_api_key():
 
 
 @pytest.mark.asyncio
+async def test_worker_auth_rejects_registration_token_and_empty_expected_token():
+    request = type("Request", (), {})()
+    request.headers = {}
+    request.app = type("App", (), {})()
+    request.app.state = type("State", (), {})()
+    request.app.state.token = "worker-token"
+    request.app.state.config = DummyWorkerConfig()
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(
+            request=request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials="registration-token"
+            ),
+        )
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="registration-token")
+
+    request.app.state.token = ""
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="worker-token")
+
+
+@pytest.mark.asyncio
 async def test_worker_auth_rejects_missing_credentials():
     request = type("Request", (), {})()
     request.headers = {"X-Higress-Llm-Model": "claude-sonnet"}
@@ -1140,7 +1170,7 @@ async def test_get_current_user_falls_back_to_x_api_key_when_bearer_empty(
         x_api_key="sk_test_value",
     )
 
-    auth_mock.assert_awaited_once_with(session, "sk_test_value")
+    auth_mock.assert_awaited_once_with(None, "sk_test_value")
     assert user is expected_user
 
 
@@ -1283,7 +1313,14 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
     from gpustack.schemas.users import AuthProviderEnum
 
     existing_oidc_user = type(
-        "User", (), {"is_active": True, "source": AuthProviderEnum.OIDC}
+        "User",
+        (),
+        {
+            "id": 1,
+            "name": "user@example.com",
+            "is_active": True,
+            "source": AuthProviderEnum.OIDC,
+        },
     )()
     monkeypatch.setattr(
         "gpustack.routes.auth.User.first_by_fields",
@@ -1406,14 +1443,14 @@ def test_provider_gate_allows_only_matching_active_provider():
         request = MagicMock()
         # The matching provider passes.
         request.app.state.server_config.external_auth_type = guarded
-        assert gate(request) is None
+        assert gate(request, (None, request.app.state.server_config)) is None
         # Every other provider (and the unconfigured None) is rejected.
         for other in (None, *all_providers):
             if other == guarded:
                 continue
             request.app.state.server_config.external_auth_type = other
             with pytest.raises(BadRequestException):
-                gate(request)
+                gate(request, (None, request.app.state.server_config))
 
 
 def _sso_test_client(external_auth_type) -> TestClient:
@@ -1424,6 +1461,10 @@ def _sso_test_client(external_auth_type) -> TestClient:
     register_handlers(app)
     app.include_router(auth_route.router, prefix="/auth")
     app.state.server_config = SimpleNamespace(external_auth_type=external_auth_type)
+    app.dependency_overrides[auth_route._auth_snapshot] = lambda: (
+        None,
+        app.state.server_config,
+    )
     return TestClient(app)
 
 
@@ -2502,7 +2543,7 @@ def _auth_hook_session(monkeypatch):
 def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, status):
     from gpustack.server.db import get_session
 
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     calls = []
 
@@ -2572,7 +2613,7 @@ async def test_login_skips_policy_without_app():
 async def test_sso_checks_policy_before_group_sync_and_session(
     monkeypatch, caplog, provider, policy_error
 ):
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     seen = []
 
@@ -2637,7 +2678,7 @@ async def test_sso_checks_policy_before_group_sync_and_session(
     assert seen == [(user, session, None)]
     if policy_error is None:
         assert sync.await_count == (0 if provider == "cas" else 1)
-        issue.assert_called_once_with(username=user.name)
+        issue.assert_called_once_with(username=user.name, user_id=user.id)
         assert response.headers["location"] == "/"
         assert any(
             cookie.startswith(f"{SESSION_COOKIE_NAME}=test-session;")
@@ -2799,7 +2840,7 @@ async def test_on_authenticated_rejection_refuses_the_request(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_on_authenticated_crash_fails_closed(monkeypatch):
+async def test_on_authenticated_crash_fails_closed(monkeypatch, caplog):
     _auth_hook_session(monkeypatch)
 
     class CrashingPlugin(Plugin):
@@ -2822,6 +2863,8 @@ async def test_on_authenticated_crash_fails_closed(monkeypatch):
 
     with pytest.raises(InternalServerErrorException):
         await authenticate_request(request, x_api_key="sk_hook")
+    assert re.search(r"RuntimeError.*test_auth\.py:\d+", caplog.text)
+    assert "policy engine exploded" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -3122,8 +3165,6 @@ def _proxy_api_key_lookup(monkeypatch, principal):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_accepts_gateway_token_in_authorization(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3136,8 +3177,6 @@ async def test_proxy_auth_accepts_gateway_token_in_authorization(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_accepts_gateway_token_in_proxy_authorization(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3153,8 +3192,6 @@ async def test_proxy_auth_reads_the_hop_credential_first(monkeypatch):
     # Proxy-Authorization is the credential for the proxy hop; when it is
     # present it is the only token considered, even if Authorization holds
     # a valid gateway token.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3179,8 +3216,6 @@ async def test_proxy_auth_consumes_gateway_token_even_on_api_key_hop(monkeypatch
     # The API key in Proxy-Authorization authenticates the hop, but a
     # gateway token sitting in Authorization must still be consumed
     # before the proxy forwards the request to the target.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     principal = SimpleNamespace(id=1, kind=PrincipalType.SYSTEM)
     _proxy_api_key_lookup(monkeypatch, principal)
@@ -3197,8 +3232,6 @@ async def test_proxy_auth_consumes_gateway_token_even_on_api_key_hop(monkeypatch
 @pytest.mark.parametrize("kind", list(PrincipalType))
 @pytest.mark.parametrize("header", ["Proxy-Authorization", "Authorization"])
 async def test_proxy_auth_requires_system_api_keys(monkeypatch, kind, header):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     principal = SimpleNamespace(id=1, kind=kind)
     _proxy_api_key_lookup(monkeypatch, principal)
@@ -3218,8 +3251,6 @@ async def test_proxy_auth_rejects_non_ascii_token_without_raising(monkeypatch):
     # compare_digest rejects str arguments with non-ASCII characters, and
     # a client-supplied header can carry them; the outcome must be a
     # plain rejection, not a TypeError surfacing as a 500.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3233,9 +3264,6 @@ async def test_gateway_token_never_reaches_the_proxied_target(monkeypatch):
     # End to end over the proxy's own header filter: after a successful
     # gateway-token authentication nothing credential-shaped survives in
     # the headers the proxy would forward.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-    from gpustack.websocket_proxy.proxy_server import _filter_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3250,8 +3278,6 @@ async def test_gateway_token_never_reaches_the_proxied_target(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_rejects_unknown_bearer_token(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3272,8 +3298,6 @@ async def test_proxy_auth_rejects_unknown_bearer_token(monkeypatch):
 async def test_proxy_auth_rejects_missing_or_non_bearer_credentials(
     monkeypatch, headers
 ):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     lookup = AsyncMock(return_value=object())
     monkeypatch.setattr(
@@ -3282,3 +3306,310 @@ async def test_proxy_auth_rejects_missing_or_non_bearer_credentials(
 
     assert not await authenticate_proxy_request_headers(headers)
     lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", list(PrincipalType))
+async def test_resolve_proxy_request_auth_returns_structured_identity(
+    monkeypatch, kind
+):
+    _proxy_token_config(monkeypatch)
+    principal = SimpleNamespace(id=7, kind=kind)
+    _proxy_api_key_lookup(monkeypatch, principal)
+
+    gateway_ctx = await resolve_proxy_request_auth(
+        {"Authorization": f"Bearer {_PROXY_GATEWAY_TOKEN}"}
+    )
+    assert gateway_ctx == ProxyAuthContext(is_gateway=True, principal=None)
+
+    principal_ctx = await resolve_proxy_request_auth(
+        {"Proxy-Authorization": "Bearer access:secret"}
+    )
+    if kind == PrincipalType.SYSTEM:
+        assert principal_ctx == ProxyAuthContext(is_gateway=False, principal=principal)
+    else:
+        assert principal_ctx is None
+
+
+@pytest.mark.asyncio
+async def test_api_key_auth_skips_session_when_cached_and_no_hooks(monkeypatch):
+    from gpustack.schemas.api_keys import ApiKey
+    from gpustack.schemas.users import User
+    from gpustack.security import new_secret_key_digest
+    from gpustack.server.cache import cache as global_cache, delete_cache_by_key
+    from gpustack.server.services import APIKeyService, UserService
+
+    access_key = "0123456789abcdef"
+    secret_key = "0123456789abcdef0123456789abcdef"
+    token = f"gpustack_{access_key}_{secret_key}"
+    digest = new_secret_key_digest(
+        secret_key=secret_key, is_custom=False, access_key=access_key
+    )
+    api_key = ApiKey(
+        id=9001,
+        name="worker-key",
+        access_key=access_key,
+        hashed_secret_key="unused",
+        secret_key_digest=digest,
+        user_id=9002,
+    )
+    user = User(id=9002, name="worker-user", is_active=True)
+
+    await global_cache.set(
+        f"{APIKeyService.get_by_access_key.__qualname__}{(access_key,)}",
+        api_key,
+        ttl=60,
+    )
+    await global_cache.set(
+        f"{UserService.get_by_id.__qualname__}{(9002,)}",
+        user,
+        ttl=60,
+    )
+
+    session_opened = False
+
+    def _fail_session():
+        nonlocal session_opened
+        session_opened = True
+        raise AssertionError("cached API-key auth should not open a DB session")
+
+    monkeypatch.setattr("gpustack.api.auth.async_session", _fail_session)
+    monkeypatch.setattr("gpustack.server.services.async_session", _fail_session)
+
+    request = _make_request()
+    try:
+        authed = await authenticate_request(
+            request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials=token
+            ),
+        )
+        assert authed is user
+        assert not session_opened
+        assert request.state.api_key is api_key
+    finally:
+        await delete_cache_by_key(APIKeyService.get_by_access_key, access_key)
+        await delete_cache_by_key(UserService.get_by_id, 9002)
+
+
+@pytest.mark.asyncio
+async def test_api_key_auth_opens_session_when_authenticated_hook_registered(
+    monkeypatch,
+):
+    hook_calls = []
+
+    class HookPlugin(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            hook_calls.append((session, error))
+
+    provided_session = object()
+
+    @asynccontextmanager
+    async def fake_async_session():
+        yield provided_session
+
+    expected_user = type("User", (), {"is_active": True})()
+    expected_key = object()
+    auth_mock = AsyncMock(return_value=(expected_user, expected_key))
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", auth_mock)
+    monkeypatch.setattr("gpustack.api.auth.async_session", fake_async_session)
+
+    request = _make_request()
+    request.app.state.plugin_contexts = {
+        "hook": PluginContext(
+            name="hook",
+            app=request.app,
+            cfg=request.app.state.server_config,
+            plugin_cls=HookPlugin,
+        )
+    }
+
+    authed = await authenticate_request(
+        request,
+        bearer_token=HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="sk_test_value"
+        ),
+    )
+    assert authed is expected_user
+    auth_mock.assert_awaited_once_with(provided_session, "sk_test_value")
+    assert hook_calls == [(provided_session, None)]
+
+
+@pytest.mark.asyncio
+async def test_api_key_auth_cache_miss_opens_lazy_sessions(monkeypatch):
+    """When API-key auth misses in-memory caches with ``session=None``, each
+    service lookup opens its own short-lived DB session and succeeds."""
+    from gpustack.schemas.api_keys import ApiKey
+    from gpustack.schemas.users import User
+    from gpustack.security import new_secret_key_digest
+    from gpustack.server.cache import delete_cache_by_key
+    from gpustack.server.services import APIKeyService, UserService
+
+    access_key = "miss0123456789ab"
+    secret = "0123456789abcdef0123456789abcdef"
+    token = f"gpustack_{access_key}_{secret}"
+    api_key = ApiKey(
+        id=9101,
+        name="miss-key",
+        access_key=access_key,
+        hashed_secret_key="unused",
+        secret_key_digest=new_secret_key_digest(
+            secret_key=secret, is_custom=False, access_key=access_key
+        ),
+        user_id=9102,
+    )
+    user = User(id=9102, name="miss-user", is_active=True)
+
+    sessions_opened = []
+
+    @asynccontextmanager
+    async def fake_service_session():
+        s = SimpleNamespace(expunge=lambda obj: None)
+        sessions_opened.append(s)
+        yield s
+
+    monkeypatch.setattr("gpustack.server.services.async_session", fake_service_session)
+    monkeypatch.setattr(ApiKey, "one_by_fields", AsyncMock(return_value=api_key))
+    monkeypatch.setattr(User, "one_by_id", AsyncMock(return_value=user))
+
+    await delete_cache_by_key(APIKeyService.get_by_access_key, access_key)
+    await delete_cache_by_key(UserService.get_by_id, 9102)
+    request = _make_request()
+    try:
+        authed = await authenticate_request(
+            request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials=token
+            ),
+        )
+        assert authed is user
+        assert request.state.api_key is api_key
+        assert len(sessions_opened) == 2
+    finally:
+        await delete_cache_by_key(APIKeyService.get_by_access_key, access_key)
+        await delete_cache_by_key(UserService.get_by_id, 9102)
+
+
+@pytest.mark.asyncio
+async def test_system_principal_basic_auth_wrong_password_returns_401_without_session(
+    monkeypatch,
+):
+    """System-principal Basic auth rejects a wrong password with 401 on the
+    session-free fast path without opening a DB session."""
+    from fastapi.security import HTTPBasicCredentials
+
+    def _no_session():
+        raise AssertionError("system-principal Basic auth should not open a DB session")
+
+    monkeypatch.setattr("gpustack.api.auth.async_session", _no_session)
+    request = _make_request()
+    request.app.state.server_config.token = "expected-token"
+
+    with pytest.raises(UnauthorizedException):
+        await authenticate_request(
+            request,
+            basic_credentials=HTTPBasicCredentials(
+                username="system/worker/1", password="wrong-password"
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_mode", ["bearer", "x_api_key"])
+async def test_explicit_api_key_takes_precedence_over_session_cookie(
+    monkeypatch, header_mode
+):
+    """Explicit Bearer or X-API-Key credentials override an ambient session cookie."""
+    key_user = _principal_double(id=42)
+    api_key = _api_token_double(id=99, user_id=42)
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not override an explicit API key")
+    )
+    api_token_mock = AsyncMock(return_value=(key_user, api_key))
+
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    kwargs = {"cookie_token": "valid-session-jwt", "session": object()}
+    if header_mode == "bearer":
+        kwargs["bearer_token"] = HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_abcd1234_secret"
+        )
+    else:
+        kwargs["x_api_key"] = "gpustack_abcd1234_secret"
+
+    user = await authenticate_request(request, **kwargs)
+
+    assert user is key_user
+    assert request.state.user is key_user
+    assert request.state.api_key is api_key
+    api_token_mock.assert_awaited_once()
+    cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_mode", ["bearer", "x_api_key"])
+async def test_invalid_explicit_api_key_does_not_fall_back_to_session_cookie(
+    monkeypatch, header_mode
+):
+    """An invalid explicit API key returns 401 rather than falling back to the cookie."""
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not serve as fallback for bad key")
+    )
+    api_token_mock = AsyncMock(return_value=(None, None))
+
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    kwargs = {"cookie_token": "valid-session-jwt", "session": object()}
+    if header_mode == "bearer":
+        kwargs["bearer_token"] = HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_invalid_secret"
+        )
+    else:
+        kwargs["x_api_key"] = "gpustack_invalid_secret"
+
+    with pytest.raises(UnauthorizedException):
+        await authenticate_request(request, **kwargs)
+
+    api_token_mock.assert_awaited_once()
+    cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_api_key_with_session_cookie_uses_session_free_fast_path(monkeypatch):
+    """When an explicit API key is paired with a cookie and no hooks are
+    registered, authenticate_request stays on the session-free fast path."""
+    key_user = _principal_double(id=42)
+    api_key = _api_token_double(id=99, user_id=42)
+
+    def _no_session():
+        raise AssertionError(
+            "async_session() must not be opened on the session-free API key fast path"
+        )
+
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not run when Bearer is present")
+    )
+    api_token_mock = AsyncMock(return_value=(key_user, api_key))
+
+    monkeypatch.setattr("gpustack.api.auth.async_session", _no_session)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    user = await authenticate_request(
+        request,
+        bearer_token=HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_abcd1234_secret"
+        ),
+        cookie_token="valid-session-jwt",
+    )
+
+    assert user is key_user
+    assert request.state.api_key is api_key
+    api_token_mock.assert_awaited_once_with(None, "gpustack_abcd1234_secret")
+    cookie_spy.assert_not_awaited()

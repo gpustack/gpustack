@@ -54,7 +54,7 @@ from gpustack.schemas.links import (
 )
 from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
-from gpustack.utils.command import find_parameter, find_bool_parameter
+from gpustack.utils.command import SGLangPDLaunch, find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
@@ -1249,6 +1249,18 @@ def canonicalize_changed_role_backends(
     return canonical_roles
 
 
+class SGLangRoutingPlan(BaseModel):
+    """Routing dimensions fixed before an ordinary Engine is placed."""
+
+    ranks: PositiveInt
+    attention: bool
+    router: Optional[Literal["native", "legacy", "auto"]]
+
+    @property
+    def native_router(self) -> Optional[bool]:
+        return None if self.router == "auto" else self.router == "native"
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1291,6 +1303,13 @@ class ModelSpecBase(SQLModel, ModelSource):
     )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
+    # Only the placement copy can inherit backend values for command rendering.
+    # Keep them out of model.env, which also controls resource overrides.
+    _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
+    _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
+    _sglang_routing_plan: Optional[SGLangRoutingPlan] = PrivateAttr(default=None)
+    _sglang_pd_launch: Optional[SGLangPDLaunch] = PrivateAttr(default=None)
+
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
     # untouched instead of translating it to /v1/chat/completions. False, the
@@ -2225,6 +2244,13 @@ class ModelInstanceSubordinateWorker(BaseModel):
         default=None, sa_column=Column(Text, nullable=True)
     )
 
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
 
 class DistributedServerCoordinateModeEnum(Enum):
     # DELEGATED means that the subordinate workers' coordinate is by-pass to other framework.
@@ -2276,6 +2302,10 @@ class DPRankPlacement(BaseModel):
         return self
 
 
+SGLangRouterVersion = Literal["0.3.2", "0.1.0"]
+SGLANG_NATIVE_ROUTER_VERSION: SGLangRouterVersion = "0.1.0"
+
+
 class ModelInstanceComponent(BaseModel):
     """A managed task sharing the instance's existing device allocation."""
 
@@ -2287,7 +2317,7 @@ class ModelInstanceComponent(BaseModel):
     ready: Optional[bool] = None
     dp_size: Optional[int] = PydanticField(default=None, ge=1)
     image: Optional[str] = PydanticField(default=None, min_length=1)
-    router_version: Optional[Literal["0.3.2"]] = None
+    router_version: Optional[SGLangRouterVersion] = None
     attempt: int = PydanticField(default=0, ge=0)
     stop_requested: bool = False
     last_restart_time: Optional[datetime] = None
@@ -2317,13 +2347,14 @@ class ModelInstanceComponent(BaseModel):
                 raise ValueError("A serving component requires its API and DP size")
         elif (
             self.api_port is None
-            or self.metrics_port is None
             or self.api_port == self.metrics_port
             or self.dp_size is not None
             or self.image is not None
             or self.router_version is not None
         ):
-            raise ValueError("SMG requires separate API/metrics ports and no DP size")
+            raise ValueError(
+                "SMG requires an API, a distinct optional metrics port and no Engine fields"
+            )
         if self.api_port is None:
             if self.ready is not None:
                 raise ValueError("A headless component cannot report API readiness")
@@ -2368,14 +2399,14 @@ def validate_workload_manifest(workloads: List[ModelInstanceWorkload]) -> None:
         raise ValueError(
             "Component families and rank workloads cannot share a manifest"
         )
-    components = set()
+    components = {}
     for workload in workloads:
         if workload.component is not None:
             component = workload.component
             identity = (workload.worker_id, component.kind)
             if identity in components:
                 raise ValueError("A Worker can own only one component of each kind")
-            components.add(identity)
+            components[identity] = component
             for number in (component.api_port, component.metrics_port):
                 if number is None:
                     continue
@@ -2401,6 +2432,22 @@ def validate_workload_manifest(workloads: List[ModelInstanceWorkload]) -> None:
                 if port in ports:
                     raise ValueError("Rank API ports must be unique on a Worker")
                 ports.add(port)
+    _validate_smg_metrics_ports(components)
+
+
+def _validate_smg_metrics_ports(components) -> None:
+    """Only native sgl-router exposes metrics on its API listener."""
+    for (worker_id, kind), component in components.items():
+        if kind != "sglang_smg":
+            continue
+        engine = components.get((worker_id, "sglang_engine"))
+        native = (
+            engine is not None
+            and engine.api_port is not None
+            and engine.router_version == SGLANG_NATIVE_ROUTER_VERSION
+        )
+        if native != (component.metrics_port is None):
+            raise ValueError("SMG metrics port must match the local Engine's Router")
 
 
 class ModelInstancePreparation(BaseModel):
@@ -2440,7 +2487,7 @@ class ModelInstanceComponentRegistration(BaseModel):
     ready: Optional[bool] = None
     dp_size: Optional[int] = PydanticField(default=None, ge=1)
     image: Optional[str] = None
-    router_version: Optional[Literal["0.3.2"]] = None
+    router_version: Optional[SGLangRouterVersion] = None
     attempt: int = PydanticField(default=0, ge=0, description="Current attempt fence")
 
     @model_validator(mode="after")
@@ -2471,6 +2518,9 @@ class ModelInstanceMemberReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     restart_count: int = PydanticField(ge=0)
+    smg_create_attempt: Optional[int] = PydanticField(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
     workloads: Optional[List[ModelInstanceWorkloadRegistrationItem]] = None
     observations: Optional[List[ModelInstanceWorkloadObservation]] = None
     model_config_snapshot: Optional[ModelConfigSnapshot] = None
@@ -2502,6 +2552,11 @@ class ModelInstanceMemberReport(BaseModel):
 
     @model_validator(mode="after")
     def validate_report(self):
+        if self.smg_create_attempt is not None and any(
+            getattr(self, name) is not None
+            for name in self.model_fields_set - {"restart_count", "smg_create_attempt"}
+        ):
+            raise ValueError("Claim an SMG attempt separately from runtime reports")
         if self.workloads is not None and self.observations is not None:
             raise ValueError("Register workloads or report observations, not both")
         if self.preparation is not None and (
@@ -2572,6 +2627,21 @@ class DistributedServers(BaseModel):
     )
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
+    )
+    # Only the resolved dimensions cross the Worker boundary. Version commands
+    # can contain private environment values and can change after placement.
+    sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
+    )
+    # There is one SMG per instance. Its create claim survives Worker restarts,
+    # including loss of the runtime response before the first RUNNING report.
+    smg_create_attempt: Optional[int] = PydanticField(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
     )
     # After losing their serving paths during maintenance, these API owners
     # must confirm their local readiness before their endpoints rejoin routing.
@@ -2660,6 +2730,14 @@ class ModelInstanceDeploymentMetadata:
 class ModelInstanceBase(SQLModel, ModelSource):
     name: str = Field(index=True, unique=True)
     worker_id: Optional[int] = None
+
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def reject_bool_worker_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("worker_id must be an integer, not a boolean")
+        return value
+
     worker_name: Optional[str] = None
     worker_advertise_address: Optional[str] = None
     worker_ip: Optional[str] = None
@@ -3313,6 +3391,14 @@ def get_engine_version(
         role_backend_field(role, "backend_version", model.backend_version)
         if role is not None
         else model.backend_version
+    )
+
+
+def is_frozen_pd_role(model: ModelSpecBase, role: Optional[str]) -> bool:
+    """A saved role owns its launch inputs even when its entrypoint is empty."""
+    return role is not None and (
+        getattr(model, "_frozen_pd_mode", None) is not None
+        or role in getattr(model, "_frozen_pd_entrypoints", {})
     )
 
 

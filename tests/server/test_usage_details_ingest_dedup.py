@@ -31,12 +31,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.auth import gateway_token_auth
+from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.routes import gateway_metrics
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model
@@ -102,6 +102,7 @@ async def db(monkeypatch):
             Principal,
             ApiKey,
             ModelRoute,
+            ModelRouteTarget,
             Cluster,
             ModelUsage,
             ModelUsageDetails,
@@ -168,6 +169,57 @@ def _capture_flush(monkeypatch):
 
     monkeypatch.setattr(mc, "store_usage_metrics", capture)
     return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "creator, target_model, override, deleted, expected",
+    [
+        (1, 1, "qwen3-0.6b:sql", False, 1),
+        (1, 1, "qwen3-0.6b:other", False, 0),
+        (1, 2, "qwen3-0.6b:sql", False, 0),
+        (2, 1, "qwen3-0.6b:sql", False, 0),
+        (1, 1, "qwen3-0.6b:sql", True, 0),
+    ],
+)
+async def test_usage_matches_the_rewritten_adapter_on_a_shared_route(
+    db, creator, target_model, override, deleted, expected
+):
+    # The gateway reports the selected target's downstream name while the
+    # shared route keeps its public address through a deployment rename.
+    route = ModelRoute(id=1, name="old:sql", created_model_id=creator)
+    db.session.add_all(
+        [
+            route,
+            ModelRouteTarget(
+                route_id=1,
+                route_name=route.name,
+                name="adapter",
+                model_id=target_model,
+                overridden_model_name=override,
+                deleted_at=NOW if deleted else None,
+            ),
+            ModelRouteTarget(
+                route_id=1, route_name=route.name, name="other", model_id=2
+            ),
+        ]
+    )
+    await db.session.commit()
+    await accumulate_gateway_metrics(
+        [_metric(model="qwen3-0.6b:sql", request_id=REQUEST_ID)]
+    )
+    await flush_gateway_metrics()
+
+    for rows in (await _details(db), await _rollups(db)):
+        assert len(rows) == expected
+        if expected:
+            (row,) = rows
+            assert (row.model_route_id, row.model_route_name, row.model_id) == (
+                1,
+                "old:sql",
+                1,
+            )
+            assert (row.prompt_token_count, row.completion_token_count) == (10, 5)
 
 
 @pytest.mark.asyncio
@@ -498,7 +550,7 @@ async def test_a_retried_array_of_reports_is_stored_once(db):
     # plugin sends and the retry of the same batch inside the window.
     app = FastAPI()
     app.include_router(gateway_metrics.router)
-    app.dependency_overrides[gateway_token_auth] = lambda: None
+    app.dependency_overrides[gateway_metrics_token_auth] = lambda: None
     batch = [
         {
             "model": "qwen3-0.6b",

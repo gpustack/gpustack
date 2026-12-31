@@ -811,3 +811,534 @@ async def test_legacy_empty_inventory_fields_allow_current_detail_without_fabric
     assert selected == devices[0].public.id
     assert devices[0].identity is None
     assert not devices[0].public.history_available
+
+
+def _rdma_port(
+    adapter='mlx5_0',
+    port=1,
+    link_layer='InfiniBand',
+    state='ACTIVE',
+    state_code=4,
+    supported_counters=None,
+    rate_gbps=400.0,
+    netdev='ib0',
+    pci_bdf='0000:10:00.0',
+    numa_node=0,
+):
+    from gpustack.schemas.workers import RDMAPortStatus
+
+    return RDMAPortStatus(
+        adapter=adapter,
+        port=port,
+        link_layer=link_layer,
+        state=state,
+        state_code=state_code,
+        phys_state='LinkUp',
+        rate_gbps=rate_gbps,
+        netdev=netdev,
+        pci_bdf=pci_bdf,
+        numa_node=numa_node,
+        supported_counters=(
+            list(supported_counters)
+            if supported_counters is not None
+            else ['link_down', 'pcs_symbol_errors', 'fec_uncorrectable_blocks']
+        ),
+    )
+
+
+def _sample_topology():
+    from gpustack.schemas.workers import TopologyDeviceInfo, WorkerTopology
+
+    return WorkerTopology(
+        manufacturer='NVIDIA',
+        devices=[
+            TopologyDeviceInfo(
+                index=0,
+                bdf='0000:01:00.0',
+                uuid='GPU-0',
+                name='H100',
+                cpu_affinity='0-31',
+                numa_affinity='0',
+                links_count=18,
+                links_active_count=18,
+                degraded=False,
+            ),
+            TopologyDeviceInfo(
+                index=1,
+                bdf='0000:02:00.0',
+                uuid='GPU-1',
+                name='H100',
+                cpu_affinity='32-63',
+                numa_affinity='1',
+                links_count=18,
+                links_active_count=12,
+                degraded=True,
+            ),
+        ],
+        distances=[[0, 10], [10, 0]],
+        tiers=[['self', 'fast'], ['fast', 'self']],
+        labels=[['X', 'NV12'], ['NV12', 'X']],
+        cross_cpu_pairs=[[0, 1]],
+        degraded_pairs=[[0, 1]],
+        gpu_rdma_distances=[[10], [40]],
+        gpu_rdma_tiers=[['switch'], ['cross_cpu']],
+        gpu_rdma_labels=[['PIX'], ['SYS']],
+        collected_at=1730000000.0,
+    )
+
+
+def test_rdma_port_targets_filters_invalid_and_ambiguous_ports():
+    from gpustack.monitoring.resources import rdma_port_targets
+
+    worker = _worker()
+    worker.status.rdma_ports = [
+        _rdma_port(adapter='', port=1, link_layer='InfiniBand'),
+        _rdma_port(adapter='   ', port=1, link_layer='InfiniBand'),
+        _rdma_port(adapter='mlx5_bad', port=0, link_layer='InfiniBand'),
+        _rdma_port(adapter='mlx5_neg', port=-1, link_layer='Ethernet'),
+        _rdma_port(adapter='mlx5_nolayer', port=1, link_layer=''),
+        _rdma_port(adapter='mlx5_dup', port=1, link_layer='InfiniBand'),
+        _rdma_port(adapter='mlx5_dup', port=1, link_layer='Ethernet'),
+        _rdma_port(adapter='mlx5_0', port=1, link_layer='InfiniBand'),
+        _rdma_port(
+            adapter='mlx5_0',
+            port=2,
+            link_layer='Ethernet',
+            supported_counters=['link_down'],
+        ),
+    ]
+    ports, targets = rdma_port_targets(worker)
+    assert [(p.adapter, p.port, p.link_layer) for p in ports] == [
+        ('mlx5_0', 1, 'InfiniBand'),
+        ('mlx5_0', 2, 'Ethernet'),
+    ]
+    assert [(t.adapter, t.port, t.link_layer) for t in targets] == [
+        ('mlx5_0', '1', 'InfiniBand'),
+        ('mlx5_0', '2', 'Ethernet'),
+    ]
+    assert targets[1].supported_counters == frozenset({'link_down'})
+
+
+def test_rdma_port_targets_enforces_max_resource_targets():
+    from gpustack.monitoring import hardware
+    from gpustack.monitoring.resources import rdma_port_targets
+
+    worker = _worker()
+    worker.status.rdma_ports = [
+        _rdma_port(adapter=f'mlx5_{i}', port=1)
+        for i in range(hardware.MAX_RESOURCE_TARGETS + 1)
+    ]
+    with pytest.raises(InvalidException):
+        rdma_port_targets(worker)
+
+
+@pytest.mark.asyncio
+async def test_collect_resource_metrics_short_circuits_rdma_when_zero_ports(
+    monkeypatch,
+):
+    from gpustack.monitoring import resources
+    from gpustack.monitoring.catalog import RDMA_HARDWARE_KEYS
+
+    worker = _worker()
+    worker.status.rdma_ports = []
+    calls = []
+
+    async def query(client, url, expr, *args):
+        calls.append(expr)
+        return []
+
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'prometheus_url', lambda: 'http://prom'
+    )
+    monkeypatch.setattr(resources.hardware.prometheus_query, 'query_range', query)
+    monkeypatch.setattr(resources.hardware.prometheus_query, 'query_instant', query)
+
+    result = await resources.collect_resource_metrics(
+        worker, [], window_seconds=300, client=object()
+    )
+    assert result.rdma_ports == []
+    assert not any('worker_rdma_' in expr for expr in calls)
+    for key in RDMA_HARDWARE_KEYS:
+        assert result.metrics[key].status == 'not_applicable'
+        assert result.metrics[key].reason == 'role_not_applicable'
+        assert result.metrics[key].measurement_scope == 'rdma_port'
+
+
+@pytest.mark.asyncio
+async def test_collect_resource_metrics_short_circuits_rdma_for_selected_gpu(
+    monkeypatch,
+):
+    from gpustack.monitoring import resources
+    from gpustack.monitoring.catalog import RDMA_HARDWARE_KEYS
+
+    worker = _worker()
+    worker.status.rdma_ports = [_rdma_port()]
+    calls = []
+
+    async def query(client, url, expr, *args):
+        calls.append(expr)
+        return []
+
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'prometheus_url', lambda: 'http://prom'
+    )
+    monkeypatch.setattr(resources.hardware.prometheus_query, 'query_range', query)
+    monkeypatch.setattr(resources.hardware.prometheus_query, 'query_instant', query)
+
+    devices = resources.inventory_devices(worker)
+    result = await resources.collect_resource_metrics(
+        worker,
+        devices,
+        device_id=devices[0].public.id,
+        window_seconds=300,
+        client=object(),
+    )
+    assert result.rdma_ports == []
+    assert not any('worker_rdma_' in expr for expr in calls)
+    for key in RDMA_HARDWARE_KEYS:
+        assert result.metrics[key].status == 'not_applicable'
+        assert result.metrics[key].reason == 'role_not_applicable'
+
+
+@pytest.mark.asyncio
+async def test_collect_resource_metrics_merges_rdma_concurrently_and_preserves_statuses(
+    monkeypatch,
+):
+    import asyncio
+    from gpustack.monitoring import resources
+
+    worker = _worker()
+    worker.status.rdma_ports = [
+        _rdma_port(
+            adapter='mlx5_0',
+            port=1,
+            link_layer='InfiniBand',
+            supported_counters=['link_down', 'pcs_symbol_errors'],
+        ),
+        _rdma_port(
+            adapter='mlx5_1',
+            port=1,
+            link_layer='Ethernet',
+            supported_counters=['link_down'],
+        ),
+    ]
+    range_calls = []
+    instant_calls = []
+    history_started = asyncio.Event()
+    rdma_started = asyncio.Event()
+    both_concurrent = False
+
+    original_collect_history = resources.hardware._collect_all_history
+    original_collect_rdma = resources.hardware.collect_rdma_metrics
+
+    async def spy_history(*args, **kwargs):
+        nonlocal both_concurrent
+        history_started.set()
+        try:
+            await asyncio.wait_for(rdma_started.wait(), timeout=0.5)
+            both_concurrent = True
+        except asyncio.TimeoutError:
+            pass
+        return await original_collect_history(*args, **kwargs)
+
+    async def spy_rdma(*args, **kwargs):
+        rdma_started.set()
+        await asyncio.wait_for(history_started.wait(), timeout=0.5)
+        return await original_collect_rdma(*args, **kwargs)
+
+    base_labels = {
+        'worker_id': '7',
+        'worker_uuid': 'server-worker',
+        'owner_principal_id': '17',
+    }
+
+    async def fake_instant(client, url, expr, at):
+        instant_calls.append(expr)
+        if 'worker_rdma_port_state' in expr:
+            return [
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '4'],
+                },
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'value': [at, '1'],
+                },
+            ]
+        if 'worker_rdma_link_down_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'value': [at, '0'],
+                },
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'value': [at, '3'],
+                },
+            ]
+        return []
+
+    async def fake_range(client, url, expr, start, end, step):
+        range_calls.append(expr)
+        if 'worker_rdma_link_down_total' in expr:
+            return [
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_0',
+                        'port': '1',
+                        'link_layer': 'InfiniBand',
+                    },
+                    'values': [[start, '0'], [end, '0']],
+                },
+                {
+                    'metric': {
+                        **base_labels,
+                        'adapter': 'mlx5_1',
+                        'port': '1',
+                        'link_layer': 'Ethernet',
+                    },
+                    'values': [[start, '0'], [end, '0.01']],
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'prometheus_url', lambda: 'http://prom'
+    )
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'query_instant', fake_instant
+    )
+    monkeypatch.setattr(resources.hardware.prometheus_query, 'query_range', fake_range)
+    monkeypatch.setattr(resources.hardware, '_collect_all_history', spy_history)
+    monkeypatch.setattr(resources.hardware, 'collect_rdma_metrics', spy_rdma)
+
+    result = await resources.collect_resource_metrics(
+        worker, [], window_seconds=300, client=object()
+    )
+    assert both_concurrent
+    assert result.available is True
+    assert len(result.rdma_ports) == 2
+    assert not any('worker_rdma_port_state' in expr for expr in range_calls)
+    assert any('worker_rdma_port_state' in expr for expr in instant_calls)
+    assert result.metrics['rdma_port_state'].status == 'available'
+    assert result.metrics['rdma_port_state'].series == []
+    assert [s.value for s in result.metrics['rdma_port_state'].summaries] == [4.0, 1.0]
+
+    # Real 0 is preserved as available with sample_count=0.0.
+    link_down = result.metrics['rdma_link_down']
+    assert link_down.status == 'available'
+    assert [s.sample_count for s in link_down.summaries] == [0.0, 3.0]
+    assert len(link_down.series) == 2
+
+    # Supported on mlx5_0 (no Prometheus rows) + unsupported on mlx5_1 -> no_data, not 0.
+    pcs = result.metrics['rdma_pcs_symbol_errors']
+    assert pcs.status == 'no_data'
+    assert pcs.summaries[0].value is None
+    assert pcs.summaries[0].sample_count is None
+
+    # Unsupported on all ports -> unsupported with zero Prometheus queries.
+    fec_uncorr = result.metrics['rdma_fec_uncorrectable_blocks']
+    assert fec_uncorr.status == 'unsupported'
+    assert fec_uncorr.reason == 'metric_not_provided'
+    assert not any(
+        'worker_rdma_fec_uncorrectable_blocks_total' in expr
+        for expr in (*instant_calls, *range_calls)
+    )
+
+
+@pytest.mark.asyncio
+async def test_collect_resource_metrics_rdma_passes_fixed_window_query_interval(
+    monkeypatch,
+):
+    from gpustack.monitoring import resources
+
+    worker = _worker()
+    worker.status.rdma_ports = [_rdma_port(supported_counters=['link_down'])]
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'prometheus_url', lambda: 'http://prom'
+    )
+    monkeypatch.setattr(resources.hardware, '_collect_all_history', AsyncMock())
+    rdma_mock = AsyncMock(return_value={})
+    monkeypatch.setattr(resources.hardware, 'collect_rdma_metrics', rdma_mock)
+
+    start, end = 1730000000.25, 1730000040.75
+    await resources.collect_resource_metrics(
+        worker, [], window_seconds=300, start=start, end=end, client=object()
+    )
+    kwargs = rdma_mock.await_args.kwargs
+    assert kwargs['not_before'] == start
+    assert kwargs['query_interval'].start == 1730000000.25
+    assert kwargs['query_interval'].end == 1730000040.749
+
+
+@pytest.mark.asyncio
+async def test_collect_resource_metrics_rdma_handles_prometheus_unavailable(
+    monkeypatch,
+):
+    from gpustack.monitoring import resources
+
+    worker = _worker()
+    worker.status.rdma_ports = [_rdma_port(supported_counters=['link_down'])]
+    monkeypatch.setattr(
+        resources.hardware.prometheus_query, 'prometheus_url', lambda: None
+    )
+    result = await resources.collect_resource_metrics(
+        worker, [], window_seconds=300, client=object()
+    )
+    assert result.reason == 'prometheus_unavailable'
+    assert len(result.rdma_ports) == 1
+    assert result.metrics['rdma_link_down'].status == 'query_error'
+    assert result.metrics['rdma_link_down'].reason == 'prometheus_unavailable'
+    assert result.metrics['rdma_fec_uncorrectable_blocks'].status == 'unsupported'
+    assert (
+        result.metrics['rdma_fec_uncorrectable_blocks'].reason == 'metric_not_provided'
+    )
+
+
+@pytest.mark.asyncio
+async def test_worker_detail_projects_topology_and_rdma_ports_while_gpu_detail_omits_them(
+    monkeypatch,
+):
+    from datetime import datetime, timezone
+    from gpustack.routes import resource_monitoring as routes
+    from gpustack.schemas.clusters import Cluster
+
+    worker = _worker()
+    worker.status.gpu_devices[0].core.total = 80
+    worker.status.topology = _sample_topology()
+    worker.status.rdma_ports = [_rdma_port()]
+    for name, value in dict(
+        hostname='worker',
+        ip='192.0.2.7',
+        ifname='eth0',
+        port=10150,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    ).items():
+        setattr(worker, name, value)
+
+    gpu = SimpleNamespace(
+        id='gpu-7',
+        worker_id=7,
+        index=8,
+        uuid='GPU-private',
+        device_chip_index=2,
+        owner_principal_id=17,
+    )
+    monkeypatch.setattr(routes.Worker, 'one_by_id', AsyncMock(return_value=worker))
+    monkeypatch.setattr(routes.GPUDevice, 'one_by_id', AsyncMock(return_value=gpu))
+    monkeypatch.setattr(
+        routes.Cluster,
+        'one_by_id',
+        AsyncMock(return_value=Cluster(id=1, name='cluster', owner_principal_id=17)),
+    )
+    from gpustack.policies.resource_view import Allocated
+
+    monkeypatch.setattr(
+        routes.worker_routes,
+        '_lookup_allocated',
+        AsyncMock(return_value=Allocated(ram=0, vram={})),
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    )
+
+    worker_detail = await routes._detail(session, _context(), 7, gpu=False)
+    assert worker_detail.topology is not None
+    assert worker_detail.topology.manufacturer == 'NVIDIA'
+    assert worker_detail.topology.degraded_pairs == [[0, 1]]
+    assert len(worker_detail.rdma_ports) == 1
+    assert worker_detail.rdma_ports[0].adapter == 'mlx5_0'
+    assert worker_detail.worker.status.topology is None
+    # ORM worker.status.topology remains intact.
+    assert worker.status.topology is not None
+    assert worker_detail.topology is not worker.status.topology
+
+    selected_gpu_detail = await routes._detail(
+        session,
+        _context(),
+        7,
+        gpu=False,
+        device_id=worker_detail.devices[0].id,
+    )
+    assert selected_gpu_detail.topology is None
+    assert selected_gpu_detail.rdma_ports == []
+
+    gpu_detail = await routes._detail(session, _context(), 'gpu-7', gpu=True)
+    assert gpu_detail.topology is None
+    assert gpu_detail.rdma_ports == []
+
+
+@pytest.mark.asyncio
+async def test_worker_public_and_watch_events_strip_topology_without_mutating_orm(
+    monkeypatch,
+):
+    from datetime import datetime, timezone
+    from gpustack.policies.resource_view import Allocated
+    from gpustack.routes import workers as worker_routes
+    from gpustack.schemas.workers import WorkerPublic
+    from gpustack.server.bus import Event, EventType
+
+    worker = _worker()
+    worker.status.gpu_devices[0].core.total = 80
+    worker.status.topology = _sample_topology()
+    worker.status.rdma_ports = [_rdma_port()]
+    for name, value in dict(
+        hostname='worker',
+        ip='192.0.2.7',
+        ifname='eth0',
+        port=10150,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    ).items():
+        setattr(worker, name, value)
+
+    for me in (False, True):
+        public = worker_routes.to_worker_public(worker, me, Allocated(ram=0, vram={}))
+        assert public.me is (True if me else None)
+        assert public.status.topology is None
+        assert len(public.status.rdma_ports) == 1
+        assert worker.status.topology is not None
+        assert worker.status.topology.manufacturer == 'NVIDIA'
+
+    monkeypatch.setattr(
+        worker_routes,
+        '_lookup_allocated',
+        AsyncMock(return_value=Allocated(ram=128, vram={8: 64})),
+    )
+    for event_type in (EventType.CREATED, EventType.UPDATED, EventType.DELETED):
+        pub_copy = WorkerPublic.model_validate(worker)
+        assert pub_copy.status.topology is not None
+        event = Event(type=event_type, data=pub_copy, id=worker.id)
+        await worker_routes._inject_allocated_into_event(event)
+        assert event.data.status.topology is None
+        assert worker.status.topology is not None
+
+    _, label_transform = worker_routes._worker_label_watch({}, {}, {})
+    for event_type in (EventType.CREATED, EventType.UPDATED, EventType.DELETED):
+        pub_copy = WorkerPublic.model_validate(worker)
+        event = Event(type=event_type, data=pub_copy, id=worker.id)
+        await label_transform(event)
+        assert event.data.status.topology is None
+        assert worker.status.topology is not None

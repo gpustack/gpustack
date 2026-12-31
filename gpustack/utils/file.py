@@ -5,10 +5,11 @@ import re
 import shutil
 import asyncio
 from pathlib import Path
-from typing import Callable, List
+from typing import Callable, List, Optional, Sequence, Union
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from gpustack.utils import platform
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -143,10 +144,115 @@ async def check_with_retries(checker: Callable, timeout: int = 30, interval: int
             await asyncio.sleep(interval)
 
 
-def delete_path(path: str):
+def _normalize_allowed_bases(
+    allowed_base_dir: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+) -> List[Path]:
+    raw_bases = (
+        [allowed_base_dir]
+        if isinstance(allowed_base_dir, (str, os.PathLike))
+        else list(allowed_base_dir)
+    )
+    resolved_bases: List[Path] = []
+    for base in raw_bases:
+        try:
+            resolved_base = resolve_safe_path(base)
+        except PathSecurityError:
+            continue
+        if resolved_base not in resolved_bases:
+            resolved_bases.append(resolved_base)
+    return resolved_bases
+
+
+def _is_resolved_strictly_within_any_base(
+    path: str, resolved_bases: Sequence[Path]
+) -> bool:
+    if not path or "\x00" in path or not os.path.isabs(path):
+        return False
+    try:
+        resolved_path = resolve_safe_path(path)
+    except PathSecurityError:
+        return False
+    if resolved_path in resolved_bases:
+        return False
+    return any(
+        resolved_path.is_relative_to(base) and resolved_path != base
+        for base in resolved_bases
+    )
+
+
+def _is_deletable_entry_within_bases(path: str, resolved_bases: Sequence[Path]) -> bool:
+    """Return whether ``path`` refers to an absolute entry strictly inside one of ``resolved_bases``.
+
+    For symlinks, this validates the link's own parent directory rather than
+    following the link target so an in-tree symlink can still be unlinked
+    without traversing outside ``resolved_bases``. Symlinks that themselves
+    resolve to one of ``resolved_bases`` (such as a symlinked source cache root)
+    are never unlinked.
     """
-    Delete a file or directory. If the path is a symbolic link, it will delete the target path.
+    if not path or "\x00" in path or not os.path.isabs(path) or not resolved_bases:
+        return False
+    if os.path.islink(path):
+        stripped = path.rstrip("/\\")
+        if not stripped:
+            return False
+        link_path = Path(stripped)
+        if link_path.name in ("", ".", ".."):
+            return False
+        try:
+            resolved_target = resolve_safe_path(os.path.realpath(path))
+            if resolved_target in resolved_bases:
+                return False
+        except PathSecurityError:
+            # Allow unlinking dangling or cyclic symlinks that live inside a base.
+            pass
+        for resolved_base in resolved_bases:
+            try:
+                resolved_parent = resolve_safe_path(
+                    link_path.parent,
+                    base_dir=resolved_base,
+                    allow_base_itself=True,
+                )
+            except PathSecurityError:
+                continue
+            entry = resolved_parent / link_path.name
+            if (
+                entry.is_relative_to(resolved_base)
+                and entry != resolved_base
+                and entry not in resolved_bases
+            ):
+                return True
+        return False
+    return _is_resolved_strictly_within_any_base(path, resolved_bases)
+
+
+def delete_path(
+    path: str,
+    allowed_base_dir: Optional[
+        Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]]
+    ] = None,
+):
     """
+    Delete a file or directory. If the path is a symbolic link, it will delete the target path
+    when that target is permitted by ``allowed_base_dir`` (if provided).
+    """
+    resolved_bases: Optional[List[Path]] = None
+    if allowed_base_dir is not None:
+        resolved_bases = _normalize_allowed_bases(allowed_base_dir)
+        if not resolved_bases:
+            logger.warning(
+                "Skipping deletion of %s: invalid allowed base directory %s",
+                path,
+                allowed_base_dir,
+            )
+            return
+        if not _is_deletable_entry_within_bases(path, resolved_bases):
+            logger.warning(
+                "Skipping deletion of path outside allowed directories %s: %s",
+                [str(base) for base in resolved_bases],
+                path,
+            )
+            return
+
     if not os.path.lexists(path):
         return
 
@@ -154,13 +260,33 @@ def delete_path(path: str):
         target_path = os.path.realpath(path)
         os.unlink(path)
         if os.path.lexists(target_path):
-            delete_path(target_path)
+            if resolved_bases is not None:
+                if not _is_resolved_strictly_within_any_base(
+                    target_path, resolved_bases
+                ):
+                    logger.warning(
+                        "Unlinked symlink %s without deleting target outside %s: %s",
+                        path,
+                        [str(base) for base in resolved_bases],
+                        target_path,
+                    )
+                    return
+            delete_path(target_path, allowed_base_dir=allowed_base_dir)
     elif os.path.isfile(path):
         os.remove(path)
     elif os.path.isdir(path):
         for item in os.scandir(path):
-            delete_path(item.path)
-        shutil.rmtree(path)
+            delete_path(item.path, allowed_base_dir=allowed_base_dir)
+        if resolved_bases is not None:
+            try:
+                os.rmdir(path)
+            except OSError:
+                logger.warning(
+                    "Directory %s not removed because preserved entries remain",
+                    path,
+                )
+        else:
+            shutil.rmtree(path)
 
 
 def getsize(path: str) -> int:

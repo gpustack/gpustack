@@ -1,7 +1,9 @@
 # Default values for gpustack.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
-debug: false
+# Leave null to manage the Server log level in Settings. Workers default to
+# false. An explicit true or false configures both components at deployment.
+debug: null
 # registrationToken is used to authenticate workers with the server.
 # If null, a random 32-character token is generated on first install and reused on upgrades.
 registrationToken: null
@@ -87,6 +89,9 @@ image:
   tag: null
   pullPolicy: IfNotPresent
 logging:
+  # Collect this release's logs with a namespace Role and send the redacted
+  # output to the Server's Settings-managed exporter. Requires server.enabled.
+  managedExport: false
   # Full OTLP/HTTP logs URL, including /v1/logs. Empty disables export.
   endpoint: ""
   # RE2 patterns to replace with *** in exported log bodies, stack traces, and paths.
@@ -104,6 +109,8 @@ logging:
     key: ca.crt
 tracing:
   enabled: true
+  # Keep built-in Tempo and send a copy to the Settings-managed exporter.
+  managedExport: false
   # External OTLP/gRPC host:port. Takes precedence over built-in Tempo.
   # Worker-only releases can use the Server's authenticated built-in ingest API.
   endpoint: ""
@@ -224,6 +231,9 @@ server:
     # new random value is produced on every sync; set a static `password` here
     # to pin it.
     password: null
+  # Existing Secret containing GPUSTACK_SYSTEM_SETTINGS_KEY for online
+  # credentials. Only the Server container receives the key.
+  settingsKeySecretName: ""
   environmentConfig: {}
   # Extra volume mounts for the server container. Use together with
   # `extraVolumes` to mount additional files into the server pod, e.g. a
@@ -254,8 +264,12 @@ server:
   # to disable a probe. The server only starts serving HTTP after DB migrations
   # and init complete, so the startupProbe (up to ~300s here) guards the
   # slow-start window before livenessProbe takes over — increase its
-  # `failureThreshold` for slow/remote databases. Ports refer to the container's
-  # named `http` port.
+  # `failureThreshold` for slow/remote databases. `/readyz` answers 503 while the
+  # server cannot reach the database, which takes the pod out of the Services
+  # without restarting it; `/healthz` never checks the database, so a database
+  # outage does not restart every replica. Keep the readiness `timeoutSeconds` at
+  # 2 or more: the database check itself takes up to 1.5s. Ports refer to the
+  # container's named `http` port.
   startupProbe:
     httpGet:
       path: /healthz
@@ -283,6 +297,11 @@ server:
     successThreshold: 1
 clusterDomain: cluster.local
 gateway:
+  # Manual Watch isolation for servers that do not isolate the /v2 route
+  # themselves (the server's gateway_watch_isolation=auto does from Higress
+  # 2.2.8 on). Requires the bundled Higress gateway with the Istio API enabled.
+  watchIsolation:
+    enabled: false
   # IngressClass name for the Higress gateway; GPUStack checks if it exists in the cluster to enable in-cluster gateway mode
   ingressClassname: higress
   # Namespace where the Higress gateway pods run. Leave empty when the bundled
@@ -434,7 +453,9 @@ worker:
   #   nvidia    - NVIDIA GPU; uses global.manufacturers.nvidia.runtimeName (default "nvidia")
   #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
-  #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and /usr/local/Ascend/ascend-toolkit
+  #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and
+  #               /usr/local/Ascend/ascend-toolkit, and uses
+  #               global.manufacturers.ascend.runtimeName (default "ascend")
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex

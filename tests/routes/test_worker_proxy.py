@@ -1034,6 +1034,32 @@ def _proxy_request(body: ScriptedBody):
     return request, close_threads
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type,expected_chunks",
+    [("application/json", 2), ("text/event-stream; charset=utf-8", 17)],
+)
+async def test_proxy_batches_buffered_response_bytes_except_sse(
+    content_type, expected_chunks
+):
+    payload = b"x" * (16 * 1024) + b"\n"
+
+    async def iter_chunked(size):
+        for offset in range(0, len(payload), size):
+            yield payload[offset : offset + size]
+
+    request, _ = _proxy_request(ScriptedBody([]))
+    upstream = request.app.state.http_client.request.return_value
+    upstream.headers["content-type"] = content_type
+    upstream.content.iter_chunked = iter_chunked
+
+    response = await worker_proxy.proxy("v1/chat/completions", request)
+    chunks = await _collect(response.body_iterator)
+
+    assert b"".join(chunks) == payload
+    assert len(chunks) == expected_chunks
+
+
 async def _proxy_stream(body: ScriptedBody):
     request, close_threads = _proxy_request(body)
     response = await worker_proxy.proxy("v1/chat/completions", request)
@@ -1494,8 +1520,8 @@ async def test_tunnel_model_resolver_checks_identity_and_releases_session(
         ):
             assert exc.value.status_code == {
                 'unbound_system': 403,
-                'stale_cluster_binding': 404 if kind == 'sglang_engine' else 403,
-            }.get(case, 404)
+                'stale_cluster_binding': 503 if kind == 'sglang_engine' else 403,
+            }.get(case, 503)
     assert closed == ([] if case == 'user' else [True])
 
 
@@ -1530,7 +1556,7 @@ async def test_legacy_header_checks_visibility_before_rejecting_managed_instance
         await utils.resolve_instance_address_from_model_header(
             {utils.router_header_key: 'model-1-7.static'}
         )
-    assert error.value.status_code == 404
+    assert error.value.status_code == 503
     authenticate.assert_awaited_once()
     visibility.assert_awaited_once()
     worker_lookup.assert_not_awaited()
@@ -1689,7 +1715,7 @@ async def test_tunnel_hides_invisible_model_state(
         assert headers.startswith(b'HTTP/1.1 403 ')
         assert body == b'System principal has no cluster scope'
     else:
-        assert headers.startswith(b'HTTP/1.1 404 ')
+        assert headers.startswith(b'HTTP/1.1 503 ')
         assert body == b'Model destination not found'
     resolve.assert_not_called()
     worker_lookup.assert_not_awaited()
@@ -2195,11 +2221,15 @@ async def test_component_proxy_preserves_native_unicode_body(component, chunked)
                     'Content-Type': 'application/json',
                     'X-Data-Parallel-Rank': '9',
                     'X-SMG-Routing-Key': 'conversation-123',
+                    'X-Session-Id': 'router-session',
+                    'Session-Id': 'gateway-session',
                 },
             )
     assert response.status_code == 200
     data, headers, sent = received[0]
     assert headers['x-smg-routing-key'] == 'conversation-123'
+    assert headers['x-session-id'] == 'router-session'
+    assert headers['session-id'] == 'gateway-session'
     assert data == payload
     assert headers['x-data-parallel-rank'] == '9'
     assert sent == raw
@@ -2664,3 +2694,132 @@ async def test_worker_proxy_routing_middleware_resolves_target(
         }
     else:
         assert response.json()["code"] == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [
+        # Another replica can serve these, so the gateway has to be able to
+        # re-select.
+        ("POST", "/v1/chat/completions", 503),
+        ("POST", "/v1/videos", 503),
+        ("POST", "/v1/videos/sync", 503),
+        ("GET", "/v1/models?limit=1", 503),
+        # A video job is lost together with the instance that created it.
+        ("GET", "/v1/videos/job-1", 404),
+        ("GET", "/v1/videos/job-1?source=playground", 404),
+        ("GET", "/v1/videos/job-1/content", 404),
+        ("DELETE", "/v1/videos/job-1", 404),
+    ],
+)
+async def test_tunnel_request_to_a_removed_instance_is_retryable(
+    monkeypatch, method, path, expected_status
+):
+    from types import SimpleNamespace
+    from gpustack.gateway import utils
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.schemas.principals import PrincipalType
+    from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
+    from tests.utils.mock import mock_async_session
+
+    monkeypatch.setattr(utils, "async_session", lambda: mock_async_session())
+    monkeypatch.setattr(
+        "gpustack.api.auth.authenticate_worker_by_request_headers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=9,
+                kind=PrincipalType.SYSTEM,
+                is_admin=False,
+                worker=None,
+                cluster=SimpleNamespace(id=11, owner_principal_id=20),
+            )
+        ),
+    )
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=None))
+    connections = Mock()
+    proxy = HTTPSProxyServer(
+        "127.0.0.1",
+        0,
+        connections,
+        header_router=utils.resolve_instance_address_from_model_header,
+    )
+    async with await asyncio.start_server(
+        proxy._handle_client, "127.0.0.1", 0
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with AsyncClient(
+            proxy=f"http://127.0.0.1:{port}", trust_env=False
+        ) as client:
+            response = await client.request(
+                method,
+                f"http://10.0.0.2:40000{path}",
+                headers={router_header_key: "model-1-7.static"},
+            )
+    assert response.status_code == expected_status
+    connections.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_strips_credentials_and_internal_headers_from_backend():
+    """The worker relay must not forward worker auth tokens, client credentials,
+    hop-by-hop headers, or GPUStack internal headers to the inference backend."""
+    app = FastAPI()
+    app.include_router(worker_proxy.router)
+    app.dependency_overrides[worker_proxy_auth] = lambda: None
+    app.state.worker_ip_getter = lambda: "127.0.0.1"
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(
+        return_value=ModelInstanceEndpoint(
+            model_id=1, instance_id=7, worker_id=1, port=40007
+        )
+    )
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "application/json"},
+        content=SimpleNamespace(iter_chunked=lambda _size: ScriptedBody([(0, b"{}")])),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen3"},
+            headers={
+                "Authorization": "Bearer worker-secret-token",
+                "Cookie": "gpustack_session=leaked-jwt",
+                "X-API-Key": "gpustack_leaked_key",
+                "Proxy-Authorization": "Basic cHJveHk=",
+                "X-GPUStack-Auth-Token": "gateway-token",
+                "X-GPUStack-Gateway-Hop": "hop-marker",
+                router_header_key: "model-1-7.static",
+                "Connection": "X-Hop-Secret",
+                "X-Hop-Secret": "drop-me",
+                "X-Request-Id": "req-1",
+                "X-SMG-Routing-Key": "conv-1",
+                "X-Data-Parallel-Rank": "2",
+            },
+        )
+
+    assert response.status_code == 200
+    sent_headers = session.request.await_args.kwargs["headers"]
+    sent_lower = {k.lower(): v for k, v in sent_headers.items()}
+    assert sent_lower["x-request-id"] == "req-1"
+    assert sent_lower["x-smg-routing-key"] == "conv-1"
+    assert sent_lower["x-data-parallel-rank"] == "2"
+    for forbidden in (
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "proxy-authorization",
+        "x-gpustack-auth-token",
+        "x-gpustack-gateway-hop",
+        "x-gpustack-model-instance",
+        "x-hop-secret",
+    ):
+        assert forbidden not in sent_lower

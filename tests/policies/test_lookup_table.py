@@ -993,7 +993,7 @@ async def test_ram_refusal_preserves_resource_summary_and_all_worker_reasons(
     summary = "The model requires approximately 16.1 GiB of VRAM and 8.25 GiB of RAM."
     assert message.count(summary) == 1
     assert "at least 17.89 GiB of total VRAM" in message
-    assert "each GPU needs 90% of allocatable VRAM" in message
+    assert "each GPU needs at least 90% of its total VRAM allocatable" in message
     assert "The current available GPU only has" in message
     for worker in workers:
         reason = (

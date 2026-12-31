@@ -1,9 +1,11 @@
-"""The two-valued ``status_code`` on the usage-detail audit row.
+"""The ``status_code`` on the usage-detail audit row.
 
-Ingest classifies every report as ``200`` (succeeded) or ``500`` (did not).
-A report that carries a code is believed unless it is outside the pair; one
-that carries none is classified from ``completed``, which is what the
-migration's backfill does for pre-existing rows — so old and new rows agree.
+Ingest normalizes any 2xx the gateway saw to ``200`` (succeeded) and keeps a
+reported 4xx / 5xx as that HTTP status (failed). A reported code that is
+neither 2xx nor 4xx/5xx (1xx, 3xx, or outside HTTP's range) cannot be a
+success and is recorded as ``500``. Only a report carrying no code is
+classified from ``completed``, which is what the migration's backfill does
+for pre-existing rows, so old and new rows agree.
 """
 
 from contextlib import asynccontextmanager
@@ -19,7 +21,7 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
-from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_ERROR,
     USAGE_STATUS_OK,
@@ -49,13 +51,22 @@ def _metric(**overrides):
         (None, False, USAGE_STATUS_ERROR),
         (200, False, USAGE_STATUS_OK),
         (204, False, USAGE_STATUS_OK),
-        (429, True, USAGE_STATUS_ERROR),
-        (500, True, USAGE_STATUS_ERROR),
-        (404, True, USAGE_STATUS_ERROR),
-        (502, False, USAGE_STATUS_ERROR),
+        (429, True, 429),
+        (500, True, 500),
+        (404, True, 404),
+        (502, False, 502),
+        (503, False, 503),
+        (400, False, 400),
+        (599, True, 599),
+        (302, True, USAGE_STATUS_ERROR),
+        (302, False, USAGE_STATUS_ERROR),
+        (399, False, USAGE_STATUS_ERROR),
+        (99, True, USAGE_STATUS_ERROR),
+        (100, True, USAGE_STATUS_ERROR),
+        (600, False, USAGE_STATUS_ERROR),
     ],
 )
-def test_status_code_is_two_valued(reported, completed, expected):
+def test_status_code_keeps_a_reported_failure(reported, completed, expected):
     assert _resolve_status_code(_metric(status_code=reported, completed=completed)) == (
         expected
     )
@@ -112,19 +123,53 @@ async def session(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reported,completed,expected",
+    "reported,completed,expected_status,expected_completed",
     [
-        (None, True, USAGE_STATUS_OK),
-        (None, False, USAGE_STATUS_ERROR),
-        (200, False, USAGE_STATUS_OK),
-        (404, True, USAGE_STATUS_ERROR),
+        (None, True, USAGE_STATUS_OK, True),
+        (None, False, USAGE_STATUS_ERROR, False),
+        (200, True, USAGE_STATUS_OK, True),
+        (200, False, USAGE_STATUS_OK, False),
+        (204, True, USAGE_STATUS_OK, True),
+        (404, True, 404, False),
+        (500, True, 500, False),
+        (503, False, 503, False),
+        (302, True, USAGE_STATUS_ERROR, False),
     ],
 )
 async def test_status_code_lands_on_the_audit_row(
-    session, reported, completed, expected
+    session, reported, completed, expected_status, expected_completed
 ):
     await store_usage_metrics([], [_metric(status_code=reported, completed=completed)])
 
     (row,) = (await session.exec(select(ModelUsageDetails))).all()
-    assert row.status_code == expected
-    assert row.completed is completed
+    assert row.status_code == expected_status
+    assert row.completed is expected_completed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", list(OperationEnum))
+async def test_failed_upstream_reports_are_incomplete_for_every_operation(
+    session, operation
+):
+    # Gateway plugins classify failures differently by operation (e.g. image
+    # generation reports completed=false while token operations report it as
+    # true on an upstream 500). Ingest enforces one outcome for all of them.
+    await store_usage_metrics(
+        [],
+        [
+            _metric(
+                status_code=500,
+                completed=True,
+                operation=operation,
+                request_id=f"failed-{operation.value}",
+            )
+        ],
+    )
+
+    (row,) = (await session.exec(select(ModelUsageDetails))).all()
+    assert row.operation == operation
+    assert row.status_code == 500
+    assert row.completed is False
+    assert row.prompt_token_count == 0
+    assert row.completion_token_count == 0
+    assert row.media_count == 0

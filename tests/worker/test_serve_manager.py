@@ -2178,7 +2178,10 @@ def test_reap_confirmation_skips_when_authoritative_fetch_still_has_instance():
     # Cache read plus exactly one authoritative confirmation fetch.
     assert clientset.model_instances.list.call_count == 2
     confirm_call = clientset.model_instances.list.call_args_list[1]
-    assert confirm_call.kwargs.get("params") == {"page": -1}
+    assert confirm_call.kwargs.get("params") == {
+        "assigned_worker_id": 1,
+        "page": -1,
+    }
     assert confirm_call.kwargs.get("use_cache") is False
 
 
@@ -2271,8 +2274,24 @@ def test_ghost_in_cache_reaped_when_backstop_interval_elapsed():
     # Cache read plus the forced authoritative fetch.
     assert clientset.model_instances.list.call_count == 2
     confirm_call = clientset.model_instances.list.call_args_list[1]
-    assert confirm_call.kwargs.get("params") == {"page": -1}
+    assert confirm_call.kwargs.get("params") == {
+        "assigned_worker_id": 1,
+        "page": -1,
+    }
     assert confirm_call.kwargs.get("use_cache") is False
+
+
+def test_empty_instance_list_retires_stale_log_persistence():
+    """An idle worker with no assigned instances must still retire lingering
+    log-persistence tasks left behind by a mid-pass delete."""
+    manager, clientset = _build_serve_manager(worker_id=1)
+    manager._log_persistence[42] = object()
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[])
+
+    with patch.object(manager, "_stop_container_log_persistence") as stop_logs:
+        manager.sync_model_instances_state()
+
+    stop_logs.assert_called_once_with(42)
 
 
 def test_delete_event_defers_teardown_to_reap():
@@ -4970,7 +4989,7 @@ def test_sglang_diffusion_explicit_path_precedes_version_handling(backend_versio
 
 
 def test_decision_models_skip_the_inference_probe():
-    # A decision deployment answers the Jev /v1/systemone contract; the
+    # A decision-only deployment answers the Jev /v1/systemone contract; the
     # inference probe imitates the OpenAI generation/embedding/rerank
     # endpoints, so probing it would mark a healthy deployment down.
     from gpustack.schemas.models import Model
@@ -4978,6 +4997,27 @@ def test_decision_models_skip_the_inference_probe():
 
     model = Model(id=1, name="laya", categories=["decision"])
     assert _get_inference_endpoint_and_payload(model) is None
+
+
+@pytest.mark.parametrize(
+    "categories",
+    [
+        ["llm", "decision"],
+        ["decision", "llm"],
+    ],
+)
+def test_llm_and_decision_models_keep_the_chat_inference_probe(categories):
+    # A model carrying both llm and decision serves /v1/chat/completions
+    # alongside /v1/systemone, so the inference health probe remains enabled.
+    from gpustack.schemas.models import Model
+    from gpustack.worker.serve_manager import _get_inference_endpoint_and_payload
+
+    model = Model(id=1, name="qwen-dual", categories=categories)
+    result = _get_inference_endpoint_and_payload(model)
+    assert result is not None
+    endpoint, payload = result
+    assert endpoint == "/v1/chat/completions"
+    assert payload["model"] == "qwen-dual"
 
 
 @pytest.fixture
@@ -5695,6 +5735,112 @@ def test_component_health_checks_engine_actual_dp_and_full_smg_discovery(
     }
 
 
+@pytest.mark.parametrize('status', [200, 503, 302])
+@pytest.mark.parametrize('dp_size', [2, 1])
+def test_native_smg_uses_status_only_readyz_and_checks_engine_ranks(
+    component_health, status, dp_size
+):
+    s = component_health
+    engine, smg = s.mi.distributed_servers.workloads
+    engine.component.image = 'sglang:1.0.0'
+    engine.component.router_version = '0.1.0'
+    smg.component.metrics_port = None
+    s.json['/server_info'] = {'dp_size': 1, 'attn_dp_size': dp_size}
+    original = s.get.side_effect
+    ready = MagicMock(status_code=status)
+
+    def get(url, **kwargs):
+        if url.endswith('/readyz'):
+            return ready
+        return original(url, **kwargs)
+
+    s.get.side_effect = get
+    s.sync()
+    s.finish()
+    s.sync()
+    engine, smg = s.mi.distributed_servers.workloads
+    assert engine.component.ready is (dp_size == 2)
+    assert smg.component.ready is (status == 200)
+    assert {call.args[0] for call in s.get.call_args_list} == {
+        'http://10.0.0.2:41000/health',
+        'http://10.0.0.2:41000/server_info',
+        'http://10.0.0.2:41002/readyz',
+    }
+    ready.json.assert_not_called()
+    ready.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('publisher', 'null'),
+        ('endpoint_host', '0.0.0.0'),
+        ('endpoint_port_base', 42001),
+        ('dp_size', 1),
+        ('topic', 'other'),
+        ('block_size', True),
+        ('block_size', 0),
+        ('load_endpoint_port_base', 42004),
+        ('load_topic', None),
+    ],
+)
+def test_native_smg_publisher_readiness_reports_and_clears_mismatch(
+    component_health, field, value
+):
+    from gpustack.schemas.models import ModelInstanceWorkloadStateEnum, PortBand
+
+    s = component_health
+    engine, smg = s.mi.distributed_servers.workloads
+    engine.component.image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    engine.component.router_version = '0.1.0'
+    smg.component.metrics_port = None
+    smg.state = ModelInstanceWorkloadStateEnum.PENDING
+    s.mi.named_ports = {'_sglang_kv_events': PortBand(base=42000, count=2)}
+    events = dict(
+        publisher='zmq',
+        endpoint_host='127.0.0.1',
+        endpoint_port_base=42000,
+        topic='',
+        dp_size=2,
+        block_size=32,
+    )
+    if field.startswith('load_'):
+        s.mi.named_ports['_sglang_load'] = PortBand(base=42002, count=2)
+        events.update(load_endpoint_port_base=42002, load_topic='load')
+    s.json['/server_info'] = dict(
+        dp_size=1, attn_dp_size=2, kv_events={**events, field: value}
+    )
+    s.sync()
+    s.finish()
+    s.sync()
+    assert not s.mi.distributed_servers.workloads[0].component.ready
+    assert f'kv_events.{field}' in s.mi.state_message
+    assert s.mi.state == ModelInstanceStateEnum.STARTING
+    s.now += 100
+    s.sync()
+    s.finish()
+    s.sync()
+    assert len(s.reports) == 1
+    s.json['/server_info']['kv_events'] = events
+    s.now += 100
+    s.sync()
+    s.finish()
+    s.sync()
+    assert s.mi.distributed_servers.workloads[0].component.ready
+    assert not s.mi.state_message
+
+
+def test_legacy_smg_does_not_probe_unused_auto_publisher_band(component_health):
+    from gpustack.schemas.models import PortBand
+
+    s = component_health
+    s.mi.named_ports = {'_sglang_kv_events': PortBand(base=42000, count=2)}
+    s.sync()
+    s.finish()
+    s.sync()
+    assert all(w.component.ready for w in s.mi.distributed_servers.workloads)
+
+
 @pytest.mark.parametrize(
     'fault',
     [
@@ -5861,9 +6007,19 @@ def test_component_multiget_uses_one_absolute_timeout_budget(component_health):
     )
 
 
-@pytest.mark.parametrize('status', [404, 503])
-def test_component_engine_server_info_fallback_only_on_404(component_health, status):
+@pytest.mark.parametrize(
+    'status, native, fallback',
+    [(404, False, True), (503, False, False), (404, True, False)],
+)
+def test_component_engine_server_info_fallback_only_on_legacy_404(
+    component_health, status, native, fallback
+):
     s = component_health
+    if native:
+        engine, smg = s.mi.distributed_servers.workloads
+        engine.component.image = 'sglang:1.0.0'
+        engine.component.router_version = '0.1.0'
+        smg.component.metrics_port = None
     get = s.get.side_effect
 
     def response(url, **kwargs):
@@ -5879,10 +6035,11 @@ def test_component_engine_server_info_fallback_only_on_404(component_health, sta
     s.sync()
     s.finish()
     s.sync()
-    assert s.mi.distributed_servers.workloads[0].component.ready == (status == 404)
-    assert any(
-        call.args[0].endswith('/get_server_info') for call in s.get.call_args_list
-    ) == (status == 404)
+    assert s.mi.distributed_servers.workloads[0].component.ready is fallback
+    assert (
+        any(call.args[0].endswith('/get_server_info') for call in s.get.call_args_list)
+        is fallback
+    )
 
 
 def test_component_log_cursor_is_bound_to_runtime_lineage(tmp_path):

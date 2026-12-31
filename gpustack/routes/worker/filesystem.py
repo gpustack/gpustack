@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import os
+from pathlib import Path
 import subprocess
 import traceback
-from typing import Optional
+from typing import List, Optional, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from gpustack import envs
 from gpustack.api.auth import worker_auth
 from gpustack.config.config import Config
 from gpustack.schemas.filesystem import (
@@ -15,7 +17,7 @@ from gpustack.schemas.filesystem import (
     GGUFParseRequest,
     GGUFParseResponse,
 )
-from gpustack.schemas.models import Model
+from gpustack.schemas.models import Model, SourceEnum
 from gpustack.scheduler.calculator import (
     _gguf_parser_command,
     _gguf_parser_env,
@@ -28,7 +30,6 @@ from gpustack.utils.path_security import (
     PathTraversalError,
     resolve_safe_path,
 )
-
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
 
@@ -45,38 +46,145 @@ ALLOWED_CONFIG_FILES = {
     "preprocessor_config.json",
 }
 
+MAX_MODEL_CONFIG_BYTES = 64 * 1024 * 1024
+
 
 def is_config_file(filename: str) -> bool:
     """Check if a file is a model config file."""
     return filename in ALLOWED_CONFIG_FILES
 
 
-def validate_path_security(path: str, base_path: str = None) -> str:
-    """
-    Validate path security to prevent directory traversal attacks.
+def _get_worker_config(http_request: Optional[Request]) -> Optional[Config]:
+    if http_request is None:
+        return None
+    return getattr(http_request.app.state, "config", None)
 
-    This function:
-    1. Resolves the absolute path (following symlinks)
-    2. Validates the path is within the allowed base directory (if provided)
-    3. Prevents directory traversal attacks
+
+def _get_worker_data_dir(worker_cfg: Optional[Config]) -> Optional[Path]:
+    data_dir = getattr(worker_cfg, "data_dir", None) if worker_cfg is not None else None
+    if not data_dir:
+        return None
+    try:
+        return resolve_safe_path(data_dir)
+    except PathSecurityError:
+        return None
+
+
+def _get_worker_cache_dir(worker_cfg: Optional[Config]) -> Optional[Path]:
+    if worker_cfg is None:
+        return None
+    cache_dir = getattr(worker_cfg, "cache_dir", None)
+    if cache_dir:
+        try:
+            return resolve_safe_path(cache_dir)
+        except PathSecurityError:
+            return None
+    data_dir = _get_worker_data_dir(worker_cfg)
+    if data_dir is None:
+        return None
+    try:
+        return resolve_safe_path(data_dir / "cache")
+    except PathSecurityError:
+        return None
+
+
+def _resolve_allowed_roots(
+    allowed_paths: Sequence[str],
+    worker_cfg: Optional[Config],
+) -> Optional[List[Path]]:
+    """Return canonicalized allowed roots when an allowlist is configured, else None."""
+    configured = [
+        entry.strip()
+        for entry in allowed_paths
+        if isinstance(entry, str) and entry.strip()
+    ]
+    if not configured:
+        return None
+
+    roots: List[Path] = []
+    for raw_root in configured:
+        if not Path(raw_root).is_absolute():
+            logger.warning(
+                "Ignoring non-absolute path %r in GPUSTACK_WORKER_ALLOWED_MODEL_PATHS",
+                raw_root,
+            )
+            continue
+        try:
+            resolved_root = resolve_safe_path(raw_root, reject_dotdot_segments=True)
+        except PathSecurityError as e:
+            logger.warning("Ignoring invalid allowed model path %r: %s", raw_root, e)
+            continue
+        if resolved_root.parent == resolved_root:
+            logger.warning(
+                "Ignoring filesystem root %r in GPUSTACK_WORKER_ALLOWED_MODEL_PATHS",
+                raw_root,
+            )
+            continue
+        roots.append(resolved_root)
+
+    cache_dir = _get_worker_cache_dir(worker_cfg)
+    if cache_dir is not None and cache_dir.parent != cache_dir:
+        roots.append(cache_dir)
+    return roots
+
+
+def _assert_outside_worker_data_dir(
+    resolved: Path, worker_cfg: Optional[Config]
+) -> None:
+    """Block access to worker state under data_dir outside cache_dir."""
+    data_dir = _get_worker_data_dir(worker_cfg)
+    if data_dir is None or not resolved.is_relative_to(data_dir):
+        return
+    cache_dir = _get_worker_cache_dir(worker_cfg)
+    if (
+        cache_dir is not None
+        and not data_dir.is_relative_to(cache_dir)
+        and resolved.is_relative_to(cache_dir)
+    ):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Access denied: Path is outside allowed directory",
+    )
+
+
+def validate_path_security(
+    path: str,
+    base_path: Optional[str] = None,
+    *,
+    worker_cfg: Optional[Config] = None,
+    allowed_paths: Optional[Sequence[str]] = None,
+) -> str:
+    """Validate and canonicalize a worker filesystem path.
+
+    Enforces:
+    - Non-empty, NUL-free strings without ``..`` path segments
+    - Symlink resolution via :func:`resolve_safe_path`
+    - Strict ``base_path`` confinement when ``base_path`` is supplied
+    - Absolute non-root paths when ``base_path`` is omitted
+    - Exclusion of worker runtime state under ``data_dir`` outside ``cache_dir``
+    - Strict confinement to ``allowed_paths`` (or ``GPUSTACK_WORKER_ALLOWED_MODEL_PATHS``)
+      plus ``cache_dir`` whenever an allowlist is configured
 
     Args:
-        path: The path to validate
-        base_path: Optional base directory that the path must be within
+        path: Candidate path to validate.
+        base_path: Optional single base directory to confine ``path`` within.
+        worker_cfg: Optional worker configuration supplying ``data_dir`` and
+            ``cache_dir``.
+        allowed_paths: Optional override for ``envs.WORKER_ALLOWED_MODEL_PATHS``.
 
     Returns:
-        The validated absolute path
+        The resolved absolute path string.
 
     Raises:
-        HTTPException: If the path is invalid or outside the allowed directory
-
-    Security:
-    - Uses os.path.realpath to resolve symlinks and get absolute path
-    - Validates path is within base_path if provided
-    - Prevents directory traversal attacks (../, symlinks, etc.)
+        HTTPException: 400 on malformed paths, 403 on policy or boundary violations.
     """
     try:
-        return str(resolve_safe_path(path, base_dir=base_path))
+        resolved = resolve_safe_path(
+            path,
+            base_dir=base_path,
+            reject_dotdot_segments=True,
+        )
     except PathTraversalError:
         raise HTTPException(
             status_code=403,
@@ -86,32 +194,58 @@ def validate_path_security(path: str, base_path: str = None) -> str:
         logger.error("Error validating path %s: %s", path, e)
         raise HTTPException(status_code=400, detail=f"Invalid path: {str(e)}")
 
+    if base_path is not None:
+        return str(resolved)
+
+    if not Path(path).is_absolute():
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid path: Path must be an absolute path",
+        )
+
+    if resolved.parent == resolved:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Path is outside allowed directory",
+        )
+
+    _assert_outside_worker_data_dir(resolved, worker_cfg)
+
+    effective_allowed = (
+        envs.WORKER_ALLOWED_MODEL_PATHS if allowed_paths is None else allowed_paths
+    )
+    allowed_roots = _resolve_allowed_roots(effective_allowed, worker_cfg)
+    if allowed_roots is not None and not any(
+        resolved.is_relative_to(root) for root in allowed_roots
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Path is outside allowed directory",
+        )
+
+    return str(resolved)
+
+
+def _validate_request_path(http_request: Optional[Request], path: str) -> str:
+    return validate_path_security(path, worker_cfg=_get_worker_config(http_request))
+
 
 @router.get("/files/model-config")
-async def read_model_config(path: str = Query(..., description="File path to read")):
+async def read_model_config(
+    path: str = Query(..., description="File path to read"),
+    http_request: Request = None,
+):
     """
-    Read and parse a model config file.
-    Only model config files (config.json, model_index.json, etc.) can be read for security.
-    Returns the parsed configuration object.
+    Read and parse a whitelisted model config JSON file.
 
     Security:
-    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
-    - Only allows reading of whitelisted config files
-    - Validates file exists and is a regular file
+    - Enforces node-specific worker_auth and validate_path_security boundaries
+    - Only allows reading of whitelisted model config filenames
+    - Caps file size to MAX_MODEL_CONFIG_BYTES
     """
     try:
-        # Validate path security (resolves symlinks, prevents directory traversal)
-        validated_path = validate_path_security(path)
+        validated_path = _validate_request_path(http_request, path)
 
-        # Check if path exists
-        if not os.path.exists(validated_path):
-            raise HTTPException(status_code=404, detail=f"File not found: {path}")
-
-        # Check if path is a file
-        if not os.path.isfile(validated_path):
-            raise HTTPException(status_code=400, detail=f"Path is not a file: {path}")
-
-        # Check if file is a config file for security
         filename = os.path.basename(validated_path)
         if not is_config_file(filename):
             raise HTTPException(
@@ -119,14 +253,30 @@ async def read_model_config(path: str = Query(..., description="File path to rea
                 detail="Access denied: Only model config files are allowed to be read",
             )
 
-        # Read and parse JSON file
-        try:
-            with open(validated_path, "r", encoding="utf-8") as f:
-                import json
+        if not os.path.exists(validated_path):
+            raise HTTPException(status_code=404, detail=f"File not found: {path}")
 
-                config_data = json.load(f)
+        if not os.path.isfile(validated_path):
+            raise HTTPException(status_code=400, detail=f"Path is not a file: {path}")
+
+        try:
+            with open(validated_path, "rb") as f:
+                raw = f.read(MAX_MODEL_CONFIG_BYTES + 1)
+            if len(raw) > MAX_MODEL_CONFIG_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Config file exceeds maximum allowed size of "
+                        f"{MAX_MODEL_CONFIG_BYTES} bytes"
+                    ),
+                )
+            config_data = json.loads(raw.decode("utf-8"))
+        except HTTPException:
+            raise
         except PermissionError:
             raise HTTPException(status_code=403, detail=f"Permission denied: {path}")
+        except UnicodeDecodeError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid UTF-8 file: {str(e)}")
         except json.JSONDecodeError as e:
             raise HTTPException(status_code=400, detail=f"Invalid JSON file: {str(e)}")
         except OSError as e:
@@ -144,26 +294,33 @@ async def read_model_config(path: str = Query(..., description="File path to rea
 
 
 @router.get("/files/file-exists", response_model=FileExistsResponse)
-async def file_exists(path: str = Query(..., description="Path to check")):
+async def file_exists(
+    path: str = Query(..., description="Path to check"),
+    http_request: Request = None,
+):
     """
-    Check if a path exists.
+    Check if a path exists on the worker.
 
     Security:
-    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
+    - Enforces node-specific worker_auth and validate_path_security boundaries
+    - Returns the normalized requested path without revealing symlink targets
     """
     try:
-        # Validate path security (resolves symlinks, prevents directory traversal)
-        validated_path = validate_path_security(path)
+        validated_path = _validate_request_path(http_request, path)
 
-        # Check if path exists
         exists = os.path.exists(validated_path)
         is_file = os.path.isfile(validated_path) if exists else False
         is_dir = os.path.isdir(validated_path) if exists else False
 
         return FileExistsResponse(
-            exists=exists, path=validated_path, is_file=is_file, is_dir=is_dir
+            exists=exists,
+            path=os.path.normpath(path),
+            is_file=is_file,
+            is_dir=is_dir,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error checking path {path}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to check path: {str(e)}")
@@ -189,17 +346,17 @@ def is_diffusion_model(path: str) -> bool:
 @router.get("/files/model-weight-size")
 async def get_model_weight_size(
     path: str = Query(..., description="Directory path to scan"),
+    http_request: Request = None,
 ):
     """
     Calculate the total size of model weight files in a directory.
 
     Security:
-    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
+    - Enforces node-specific worker_auth and validate_path_security boundaries
     - Only scans the specified directory (not recursive for LLM, component dirs for diffusion)
     """
     try:
-        # Validate path security (resolves symlinks, prevents directory traversal)
-        validated_path = validate_path_security(path)
+        validated_path = _validate_request_path(http_request, path)
 
         if not os.path.exists(validated_path):
             raise HTTPException(status_code=404, detail=f"Directory not found: {path}")
@@ -210,6 +367,10 @@ async def get_model_weight_size(
             )
 
         is_diffusion = is_diffusion_model(validated_path)
+        if is_diffusion:
+            _validate_request_path(
+                http_request, os.path.join(validated_path, "model_index.json")
+            )
 
         # Calculate size using utility function
         try:
@@ -253,13 +414,14 @@ async def read_safetensors_tensors(
         default=False,
         description="Only read shards mapped by a valid root safetensors index",
     ),
+    http_request: Request = None,
 ):
     """
     Read the dtype and data_offsets of matching tensors from the safetensors
     headers in a model directory.
 
     Security:
-    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
+    - Enforces node-specific worker_auth and validate_path_security boundaries
     - Only reads the headers of safetensors files listed in the directory
     """
     if not path or not path.strip():
@@ -268,7 +430,7 @@ async def read_safetensors_tensors(
         raise HTTPException(
             status_code=400, detail="Either marker or pattern must be specified"
         )
-    validated_path = validate_path_security(path)
+    validated_path = _validate_request_path(http_request, path)
     if not os.path.isdir(validated_path):
         raise HTTPException(status_code=404, detail=f"Directory not found: {path}")
     try:
@@ -298,16 +460,22 @@ async def parse_gguf_file(http_request: Request, body: GGUFParseRequest):
     Parse a GGUF file using gguf-parser binary on the worker.
 
     Security:
-    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
-    - Only allow parsing of existing files
+    - Enforces node-specific worker_auth and validate_path_security boundaries
+    - Enforces model.source == SourceEnum.LOCAL_PATH to prevent remote fetching
+    - Only allows parsing of existing regular files
     - 60 second timeout to prevent long-running processes
     """
     try:
-        # 1. Deserialize Model object
+        # 1. Deserialize Model object and enforce LOCAL_PATH source
         model = Model.model_validate(body.model_dict)
+        if model.source != SourceEnum.LOCAL_PATH:
+            raise HTTPException(
+                status_code=400,
+                detail="Only LOCAL_PATH model source is permitted on /files/parse-gguf",
+            )
 
-        # 2. Path validation - use validate_path_security for robust security
-        validated_path = validate_path_security(model.local_path)
+        # 2. Path validation
+        validated_path = _validate_request_path(http_request, model.local_path)
 
         # Check if file exists
         if not os.path.exists(validated_path):

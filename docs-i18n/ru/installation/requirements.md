@@ -43,12 +43,13 @@ GPUStack поддерживает различные ускорители общ
 - [x] Графический процессор AMD
 - [x] Ascend NPU
 - [x] Хайгон DCU
+- [x] T-Head PPU
 - [x] Графический процессор MetaX
 - [x] Графический процессор MThreads (экспериментальный)
 - [x] Графический процессор Илуватара (экспериментальный)
 - [x] Cambricon MLU (экспериментальный)
-- [x] T-Head PPU (экспериментальный)
 - [x] Intel GPU (экспериментальный)
+- [x] Denglin GPU (экспериментальный)
 
 Перед запуском GPUStack убедитесь, что все необходимые драйверы и наборы инструментов установлены.
 
@@ -166,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Пользовательский
 
+### T-Head PPU { #t-head-ppu }
+
+#### Требования { #requirements_8 }
+
+- Драйвер T-Head PPU
+- SDK T-Head PPU
+
+Для проверки выполните следующие команды:
+
+```bash
+sudo ppu-smi
+```
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Пользовательский
+
 ### Графический процессор MetaX { #metax-gpu }
 
 #### Требования { #requirements_4 }
@@ -261,25 +281,6 @@ sudo cnmon
 
 - [x] Пользовательский
 
-### T-Head PPU { #t-head-ppu }
-
-#### Требования { #requirements_8 }
-
-- Драйвер T-Head PPU
-- SDK T-Head PPU
-
-Для проверки выполните следующие команды:
-
-```bash
-sudo ppu-smi
-```
-
-#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
-- [x] Пользовательский
-
 ### Intel GPU { #intel-gpu }
 
 Проверено на Intel Arc Pro B60 (Battlemage) в развёртываниях Docker и Kubernetes.
@@ -324,6 +325,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 - [x] [vLLM](https://github.com/vllm-project/vllm) (требуется пользовательский образ; встроенного образа раннера пока нет)
 - [x] Пользовательский
 
+### Denglin GPU { #denglin-gpu }
+
+#### Требования { #requirements_10 }
+
+- Набор драйверов Denglin для хоста, включая DL-SMI (`dlsmi`) и DLML (`libdlml.so`).
+- Контейнерная среда выполнения Denglin (DLRT), зарегистрированная в Docker или containerd как OCI runtime `dlrt`.
+- **Docker**: Запускайте воркер с `--runtime dlrt`. Образ воркера GPUStack объявляет `DENGLIN_DEVICES=all`, позволяя DLRT внедрять DLML и все устройства для обнаружения. Контейнеры моделей получают только назначенные им устройства.
+- **Kubernetes**: Зарегистрируйте обработчик `dlrt` в containerd на каждом узле Denglin. GPUStack Operator публикует RuntimeClass `dlrt`, а DaemonSet воркера использует его, когда `worker.gpuVendors` содержит `denglin`. Сведения об установке и проверке конфликтов см. в [требованиях для Denglin](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin).
+
+Драйвер хоста и DLRT являются обязательными компонентами поставщика и не входят в образ GPUStack.
+
+Проверьте драйвер хоста и среду выполнения Docker следующими командами:
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+Для Kubernetes проверьте наличие RuntimeClass:
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (требуется пользовательский образ Denglin; встроенного образа раннера пока нет)
+- [x] Пользовательский
+
 ## Требования к сети { #networking-requirements }
 
 ### Требования к подключению { #connectivity-requirements }
@@ -348,6 +381,7 @@ GPUStack использует эти порты для связи:
 | TCP 443 | Порт по умолчанию для GPUStack конечных точек пользовательского интерфейса и API (TLS включен) |
 | TCP 10161 | Порт по умолчанию для конечной точки метрик сервера. |
 | TCP 30080 | Порт по умолчанию для внутреннего API сервера GPUStack. |
+| TCP 30082 | Внутренний порт приёма трассировок от воркеров. Не открывайте его для внешнего доступа. |
 | TCP 5432 | Порт по умолчанию для встроенной базы данных Postgres. |
 
 #### Рабочие порты { #worker-ports }

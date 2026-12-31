@@ -115,6 +115,7 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 - `--tp-size`：张量并行大小。未显式提供时，GPUStack 根据所选 GPU 推导并设置此参数。
 - `--pp-size`：流水线并行大小。多节点部署中，GPUStack 根据模型和集群配置确定 `--tp-size` 与 `--pp-size` 的组合。
 - 多节点参数：`--nnodes`、`--node-rank`、`--dist-init-addr`。启用分布式推理时，GPUStack 注入这些参数以初始化多节点通信。
+- GPU 显存均衡：使用张量并行时，只要任意一张 GPU 的空闲显存低于其他 GPU 的 90%，SGLang 就会拒绝启动，跨 Worker 时也是如此。只有关闭该检查后，自动调度才会组合这样的 Worker。如需关闭，请设置模型环境变量 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`。
 
 更多详情参见 [SGLang 文档](https://docs.sglang.ai/index.html)。
 
@@ -125,6 +126,47 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括 Qwen-Image、Flux 1 Dev。视频生成部署使用 `video` 类别，视频理解模型仍使用 `llm` 类别。异步任务流程参见[视频生成](../integrations/inference-apis.md#video-generation)。参考图片和参考视频的支持情况取决于所选模型及推理引擎版本。
 
 ### 支持的功能 { #supported-features_1 }
+
+!!! note "SGLang 1.0.0 的 API 和追踪限制"
+
+    原生 `sgl-router` 对 `/v1/responses` 和 `/v1/conversations` 返回 HTTP 501。对于普通 DP 路由和未启用 KV Event Routing 的 PD 路由，GPUStack 默认传入 `--no-tokenizer`，因此 `/v1/tokenize` 和 `/v1/detokenize` 不可用。请使用非 PD 部署调用 `/v1/embeddings` 和 `/v1/rerank`，PD Router 对这两个端点均返回 HTTP 400。
+
+    设置 `SGLANG_RUST_SERVER=1` 启用 Engine 内嵌的 Rust 前端后，GPUStack 会跳过自动配置 Engine 追踪，因为该前端不接受 `--enable-trace`。请求日志仍然可用。
+
+#### 数据并行路由 { #data-parallel-routing }
+
+非 PD 语言模型有多个 DP rank 时，网关先选择副本，GPUStack 在每个副本的主 Worker 上启动 CPU Router。所有 rank 共用一个 Engine API。原生 `sgl-router` 的 `/metrics` 与 Router API 共用端口。
+
+使用 SGLang 1.0+ Runner 时，单个 Worker 可设置 `--dp-size=2`，一个或两个 Worker 上的 Attention DP 可设置 `--tp-size=2 --attn-dp-size=2`。两种 DP 参数只能选一种。旧版 `--dp-size=N --enable-dp-attention` 应替换为 `--attn-dp-size=N`。
+
+GPUStack 依次读取版本的 `entrypoint`、启动命令和后端参数（`backend_parameters`）中的 DP 配置，同一选项以最后一次设置为准。模型的 `run_command` 会替换版本的 `run_command`。请将 `--policy`、`--dp-rank-policy` 等 Router 选项放在后端参数中。
+
+使用自定义版本时，GPUStack 会在 Runner 目录中匹配镜像，优先使用模型显式指定的镜像。如果镜像无法识别且仅在命令中声明了多个 rank，GPUStack 会发出警告，由 Engine 自行路由，此时无法使用托管 Router 的选项和指标。
+
+在兼容的 GPUStack Runner 中，`--policy` 设置 Engine 选择策略，`--dp-rank-policy` 在未命中或多个 rank 并列时选择 rank。
+
+- `--policy=session_aware` 将具有相同非空 `x-session-id` 的请求分配给副本内的同一个 rank。只有该策略支持通过 `--session-id-header=session-id` 等参数指定其他请求头。
+- `--policy=cache_aware` 优先使用 `x-session-id`，缺少该请求头时选择缓存前缀匹配最长的 rank。GPUStack 会只读挂载 tokenizer 副本。请确保模型目录中的 `tokenizer.json` 和 `tokenizer_config.json` 都是普通文件。
+- 默认 rank 策略为 `least_in_flight`。设置 `--dp-rank-policy=round_robin` 可轮询各 rank，设置 `--dp-rank-policy=least_tokens` 可按 token 负载分流。负载报告缺失或过期时回退到 `least_in_flight`。原有别名 `--policy=round_robin` 和 `--policy=least_in_flight` 仍然可用。
+
+原生 `cache_aware` 和 `least_tokens` 要求每个副本在单个 Worker 上运行。GPUStack 为每个 rank 预留一个绑定回环地址的 KV 事件端口。启用 `least_tokens` 后，每个 rank 还需要一个负载端口，即使未启用缓存路由也是如此。负载端口监听所有网络接口，请限制对这些端口的访问，并让 GPUStack 配置两种发布端口。
+
+要让网关和 Router 使用同一会话键，请设置 `--dp-size=2 --policy=cache_aware`，在[策略路由](../tutorials/routing-with-lb-policies.md)中使用以下配置，并为每个请求添加 `x-session-id: conversation-42`。网关可能根据其他策略将会话转移到另一个副本，各副本的缓存相互独立。
+
+```json
+{
+  "plugins": {
+    "session-affinity": {
+      "enabled": true,
+      "sessionKeys": [{"header": "x-session-id"}]
+    }
+  }
+}
+```
+
+SGLang `0.5.23` 使用 `sglang-router` `0.3.2`，默认采用旧版 `cache_aware` 策略，也支持 `random`、`power_of_two`、`round_robin` 和 `manual`。GPUStack 会拒绝显式指定的不兼容策略。
+
+请先升级服务端和所有参与部署的 Worker。存量副本保留原有工作负载和端口。如需启用托管路由，请使用 **重启模型（Restart Model）** 重建副本。每个启用托管 Router 的新建或重建的多 rank 副本都会在主 Worker 上新增一个工作负载，并额外预留 2 GiB 内存。
 
 #### 跨 Worker 分布式推理（实验性） { #distributed-inference-across-workers-experimental_1 }
 

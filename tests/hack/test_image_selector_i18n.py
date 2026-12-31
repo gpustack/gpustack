@@ -96,6 +96,11 @@ class Node {
         this.textContent = '';
         this.classList = {add() {}, toggle() {}};
     }
+    get innerHTML() { return this._html; }
+    set innerHTML(html) {
+        this._html = html;
+        this.children.length = 0;
+    }
     querySelectorAll() { return []; }
     querySelector() { return null; }
     addEventListener(name, fn) { this.events[name] = fn; }
@@ -257,6 +262,11 @@ assert.ok(
     )
 );
 standalone.renderCardSelector();
+const vendors = standalone.nodes['card-selector'].children.map(node => node.dataset.value);
+assert.equal(vendors.length, new Set(vendors).size, 'each vendor renders only once');
+const thead = vendors.indexOf('t-head');
+assert.ok(thead >= 0);
+assert.equal(vendors[thead + 1], 'maca', 'T-Head precedes MetaX as in Add Worker');
 const cambricon = standalone.nodes['card-selector'].children.find(
     node => node.dataset.value === 'cambricon'
 );
@@ -271,7 +281,8 @@ Object.assign(page.state, {
         'prom/prometheus:v3', 'grafana/grafana:12',
         'gpustack/mirrored-higress-gateway:v1', 'gpustack/gpustack-operator:v1',
         'gpustack/ssh-server:v1', 'gpustack/mirrored-kueue:v1',
-        'gpustack/llm-router:v0.3.1', 'gpustack/higress-plugins:0.5.0.post2'
+        'gpustack/llm-router:v0.3.1', 'gpustack/higress-plugins:0.5.0.post2',
+        'gpustack/model-transfer:v0.1.2-cuda12.9'
     ],
     runnerImages: ['gpustack/runner:cuda12.8-vllm0.9.0'],
     optionalImages: {postgres: true, monitoring: true}
@@ -294,7 +305,8 @@ for (const component of ['all', 'server', 'worker']) {
                     ['gpustack-operator:v1', 'k8s'],
                     ['ssh-server:v1', 'k8s'],
                     ['mirrored-kueue:v1', 'k8s'],
-                    ['llm-router:v0.3.1', 'k8s']
+                    ['llm-router:v0.3.1', 'k8s'],
+                    ['model-transfer:v0.1.2-cuda12.9', 'k8s']
                 ];
                 for (const [image, category] of categorized) {
                     const index = lines.findIndex(line => line.startsWith('docker ') && line.endsWith(`/${image}`));
@@ -318,7 +330,7 @@ for (const component of ['all', 'server', 'worker']) {
                     )
                 );
             }
-            for (const image of ['llm-router:v0.3.1', 'higress-plugins:0.5.0.post2', 'ssh-server:v1', 'gpustack-operator:v1', 'mirrored-higress-gateway:v1', 'mirrored-kueue:v1']) {
+            for (const image of ['llm-router:v0.3.1', 'higress-plugins:0.5.0.post2', 'ssh-server:v1', 'gpustack-operator:v1', 'mirrored-higress-gateway:v1', 'mirrored-kueue:v1', 'model-transfer:v0.1.2-cuda12.9']) {
                 const expected = `${page.CONFIG.registries[registry].prefix}${image}`;
                 const included = component !== 'worker';
                 assert.equal(commands[0].some(command => command.endsWith(expected)),

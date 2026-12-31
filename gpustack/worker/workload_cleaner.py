@@ -55,7 +55,8 @@ class WorkloadCleaner:
 
         names = set()
         model_instances_page = self._clientset.model_instances.list(
-            params={"page": -1}, use_cache=False
+            params={"assigned_worker_id": self._worker_id, "page": -1},
+            use_cache=False,
         )
         for model_instance in model_instances_page.items or []:
             managed = get_model_instance_workloads(model_instance, self._worker_id)
@@ -84,7 +85,9 @@ class WorkloadCleaner:
             return set()
 
         names = set()
-        benchmarks_page = self._clientset.benchmarks.list(params={"page": -1})
+        benchmarks_page = self._clientset.benchmarks.list(
+            params={"worker_id": self._worker_id, "page": -1}
+        )
         for benchmark in benchmarks_page.items or []:
             if benchmark.state in _TERMINAL_BENCHMARK_STATES:
                 continue

@@ -11,6 +11,10 @@ from gpustack.schemas.models import Model, ModelInstance
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.pd_router_membership import instance_router_peers
+from gpustack.utils.url_security import (
+    allow_proxy_target,
+    create_worker_tcp_connector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +45,16 @@ async def reconcile_encoder_registry(
     )
 
     async def read() -> Set[str]:
-        async with client.request(
-            'GET',
-            f'{url}/list_encoder_urls',
-            proxy=proxy,
-            headers=headers,
-            allow_redirects=False,
-        ) as response:
-            response.raise_for_status()
-            body = await response.json()
+        with allow_proxy_target(proxy):
+            async with client.request(
+                'GET',
+                f'{url}/list_encoder_urls',
+                proxy=proxy,
+                headers=headers,
+                allow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                body = await response.json()
         members = body.get('encoder_urls') if isinstance(body, dict) else None
         if not isinstance(members, list) or not all(
             isinstance(item, str) for item in members
@@ -65,15 +70,16 @@ async def reconcile_encoder_registry(
         ('POST', 'register_encoder_url', expected - current),
     ):
         for member in sorted(changes):
-            async with client.request(
-                method,
-                f'{url}/{path}',
-                json={'url': member},
-                proxy=proxy,
-                headers=headers,
-                allow_redirects=False,
-            ) as response:
-                response.raise_for_status()
+            with allow_proxy_target(proxy):
+                async with client.request(
+                    method,
+                    f'{url}/{path}',
+                    json={'url': member},
+                    proxy=proxy,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as response:
+                    response.raise_for_status()
     actual = await read()
     if actual != expected:
         logger.warning(
@@ -131,7 +137,7 @@ async def reconcile_sglang_encoders(
         )
 
     async with aiohttp.ClientSession(
-        timeout=timeout, connector=aiohttp.TCPConnector(force_close=True)
+        timeout=timeout, connector=create_worker_tcp_connector(force_close=True)
     ) as client:
 
         async def reconcile_prefill(url, proxy, proxy_token, wanted) -> bool:

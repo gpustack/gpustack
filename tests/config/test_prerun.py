@@ -293,6 +293,26 @@ def test_prerun_skips_redaction_check_without_docker_owned_export(
     prepare_tempo.assert_called_once_with(cfg)
 
 
+def test_incluster_receiver_waits_for_resolved_api_port(
+    tmp_path, monkeypatch, mock_prerun_setup
+):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path))
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    monkeypatch.delenv("GPUSTACK_GATEWAY_CONFIG", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="incluster",
+        api_port=31472,
+        database_url="postgresql://user:pass@database.example/db",
+        disable_builtin_observability=True,
+        trace_otlp_endpoint="collector:4317",
+        trace_ingest_url="https://collector:4318/v1/traces",
+    )
+    mock_prerun_setup(cfg)
+    prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+    assert (tmp_path / "gateway/.env").read_text() == "GPUSTACK_API_PORT=31472\n"
+
+
 def test_helm_servers_use_the_service_without_a_container_tempo(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     monkeypatch.setenv("GPUSTACK_RUN_DIR", str(run_dir))
@@ -358,6 +378,23 @@ def test_check_ports_availability_accepts_a_timewait_only_port(
     assert [record.levelno for record in caplog.records] == [logging.INFO]
 
 
+def test_busy_trace_receiver_port_fails_preflight_with_configuration_hint(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(
+        prerun, "ports_for_services", lambda cfg: {30082: "trace-ingest"}
+    )
+    monkeypatch.setattr(prerun, "is_port_available", lambda port: False)
+    monkeypatch.setattr(prerun, "is_port_reusable", lambda port: False)
+
+    with pytest.raises(Exception, match="not available"):
+        check_ports_availability(None, "trace-ingest")
+
+    assert "30082" in caplog.text
+    assert "GPUSTACK_TRACE_INGEST_PORT" in caplog.text
+    assert "GPUSTACK_DISABLE_TRACING=true" in caplog.text
+
+
 def test_check_ports_availability_fails_a_port_held_by_a_live_listener(
     monkeypatch, caplog
 ):
@@ -381,6 +418,242 @@ def collector_path(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(alloy, "ALLOY_LOG_TEMPLATE", template)
     return run / "logging" / "config.alloy"
+
+
+@pytest.mark.parametrize("traces,logs", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("both", [False, True])
+def test_managed_alloy_prerun(
+    tmp_path, monkeypatch, collector_path, caplog, traces, logs, both
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://database/test",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        enable_worker=both,
+        managed_trace_export=traces,
+        managed_log_export=logs,
+        builtin_tempo_otlp_http_port=13418,
+    )
+    monkeypatch.setattr(prerun, "parse_args", lambda args: cfg)
+    monkeypatch.setattr(prerun, "setup_logging", Mock())
+    monkeypatch.setattr(prerun, "reserve_ports_against_ephemeral", Mock())
+    available = Mock(return_value=True)
+    monkeypatch.setattr(prerun, "is_port_available", available)
+    s6 = tmp_path / "s6-rc.d"
+    prerun.run(argparse.Namespace(s6_base_path=str(s6)))
+    services = s6 / "user/contents.d"
+    assert (services / "alloy").exists() and (services / "tempo").exists()
+    assert cfg.server_role() == (
+        Config.ServerRole.BOTH if both else Config.ServerRole.SERVER
+    )
+    probed = {call.args[0] for call in available.call_args_list}
+    assert 19318 in probed and 13418 in probed
+    assert probed.intersection({14317, 14318}) == ({14317, 14318} if traces else set())
+    token_path = collector_path.with_name("managed-token")
+    token = token_path.read_text()
+    assert token.isascii() and len(token) >= 32 and token == token.strip()
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert collector_path.stat().st_mode & 0o777 == 0o600
+    rendered = collector_path.read_text()
+    assert token not in rendered + caplog.text + cfg.model_dump_json()
+    assert str(token_path) in rendered
+    assert "convert.nonsensitive" not in rendered
+    assert "token = local.file.managed_token.content" in rendered
+    assert "is_secret = true" in rendered
+    assert rendered.count("otelcol.auth.bearer.managed.handler") == int(traces) + int(
+        logs
+    )
+    assert ("headers = {}" in rendered) is logs
+    assert ('endpoint = "127.0.0.1:14317"' in rendered) is traces
+    assert ('endpoint = "127.0.0.1:14318"' in rendered) is traces
+    assert ("http://127.0.0.1:19318/v1/traces" in rendered) is traces
+    assert ("http://127.0.0.1:19318/v1/logs" in rendered) is logs
+    assert ('gpustack.logs "export"' in rendered) is logs
+    assert ("managed = true" in rendered) is logs
+    assert ("gpustack.logs.export.engine" in rendered) is logs
+    if traces:
+        assert cfg.effective_trace_otlp_endpoint == "127.0.0.1:14317"
+        assert cfg.get_trace_ingest_url() == "https://127.0.0.1:14318/v1/traces"
+        assert cfg.get_trace_query_url() == "https://127.0.0.1:3200"
+        assert "https://127.0.0.1:13418" in rendered
+        assert "otelcol.exporter.otlphttp.tempo.input" in rendered
+        assert "otelcol.exporter.otlphttp.managed.input" in rendered
+        assert "compression = \"none\"" in rendered
+        assert rendered.count("enabled = false") == 2
+        assert rendered.count("client_ca_file") == 2
+        for name in ("server.crt", "server.key", "client.crt", "client.key", "ca.crt"):
+            cert_path = Path(cfg.get_trace_tls_dir()) / name
+            assert cert_path.is_file() and str(cert_path) in rendered
+
+
+@pytest.mark.parametrize("managed_trace", [True, False])
+def test_docker_mixed_direct_and_managed_signals(
+    tmp_path, monkeypatch, collector_path, managed_trace
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="disabled",
+        managed_trace_export=managed_trace,
+        managed_log_export=not managed_trace,
+        log_otlp_endpoint="https://logs.example/v1/logs" if managed_trace else None,
+        log_otlp_authorization="Bearer direct" if managed_trace else None,
+        trace_otlp_endpoint=None if managed_trace else "trace.example:4317",
+    )
+    assert tempo.prepare_builtin_tempo(cfg) is managed_trace
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    assert ("Bearer direct" in rendered) is managed_trace
+    assert ("https://logs.example/v1/logs" in rendered) is managed_trace
+    assert ("managed = true" in rendered) is not managed_trace
+    assert ("127.0.0.1:19318/v1/logs" in rendered) is not managed_trace
+    assert ("127.0.0.1:19318/v1/traces" in rendered) is managed_trace
+    if not managed_trace:
+        assert cfg.effective_trace_otlp_endpoint == "trace.example:4317"
+
+
+def test_managed_token_rotates_and_is_removed_on_opt_out(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_log_export=True)
+    token = collector_path.with_name("managed-token")
+    assert alloy.prepare_log_collection(cfg)
+    first = token.read_text()
+    assert alloy.prepare_log_collection(cfg)
+    assert token.read_text() != first
+    assert not alloy.prepare_log_collection(
+        cfg.model_copy(update={"managed_log_export": False})
+    )
+    assert not token.exists() and not collector_path.exists()
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_managed_exports_skip_worker_trace_and_chart(
+    tmp_path, monkeypatch, collector_path, worker
+):
+    if worker:
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        server_url="http://server" if worker else None,
+        token="test" if worker else None,
+        gateway_mode="disabled",
+        managed_log_export=not worker,
+        managed_trace_export=True,
+    )
+    token = collector_path.with_name("managed-token")
+    if not worker:
+        token.parent.mkdir(parents=True)
+        token.write_text("mounted")
+    assert not alloy.prepare_log_collection(cfg)
+    assert not collector_path.exists()
+    assert (not token.exists()) if worker else token.read_text() == "mounted"
+    assert not {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg))
+
+
+def test_standalone_docker_worker_uses_only_local_log_credentials(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", tmp_path / "missing")
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        server_url="https://trusted.test",
+        token="registration-secret",
+        managed_log_export=True,
+        managed_trace_export=True,
+        gateway_mode="disabled",
+    )
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    token = collector_path.with_name("managed-token")
+    assert token.stat().st_mode & 0o777 == 0o600
+    assert token.read_text() not in rendered and cfg.token not in rendered
+    assert (
+        "trusted.test" not in rendered
+        and "otelcol.auth.bearer.managed.handler" in rendered
+    )
+    assert "gpustack.logs.export.engine" in rendered
+    assert "gpustack.logs.export.higress" not in rendered
+    assert "/v1/traces" not in rendered and "127.0.0.1:19318/v1/logs" in rendered
+    assert {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg)) == {19318}
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kubernetes")
+    assert not alloy.prepare_log_collection(cfg)
+    assert not {19318, 14317, 14318}.intersection(prerun.ports_for_services(cfg))
+
+
+def test_managed_application_logs_need_socket_but_keep_file_sources(
+    tmp_path, monkeypatch, collector_path, caplog
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        f"17 16 8:1 /docker/containers/{'a' * 64}/hosts /etc/hosts rw - ext4 /dev/root rw\n"
+    )
+    monkeypatch.setattr(alloy, "_DOCKER_MOUNTINFO", mountinfo)
+    monkeypatch.setattr(
+        alloy.runtime_envs, "GPUSTACK_RUNTIME_DOCKER_HOST", f"unix://{tmp_path}/missing"
+    )
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        managed_log_export=True,
+    )
+    assert alloy.prepare_log_collection(cfg)
+    rendered = collector_path.read_text()
+    assert "Docker socket unavailable" in caplog.text
+    assert "loki.source.docker" not in rendered
+    assert "gpustack.logs.export.higress" in rendered
+    assert "gpustack.logs.export.engine" in rendered
+
+
+@pytest.mark.parametrize("port", [14317, 14318, 19318])
+def test_managed_ports_reject_conflicts(tmp_path, monkeypatch, collector_path, port):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="disabled",
+        managed_trace_export=True,
+    )
+    with pytest.raises(Exception, match=f"Port conflict: {port}"):
+        prerun.ports_for_services(cfg.model_copy(update={"port": port}))
+    monkeypatch.setattr(prerun, "is_port_available", lambda p: p != port)
+    monkeypatch.setattr(prerun, "is_port_reusable", lambda p: False)
+    with pytest.raises(Exception, match="required ports"):
+        check_ports_availability(cfg, "alloy", "tempo")
+
+
+def test_managed_config_refuses_symlink_escape(tmp_path, monkeypatch, collector_path):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    collector_path.parent.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    collector_path.parent.symlink_to(outside)
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_log_export=True)
+    with pytest.raises(ValueError, match="managed Docker telemetry"):
+        alloy.prepare_log_collection(cfg)
+    assert not list(outside.iterdir())
+
+
+def test_managed_trace_requires_tempo_credentials(
+    tmp_path, monkeypatch, collector_path
+):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(data_dir=str(tmp_path / "data"), managed_trace_export=True)
+    with pytest.raises(ValueError, match="managed Docker telemetry"):
+        alloy.prepare_log_collection(cfg)
+    assert (
+        not collector_path.exists()
+        and not collector_path.with_name("managed-token").exists()
+    )
 
 
 @pytest.mark.parametrize("worker", [False, True])
@@ -432,10 +705,28 @@ def test_log_collector_is_independent_of_builtin_observability(
         tmp_path / "data/log-collector/alloy"
     )
     assert 'otelcol.receiver.filelog "higress"' not in rendered
-    for name in ("container.log", "container.workload-*.log"):
+    for name in (
+        "container.log",
+        "container.workload-*.log",
+        "component.sglang_smg.log",
+    ):
         assert (
             str(tmp_path / f"logs/engine-export/archives/*/{name}.[0-9]*") in rendered
         )
+    archive = "/engine-export/archives/1.2.3.4.0.engine.567/"
+    pattern = re.compile(
+        re.search(r"regex = `(/engine-export/archives/[^`]+)`", rendered)[1]
+    )
+    prefix, role = re.search(
+        r'type = "add",\s+if = `attributes\["log.file.name"\] startsWith "([^"]+)"`,'
+        r'\s+field = "attributes.role",\s+value = "([^"]+)"',
+        rendered,
+    ).groups()
+    for name in ("component.sglang_smg.log", "component.sglang_smg.log.1"):
+        assert pattern.fullmatch(archive + name)
+        assert name.startswith(prefix) and role == "router"
+    assert not "container.log".startswith(prefix)
+    assert not pattern.fullmatch(archive + "component.other.log")
     assert 'endpoint = "https://collector.example/v1/logs"' in rendered
     assert 'headers = {"Authorization" = "Bearer literal$token"}' in rendered
 
@@ -528,7 +819,7 @@ def test_embedded_otel_filter_address_and_request_id(
 
 
 @pytest.mark.parametrize("log_endpoint", [None, "http://collector:4318"])
-def test_disabled_tracing_leaves_fresh_higress_data_alone(
+def test_disabled_tracing_writes_edge_request_id_filter_without_configmap(
     embedded_gateway, log_endpoint
 ):
     cfg, apiserver, _, prepare = embedded_gateway
@@ -537,7 +828,13 @@ def test_disabled_tracing_leaves_fresh_higress_data_alone(
             update={"disable_tracing": True, "log_otlp_endpoint": log_endpoint}
         )
     )
-    assert not apiserver.exists()
+    assert not (apiserver / HIGRESS_CONFIGMAP_PATH).exists()
+    config = yaml.safe_load((apiserver / HIGRESS_FILTER_PATH).read_text())
+    manager_patch, route_patch = config["spec"]["configPatches"]
+    manager = manager_patch["patch"]["value"]["typed_config"]
+    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert "tracing" not in manager
+    assert "internal_only_headers" not in route_patch["patch"]["value"]
 
 
 def test_embedded_logs_only_keeps_request_id_after_disabling_tracing(embedded_gateway):
@@ -568,7 +865,9 @@ def test_embedded_logs_only_keeps_request_id_after_disabling_tracing(embedded_ga
     assert yaml.safe_load(configmap["data"]["mesh"])["accessLogEncoding"] == "TEXT"
 
 
-def test_disabling_tracing_removes_filter_even_without_configmap(embedded_gateway):
+def test_disabling_tracing_rewrites_filter_without_tracing_even_without_configmap(
+    embedded_gateway,
+):
     cfg, apiserver, _, prepare = embedded_gateway
     filter_path = apiserver / HIGRESS_FILTER_PATH
     filter_path.parent.mkdir(parents=True)
@@ -576,7 +875,12 @@ def test_disabling_tracing_removes_filter_even_without_configmap(embedded_gatewa
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
 
-    assert not filter_path.exists()
+    assert filter_path.exists()
+    config = yaml.safe_load(filter_path.read_text())
+    manager_patch, _ = config["spec"]["configPatches"]
+    manager = manager_patch["patch"]["value"]["typed_config"]
+    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert "tracing" not in manager
     assert not (apiserver / HIGRESS_CONFIGMAP_PATH).exists()
 
 
@@ -596,7 +900,11 @@ def test_embedded_tracing_preserves_operator_access_log_format(embedded_gateway)
     assert configmap_path.read_text() == current_config
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
-    assert not (apiserver / HIGRESS_FILTER_PATH).exists()
+    config = yaml.safe_load((apiserver / HIGRESS_FILTER_PATH).read_text())
+    assert [p["applyTo"] for p in config["spec"]["configPatches"]] == [
+        "NETWORK_FILTER",
+        "ROUTE_CONFIGURATION",
+    ]
     assert configmap_path.read_text() == current_config
 
 
@@ -654,14 +962,30 @@ def test_embedded_gateway_reconfigures_tracing_without_replacing_existing_settin
     assert "%REQ(TRACEPARENT):55%" in updated_mesh["accessLogFormat"]
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
-    assert not envoy_path.exists()
+    disabled_filter = yaml.safe_load(envoy_path.read_text())
+    assert [p["applyTo"] for p in disabled_filter["spec"]["configPatches"]] == [
+        "NETWORK_FILTER",
+        "ROUTE_CONFIGURATION",
+    ]
     restored = yaml.safe_load(cm_path.read_text())
     assert yaml.safe_load(restored["data"]["mesh"]) == mesh
 
 
-def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
+@pytest.mark.parametrize(
+    ("endpoint", "expected_host"),
+    [(None, "127.0.0.1"), ("collector.example:4317", "collector.example")],
+)
+def test_embedded_gateway_exports_directly_with_trace_queries(
+    embedded_gateway, endpoint, expected_host
+):
     cfg, root, _, prepare = embedded_gateway
-    cfg = cfg.model_copy(update={"advertise_address": "192.0.2.10"})
+    cfg = cfg.model_copy(
+        update={
+            "advertise_address": "192.0.2.10",
+            "trace_otlp_endpoint": endpoint,
+            "trace_query_url": "https://tempo.example" if endpoint else None,
+        }
+    )
 
     prepare(cfg)
 
@@ -669,7 +993,7 @@ def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
     cluster = config["spec"]["configPatches"][0]["patch"]["value"]
     endpoints = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"]
     assert endpoints[0]["endpoint"]["address"]["socket_address"] == {
-        "address": "127.0.0.1",
+        "address": expected_host,
         "port_value": 4317,
     }
 
@@ -909,6 +1233,42 @@ def test_alloy_engine_format_accepts_pd_router_runtime_logs():
         ), f"router payload filter dropped normal log: {line!r}"
 
 
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_native_sgl_router_access_log_correlates_the_platform_request(method):
+    pipeline = (
+        Path(__file__).parents[2] / "charts/gpustack-chart/files/alloy/common.alloy"
+    ).read_text()
+    ansi, access = re.findall(
+        r'(?:replace_pattern|ExtractPatterns)\(log\.cache\["sgl_router_access"\], '
+        r'("(?:[^"\\]|\\.)*")',
+        pipeline,
+    )
+    request_id = "43f63040-94b0-4fac-b0a5-049316636475"
+    line = (
+        "2026-12-14T08:06:18.484329Z  INFO sgl_router::server::app: "
+        f"http_request pod_id=router-1 request_id={request_id} method={method} "
+        'path=/v1/rerank status=200 engine_rid="0123456789abcdef"'
+    )
+    pattern = re.compile(json.loads(access))
+    colored = line.replace("request_id=", "\x1b[3mrequest_id\x1b[0m\x1b[2m=\x1b[0m")
+    for record in (line, colored):
+        match = pattern.search(re.sub(json.loads(ansi), "", record))
+        assert match and match.group("request_id") == request_id
+    assert not pattern.search(line.replace(request_id, "-"))
+    assert not pattern.search(line.replace("http_request", "other_event"))
+    assert not pattern.search(line.replace(f"method={method}", "method=GET"))
+
+    json_method, json_id = re.findall(
+        r'IsMatch\(log\.cache\["sgl_router_json"\]\["fields"\]\["(?:method|request_id)"\], "([^"]+)"\)',
+        pipeline,
+    )
+    assert re.fullmatch(json_method, method)
+    assert not re.fullmatch(json_method, "GET")
+    assert re.fullmatch(json_id, request_id)
+    assert re.fullmatch(json_id, request_id.replace("-", ""))
+    assert not re.fullmatch(json_id, "-")
+
+
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])
 def test_sglang_pd_attempt_id_preserves_bootstrap_room(bootstrap_room):
     pipeline = (
@@ -1138,3 +1498,206 @@ def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
     prerun.prepare_s6_overlay(services, [], s6_base)
 
     assert marker.exists() is expected
+
+
+@pytest.mark.parametrize(
+    ("services", "expected"),
+    [
+        (["gateway", "usage-ingest"], True),
+        (["gateway"], False),
+        (["usage-ingest"], False),
+    ],
+)
+def test_gateway_stops_before_usage_ingest_only_when_both_run(
+    tmp_path, services, expected
+):
+    """s6 stops a service before its dependencies, so gateway depending on
+    usage-ingest keeps the ingest service up while Envoy drains. When
+    usage-ingest is disabled, the dependency must be absent so s6 does not
+    start it."""
+    s6_base = tmp_path / "s6-rc.d"
+    marker = s6_base / "gateway" / "dependencies.d" / "usage-ingest"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert marker.exists() is expected
+
+
+@pytest.mark.parametrize(
+    ("disable_usage_ingest", "usage_ingest_address", "usage_ingest_port", "expected"),
+    [
+        (False, None, 30081, "true"),
+        (False, None, 31081, "true"),
+        (True, None, 30081, "false"),
+        (False, "ingest.internal:30081", 30081, "false"),
+    ],
+)
+def test_prepare_gateway_config_exports_local_usage_ingest_settings(
+    embedded_gateway,
+    tmp_path,
+    disable_usage_ingest,
+    usage_ingest_address,
+    usage_ingest_port,
+    expected,
+):
+    cfg, _, _, prepare = embedded_gateway
+    env_file = tmp_path / "gateway.env"
+    prepare(
+        cfg.model_copy(
+            update={
+                "disable_usage_ingest": disable_usage_ingest,
+                "usage_ingest_address": usage_ingest_address,
+                "usage_ingest_port": usage_ingest_port,
+            }
+        )
+    )
+    values = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert values["GPUSTACK_USAGE_INGEST_ENABLED"] == expected
+    assert values["GPUSTACK_USAGE_INGEST_PORT"] == str(usage_ingest_port)
+
+
+@pytest.mark.parametrize(
+    ("services", "expect_postgres_dep", "expect_gateway_dep"),
+    [
+        (["gateway", "gpustack-stop", "postgres"], True, True),
+        (["gpustack-stop", "postgres"], True, False),
+        (["gateway", "postgres"], False, False),
+        (["gateway", "gpustack-stop"], False, True),
+        (["gateway"], False, False),
+    ],
+)
+def test_gpustack_stop_dependencies_order_between_gateway_and_postgres(
+    tmp_path, services, expect_postgres_dep, expect_gateway_dep
+):
+    s6_base = tmp_path / "s6-rc.d"
+    pg_marker = s6_base / "gpustack-stop" / "dependencies.d" / "postgres"
+    gw_marker = s6_base / "gateway" / "dependencies.d" / "gpustack-stop"
+    pg_marker.parent.mkdir(parents=True)
+    gw_marker.parent.mkdir(parents=True)
+    pg_marker.touch()
+    gw_marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert pg_marker.exists() is expect_postgres_dep
+    assert gw_marker.exists() is expect_gateway_dep
+
+
+@pytest.mark.parametrize(
+    ("database_url", "server_url", "expect_stop", "expect_postgres"),
+    [
+        (None, None, True, True),
+        ("postgresql://user:pass@database.example/db", None, True, False),
+        (None, "http://server:80", False, False),
+    ],
+)
+def test_gpustack_stop_enabled_for_all_server_roles_only(
+    tmp_path, database_url, server_url, expect_stop, expect_postgres
+):
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url=database_url,
+        server_url=server_url,
+        token="test-token" if server_url else None,
+        gateway_mode="disabled" if server_url else "embedded",
+        disable_builtin_observability=True,
+    )
+    services = prerun.determine_enabled_services(cfg)
+    assert ("gpustack-stop" in services) is expect_stop
+    assert ("postgres" in services) is expect_postgres
+
+    s6_base = tmp_path / "s6-rc.d"
+    prerun.prepare_s6_overlay(services, [], s6_base)
+    pg_marker = s6_base / "gpustack-stop" / "dependencies.d" / "postgres"
+    gw_marker = s6_base / "gateway" / "dependencies.d" / "gpustack-stop"
+    assert pg_marker.exists() is (expect_stop and expect_postgres)
+    assert gw_marker.exists() is (expect_stop and "gateway" in services)
+
+
+@pytest.mark.parametrize("disable_tracing", [False, True])
+def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
+    embedded_gateway, disable_tracing
+):
+    """Upgrading a persistent DATA_DIR whose higress-config.yaml lacks
+    terminationDrainDuration must backfill it without overriding Istio's
+    default drainDuration (45s), while preserving custom operator overrides."""
+    cfg, apiserver, templates, prepare = embedded_gateway
+    configmap_path = apiserver / HIGRESS_CONFIGMAP_PATH
+    configmap_path.parent.mkdir(parents=True)
+    configmap = yaml.safe_load((templates / HIGRESS_CONFIGMAP_PATH).read_text())
+    mesh = yaml.safe_load(configmap["data"]["mesh"])
+    mesh["defaultConfig"].pop("drainDuration", None)
+    mesh["defaultConfig"].pop("terminationDrainDuration", None)
+    configmap["data"]["mesh"] = yaml.safe_dump(mesh, sort_keys=False)
+    configmap_path.write_text(yaml.safe_dump(configmap, sort_keys=False))
+
+    update = {"disable_tracing": disable_tracing}
+    if not disable_tracing:
+        update["trace_otlp_endpoint"] = "collector.example:4317"
+    prepare(cfg.model_copy(update=update))
+
+    updated_cm = yaml.safe_load(configmap_path.read_text())
+    updated_mesh = yaml.safe_load(updated_cm["data"]["mesh"])
+    assert "drainDuration" not in updated_mesh["defaultConfig"]
+    assert updated_mesh["defaultConfig"]["terminationDrainDuration"] == "5s"
+
+    # Custom operator overrides must be preserved on subsequent starts.
+    updated_mesh["defaultConfig"]["drainDuration"] = "15s"
+    updated_mesh["defaultConfig"]["terminationDrainDuration"] = "7s"
+    updated_cm["data"]["mesh"] = yaml.safe_dump(updated_mesh, sort_keys=False)
+    configmap_path.write_text(yaml.safe_dump(updated_cm, sort_keys=False))
+
+    prepare(cfg.model_copy(update=update))
+
+    preserved_cm = yaml.safe_load(configmap_path.read_text())
+    preserved_mesh = yaml.safe_load(preserved_cm["data"]["mesh"])
+    assert preserved_mesh["defaultConfig"]["drainDuration"] == "15s"
+    assert preserved_mesh["defaultConfig"]["terminationDrainDuration"] == "7s"
+
+
+def test_worker_trace_ingest_runs_independently_of_usage(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        enable_worker=True,
+        disable_usage_ingest=True,
+        trace_ingest_port=31082,
+    )
+    services = prerun.determine_enabled_services(cfg, tempo_active=True)
+    assert "trace-ingest" in services and "usage-ingest" not in services
+    assert prerun.ports_for_services(cfg)[31082] == "trace-ingest"
+    assert cfg.get_worker_trace_url() == "http://127.0.0.1:31082"
+    assert cfg.effective_trace_otlp_endpoint == "127.0.0.1:4317"
+    assert cfg.get_trace_ingest_url() == "https://127.0.0.1:4318/v1/traces"
+    prepare_s6_overlay(services, [], tmp_path)
+    marker = tmp_path / "trace-ingest" / "dependencies.d" / "postgres"
+    assert marker.exists()
+    cfg.trace_ingest_port = cfg.api_port
+    with pytest.raises(Exception, match="Port conflict"):
+        prerun.ports_for_services(cfg)
+    cfg.disable_tracing = True
+    disabled = prerun.determine_enabled_services(cfg)
+    assert "trace-ingest" not in disabled
+    assert cfg.get_worker_trace_url() == cfg.get_server_url()
+    prepare_s6_overlay(disabled, [], tmp_path)
+    assert not marker.exists()
+
+
+def test_external_export_does_not_need_worker_ingest(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        trace_otlp_endpoint="collector:4317",
+        trace_query_url="http://collector:3200",
+    )
+    assert "trace-ingest" not in prerun.determine_enabled_services(cfg)
+    assert cfg.trace_ingest_port not in prerun.ports_for_services(cfg)
+    assert cfg.get_worker_trace_url() == cfg.get_server_url()
+    assert cfg.effective_trace_otlp_endpoint == "collector:4317"

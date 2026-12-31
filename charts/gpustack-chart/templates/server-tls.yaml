@@ -1,4 +1,6 @@
-{{- if and .Values.server.enabled .Values.server.ingress.tls.cert .Values.server.ingress.tls.key .Values.server.ingress.hostname }}
+{{- $ingress := (.Values.server | default dict).ingress | default dict }}
+{{- $tls := $ingress.tls | default dict }}
+{{- if and .Values.server.enabled $tls.cert $tls.key $ingress.hostname }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -6,6 +8,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
 type: kubernetes.io/tls
 data:
-  tls.crt: {{ .Values.server.ingress.tls.cert | b64enc }}
-  tls.key: {{ .Values.server.ingress.tls.key | b64enc }}
+  tls.crt: {{ $tls.cert | b64enc }}
+  tls.key: {{ $tls.key | b64enc }}
 {{- end }}
