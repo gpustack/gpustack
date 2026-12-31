@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 import time
 from typing import Optional, Dict
 import zipfile
@@ -136,11 +137,17 @@ class ToolsManager:
         if target_dir and not os.path.exists(target_dir):
             os.makedirs(target_dir)
 
-        # Remove extension from archive_path for make_archive. e.g., .tar.gz
-        base_name = os.path.splitext(os.path.splitext(archive_path)[0])[0]
-
         logger.info(f"Saving dependency tools to {archive_path}")
-        shutil.make_archive(base_name, "gztar", self.third_party_bin_path)
+
+        # make_archive always appends its own suffix to the name it is given,
+        # so build the archive beside the target and move it onto the exact
+        # path the caller asked for. Writing through make_archive's own name
+        # left "tools.tar" at "tools.tar.gz" while the log said "tools.tar".
+        with tempfile.TemporaryDirectory(dir=target_dir or None) as tmp_dir:
+            archive = shutil.make_archive(
+                os.path.join(tmp_dir, "tools"), "gztar", self.third_party_bin_path
+            )
+            shutil.move(archive, archive_path)
 
     def load_archive(self, archive_path: str):
         """
