@@ -7,7 +7,7 @@ import pytest
 
 from types import SimpleNamespace
 
-from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX, ModelUsage, OperationEnum
+from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX, OperationEnum
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import PrincipalType, platform_principal_id
 from gpustack.server.metrics_collector import (
@@ -25,7 +25,6 @@ from gpustack.server.metrics_collector import (
     _resolve_usage_tokens,
     _validate_usage_metric,
     accumulate_gateway_metrics,
-    create_or_update_model_usage,
     flush_gateway_metrics,
     gateway_details_buffer,
     gateway_details_by_id,
@@ -358,7 +357,7 @@ def test_make_buffer_key_route_separates_otherwise_identical_metrics():
 def test_make_buffer_key_organization_separates_otherwise_identical_metrics():
     """Same user / api_key / route called from two Org contexts within
     one flush window must stay separate — the DB upsert key in
-    ``create_or_update_model_usage`` includes ``consumer_principal_id``,
+    ``_add_to_daily_rows`` includes ``consumer_principal_id``,
     so merging in memory and splitting on write would lose tokens."""
     base = dict(
         model="qwen3-0.6b",
@@ -500,83 +499,6 @@ def test_image_units_saturate_at_the_bigint_limit(monkeypatch):
     (entry,) = captured["rollups"]
     assert entry.media_count == USAGE_QUANTITY_MAX
     assert entry.media_pixels == USAGE_QUANTITY_MAX
-
-
-@pytest.mark.asyncio
-async def test_create_or_update_accumulates_image_units(monkeypatch):
-    def usage(images, pixels):
-        return ModelUsage(
-            model_id=7,
-            model_name="sd-turbo",
-            user_id=2,
-            model_route_id=21,
-            date=date(2023, 11, 14),
-            prompt_token_count=0,
-            completion_token_count=0,
-            request_count=1,
-            media_count=images,
-            media_pixels=pixels,
-            operation=OperationEnum.IMAGE_GENERATION,
-        )
-
-    existing = usage(4, 4 * 1024 * 1024)
-
-    async def fake_one_by_fields(session, fields, **kwargs):
-        return existing
-
-    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
-    monkeypatch.setattr(ModelUsage, "save", AsyncMock())
-
-    await create_or_update_model_usage(
-        MagicMock(), usage(1, 512 * 512), auto_commit=False
-    )
-
-    assert existing.media_count == 5
-    assert existing.media_pixels == 4 * 1024 * 1024 + 512 * 512
-    assert existing.request_count == 2
-
-
-@pytest.mark.asyncio
-async def test_create_or_update_locks_rollup_row_before_incrementing(monkeypatch):
-    """The API server and the usage-ingest service each flush their own buffer
-    into the same rollup row, so the read that precedes the increment must
-    hold the row lock for the transaction."""
-    existing = ModelUsage(
-        model_id=7,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        model_route_id=21,
-        date=date(2023, 11, 14),
-        prompt_token_count=1,
-        completion_token_count=1,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-    calls = []
-
-    async def fake_one_by_fields(session, fields, **kwargs):
-        calls.append(kwargs)
-        return existing
-
-    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
-    monkeypatch.setattr(ModelUsage, "save", AsyncMock())
-
-    incoming = ModelUsage(
-        model_id=7,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        model_route_id=21,
-        date=date(2023, 11, 14),
-        prompt_token_count=10,
-        completion_token_count=5,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-    await create_or_update_model_usage(MagicMock(), incoming, auto_commit=False)
-
-    assert calls == [{"for_update": True}]
-    assert existing.prompt_token_count == 11
-    assert existing.request_count == 2
 
 
 def _lock_session(dialect: str) -> MagicMock:
@@ -1253,106 +1175,6 @@ def test_make_buffer_key_splits_across_local_midnight(monkeypatch):
     key_after = _make_buffer_key(m_after)
     assert key_before.endswith(".2023-11-14")
     assert key_after.endswith(".2023-11-15")
-
-
-@pytest.mark.asyncio
-async def test_create_or_update_refreshes_route_name_on_rename(monkeypatch):
-    """A mid-day route rename must converge the (route_id, date) cell to
-    one row with the latest non-NULL name — not split into two rows or
-    keep the morning's stale snapshot."""
-    existing = ModelUsage(
-        model_id=1,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        access_key="abc",
-        model_route_id=21,
-        model_route_name="old-name",
-        date=date(2023, 11, 14),
-        prompt_token_count=100,
-        completion_token_count=50,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-
-    async def fake_one_by_fields(session, fields, **kwargs):
-        return existing
-
-    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
-
-    incoming = ModelUsage(
-        model_id=1,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        access_key="abc",
-        model_route_id=21,
-        model_route_name="new-name",
-        date=date(2023, 11, 14),
-        prompt_token_count=30,
-        completion_token_count=20,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-
-    save_mock = AsyncMock()
-    monkeypatch.setattr(ModelUsage, "save", save_mock)
-
-    await create_or_update_model_usage(MagicMock(), incoming, auto_commit=False)
-
-    assert existing.model_route_name == "new-name"
-    assert existing.prompt_token_count == 130
-    assert existing.completion_token_count == 70
-    assert existing.request_count == 2
-    save_mock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_create_or_update_preserves_route_name_when_incoming_is_null(
-    monkeypatch,
-):
-    """If the live route was deleted between dispatch and flush, the name
-    lookup returns NULL — but the rollup row's existing snapshot must
-    survive so that audit/breakdown can still label the bucket."""
-    existing = ModelUsage(
-        model_id=1,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        access_key="abc",
-        model_route_id=21,
-        model_route_name="old-name",
-        date=date(2023, 11, 14),
-        prompt_token_count=100,
-        completion_token_count=50,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-
-    async def fake_one_by_fields(session, fields, **kwargs):
-        return existing
-
-    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
-
-    incoming = ModelUsage(
-        model_id=1,
-        model_name="qwen3-0.6b",
-        user_id=2,
-        access_key="abc",
-        model_route_id=21,
-        model_route_name=None,
-        date=date(2023, 11, 14),
-        prompt_token_count=30,
-        completion_token_count=20,
-        prompt_cached_token_count=0,
-        request_count=1,
-    )
-
-    save_mock = AsyncMock()
-    monkeypatch.setattr(ModelUsage, "save", save_mock)
-
-    await create_or_update_model_usage(MagicMock(), incoming, auto_commit=False)
-
-    assert existing.model_route_name == "old-name"
-    assert existing.prompt_token_count == 130
-    save_mock.assert_awaited_once()
 
 
 def _fake_model(model_id: int, name: str) -> MagicMock:

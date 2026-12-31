@@ -16,7 +16,6 @@ from gpustack.server import dashboard_usage as usage
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     _make_buffer_key,
-    create_or_update_model_usage,
 )
 
 
@@ -150,25 +149,6 @@ def test_cluster_snapshots_partition_the_ingest_buffer():
     a = ModelUsageMetrics(model='m', model_id=1, user_id=2, cluster_id=3)
     b = a.model_copy(update={'cluster_id': 4})
     assert _make_buffer_key(a) != _make_buffer_key(b)
-
-
-@pytest.mark.asyncio
-async def test_rollup_lookup_includes_the_request_cluster(monkeypatch):
-    lookup = AsyncMock(return_value=None)
-    monkeypatch.setattr(ModelUsage, 'one_by_fields', lookup)
-    save = AsyncMock()
-    monkeypatch.setattr(ModelUsage, 'save', save)
-    metric = ModelUsage(
-        model_id=1,
-        model_name='m',
-        cluster_id=3,
-        date=datetime(2026, 10, 27).date(),
-        prompt_token_count=2,
-        completion_token_count=1,
-        request_count=1,
-    )
-    await create_or_update_model_usage(Mock(), metric)
-    assert lookup.call_args.kwargs['fields']['cluster_id'] == 3
 
 
 def test_hot_and_archive_detail_shapes_remain_aligned():

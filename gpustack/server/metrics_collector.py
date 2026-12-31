@@ -503,8 +503,12 @@ def _unixmilli_to_naive_utc(ms: Optional[int]) -> Optional[datetime]:
 _ROLLUP_TZ: Optional[tzinfo] = None
 
 
+def _rollup_tz() -> tzinfo:
+    return _ROLLUP_TZ if _ROLLUP_TZ is not None else resolve_rollup_tz()
+
+
 def _resolve_metric_datetime(
-    metric: ModelUsageMetrics,
+    metric: ModelUsageMetrics, tz: Optional[tzinfo] = None
 ) -> Tuple[date, datetime]:
     """Resolve (date, naive-UTC datetime) anchored on the metric's wall-clock.
 
@@ -517,26 +521,28 @@ def _resolve_metric_datetime(
     in Asia/Shanghai) lands in the May-28 bucket instead of being attributed
     to the previous UTC day. The returned ``datetime`` stays naive UTC so
     downstream audit / lifecycle stamps keep matching ``UTCDateTime``.
+
+    Pass ``tz`` when resolving many metrics: finding the rollup timezone can
+    read the file system.
     """
     dt = (
         _unixmilli_to_naive_utc(metric.completed_at)
         or _unixmilli_to_naive_utc(metric.started_at)
         or datetime.now(timezone.utc).replace(tzinfo=None)
     )
-    tz = _ROLLUP_TZ if _ROLLUP_TZ is not None else resolve_rollup_tz()
-    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(tz).date()
+    bucket_date = dt.replace(tzinfo=timezone.utc).astimezone(tz or _rollup_tz()).date()
     return bucket_date, dt
 
 
-def _make_buffer_key(metric: ModelUsageMetrics) -> str:
+def _make_buffer_key(metric: ModelUsageMetrics, tz: Optional[tzinfo] = None) -> str:
     # Include the completion-anchored date so streams that cross midnight
     # accumulate into the correct billing-period rollup instead of being
     # merged with the next day's traffic. ``organization_id`` is included
-    # to match the DB upsert key in ``create_or_update_model_usage`` —
+    # to match the DB upsert key in ``_add_to_daily_rows`` —
     # otherwise the same user calling from different Org contexts within
     # one flush window would merge in memory but split on write, losing
     # tokens.
-    metric_date, _ = _resolve_metric_datetime(metric)
+    metric_date, _ = _resolve_metric_datetime(metric, tz)
     operation = metric.operation.value if metric.operation else ""
     return ".".join(
         str(part or "")
@@ -905,8 +911,9 @@ def _rollups_from_details(
     rollup covers many requests.
     """
     rollups: Dict[str, ModelUsageMetrics] = {}
+    tz = _rollup_tz()
     for detail in details:
-        key = _make_buffer_key(detail)
+        key = _make_buffer_key(detail, tz)
         unknown_duration = _unknown_duration_count(detail)
         rollup = rollups.get(key)
         if rollup is None:
@@ -1240,6 +1247,16 @@ _USAGE_ROW_FIELDS = (
     "cluster_id",
     "date",
 )
+# The key columns a lookup of daily rows filters on. The first two lead the
+# index of the table, the others keep it from returning every row an
+# organization has that day.
+_USAGE_ROW_LOOKUP_FIELDS = ("consumer_principal_id", "date", "model_id", "user_id")
+# The daily rows looked up or locked by one statement.
+_USAGE_ROW_BATCH_SIZE = 500
+
+
+def _usage_row_key(row: Any) -> Tuple[Any, ...]:
+    return tuple(getattr(row, field) for field in _USAGE_ROW_FIELDS)
 
 
 def _usage_row_order(metric: ModelUsage) -> Tuple[Tuple[bool, str], ...]:
@@ -2004,58 +2021,6 @@ async def cleanup_expired_video_usage_jobs(
         return deleted
 
 
-async def create_or_update_model_usage(
-    session: AsyncSession, metric: ModelUsage, auto_commit: bool = True
-):
-    # The rollup row is read, incremented and written back. More than one
-    # process flushes into it -- the API server and the usage-ingest service
-    # each hold their own buffer -- so the read takes the row lock for the
-    # transaction; without it two flushes into the same cell lose one side's
-    # counts. ``api_key_id`` is part of the cell: a deleted key's tombstone
-    # and its same-value recreation resolve to different keys, and their
-    # same-day usage must not merge into the first key's row. A report
-    # without an id matches the rows without one, as with ``access_key``.
-    current_usage = await ModelUsage.one_by_fields(
-        session=session,
-        fields={field: getattr(metric, field) for field in _USAGE_ROW_FIELDS},
-        for_update=True,
-    )
-    if current_usage is None:
-        await metric.save(session=session, auto_commit=auto_commit)
-    else:
-        current_usage.prompt_token_count += metric.prompt_token_count
-        current_usage.completion_token_count += metric.completion_token_count
-        current_usage.prompt_cached_token_count += metric.prompt_cached_token_count
-        current_usage.request_count += metric.request_count
-        current_usage.media_count = _saturating_add(
-            current_usage.media_count, metric.media_count
-        )
-        current_usage.media_pixels = _saturating_add(
-            current_usage.media_pixels, metric.media_pixels
-        )
-        current_usage.output_duration_ms = _saturating_add(
-            current_usage.output_duration_ms, metric.output_duration_ms
-        )
-        current_usage.input_duration_ms = _saturating_add(
-            current_usage.input_duration_ms, metric.input_duration_ms
-        )
-        current_usage.input_characters = _saturating_add(
-            current_usage.input_characters, metric.input_characters
-        )
-        current_usage.unknown_duration_requests = _saturating_add(
-            current_usage.unknown_duration_requests,
-            metric.unknown_duration_requests,
-        )
-        # Refresh route name snapshot to the latest non-NULL value so that
-        # a mid-day rename converges to one consistent label per (route_id,
-        # date) cell. A NULL incoming name means the route was deleted
-        # between dispatch and flush — keep the existing snapshot rather
-        # than wiping a still-meaningful audit label.
-        if metric.model_route_name is not None:
-            current_usage.model_route_name = metric.model_route_name
-        await current_usage.save(session=session, auto_commit=auto_commit)
-
-
 async def _reported_lora_targets(
     session: AsyncSession,
     metrics: List[ModelUsageMetrics],
@@ -2421,12 +2386,115 @@ async def _resolve_consumer_info_by_id(
     }
 
 
-async def _add_to_daily_rows(session: AsyncSession, usages: List[ModelUsage]):
-    # The databases without a rollup lock still lock the rows. In one order on
-    # every Server, two flushes that touch the same rows wait for each other
-    # instead of deadlocking.
+def _add_usage(row: ModelUsage, incoming: ModelUsage) -> None:
+    """Add the usage of ``incoming`` to a row of the same key."""
+    row.prompt_token_count += incoming.prompt_token_count
+    row.completion_token_count += incoming.completion_token_count
+    row.prompt_cached_token_count += incoming.prompt_cached_token_count
+    row.request_count += incoming.request_count
+    for field in (
+        "media_count",
+        "media_pixels",
+        "output_duration_ms",
+        "input_duration_ms",
+        "input_characters",
+        "unknown_duration_requests",
+    ):
+        total = _saturating_add(getattr(row, field), getattr(incoming, field))
+        setattr(row, field, total)
+    # Refresh route name snapshot to the latest non-NULL value so that a
+    # mid-day rename converges to one consistent label per (route_id, date)
+    # cell. A NULL incoming name means the route was deleted between dispatch
+    # and flush — keep the existing snapshot rather than wiping a
+    # still-meaningful audit label.
+    if incoming.model_route_name is not None:
+        row.model_route_name = incoming.model_route_name
+
+
+def _matches_any(column: Any, values: Set[Any]) -> Any:
+    condition = column.in_(sorted(v for v in values if v is not None))
+    return or_(condition, column.is_(None)) if None in values else condition
+
+
+async def _find_daily_row_ids(
+    session: AsyncSession, usages: List[ModelUsage]
+) -> Dict[Tuple[Any, ...], int]:
+    """The ids of the stored daily rows with the keys of ``usages``.
+
+    ``api_key_id`` is part of the key: a deleted key's tombstone and its
+    same-value recreation resolve to different keys, and their same-day usage
+    must not merge into the first key's row. A report without an id matches the
+    rows without one, as with ``access_key``.
+    """
+    wanted = {_usage_row_key(usage) for usage in usages}
+    columns = [getattr(ModelUsage, field) for field in _USAGE_ROW_FIELDS]
+    statement = (
+        select(ModelUsage.id, *columns)
+        .where(
+            *(
+                _matches_any(
+                    getattr(ModelUsage, field),
+                    {getattr(usage, field) for usage in usages},
+                )
+                for field in _USAGE_ROW_LOOKUP_FIELDS
+            )
+        )
+        .order_by(ModelUsage.id)
+    )
+    ids: Dict[Tuple[Any, ...], int] = {}
+    for row in (await session.exec(statement)).all():
+        key = _usage_row_key(row)
+        if key in wanted:
+            ids.setdefault(key, row.id)
+    return ids
+
+
+async def _add_to_daily_rows(session: AsyncSession, usages: List[ModelUsage]) -> None:
+    """Add usage to the daily rows in the caller's transaction.
+
+    The rows are read, incremented and written back, and more than one process
+    flushes into them -- the API server and the usage-ingest service each hold
+    their own buffer -- so they stay locked until the transaction ends. They are
+    locked in primary-key order: where the database has no rollup lock, two
+    flushes that touch the same rows wait for each other instead of deadlocking.
+    """
+    if not usages:
+        return
+    pending: Dict[Tuple[Any, ...], ModelUsage] = {}
     for usage in sorted(usages, key=_usage_row_order):
-        await create_or_update_model_usage(session, usage, auto_commit=False)
+        merged = pending.setdefault(_usage_row_key(usage), usage)
+        if merged is not usage:
+            _add_usage(merged, usage)
+
+    rows = list(pending.values())
+    row_ids: List[int] = []
+    for start in range(0, len(rows), _USAGE_ROW_BATCH_SIZE):
+        found = await _find_daily_row_ids(
+            session, rows[start : start + _USAGE_ROW_BATCH_SIZE]
+        )
+        row_ids.extend(found.values())
+
+    row_ids.sort()
+    for start in range(0, len(row_ids), _USAGE_ROW_BATCH_SIZE):
+        statement = (
+            select(ModelUsage)
+            .where(ModelUsage.id.in_(row_ids[start : start + _USAGE_ROW_BATCH_SIZE]))
+            .order_by(ModelUsage.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        for row in (await session.exec(statement)).scalars().all():
+            _add_usage(row, pending.pop(_usage_row_key(row)))
+    await session.flush()
+
+    # A row deleted since it was found is not in the locked ones and is
+    # inserted again.
+    new_rows = [usage.model_dump(exclude={"id"}) for usage in pending.values()]
+    for start in range(0, len(new_rows), _USAGE_ROW_BATCH_SIZE):
+        await session.exec(
+            insert(ModelUsage.__table__),
+            params=new_rows[start : start + _USAGE_ROW_BATCH_SIZE],
+        )
 
 
 async def store_usage_metrics(
@@ -2437,6 +2505,7 @@ async def store_usage_metrics(
     if not metrics and not detail_metrics:
         return
 
+    tz = _rollup_tz()
     all_metrics = list(metrics) + detail_metrics
     dedup_model_names = {m.model for m in all_metrics}
     dedup_model_ids = {m.model_id for m in all_metrics if m.model_id is not None}
@@ -2583,7 +2652,7 @@ async def store_usage_metrics(
                     prompt_tokens, completion_tokens = _resolve_usage_tokens(
                         metric, model_by_id.get(metric.model_id)
                     )
-                    metric_date, _ = _resolve_metric_datetime(metric)
+                    metric_date, _ = _resolve_metric_datetime(metric, tz)
                     # Capture consumer display attributes alongside the stable
                     # principal ID for historical organization labels.
                     consumer_id = snapshot.get("consumer_principal_id")
@@ -2668,7 +2737,7 @@ async def store_usage_metrics(
                         cluster_id = getattr(
                             model_by_id.get(metric.model_id), "cluster_id", None
                         )
-                    metric_date, metric_dt = _resolve_metric_datetime(metric)
+                    metric_date, metric_dt = _resolve_metric_datetime(metric, tz)
                     started_dt = _unixmilli_to_naive_utc(metric.started_at)
                     completed_dt = _unixmilli_to_naive_utc(metric.completed_at)
                     consumer_info = consumer_info_by_id.get(
