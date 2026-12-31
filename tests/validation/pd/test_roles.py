@@ -636,6 +636,28 @@ def test_static_hybrid_roles_refuse_explicit_different_local_dp(
         )
 
 
+@pytest.mark.parametrize('override', [None, ['--dp=2']])
+def test_static_hybrid_roles_use_effective_command_dp(override):
+    model = _model(
+        roles=[
+            RoleSpec(name='prefill', backend_parameters=['--dph', '--dpl=2']),
+            RoleSpec(
+                name='decode',
+                run_command='serve {{model_path}} --data_parallel_size={{DP}}',
+                env={'DP': '1'},
+                backend_parameters=override,
+            ),
+            RoleSpec(name='router'),
+        ],
+        disaggregation=_pd(PDModeEnum.VLLM_MOONCAKE),
+    )
+    if override is None:
+        with rejects('same local DP'):
+            validate_roles(model)
+    else:
+        validate_roles(model)
+
+
 @pytest.mark.parametrize(
     'flag,hybrid',
     [

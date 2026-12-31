@@ -66,6 +66,7 @@ from gpustack.config.config import Config
 from gpustack.policies.base import (
     ModelInstanceScheduleCandidate,
     ScheduleCandidatesScorer,
+    WorkerFilter,
     WorkerFilterChain,
 )
 from gpustack.policies.candidate_selectors import (
@@ -3165,6 +3166,7 @@ async def apply_candidate_to_instance(
         rejection = None
     model_instance.distributed_servers = DistributedServers(
         subordinate_workers=candidate.subordinate_workers,
+        vllm_executor_backend=getattr(candidate, "vllm_executor_backend", None),
         router_cpu_rejection=rejection,
         sglang_routing_plan=getattr(
             model_instance.distributed_servers, "sglang_routing_plan", None
@@ -4458,6 +4460,33 @@ async def _sglang_preview_placement(session, model, family, role, exclude_instan
     )
 
 
+async def _filter_placement_workers(
+    filters: List[WorkerFilter],
+    workers: List[Worker],
+    metadata_workers: Optional[List[Worker]],
+    *,
+    defer_status: bool,
+) -> Tuple[List[Worker], List[str]]:
+    if metadata_workers is None:
+        return await WorkerFilterChain(filters).filter(workers)
+
+    # Only hydrated Workers report non-model workload support.
+    split_at = 0
+    while (
+        split_at < len(filters)
+        and isinstance(filters[split_at], _METADATA_FILTER_TYPES)
+        and not (defer_status and isinstance(filters[split_at], StatusFilter))
+    ):
+        split_at += 1
+    meta_kept, meta_messages = await WorkerFilterChain(filters[:split_at]).filter(
+        metadata_workers
+    )
+    kept_ids = {w.id for w in meta_kept if getattr(w, "id", None) is not None}
+    workers = [w for w in workers if getattr(w, "id", None) in kept_ids]
+    workers, rest_messages = await WorkerFilterChain(filters[split_at:]).filter(workers)
+    return workers, meta_messages + rest_messages
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -4587,6 +4616,15 @@ async def find_candidate(
     model = role_effective_model(model, role)
     model = _instance_scheduling_model(model, instance, backend_family=backend_family)
 
+    if role is not None and not cpu_only and backend_family == BackendEnum.VLLM:
+        # The group path resolves the role's launch inputs before its filters.
+        preview = await _placement_models(
+            session, model, backend_family, role, instance
+        )
+        model, selector_model, _, errors = preview
+        if selector_model is None:
+            return None, errors
+
     # Filter workers.
     filters = placement_worker_filters(
         model,
@@ -4601,29 +4639,10 @@ async def find_candidate(
         # host says something different from "kept 0 of 40".
         filters.append(floor)
 
-    if metadata_workers is not None:
-        # Only hydrated Workers report non-model workload support.
-        defer_status = role is None and cpu_only
-        split_at = 0
-        while (
-            split_at < len(filters)
-            and isinstance(filters[split_at], _METADATA_FILTER_TYPES)
-            and not (defer_status and isinstance(filters[split_at], StatusFilter))
-        ):
-            split_at += 1
-        meta_kept, meta_messages = await WorkerFilterChain(filters[:split_at]).filter(
-            metadata_workers
-        )
-        kept_ids = {w.id for w in meta_kept if getattr(w, "id", None) is not None}
-        workers = [w for w in workers if getattr(w, "id", None) in kept_ids]
-        workers, rest_messages = await WorkerFilterChain(filters[split_at:]).filter(
-            workers
-        )
-        filter_messages = platform_messages + meta_messages + rest_messages
-    else:
-        worker_filter_chain = WorkerFilterChain(filters)
-        workers, filter_messages = await worker_filter_chain.filter(workers)
-        filter_messages = platform_messages + filter_messages
+    workers, filter_messages = await _filter_placement_workers(
+        filters, workers, metadata_workers, defer_status=role is None and cpu_only
+    )
+    filter_messages = platform_messages + filter_messages
     messages = (
         [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
     )
@@ -5557,6 +5576,10 @@ def set_model_gpus_per_replica(
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
+        return False
+    # Each PD role infers its width from its own launch inputs. A width
+    # persisted on the deployment would pin every role that inherits the pool.
+    if backend_family == BackendEnum.VLLM and model.roles:
         return False
 
     if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:

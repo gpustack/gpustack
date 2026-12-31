@@ -806,6 +806,105 @@ def test_pd_role_topology_keeps_its_connector_band_without_a_dp_window():
     assert mi.ports[4:-1] == list(range(band.base, band.base + band.count))
 
 
+@pytest.mark.parametrize('executor', ['mp', 'ray'])
+@pytest.mark.parametrize(
+    'source', ['entrypoint', 'version', 'model', 'role', 'default', 'bound']
+)
+def test_vllm_pd_command_allocates_and_uses_distributed_ports(executor, source):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.utils.command import find_last_parameter
+    from tests.worker.backends.test_multinode_topology import _vllm_server
+
+    backend_name = 'vendor-vllm' if source == 'default' else BackendEnum.VLLM
+    role = RoleSpec(name='prefill')
+    options = f'--dp=2 --distributed_executor_backend={executor}'
+    command = '{{model_path}} ' + options
+    definition = InferenceBackend(
+        backend_name=backend_name,
+        backend_family=BackendEnum.VLLM if source == 'default' else None,
+        default_entrypoint='vllm serve' if source == 'default' else None,
+        default_run_command=command if source == 'default' else None,
+        version_configs=VersionConfigDict(
+            root={
+                'nightly': {
+                    'entrypoint': {
+                        'bound': 'vllm serve --dp=1 --pp=2',
+                        'entrypoint': f'vllm serve {options}',
+                    }.get(source),
+                    'run_command': command if source == 'version' else None,
+                }
+            }
+        ),
+    )
+    if source == 'role':
+        role.run_command = command
+    model = _pd_model(
+        backend=backend_name,
+        backend_version='nightly',
+        run_command=command if source == 'model' else None,
+        roles=[role],
+    )
+    if source == 'bound':
+        model._frozen_pd_mode = get_pd_mode('vllm-nixl')
+        model._frozen_pd_entrypoints = {'prefill': ['vllm', 'serve', *options.split()]}
+    effective = role_effective_model(model, 'prefill')
+
+    manager = _manager()
+    manager._get_model = lambda _: effective
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    lookup.return_value = definition
+    mi = _distributed(_instance(cards=1))
+    mi.distributed_servers.vllm_executor_backend = executor
+    allocation_model, launch_definition = manager._get_launch_model(mi)
+    manager._select_ports(mi, allocation_model, BackendEnum.VLLM, set(), PORT_RANGE)
+
+    if source == 'bound':
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(backend_name, model.owner_principal_id)
+    band = mi.named_ports['kv_side_channel']
+    assert band.count == 2
+    assert mi.ports[-3:-1] == [band.base, band.base + 1]
+    assert len(mi.ports) == (7 if executor == 'mp' else 5)
+    if executor == 'mp':
+        assert mi.named_ports['_vllm_mp_connecting'].count == _VLLM_MP_CONNECTING_BAND
+    else:
+        assert '_vllm_mp_connecting' not in mi.named_ports
+
+    server = _vllm_server(executor, 1, backend=backend_name)
+    server._model, server._model_spec = effective, model
+    server._model_instance = mi
+    server.inference_backend = launch_definition
+    server._pd_injection = lambda **_: None
+    server._pd_template_variables = dict
+    metadata = mi.get_deployment_metadata(1)
+    entrypoint = server._get_configured_entrypoint(['vllm', 'serve'])
+    args, injected = server._build_command_args(mi.port, True, entrypoint, metadata)
+    argv = [*entrypoint, *args]
+    assert (
+        find_last_parameter(argv, ['dp', 'data-parallel-size'], tokenized=True) == '2'
+    )
+    assert find_last_parameter(argv, 'data-parallel-rpc-port', tokenized=True) == str(
+        mi.ports[1]
+    )
+    assert '--distributed-executor-backend' not in injected
+
+    if source == 'entrypoint':
+        mi.distributed_servers.vllm_executor_backend = (
+            'mp' if executor == 'ray' else 'ray'
+        )
+        with pytest.raises(
+            ValueError, match='vLLM executor changed .* after placement'
+        ):
+            server._build_command_args(mi.port, True, entrypoint, metadata)
+        mi.distributed_servers.vllm_executor_backend = executor
+
+    # A connector listener cannot be used in place of a missing RPC port.
+    mi.ports.pop(1)
+    with pytest.raises(ValueError, match='reserved (coordination ports|DP RPC port)'):
+        server._build_command_args(mi.port, True, entrypoint, metadata)
+
+
 def test_invalid_mp_topology_does_not_publish_partial_ports():
     manager = _manager()
     mi = _plain_instance()

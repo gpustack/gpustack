@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence
+from typing import Literal, Any, List, Optional, Sequence
 
 from gpustack.policies.blocked_gpus import BlockedGPUs
 from gpustack.policies.base import MemberResourceClaim
@@ -288,7 +288,9 @@ def _subordinates_of(candidate, model=None, *, backend_family: Optional[str] = N
         in ("external", "multi_port_external", "hybrid")
     )
     return _Subordinates(
-        subordinate_workers=list(subordinates), workloads=[] if managed else None
+        subordinate_workers=list(subordinates),
+        workloads=[] if managed else None,
+        vllm_executor_backend=getattr(candidate, "vllm_executor_backend", None),
     )
 
 
@@ -296,3 +298,4 @@ def _subordinates_of(candidate, model=None, *, backend_family: Optional[str] = N
 class _Subordinates:
     subordinate_workers: List[Any]
     workloads: Optional[List[Any]] = None
+    vllm_executor_backend: Optional[Literal["mp", "ray"]] = None

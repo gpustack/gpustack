@@ -52,6 +52,7 @@ from gpustack.schemas.inference_backend import (
     is_sglang_router_family,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelSpecBase,
     PDCommitContext,
@@ -117,6 +118,7 @@ from gpustack.utils.gpu import (
     group_gpu_ids_by_worker,
     make_gpu_id,
 )
+from gpustack.utils.context_length import vllm_launch_arguments
 from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
@@ -138,6 +140,7 @@ from gpustack.validation.pd.pairing import (
 from gpustack.validation.pd.roles import (
     EPD_ENGINE_ROLES,
     validate_roles,
+    validate_static_hybrid_local_dp,
 )
 from gpustack.validation.scheduler import skip_legacy_pairing
 
@@ -372,7 +375,7 @@ def _default_encoder_parallelism(
     ):
         return
     flags = {
-        flag.lstrip("-")
+        flag.lstrip("-").replace("_", "-")
         for flag, _ in argument_groups(
             [*(role.entrypoint or []), *role.backend_parameters], tokenized=True
         )
@@ -387,11 +390,21 @@ def _default_encoder_parallelism(
         role.parameter_sources["--tensor-parallel-size"] = "recipe"
 
 
+def _vllm_resolved_arguments(role: PDResolvedRole) -> List[str]:
+    return vllm_launch_arguments(
+        role.backend_parameters,
+        role.entrypoint,
+        role.run_command,
+        role.env,
+        tokenized=True,
+    )
+
+
 def _check_engine_requirements(recipe: PDRecipe, name, role, issues) -> None:
     if recipe.router == "MindIE-Motor":
         from gpustack.utils.motor_parameters import validate_motor_engine_parameters
 
-        validate_motor_engine_parameters(role.backend_parameters, tokenized=True)
+        validate_motor_engine_parameters(_vllm_resolved_arguments(role), tokenized=True)
     transport = recipe.mode_spec.transport
     ec_transport = "Mooncake"
     if recipe.mode_spec.name == "vllm-ascend-mooncake":
@@ -949,6 +962,18 @@ def _validate_feature_requirements(
 
 
 def _validate_resolved_pairing(deployment, roles, backend_families) -> List[str]:
+    if (
+        deployment.disaggregation.mode == PDModeEnum.VLLM_MOONCAKE
+        and not roles["router"].run_command
+    ):
+        validate_static_hybrid_local_dp(
+            {
+                name: _vllm_resolved_arguments(role)
+                for name, role in roles.items()
+                if name in ("prefill", "decode")
+                and (role.backend_family or role.backend) == BackendEnum.VLLM
+            }
+        )
     projected = [
         role.model_copy(
             update={

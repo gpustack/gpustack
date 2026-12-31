@@ -41,12 +41,17 @@ from gpustack.utils.command import (
     flatten_to_argv,
     safe_split,
 )
+from gpustack.utils.context_length import vllm_placement_arguments
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     validate_managed_lb_parameters,
     vllm_lb_mode,
 )
-from gpustack.validation.pd.common import model_field, effective_model_spec
+from gpustack.validation.pd.common import (
+    effective_model_spec,
+    model_field,
+    validation_role_model,
+)
 
 
 def validate_roles(  # noqa: C901
@@ -531,19 +536,24 @@ def _reject_static_hybrid_local_dp(
     router = next((role for role in roles if role.name == "router"), None)
     if router is not None and router.run_command:
         return
+    validate_static_hybrid_local_dp(
+        {
+            role.name: vllm_placement_arguments(
+                validation_role_model(model, role.name), role=role.name
+            )
+            for role in roles
+            if role.name in ("prefill", "decode")
+            and get_backend_family(model, backend_families, role) == BackendEnum.VLLM
+        }
+    )
+
+
+def validate_static_hybrid_local_dp(arguments: Mapping[str, List[str]]) -> None:
+    """Validate tokenized engine commands for a static CUDA Mooncake router."""
     sizes, hybrid = set(), False
-    for role in roles:
-        if role.name not in ("prefill", "decode"):
-            continue
-        if get_backend_family(model, backend_families, role) != BackendEnum.VLLM:
-            continue
-        parameters = (
-            role.backend_parameters
-            if role.backend_parameters is not None
-            else model.backend_parameters
-        )
+    for role, parameters in arguments.items():
         try:
-            mode = vllm_lb_mode(parameters)
+            mode = vllm_lb_mode(parameters, tokenized=True)
         except ValueError as exc:
             raise BadRequestException(message=str(exc)) from exc
         if mode == "hybrid":
@@ -554,12 +564,12 @@ def _reject_static_hybrid_local_dp(
         else:
             sizes.add(1)
             continue
-        size = find_last_int_parameter(parameters, names)
-        if find_last_parameter(parameters, names) is not None and (
+        size = find_last_int_parameter(parameters, names, tokenized=True)
+        if find_last_parameter(parameters, names, tokenized=True) is not None and (
             size is None or size <= 0
         ):
             raise BadRequestException(
-                message=f"Role {role.name} --{names[0]} must be a positive integer."
+                message=f"Role {role} --{names[0]} must be a positive integer."
             )
         if size is not None:
             sizes.add(size)

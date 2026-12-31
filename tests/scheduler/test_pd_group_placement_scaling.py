@@ -23,6 +23,7 @@ from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import (
     calculator,
+    evaluator,
     group_capacity,
     group_schedule,
     group_solver,
@@ -77,6 +78,13 @@ _LLAMA_8B_CONFIG = SimpleNamespace(
     architectures=["LlamaForCausalLM"],
     quantization_config=None,
 )
+
+
+@pytest.fixture(autouse=True)
+def launch_catalog(monkeypatch):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
 
 
 def _read_only_session():

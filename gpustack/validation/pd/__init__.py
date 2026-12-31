@@ -126,6 +126,7 @@ async def validate_pd_config(
         cluster_id=cluster_id,
         stored=stored,
         backend_families=backend_families,
+        owner_principal_id=scope,
     )
 
 

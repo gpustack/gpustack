@@ -342,11 +342,15 @@ def _command(
     role_command: Optional[str],
     config: VersionConfig,
     backend: Optional[InferenceBackend],
+    *,
+    retain_entrypoint: bool = False,
 ) -> Tuple[Optional[str], str, Optional[List[str]]]:
-    if role_command and role_command.strip():
+    if not retain_entrypoint and role_command and role_command.strip():
         return role_command, 'role', None
     entrypoint = config.entrypoint or (backend.default_entrypoint if backend else None)
     args = shlex.split(entrypoint) if entrypoint else None
+    if role_command and role_command.strip():
+        return role_command, 'role', args
     if config.run_command and config.run_command.strip():
         return config.run_command, 'backend_version', args
     if backend and backend.default_run_command and backend.default_run_command.strip():
@@ -519,6 +523,7 @@ def resolve_engine_role(
         role_backend_field(role, 'run_command', model.run_command),
         config,
         backend,
+        retain_entrypoint=family == BackendEnum.VLLM,
     )
     settings = recipe.mode_spec.role(role.name)
     args = settings.args if settings else []

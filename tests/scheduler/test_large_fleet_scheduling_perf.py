@@ -24,7 +24,7 @@ from gpustack.policies.worker_filters.gpu_schedulability_filter import (
     GPUSchedulabilityFilter,
 )
 from gpustack.routes import models as models_route
-from gpustack.scheduler import scheduler
+from gpustack.scheduler import evaluator, scheduler
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.models import (
     ComputedResourceClaim,
@@ -427,7 +427,12 @@ async def test_backend_framework_filter_memoizes_and_gpu_filter_fast_path():
 
 
 @pytest.mark.asyncio
-async def test_pd_placement_router_ips_and_model_frameworks_exclude_deleted(tmp_path):
+async def test_pd_placement_router_ips_and_model_frameworks_exclude_deleted(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
     engine, factory = await _wal_sqlite_engine(tmp_path)
     try:
         async with factory() as s:

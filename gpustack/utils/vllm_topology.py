@@ -12,7 +12,7 @@ from functools import reduce
 from math import gcd
 from typing import Dict, List, Literal, Optional, Tuple, Union
 
-from gpustack.schemas.models import BackendEnum, ModelSpecBase
+from gpustack.schemas.models import BackendEnum, DisaggregationSpec, ModelSpecBase
 from gpustack.utils.command import (
     ExecutorBackend,
     VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS,
@@ -61,13 +61,22 @@ def vllm_executor_parameter(
     )
 
 
-def model_executor_backend(model: ModelSpecBase) -> ExecutorBackend:
+def model_executor_backend(
+    model: ModelSpecBase, *, role: Optional[str] = None
+) -> ExecutorBackend:
     """Choose the distributed launcher for a model using vLLM."""
+    pd = isinstance(getattr(model, "disaggregation", None), DisaggregationSpec)
+    parameters = model.backend_parameters
+    if pd:
+        from gpustack.utils.context_length import vllm_placement_arguments
+
+        parameters = vllm_placement_arguments(model, role=role)
     return vllm_executor_backend(
-        model.backend_parameters,
+        parameters,
         getattr(model, "backend", None),
         getattr(model, "backend_version", None),
         getattr(model, "image_name", None),
+        tokenized=pd,
     )
 
 
@@ -204,6 +213,18 @@ def validate_managed_lb_command(argv: List[str], parameters: List[str]) -> None:
                 f"Managed vLLM load balancing cannot use --{name} from the entrypoint "
                 "or run command. Set it in backend_parameters instead."
             )
+
+
+def validate_pd_lb_command(argv: List[str], parameters: Optional[List[str]]) -> None:
+    """Keep PD rank orchestration and effective vLLM load balancing in sync."""
+    mode = vllm_lb_mode(parameters)
+    if vllm_lb_mode(argv, tokenized=True) != mode:
+        raise ValueError(
+            "Set the vLLM data parallel load balancing mode in backend_parameters. "
+            "The entrypoint and run command cannot select a different mode."
+        )
+    if mode != "internal":
+        validate_managed_lb_command(argv, parameters)
 
 
 def external_lb_parallelism(

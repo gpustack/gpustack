@@ -53,11 +53,13 @@ from gpustack.schemas.models import (
     member_worker_ids,
     frozen_backend_family,
     get_backend,
+    is_frozen_pd_role,
     role_container_resources,
     role_takes_no_accelerator,
     BackendEnum,
     instance_gpu_type_selector,
     Model,
+    ModelSpecBase,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstanceLaunchIdentity,
@@ -119,6 +121,7 @@ from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import (
     backend_family_for_launch,
     versioned_run_command,
+    vllm_launch_model,
 )
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
@@ -278,6 +281,7 @@ def _reporting_worker_id(server) -> Optional[int]:
 
 
 class InferenceServer(ABC):
+    inference_backend: Optional[InferenceBackend] = None
     _backend_family: Optional[str] = None
     _model_path: Optional[str] = None
     _draft_model_path: Optional[str] = None
@@ -888,6 +892,11 @@ class InferenceServer(ABC):
             variables,
             dp_rank=dp_rank,
             backend_family=self._backend_family,
+            resolve_vllm_launch=(
+                self._vllm_pd_launch_model
+                if self.inference_backend is not None
+                else None
+            ),
         )
         if cacheable:
             self._pd_injection_cache = injection
@@ -989,9 +998,12 @@ class InferenceServer(ABC):
         if not launch.command:
             variables.update(
                 static_hybrid_router_variables(
-                    getattr(self, "_model_spec", None) or model,
+                    source_model,
                     members,
                     instance.group_id,
+                    resolve_vllm_launch=lambda projection, role: (
+                        self._vllm_pd_launch_model(projection, role)
+                    ),
                 )
             )
         # A router's own named bands. The engine roles get these from the
@@ -1164,6 +1176,17 @@ class InferenceServer(ABC):
 
         return variables
 
+    def _vllm_pd_launch_model(self, model: ModelSpecBase, role: str) -> ModelSpecBase:
+        """Read the selected launch for one role without changing its peers' spec."""
+        if is_frozen_pd_role(model, role):
+            return model
+        definition = (
+            self.inference_backend
+            if role == self._model_instance.role
+            else self._engine_inference_backend(model)
+        )
+        return vllm_launch_model(model, role, definition)
+
     def _engine_inference_backend(self, spec) -> Optional[InferenceBackend]:
         """Resolve the selected image backend in the deployment owner's scope.
 
@@ -1175,14 +1198,16 @@ class InferenceServer(ABC):
         if self.inference_backend and self.inference_backend.backend_name == name:
             return self.inference_backend
 
-        # Built here rather than passed down: the row is needed by one role of
-        # one deployment shape, and threading it through the fork boundary
-        # would put it in every backend's constructor.
-        from gpustack.worker.inference_backend_manager import InferenceBackendManager
-
-        return InferenceBackendManager(self._clientset).get_backend_by_name(
+        return self._pd_backend_manager.get_backend_by_name(
             name, getattr(spec, "owner_principal_id", None)
         )
+
+    @cached_property
+    def _pd_backend_manager(self):
+        """Load backend definitions once for peer roles inherited from the catalog."""
+        from gpustack.worker.inference_backend_manager import InferenceBackendManager
+
+        return InferenceBackendManager(self._clientset)
 
     def _pd_arguments(self) -> List[str]:
         """The PD role's engine arguments, or an empty list."""

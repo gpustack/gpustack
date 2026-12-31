@@ -27,7 +27,7 @@ import json
 import logging
 import re
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
@@ -35,7 +35,9 @@ from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
+    ModelSpecBase,
     BackendEnum,
+    RoleEffectiveModel,
     find_role,
     get_backend,
     role_effective_model,
@@ -61,6 +63,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     safe_split,
 )
+from gpustack.utils.context_length import vllm_placement_arguments
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     managed_lb_parallelism,
@@ -82,14 +85,9 @@ not the string "5600" — while a value with text around it stays a string."""
 
 # Parallelism is not a `RoleSpec` field: it is an engine parameter, and the
 # Ascend recipe needs each side's connector config to carry the other side's.
-# Read from the role's effective backend parameters under the spellings the
-# two engines accept. What an absent one means depends on the member: for one
-# on a single worker the engine derives tp from the cards it was given and runs
-# dp at 1, so `_implicit_parallelism` supplies exactly that rule. For a member
-# spanning workers the shape decides, that decision is made further down the
-# vLLM path, and a guess here would put a number in a Mooncake descriptor the
-# engine then contradicts — a pairing that fails at handshake. So there it
-# stays unresolved, and the launch refuses rather than starting wrong.
+# Read from the engine's effective arguments. If a role spans workers, its
+# topology determines undeclared dimensions. An unresolved dimension stops a
+# launch that depends on it, before the peers can disagree at handshake.
 _PARALLELISM_ALIASES: Dict[str, List[str]] = {
     "tensor_parallel_size": ["tensor-parallel-size", "tp", "tp-size"],
     "data_parallel_size": ["data-parallel-size", "dp", "dp-size"],
@@ -166,8 +164,7 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
     if (
         mode.name == "vllm-mooncake"
         and role == "prefill"
-        and vllm_lb_mode(role_effective_model(model, role).backend_parameters)
-        == "external"
+        and _external_mooncake_prefill(model, role)
     ):
         # Each separately launched Prefill rank owns a bootstrap listener.
         specs = [
@@ -179,6 +176,18 @@ def band_specs_for(model, role: Optional[str], *, context: str = "") -> List:
             for spec in specs
         ]
     return specs
+
+
+def _external_mooncake_prefill(model: Model, role: str) -> bool:
+    effective = (
+        model
+        if isinstance(model, RoleEffectiveModel)
+        else role_effective_model(model, role)
+    )
+    return (
+        vllm_lb_mode(vllm_placement_arguments(effective, role=role), tokenized=True)
+        == "external"
+    )
 
 
 def band_count_key(spec) -> Optional[str]:
@@ -195,7 +204,12 @@ def band_count_key(spec) -> Optional[str]:
 
 
 def band_width(
-    spec, *, cards: int, backend_parameters, last_wins: bool = False
+    spec,
+    *,
+    cards: int,
+    backend_parameters,
+    last_wins: bool = False,
+    tokenized: bool = False,
 ) -> Optional[int]:
     """How wide one declared band is, or None when nothing can say.
 
@@ -248,7 +262,9 @@ def band_width(
         return None
     if last_wins:
         resolved = find_last_int_parameter(
-            normalize_vllm_parameters(backend_parameters), aliases, tokenized=True
+            normalize_vllm_parameters(backend_parameters, tokenized=tokenized),
+            aliases,
+            tokenized=True,
         )
     else:
         resolved = find_int_parameter(backend_parameters or [], aliases)
@@ -265,6 +281,7 @@ def member_band_width(
     gpu_per_node: List[int],
     *,
     backend_family: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> Optional[int]:
     """Resolve a shared port band covering every rank of one member.
 
@@ -281,18 +298,23 @@ def member_band_width(
     runs only the last ranks. MP defaults use the same topology resolver as
     the vLLM command builder; the Ray path defaults to DP1.
     """
-    parameters = list(getattr(model, "backend_parameters", None) or [])
     key = band_count_key(spec)
     is_vllm = (
         require_backend_family(get_backend(model), backend_family)
     ) == BackendEnum.VLLM
+    parameters = (
+        vllm_placement_arguments(model, role=role)
+        if is_vllm
+        else model.backend_parameters
+    )
     if is_vllm and key == "data_parallel_size":
-        if vllm_lb_mode(parameters) in ("external", "multi_port_external", "hybrid"):
-            return managed_lb_parallelism(parameters, gpu_per_node).dp
-        if len(gpu_per_node) > 1 and model_executor_backend(model) == "mp":
+        if vllm_lb_mode(parameters, tokenized=True) != "internal":
+            return managed_lb_parallelism(parameters, gpu_per_node, tokenized=True).dp
+        if len(gpu_per_node) > 1 and model_executor_backend(model, role=role) == "mp":
             try:
                 return validate_multinode_topology(
-                    gpu_per_node, parse_user_parallelism(parameters, last_wins=True)
+                    gpu_per_node,
+                    parse_user_parallelism(parameters, last_wins=True, tokenized=True),
                 ).dp
             except ValueError as e:
                 logger.warning(
@@ -306,13 +328,14 @@ def member_band_width(
         key == "data_parallel_size"
         and getattr(getattr(model, "disaggregation", None), "topology", None) == "epd"
     ):
-        dp = parse_user_parallelism(parameters, last_wins=True).dp
+        dp = parse_user_parallelism(parameters, last_wins=True, tokenized=is_vllm).dp
         return max(dp or 1, 1)
     return band_width(
         spec,
         cards=sum(gpu_per_node),
         backend_parameters=parameters,
         last_wins=is_vllm,
+        tokenized=is_vllm,
     )
 
 
@@ -434,6 +457,26 @@ def _render_bound_kv_override(effective, context, where, *, template_only=False)
     )
 
 
+def _injection_model(model, mode, role_name, backend_family, resolve_vllm_launch):
+    effective = role_effective_model(model, role_name)
+    family = require_backend_family(
+        get_backend(effective), backend_family, role=role_name
+    )
+    if (
+        effective.backend
+        and not is_built_in_backend(effective.backend)
+        and mode.backends
+        and family not in mode.backends
+    ):
+        raise PDInjectionError(
+            f"PD mode '{mode.name}' cannot configure backend '{effective.backend}' "
+            f"on role '{role_name}'."
+        )
+    if family == BackendEnum.VLLM and resolve_vllm_launch is not None:
+        effective = resolve_vllm_launch(effective, role_name)
+    return effective, family
+
+
 def render_pd_injection(
     model,
     instance,
@@ -442,6 +485,7 @@ def render_pd_injection(
     *,
     backend_family: Optional[str] = None,
     dp_rank: Optional[int] = None,
+    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]] = None,
 ) -> Optional[PDInjection]:
     """Render this instance's role of `pd-modes.yaml` into env / args / files.
 
@@ -468,6 +512,9 @@ def render_pd_injection(
     fragments share the same connector identity; omitting it preserves legacy
     and SGLang injection behavior.
 
+    `resolve_vllm_launch` attaches the selected backend's launch inputs to each
+    vLLM role projection. Frozen projections already carry those inputs.
+
     `peers` is only meaningful for a router. It is accepted so the signature
     is the one the router path will call, and ignored here: a router's role is
     not in `mode.roles`, so this returns None before reaching it. P and D
@@ -487,20 +534,9 @@ def render_pd_injection(
             role_name,
         )
 
-    effective = role_effective_model(model, role_name)
-    family = require_backend_family(
-        get_backend(effective), backend_family, role=role_name
+    effective, family = _injection_model(
+        model, mode, role_name, backend_family, resolve_vllm_launch
     )
-    if (
-        effective.backend
-        and not is_built_in_backend(effective.backend)
-        and mode.backends
-        and family not in mode.backends
-    ):
-        raise PDInjectionError(
-            f"PD mode '{mode.name}' cannot configure backend '{effective.backend}' "
-            f"on role '{role_name}'."
-        )
     user_owns_kv_config = _user_owns_kv_transfer_config(role, effective)
     topology = _managed_parallelism(
         effective, instance, dp_rank=dp_rank, backend_family=family
@@ -510,7 +546,14 @@ def render_pd_injection(
     if dp_rank is not None:
         rank_variables["dp_rank"] = dp_rank
     context = _pd_variables(
-        model, mode, instance, effective, rank_variables, topology=topology
+        model,
+        mode,
+        instance,
+        effective,
+        rank_variables,
+        topology=topology,
+        is_vllm=family == BackendEnum.VLLM,
+        resolve_vllm_launch=resolve_vllm_launch,
     )
     if mode.name == "vllm-mooncake" and role_name == "prefill" and dp_rank is not None:
         band = (instance.named_ports or {}).get("bootstrap")
@@ -731,7 +774,11 @@ def _managed_parallelism(
         for worker in getattr(servers, "subordinate_workers", None) or []
     ]
     try:
-        topology = managed_lb_parallelism(effective.backend_parameters or [], counts)
+        topology = managed_lb_parallelism(
+            vllm_placement_arguments(effective, role=instance.role),
+            counts,
+            tokenized=True,
+        )
         validate_managed_pd_topology(effective, topology)
     except ValueError as exc:
         raise PDInjectionError(
@@ -818,6 +865,8 @@ def _pd_variables(
     variables: Dict[str, object],
     *,
     topology: Optional[ValidatedTopology],
+    is_vllm: bool,
+    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]],
 ) -> Dict[str, object]:
     """The deployment context plus everything only the catalog's consumer can
     resolve. Flat and dotted, because that is the renderer's contract."""
@@ -829,17 +878,24 @@ def _pd_variables(
         )
     context.update(_disaggregation_variables(getattr(model, "disaggregation", None)))
     context.update(_kv_lease_variables(mode))
-    context.update(_cross_role_variables(model, instance, topology=topology))
+    own_fields = _role_fields(
+        effective, instance.role, instance, topology=topology, is_vllm=is_vllm
+    )
+    context.update(
+        _cross_role_variables(
+            model,
+            instance,
+            own_fields,
+            is_vllm=is_vllm,
+            resolve_vllm_launch=resolve_vllm_launch,
+        )
+    )
     if mode.connector_variants:
         context["pd_connector"] = _pd_connector(model, mode)
     # The running role's own fields, unprefixed: a declaration referring to
     # its own parallelism writes {{tensor_parallel_size}}, and only the
     # cross-role case needs the prefix.
-    context.update(
-        _role_fields(
-            effective, getattr(instance, "role", None), instance, topology=topology
-        )
-    )
+    context.update(own_fields)
     return context
 
 
@@ -984,7 +1040,12 @@ def _selector_cards_per_replica(role) -> Optional[int]:
 
 
 def _cross_role_variables(
-    model, instance=None, *, topology: Optional[ValidatedTopology] = None
+    model,
+    instance,
+    own_fields: Dict[str, object],
+    *,
+    is_vllm: bool,
+    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]],
 ) -> Dict[str, object]:
     """`{{roles.<role>.<field>}}` — the coupling Mooncake needs and NIXL does
     not: prefill's connector config carries decode's parallelism and vice
@@ -1013,26 +1074,23 @@ def _cross_role_variables(
         name = getattr(role, "name", None)
         if not name:
             continue
-        projected = role_effective_model(model, name)
-        is_peer = name != running_role
-        cards = _selector_cards_per_replica(role) if is_peer else None
-        # A peer pinned across machines is left unresolved rather than sized
-        # from the member that happens to be starting. Its own pin says None
-        # for the same reason an absent pin does, so without this the peer
-        # borrows the running member's card count -- a four-card prefill
-        # rendering `{{roles.decode.tensor_parallel_size}}` as 4 while decode
-        # spans two workers, which is the number going into a Mooncake
-        # descriptor that decode's engine then contradicts. Unresolved, the
-        # placeholder survives to `_refuse_unrendered`, and the launch refuses
-        # instead of pairing badly.
-        borrows_from = None if (is_peer and _selector_spans_workers(role)) else instance
-        fields = _role_fields(
-            projected,
-            name,
-            borrows_from,
-            pinned_cards=cards,
-            topology=topology if not is_peer else None,
-        )
+        if name == running_role:
+            fields = own_fields
+        else:
+            vllm_role = is_vllm and name in ("encoder", "prefill", "decode")
+            projected = role_effective_model(model, name)
+            if vllm_role and resolve_vllm_launch is not None:
+                projected = resolve_vllm_launch(projected, name)
+            # A peer spanning Workers needs an explicit parallelism because its
+            # topology differs from the running member's allocation.
+            borrows_from = None if _selector_spans_workers(role) else instance
+            fields = _role_fields(
+                projected,
+                name,
+                borrows_from,
+                pinned_cards=_selector_cards_per_replica(role),
+                is_vllm=vllm_role,
+            )
         for field, value in fields.items():
             context[f"roles.{name}.{field}"] = value
     return context
@@ -1045,6 +1103,7 @@ def _role_fields(
     *,
     pinned_cards: Optional[int] = None,
     topology: Optional[ValidatedTopology] = None,
+    is_vllm: bool = False,
 ) -> Dict[str, object]:
     """One role's referenceable fields, read off its effective Model.
 
@@ -1065,14 +1124,7 @@ def _role_fields(
         if value is not None:
             fields[field] = _enum_value(value)
 
-    parameters = getattr(effective, "backend_parameters", None) or []
-    for field, aliases in _PARALLELISM_ALIASES.items():
-        try:
-            value = find_int_parameter(parameters, aliases)
-        except Exception:  # pragma: no cover - malformed parameters
-            value = None
-        if value is not None:
-            fields[field] = value
+    fields.update(_declared_parallelism(effective, role_name, is_vllm=is_vllm))
 
     if topology is not None:
         fields.update(
@@ -1083,10 +1135,31 @@ def _role_fields(
     else:
         fields.update(
             _implicit_parallelism(
-                fields, instance, role_name, pinned_cards=pinned_cards
+                fields, instance, role_name, pinned_cards=pinned_cards, is_vllm=is_vllm
             )
         )
     return fields
+
+
+def _declared_parallelism(effective, role_name, *, is_vllm: bool) -> Dict[str, int]:
+    if is_vllm:
+        parallelism = parse_user_parallelism(
+            vllm_placement_arguments(effective, role=role_name),
+            last_wins=True,
+            tokenized=True,
+        )
+        dimensions = {
+            "tensor_parallel_size": parallelism.tp,
+            "data_parallel_size": parallelism.dp,
+            "pipeline_parallel_size": parallelism.pp,
+            "prefill_context_parallel_size": parallelism.pcp,
+        }
+    else:
+        dimensions = {
+            field: find_int_parameter(effective.backend_parameters, aliases)
+            for field, aliases in _PARALLELISM_ALIASES.items()
+        }
+    return {field: size for field, size in dimensions.items() if size is not None}
 
 
 def _implicit_parallelism(
@@ -1095,14 +1168,13 @@ def _implicit_parallelism(
     role_name: Optional[str],
     *,
     pinned_cards: Optional[int] = None,
+    is_vllm: bool = False,
 ) -> Dict[str, object]:
     """The parallelism a single-worker member has whether or not it says so.
 
-    A role that writes no `--tensor-parallel-size` is not a role with an
-    unknown one: for a member on a single worker the engine path derives it
-    from the cards the member was given, and a member with no data parallelism
-    runs at one. Both are the rule the engine will apply, read at a point that
-    already knows the inputs — not a default chosen here.
+    On one worker vLLM defaults TP to 1 when the role declares PP, DP, or a
+    PCP greater than 1. Otherwise GPUStack derives TP from the assigned cards.
+    With no data parallelism, the engine starts one DP rank.
 
     Why this is needed at all: the Ascend recipe's connector config carries
     *both* sides' parallelism, so without this a 1P1D whose roles declare none
@@ -1121,7 +1193,7 @@ def _implicit_parallelism(
     contradicts — a pairing that fails at handshake, which is worse than the
     launch refusing.
     """
-    if instance is None or _spans_workers(instance):
+    if instance is None or (pinned_cards is None and _spans_workers(instance)):
         return {}
 
     out: Dict[str, object] = {}
@@ -1131,7 +1203,13 @@ def _implicit_parallelism(
             if pinned_cards is not None
             else len(getattr(instance, "gpu_indexes", None) or [])
         )
-        if cards:
+        if is_vllm and (
+            "pipeline_parallel_size" in declared
+            or "data_parallel_size" in declared
+            or declared.get("prefill_context_parallel_size", 1) > 1
+        ):
+            out["tensor_parallel_size"] = 1
+        elif cards:
             out["tensor_parallel_size"] = cards
     if "data_parallel_size" not in declared:
         out["data_parallel_size"] = 1

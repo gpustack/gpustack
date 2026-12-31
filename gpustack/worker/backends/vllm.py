@@ -91,10 +91,13 @@ from gpustack.utils.vllm_topology import (
     multi_port_external_lb_parallelism,
     validate_multi_port_external_lb_parameters,
     validate_managed_http_parameters,
+    validate_pd_lb_command,
     external_lb_fragments,
     vllm_lb_mode,
+    manual_dp_enabled,
     normalize_vllm_parameters,
     model_executor_backend,
+    vllm_executor_backend,
     vllm_executor_parameter,
 )
 from gpustack.utils.version import version_in_range
@@ -361,6 +364,7 @@ class VLLMServer(InferenceServer):
             is_distributed=deployment_metadata.distributed,
             deployment_metadata=deployment_metadata,
             topology=ctx.topology,
+            executor_backend=ctx.executor_backend,
         )
         command_args, injected = self._build_command_args(
             ctx.port, ctx.is_distributed, ctx=ctx, env=env
@@ -377,6 +381,7 @@ class VLLMServer(InferenceServer):
             command_args=command_args,
             env=env,
             image=image,
+            executor_backend=ctx.executor_backend,
         )
 
     def _create_workload(
@@ -387,6 +392,8 @@ class VLLMServer(InferenceServer):
         command_args: List[str],
         env: Dict[str, str],
         image: str,
+        *,
+        executor_backend: Optional[ExecutorBackend] = None,
     ):
         managed = get_model_instance_workloads(self._model_instance) is not None
         original_command, original_args = command, command_args
@@ -431,7 +438,9 @@ class VLLMServer(InferenceServer):
         if self._should_enable_rdma(resources):
             set_container_rdma(run_container)
 
-        executor_backend = "mp" if managed else self._executor_backend()
+        executor_backend = (
+            "mp" if managed else executor_backend or self._executor_backend()
+        )
 
         # Adjust run container for distributed follower (Ray path only).
         # For MP multi-node followers, --headless and topology args injected
@@ -1439,6 +1448,7 @@ class VLLMServer(InferenceServer):
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
         *,
         topology: Optional["MultinodeTopology"] = None,
+        executor_backend: Optional[ExecutorBackend] = None,
     ) -> Dict[str, str]:
         """
         Get environment variables for vLLM service
@@ -1467,7 +1477,12 @@ class VLLMServer(InferenceServer):
 
         # Apply distributed environment variables
         if is_distributed:
-            self._set_distributed_env(env, deployment_metadata, topology=topology)
+            self._set_distributed_env(
+                env,
+                deployment_metadata,
+                topology=topology,
+                executor_backend=executor_backend,
+            )
 
         # Apply Ascend-specific environment variables
         if is_ascend(self._get_selected_gpu_devices()):
@@ -1599,14 +1614,18 @@ class VLLMServer(InferenceServer):
         topology: "MultinodeTopology",
         deployment_metadata: ModelInstanceDeploymentMetadata,
     ) -> None:
-        # Port assignment precedes command rendering. A command can turn a
-        # single MP group into multiple DP groups needing a protected range.
-        command_needs_dp_ports = topology.shape != "mp_only"
-        if not command_needs_dp_ports:
+        pd = self._is_pd_engine_role()
+        if pd and not self._has_reserved_pd_cross_ports(3):
+            raise ValueError(
+                "Distributed vLLM on MP needs three reserved coordination ports. "
+                "Reschedule the deployment to reserve them."
+            )
+        if topology.shape == "mp_only":
             return
 
-        planned_shape = self._resolve_multinode_shape(deployment_metadata)
-        if planned_shape != "mp_only":
+        # Ordinary port planning only sees backend_parameters. Check the wider
+        # band if rendering the command introduced DP coordination.
+        if not pd and self._resolve_multinode_shape(deployment_metadata) != "mp_only":
             return
 
         instance = self._model_instance
@@ -1617,6 +1636,11 @@ class VLLMServer(InferenceServer):
             and band.base == instance.ports[-1]
             and band.count >= VLLM_MP_CONNECTING_PORT_COUNT
         ):
+            if pd:
+                raise ValueError(
+                    "vLLM data parallelism needs a reserved MP connecting band. "
+                    "Reschedule the deployment to reserve it."
+                )
             raise ValueError(
                 "vLLM data parallelism needs more reserved ports. Set the "
                 "parallelism sizes to literal integers in backend_parameters "
@@ -1624,12 +1648,24 @@ class VLLMServer(InferenceServer):
                 "corresponding flags from run_command if present."
             )
 
+    def _has_reserved_pd_cross_ports(self, count: int) -> bool:
+        instance = self._model_instance
+        # The API is first and the connecting base is last. Connector ports
+        # can also occupy the middle slots, and are identified by their bands.
+        cross_ports = (instance.ports or [])[1:-1][:count]
+        return len(cross_ports) == count and not any(
+            band.base <= port < band.base + band.count
+            for band in (instance.named_ports or {}).values()
+            for port in cross_ports
+        )
+
     def _set_distributed_env(
         self,
         env: Dict[str, str],
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
         *,
         topology: Optional["MultinodeTopology"] = None,
+        executor_backend: Optional[ExecutorBackend] = None,
     ):
         """
         Set up environment variables for distributed execution.
@@ -1639,7 +1675,7 @@ class VLLMServer(InferenceServer):
         env["VLLM_HOST_IP"] = self._worker.ip
 
         ports = self._model_instance.ports or []
-        executor_backend = self._executor_backend()
+        executor_backend = executor_backend or self._executor_backend()
         if executor_backend == "mp":
             # VLLM_DP_MASTER_PORT belongs to the DP coordinator path
             # (vllm-project/vllm#42585). mp_only has dp=1 and no DP master,
@@ -1757,14 +1793,6 @@ class VLLMServer(InferenceServer):
             not entrypoint or Path(entrypoint[0]).name in _VLLM_ENTRYPOINTS
         )
         parallelism_parameters = ctx.parallelism_arguments
-        # EPD engine commands affect automatic defaults only. Their ports and
-        # distributed coordination follow the role's backend parameters.
-        disaggregation = getattr(self._model, "disaggregation", None)
-        if getattr(disaggregation, "topology", None) == "epd":
-            command_argv = normalize_vllm_parameters(
-                [*(entrypoint or []), *arguments], tokenized=True
-            )
-            parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
         if not self._should_skip_auto_tp(
             ctx, parallelism_parameters, legacy_launch=legacy_launch
@@ -1957,40 +1985,39 @@ class VLLMServer(InferenceServer):
         # Entrypoint flags precede the rendered command and user overrides,
         # even when the default command supplies only the model path.
         planned_parameters = normalize_vllm_parameters(self._model.backend_parameters)
-        parameters = planned_parameters
-        disaggregation = getattr(self._model, "disaggregation", None)
+        pd = self._is_pd_engine_role()
+        managed = get_model_instance_workloads(self._model_instance) is not None
         entrypoint_flags = any(arg.startswith("-") for arg in entrypoint or [])
-        use_command = (
-            (not uses_default_command or entrypoint_flags)
-            and not is_omni
-            and disaggregation is None
-            and get_model_instance_workloads(self._model_instance) is None
+        use_command = not is_omni and (
+            pd or (not managed and (not uses_default_command or entrypoint_flags))
         )
+        parameters = planned_parameters
         if use_command:
             command = [] if uses_default_command else arguments
-            parameters = normalize_vllm_parameters(
+            effective = normalize_vllm_parameters(
                 [*(entrypoint or []), *command, *user_arguments], tokenized=True
             )
-        executor_backend = self._executor_backend()
-        # Without a planned DP RPC port, ports[1] may already be VLLM_PORT.
-        if (
-            use_command
-            and is_distributed
-            and executor_backend == "ray"
-            and ray_dp_requires_rpc_port(parameters)
-            and not ray_dp_requires_rpc_port(planned_parameters)
-        ):
-            raise ValueError(
-                "Distributed vLLM on Ray needs a dedicated DP RPC port. Set "
-                "--data-parallel-size (--dp) to a literal integer in "
-                "backend_parameters to reserve it. Remove the flag from "
-                "run_command if present."
+            if pd and not manual_dp_enabled(self._model.env):
+                validate_pd_lb_command(effective, self._model.backend_parameters)
+            if not managed:
+                parameters = effective
+        executor_backend = self._executor_backend(parameters)
+        if pd and is_distributed and not managed:
+            planned_executor = getattr(
+                self._model_instance.distributed_servers, "vllm_executor_backend", None
             )
+            if planned_executor is not None and planned_executor != executor_backend:
+                raise ValueError(
+                    f"vLLM executor changed from {planned_executor} to {executor_backend} "
+                    "after placement. Reschedule the deployment to apply the change."
+                )
+        if use_command and not managed and is_distributed and executor_backend == "ray":
+            self._check_ray_port_reservation(parameters, planned_parameters)
         topology: Optional[MultinodeTopology] = None
         if (
             is_distributed
             and (
-                get_model_instance_workloads(self._model_instance) is None
+                not managed
                 or vllm_lb_mode(self._model.backend_parameters) != "multi_port_external"
             )
             and executor_backend == "mp"
@@ -2001,7 +2028,7 @@ class VLLMServer(InferenceServer):
                 deployment_metadata,
                 parse_user_parallelism(parameters, last_wins=True, tokenized=True),
             )
-            if use_command:
+            if use_command and not managed:
                 self._check_mp_port_reservation(topology, deployment_metadata)
         return _VLLMArgsContext(
             port=port,
@@ -2017,8 +2044,44 @@ class VLLMServer(InferenceServer):
             uses_default_command=uses_default_command,
         )
 
-    def _executor_backend(self) -> ExecutorBackend:
-        return model_executor_backend(self._model)
+    def _is_pd_engine_role(self) -> bool:
+        return getattr(self._model, "disaggregation", None) is not None and getattr(
+            self._model_instance, "role", None
+        ) in (RoleNameEnum.ENCODER, RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
+
+    def _executor_backend(
+        self, arguments: Optional[List[str]] = None
+    ) -> ExecutorBackend:
+        if arguments is not None and self._is_pd_engine_role():
+            return vllm_executor_backend(
+                normalize_vllm_parameters(arguments, tokenized=True),
+                self._model.backend,
+                self._model.backend_version,
+                self._model.image_name,
+                tokenized=True,
+            )
+        return model_executor_backend(
+            self._model, role=getattr(self._model_instance, "role", None)
+        )
+
+    def _check_ray_port_reservation(
+        self, parameters: List[str], planned_parameters: List[str]
+    ) -> None:
+        if not ray_dp_requires_rpc_port(parameters):
+            return
+        if self._is_pd_engine_role():
+            if not self._has_reserved_pd_cross_ports(1):
+                raise ValueError(
+                    "Distributed vLLM on Ray needs a reserved DP RPC port. "
+                    "Reschedule the deployment to reserve it."
+                )
+        elif not ray_dp_requires_rpc_port(planned_parameters):
+            raise ValueError(
+                "Distributed vLLM on Ray needs a dedicated DP RPC port. Set "
+                "--data-parallel-size (--dp) to a literal integer in "
+                "backend_parameters to reserve it. Remove the flag from "
+                "run_command if present."
+            )
 
     def _build_omni_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         if not ctx.is_omni:
@@ -2035,10 +2098,8 @@ class VLLMServer(InferenceServer):
         legacy_launch: bool,
     ) -> bool:
         if not ctx.is_omni:
-            if (
-                not legacy_launch
-                or (ctx.is_distributed and ctx.executor_backend == "mp")
-                or getattr(self._model, "disaggregation", None) is not None
+            if (not legacy_launch and not self._is_pd_engine_role()) or (
+                ctx.is_distributed and ctx.executor_backend == "mp"
             ):
                 return False
             # Prefill context parallelism consumes ranks of its own. MP uses
@@ -2122,6 +2183,13 @@ class VLLMServer(InferenceServer):
             return normalize_vllm_parameters(self._model.backend_parameters)
         return parameters
 
+    def _declared_executor(self, ctx: _VLLMArgsContext) -> Optional[str]:
+        if self._is_pd_engine_role():
+            return vllm_executor_parameter(
+                self._distributed_parameters(ctx), tokenized=True
+            )
+        return vllm_executor_parameter(self._model.backend_parameters)
+
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
         Ray sidecar path only: default --distributed-executor-backend to ray and
@@ -2138,10 +2206,10 @@ class VLLMServer(InferenceServer):
         ):
             return []
 
-        arguments: List[str] = []
-        if vllm_executor_parameter(self._model.backend_parameters) is None:
-            arguments.extend(["--distributed-executor-backend", "ray"])
         parameters = self._distributed_parameters(ctx)
+        arguments: List[str] = []
+        if self._declared_executor(ctx) is None:
+            arguments.extend(["--distributed-executor-backend", "ray"])
         if ray_dp_requires_rpc_port(parameters):
             dpb = find_last_parameter(
                 parameters, ["data-parallel-backend", "dpb"], tokenized=True
@@ -2191,7 +2259,7 @@ class VLLMServer(InferenceServer):
         topology = ctx.topology
         leader_ip = self._model_instance.worker_ip
         arguments: List[str] = []
-        if vllm_executor_parameter(self._model.backend_parameters) is None:
+        if self._declared_executor(ctx) is None:
             arguments.extend(["--distributed-executor-backend", "mp"])
 
         # serve_manager._assign_ports reserves ports[1] for the DP RPC
@@ -2455,7 +2523,7 @@ class VLLMServer(InferenceServer):
         )
         shared_budget = (
             world_size > self._resolve_local_kv_cache_ranks()
-            or self._executor_backend() == "ray"
+            or self._executor_backend(argv) == "ray"
             or dp_backend == "ray"
         )
         return pp, world_size, shared_budget

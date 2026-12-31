@@ -947,31 +947,35 @@ async def test_non_ascii_instance_name_stays_header_encodable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'backend,role_parameters,family,display',
+    'backend,role_parameters,family,executor,display',
     [
         (
             'vendor-vllm',
             ['--distributed-executor-backend=ray'],
             BackendEnum.VLLM,
+            None,
             'ray-worker',
         ),
         (
             'vendor-vllm',
             ['--distributed-executor-backend=mp'],
             BackendEnum.VLLM,
+            None,
             'sub-vendor-vllm',
         ),
         (
             'vendor-vllm',
             ['--distributed-executor-backend=ray'],
             None,
+            None,
             'sub-vendor-vllm',
         ),
-        (BackendEnum.CUSTOM, [], None, 'sub-Custom'),
+        (BackendEnum.CUSTOM, [], None, None, 'sub-Custom'),
+        ('vendor-vllm', [], None, 'ray', 'ray-worker'),
     ],
 )
 async def test_legacy_subordinate_container_names_use_scoped_role_executor(
-    monkeypatch, backend, role_parameters, family, display
+    monkeypatch, backend, role_parameters, family, executor, display
 ):
     from gpustack.routes import model_instances as routes
     from gpustack.schemas.inference_backend import InferenceBackend
@@ -993,7 +997,7 @@ async def test_legacy_subordinate_container_names_use_scoped_role_executor(
         ],
     )
     instance.distributed_servers = DistributedServers(
-        subordinate_workers=[dict(worker_id=2)]
+        subordinate_workers=[dict(worker_id=2)], vllm_executor_backend=executor
     )
     targets = [_target(1, 'main'), _target(2, 'follower')]
 
@@ -1045,7 +1049,7 @@ async def test_legacy_subordinate_container_names_use_scoped_role_executor(
         (entry['container_internal'], entry['container_display'])
         for entry in archive.call_args.args[2]
     ] == [('default', backend), ('default', display)]
-    if backend == BackendEnum.CUSTOM:
+    if backend == BackendEnum.CUSTOM or executor:
         lookup.assert_not_awaited()
     else:
         assert [

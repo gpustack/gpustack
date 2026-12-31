@@ -2658,6 +2658,12 @@ class DistributedServers(BaseModel):
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
     )
+    # Placement pins the launcher because Ray and MP reserve different ports.
+    vllm_executor_backend: Optional[Literal["mp", "ray"]] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
+    )
     # Only the resolved dimensions cross the Worker boundary. Version commands
     # can contain private environment values and can change after placement.
     sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(

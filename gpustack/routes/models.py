@@ -2394,7 +2394,10 @@ async def preview_spanning_roles(
         session, model_in, target_org_id, cached=False
     )
     spanning, widest = await roles_that_must_span(
-        session, model_in, backend_families=backend_families
+        session,
+        model_in,
+        backend_families=backend_families,
+        owner_principal_id=target_org_id,
     )
     return SpanningPreview(
         roles=[SpanningRole(name=name, gpus=width) for name, width in spanning],

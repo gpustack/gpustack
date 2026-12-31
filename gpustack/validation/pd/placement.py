@@ -18,7 +18,7 @@ from gpustack.schemas.models import (
     ModelSpecBase,
     ModelUpdate,
     get_backend_family,
-    role_effective_model,
+    role_takes_no_accelerator,
     find_role,
 )
 from gpustack.schemas.workers import Worker
@@ -26,7 +26,7 @@ from gpustack.server.cluster_load import (
     resolve_worker_statuses,
     session_dialect_name,
 )
-from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.pd.common import effective_model_spec, validation_role_model
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ async def validate_gather_layer(
     backend_families: Optional[Mapping[str, str]] = None,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
+    owner_principal_id: Optional[int] = None,
 ) -> None:
     """Refuse a `gather.layer` this cluster has no rung for.
 
@@ -73,7 +74,11 @@ async def validate_gather_layer(
 
     if layer == NODE_LAYER:
         await _refuse_a_floor_no_member_can_meet(
-            session, model_in, cluster_id, backend_families=backend_families
+            session,
+            model_in,
+            cluster_id,
+            backend_families=backend_families,
+            owner_principal_id=owner_principal_id,
         )
         return
 
@@ -105,6 +110,7 @@ async def _refuse_a_floor_no_member_can_meet(
     cluster_id: Optional[int],
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    owner_principal_id: Optional[int] = None,
 ) -> None:
     """Refuse «all members on one machine» when a member cannot fit on one.
 
@@ -133,7 +139,11 @@ async def _refuse_a_floor_no_member_can_meet(
         return
 
     spanning, widest = await roles_that_must_span(
-        session, model_in, cluster_id, backend_families=backend_families
+        session,
+        model_in,
+        cluster_id,
+        backend_families=backend_families,
+        owner_principal_id=owner_principal_id,
     )
     if spanning:
         requirements = ", ".join(
@@ -156,6 +166,7 @@ async def roles_that_must_span(
     cluster_id: Optional[int] = None,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    owner_principal_id: Optional[int] = None,
 ) -> Tuple[List[Tuple[str, int]], int]:
     """Which roles cannot fit one machine, and how wide the widest machine is.
 
@@ -178,14 +189,17 @@ async def roles_that_must_span(
 
     # Widths first: a deployment that never stated one cannot span anything,
     # and asking the cluster about it would be a query for nothing.
-    widths = [
-        (
-            spec.name,
-            _role_gpu_width(model_in, spec.name, backend_families=backend_families),
+    if owner_principal_id is not None:
+        model_in = model_in.model_copy(
+            update={"owner_principal_id": owner_principal_id}
         )
-        for spec in getattr(model_in, "roles", None) or []
-    ]
-    widths = [(name, width) for name, width in widths if width]
+    widths = []
+    for spec in getattr(model_in, "roles", None) or []:
+        width = await _role_gpu_width(
+            session, model_in, spec.name, backend_families=backend_families
+        )
+        if width:
+            widths.append((spec.name, width))
     if not widths:
         return [], 0
 
@@ -284,20 +298,24 @@ def _worker_gpu_capacity(worker: Worker, wanted: Optional[Set[str]]) -> int:
     )
 
 
-def _role_gpu_width(
-    model_in, role_name: str, *, backend_families: Optional[Mapping[str, str]] = None
+async def _role_gpu_width(
+    session: Optional[AsyncSession],
+    model_in: ModelSpecBase,
+    role_name: str,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> Optional[int]:
-    """How many GPUs one member of this role wants, or None if not stated.
-
-    Asked of the selectors rather than re-derived: they already turn a mixed
-    bag of `--tensor-parallel-size` / `--tp-size` / `--pipeline-parallel-size`
-    / data parallelism into a world size, per engine, and a second reading of
-    those flags here is a second answer to one question.
-    """
+    """Ask the engine selector how many GPUs fit the role's launch inputs."""
+    from gpustack.scheduler.evaluator import vllm_version_placement_model
     from gpustack.scheduler.scheduler import model_gpus_per_replica
 
+    if role_takes_no_accelerator(model_in, role_name):
+        return None
     try:
-        projected = role_effective_model(model_in, role_name)
+        projected = validation_role_model(model_in, role_name)
+        backend = get_backend_family(
+            model_in, backend_families, find_role(model_in, role_name)
+        )
     except Exception:
         logger.debug(
             "Could not project model configuration for role '%s'",
@@ -305,12 +323,13 @@ def _role_gpu_width(
             exc_info=True,
         )
         return None
-    backend = get_backend_family(
-        model_in, backend_families, find_role(model_in, role_name)
-    )
     if backend not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return None
     try:
+        if backend == BackendEnum.VLLM:
+            projected = await vllm_version_placement_model(
+                session, projected, backend, role_name
+            )
         return model_gpus_per_replica(projected, backend_family=backend)
     except Exception:
         logger.debug(

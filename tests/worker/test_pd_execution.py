@@ -206,7 +206,9 @@ def test_vllm_launch_reads_frozen_entrypoint_even_when_backend_changes(
     server = object.__new__(VLLMServer)
     server._model_spec = bound
     server._model = role_effective_model(bound, "prefill")
-    server._model_instance = SimpleNamespace(id=1, name="prefill-1", role="prefill")
+    server._model_instance = SimpleNamespace(
+        id=1, name="prefill-1", role="prefill", distributed_servers=None
+    )
     server.inference_backend = Mock()
     server.inference_backend.get_container_entrypoint.return_value = ["/new/entrypoint"]
     server._get_deployment_metadata = Mock(

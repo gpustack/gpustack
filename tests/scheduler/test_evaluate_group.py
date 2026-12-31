@@ -70,6 +70,9 @@ async def _run(placement, commit_map=None, spec=None, workers=None, demand_map=N
         async def commit(self, role, worker_ids, already):
             return (commit_map or {}).get(role, [])
 
+        def stand_in(self, role, candidate):
+            return candidate
+
         def notes_for(self, role):
             # What the selectors said about this role, in GiB. The evaluation
             # and the scheduler read it from the same place on purpose: a form
@@ -366,6 +369,9 @@ async def test_a_role_bearing_model_never_reaches_find_candidate(metadata_messag
 
         async def commit(self, role, worker_ids, already):
             return commit.get(role, [])
+
+        def stand_in(self, role, candidate):
+            return candidate
 
         def notes_for(self, role):
             return []

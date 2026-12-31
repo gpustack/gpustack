@@ -270,7 +270,7 @@ async def test_a_backend_whose_width_is_not_known_how_to_ask_answers_nothing():
     "target,message",
     [
         (
-            "gpustack.validation.pd.placement.role_effective_model",
+            "gpustack.validation.pd.placement.validation_role_model",
             "Could not project model configuration",
         ),
         (

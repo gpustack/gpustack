@@ -6,14 +6,16 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import ConflictException, register_handlers
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_instances as routes
 from gpustack.routes.routes import model_routers
 from gpustack.schemas.models import (
+    DistributedServers,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstancePublic,
+    ModelInstanceUpdate,
 )
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.deps import get_session, get_tenant_context
@@ -91,6 +93,21 @@ def api(monkeypatch):
         update=service.update,
         save=save,
     )
+
+
+def test_vllm_executor_binding_is_server_owned(api):
+    api.instance.distributed_servers = DistributedServers(vllm_executor_backend="ray")
+
+    partial = ModelInstanceUpdate(**api.payload, distributed_servers={})
+    routes._preserve_managed_fields(api.instance, partial)
+    assert partial.distributed_servers.vllm_executor_backend == "ray"
+
+    conflicting = ModelInstanceUpdate(
+        **api.payload, distributed_servers={"vllm_executor_backend": "mp"}
+    )
+    with pytest.raises(ConflictException) as exc_info:
+        routes._preserve_managed_fields(api.instance, conflicting)
+    assert exc_info.value.message == "vLLM executor is server-owned"
 
 
 async def _request(api, method, **fields):

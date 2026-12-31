@@ -39,8 +39,6 @@ from gpustack.config.config import Config
 from gpustack.policies.scorers.model_file_locality_scorer import ready_worker_ids
 from gpustack.schemas.clusters import Cluster, GatherStrategyEnum
 from gpustack.schemas.models import (
-    find_role,
-    get_backend_family,
     Model,
     ModelInstance,
     RoleNameEnum,
@@ -51,6 +49,7 @@ from gpustack.policies.worker_filters.label_matching_filter import label_matchin
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.utils.gpu import group_gpu_ids_by_worker
 from gpustack.scheduler.port_budget import worker_port_snapshots
+from gpustack.scheduler.metadata_errors import VLLMBackendUnavailable
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
     attendant_demands,
@@ -245,11 +244,9 @@ async def _probe_unprobed_workers(
 
 
 async def _commit_group_placement(
-    model: Model,
     placement: GroupPlacement,
     capacity: GroupCapacity,
     group_instances: List[ModelInstance],
-    backend_families: Optional[Mapping[str, str]],
 ) -> Tuple[Optional[Dict[int, object]], List[str]]:
     already: List[object] = []
     by_instance: Dict[int, object] = {}
@@ -275,15 +272,7 @@ async def _commit_group_placement(
             ]
         for row, candidate in zip(rows, candidates):
             by_instance[row.id] = candidate
-            already.append(
-                stand_in(
-                    candidate,
-                    role_effective_model(model, role),
-                    backend_family=get_backend_family(
-                        model, backend_families, find_role(model, role)
-                    ),
-                )
-            )
+            already.append(capacity.stand_in(role, candidate))
     return by_instance, []
 
 
@@ -298,7 +287,6 @@ async def _solve_and_verify_group_placement(
     preference: Dict[int, int],
     scorer,
     group_instances: List[ModelInstance],
-    backend_families: Optional[Mapping[str, str]],
     workers_by_id: Mapping[int, Worker],
     eligible_port_workers: Sequence[Worker],
     lazy_port_probe: bool,
@@ -369,7 +357,7 @@ async def _solve_and_verify_group_placement(
                 continue
 
         by_instance, commit_messages = await _commit_group_placement(
-            model, placement, capacity, group_instances, backend_families
+            placement, capacity, group_instances
         )
         if by_instance is None:
             return None, None, commit_messages
@@ -513,21 +501,23 @@ async def schedule_group(
         file_weight=envs.SCHEDULER_GROUP_FILE_LOCALITY_WEIGHT,
     )
     workers_by_id = {w.id: w for w in in_cluster if w.id is not None}
-    placement, by_instance, messages = await _solve_and_verify_group_placement(
-        model=model,
-        view=view,
-        demands=demands,
-        attendants=attendants,
-        capacity=capacity,
-        request=request,
-        preference=preference,
-        scorer=scorer,
-        group_instances=group_instances,
-        backend_families=backend_families,
-        workers_by_id=workers_by_id,
-        eligible_port_workers=eligible_port_workers,
-        lazy_port_probe=lazy_port_probe,
-    )
+    try:
+        placement, by_instance, messages = await _solve_and_verify_group_placement(
+            model=model,
+            view=view,
+            demands=demands,
+            attendants=attendants,
+            capacity=capacity,
+            request=request,
+            preference=preference,
+            scorer=scorer,
+            group_instances=group_instances,
+            workers_by_id=workers_by_id,
+            eligible_port_workers=eligible_port_workers,
+            lazy_port_probe=lazy_port_probe,
+        )
+    except VLLMBackendUnavailable as exc:
+        return None, [str(exc)]
     if placement is None or by_instance is None:
         return None, messages
 
@@ -565,12 +555,3 @@ async def cache_instances_in(
     return list(
         await CacheServiceInstance.all_by_field(session, "cluster_id", cluster_id)
     )
-
-
-def stand_in(
-    candidate, model: Optional[Model] = None, *, backend_family: Optional[str] = None
-) -> object:
-    """Share the capacity counter's resource and backend policy projection."""
-    from gpustack.scheduler.offer_slot import _stand_in_for
-
-    return _stand_in_for(candidate, model, backend_family=backend_family)

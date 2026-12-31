@@ -121,26 +121,44 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
         return command.split()
 
 
-def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
-    """Read launch flags after the caller has selected the vLLM family."""
+def vllm_placement_arguments(
+    model: ModelSpecBase, *, role: Optional[str] = None
+) -> List[str]:
+    """Read launch flags from an effective vLLM model or role."""
     # SQLAlchemy can hydrate a Model without initializing Pydantic private state.
     private = getattr(model, "__pydantic_private__", None) or {}
-    # Entrypoint tokens are literal. Only the run command is a template.
-    entrypoint = private.get("_vllm_entrypoint_args") or []
-    command = getattr(model, "run_command", None)
-    if not command:
-        return combine_vllm_argv(model.backend_parameters, entrypoint)
-
+    entrypoint = private.get("_vllm_entrypoint_args")
+    if entrypoint is None and role is not None:
+        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role)
     command_env = private.get("_vllm_command_env")
-    variables = dict(model.env or {}) if command_env is None else dict(command_env)
+    return vllm_launch_arguments(
+        model.backend_parameters,
+        entrypoint,
+        getattr(model, "run_command", None),
+        getattr(model, "env", None) if command_env is None else command_env,
+    )
+
+
+def vllm_launch_arguments(
+    backend_parameters: Optional[Sequence[str]],
+    entrypoint: Optional[Sequence[str]],
+    command: Optional[str],
+    command_env: Optional[Mapping[str, Any]],
+    *,
+    tokenized: bool = False,
+) -> List[str]:
+    """Resolve argv in launch order while leaving deployment variables unbound."""
+    # Entrypoint tokens are literal. Only the run command is a template.
+    variables = dict(command_env or {})
     # The worker owns these values. Neither a placeholder nor an env entry
     # named gpu_count tells us how many cards will be assigned.
     for name in deployment_variables():
         variables[name] = "{{" + name + "}}"
     rendered = render(command, variables, context="run command")
-    return combine_vllm_argv(
-        model.backend_parameters, [*entrypoint, *split_command_arguments(rendered)]
-    )
+    prefix = [*(entrypoint or []), *split_command_arguments(rendered)]
+    if tokenized:
+        return combine_vllm_argv(None, [*prefix, *(backend_parameters or [])])
+    return combine_vllm_argv(backend_parameters, prefix)
 
 
 def vllm_placement_parallelism(model: ModelSpecBase) -> MultinodeUserParallelism:
@@ -419,6 +437,12 @@ def placement_parallelism(
     params = flatten_to_argv(model.backend_parameters)
     if family == BackendEnum.SGLANG:
         return _resolve_sglang_parallelism(params, sum(counts), counts)
+    user = None
+    if family == BackendEnum.VLLM and getattr(model, "disaggregation", None):
+        params = vllm_placement_arguments(model)
+        user = parse_user_parallelism(params, last_wins=True, tokenized=True)
+    elif family == BackendEnum.VLLM:
+        user = vllm_placement_parallelism(model)
     return _resolve_vllm_parallelism(
         params,
         sum(counts),
@@ -427,7 +451,7 @@ def placement_parallelism(
         model.backend_version,
         model.image_name,
         strict=True,
-        user=vllm_placement_parallelism(model) if family == BackendEnum.VLLM else None,
+        user=user,
     )
 
 

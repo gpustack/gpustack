@@ -444,6 +444,70 @@ def test_motor_counts_claimed_devices_when_gpu_indexes_are_not_reported():
     assert source['parallel_config'] == {'tp_size': 2, 'dp_size': 1}
 
 
+@pytest.mark.parametrize(
+    ('entrypoint', 'command', 'parameters', 'tp'),
+    [
+        (['vllm', '--tp=3'], 'serve --tensor_parallel_size=2', ['--tp=1'], 1),
+        (['vllm', '--tp=2'], 'serve', [], 2),
+        (['vllm', '--dp=1'], 'serve', [], 1),
+        (['vllm'], 'serve --pcp=2', [], 1),
+        (['vllm'], 'serve --pp=2', [], None),
+    ],
+)
+def test_motor_membership_uses_frozen_engine_argv(entrypoint, command, parameters, tp):
+    from gpustack.server.pd.motor_membership import desired_sources
+
+    router = _router()
+    prefill = _router(
+        id=73,
+        role='prefill',
+        state='running',
+        port=40100,
+        named_ports={},
+        distributed_servers=None,
+        gpu_indexes=[0, 1],
+    )
+    model = SimpleNamespace(
+        name='test-model',
+        roles=[],
+        backend_parameters=parameters,
+        run_command=command,
+        _frozen_pd_entrypoints={'prefill': entrypoint},
+    )
+    if tp is None:
+        with pytest.raises(ValueError, match='requires DP1 and PP1'):
+            desired_sources(model, router, [prefill], {8: '10.1.0.4'}, affinity=False)
+    else:
+        (source,) = desired_sources(
+            model, router, [prefill], {8: '10.1.0.4'}, affinity=False
+        ).values()
+        assert source['parallel_config'] == {'tp_size': tp, 'dp_size': 1}
+
+
+@pytest.mark.parametrize(
+    ('entrypoint', 'command'),
+    [(['vllm', '--data_parallel_size=2'], None), (None, 'serve --pp={{PP}}')],
+)
+def test_motor_recipe_rejects_non_singleton_dp_or_pp_in_launch(entrypoint, command):
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.server.pd.mode_resolver import _check_engine_requirements
+
+    motor = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes['vllm-ascend-mooncake']
+        if recipe.router == 'MindIE-Motor'
+    )
+    engine = PDResolvedRole(
+        command_source='backend_version',
+        entrypoint=entrypoint,
+        run_command=command,
+        env={'PP': '2'},
+    )
+    with pytest.raises(ValueError, match='requires DP1 and PP1'):
+        _check_engine_requirements(motor, 'prefill', engine, [])
+
+
 @pytest.mark.asyncio
 async def test_motor_router_without_an_address_waits_without_committing_the_caller(
     monkeypatch, caplog
