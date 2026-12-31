@@ -174,6 +174,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("GATEWAY_KUBECONFIG"),
     )
     common_group.add_argument(
+        "--gateway-upstream-server-address",
+        type=str,
+        help="Comma-separated host:port addresses (e.g. '10.0.0.10:8080,10.0.0.11:8080') that an external gateway uses to reach GPUStack servers. Either IP addresses, or DNS names that share one port. Used for the gpustack upstream and cold-start entry upstreams when gateway-mode is external.",
+        default=get_gpustack_env("GATEWAY_UPSTREAM_SERVER_ADDRESS"),
+    )
+    common_group.add_argument(
         "--gateway-namespace",
         type=str,
         help="The namespace where the gateway component is deployed.",
@@ -1118,6 +1124,7 @@ def set_common_options(args, config_data: dict):
         "proxy_port",
         "gateway_mode",
         "gateway_kubeconfig",
+        "gateway_upstream_server_address",
         "gateway_namespace",
         "trusted_proxy_cidrs",
         "service_discovery_name",

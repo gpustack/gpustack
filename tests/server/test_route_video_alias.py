@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from gpustack.schemas.model_routes import ModelRoute
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import sync_gateway
 
@@ -51,6 +52,7 @@ async def test_alias_entry_is_written_for_generic_proxy_or_video_routes(
     cfg = SimpleNamespace(
         gateway_namespace="higress-system",
         gateway_ingress_class="higress",
+        gateway_mode=GatewayModeEnum.external,
         get_namespace=lambda: "gpustack",
     )
 

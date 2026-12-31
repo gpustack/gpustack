@@ -155,9 +155,11 @@ from gpustack.gateway.utils import (
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
     authorize_proxy_request_target,
+    keep_upstream_names_tidy,
     resolve_instance_address_from_model_header,
 )
 from gpustack.gateway import get_async_k8s_config, initialize_gateway
+from gpustack.gateway.plugin_refresh import refresh_http_wasm_plugins
 from gpustack.gateway.plugins import verify_published_plugin_modules
 from gpustack.envs import (
     GATEWAY_PORT_CHECK_INTERVAL,
@@ -312,6 +314,7 @@ class Server:
         self._coordinator = None
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
+        self._leader_upstream_names_task = None
         self._benchmark_monitoring_archiver_task = None
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
@@ -319,6 +322,7 @@ class Server:
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._uvicorn_serve_task: Optional[asyncio.Task] = None
         self._pid_file: Optional[Path] = None
+        self._gateway_plugin_refresh_task: Optional[asyncio.Task] = None
 
     @property
     def all_processes(self):
@@ -480,12 +484,28 @@ class Server:
             self._uvicorn_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
             self._create_async_task(self._check_gateway_startup(server))
+            # Kept outside ``_async_tasks`` so cancelling it at the start of
+            # ``_graceful_shutdown`` does not abort ``asyncio.gather`` before
+            # waiting requests are handed back and buffered usage is flushed.
+            self._gateway_plugin_refresh_task = asyncio.create_task(
+                self._refresh_gateway_plugins(server)
+            )
 
             await asyncio.gather(*self._async_tasks)
         finally:
             if gc_tuned:
                 gc.unfreeze()
                 gc.set_threshold(*prev_gc_threshold)
+
+    async def _cancel_gateway_plugin_refresh(self):
+        task = self._gateway_plugin_refresh_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -512,6 +532,30 @@ class Server:
             raise
         except Exception as e:
             logger.warning(f"Gateway startup check failed to complete: {e}")
+
+    async def _refresh_gateway_plugins(self, server: uvicorn.Server):
+        """Background refresh for HTTP-fetched WasmPlugins after startup.
+
+        Waits until the local HTTP server is accepting requests, then verifies
+        that bundled HTTP plugin URLs return the expected digest consecutively
+        before stamping ``spec.sha256`` onto managed WasmPlugin CRs. Never
+        blocks or fails server startup, and stops cleanly on shutdown.
+        """
+        if self._config.gateway_mode not in (
+            GatewayModeEnum.external,
+            GatewayModeEnum.incluster,
+        ):
+            return
+        try:
+            while not server.started:
+                if server.should_exit:
+                    return
+                await asyncio.sleep(0.05)
+            await refresh_http_wasm_plugins(self._config)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Background gateway plugin refresh failed: {e}")
 
     def _start_default_registry_checker(self):
         registration.determine_default_registry(effective_registry(self._config))
@@ -712,6 +756,7 @@ class Server:
     async def _graceful_shutdown(self) -> None:
         """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
         try:
+            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
@@ -1749,6 +1794,8 @@ class Server:
         if coordinator is None:
             coordinator = LocalCoordinator(self._config)
             logger.debug("Using LocalCoordinator")
+        elif self._config.gateway_mode == GatewayModeEnum.embedded:
+            self._warn_about_embedded_gateway()
 
         self._coordinator = coordinator
         await self._coordinator.start()
@@ -1782,6 +1829,23 @@ class Server:
         cache_module.set_coordinator(coordinator)
 
         await self._prepare_jwt_secret_key()
+
+    @staticmethod
+    def _warn_about_embedded_gateway():
+        """Say that servers which share a database need to share a gateway too.
+
+        Every embedded gateway is configured by its own server, and only the
+        leader writes routes. Whether there is another server is not known here:
+        it may be started at any time.
+        """
+        logger.warning(
+            "This server uses the embedded gateway together with a database that "
+            "several servers can share. That is fine for a single server. Do not "
+            "run several servers this way: requests sent to a standby server fail "
+            "with 503, and a former leader answers 404 for newer deployments. For "
+            "several servers, use one gateway for all of them with "
+            "--gateway-mode=external, or --gateway-mode=incluster on Kubernetes."
+        )
 
     async def _preload_change_detector_cache(self):
         if isinstance(self._coordinator, LocalCoordinator):
@@ -1952,6 +2016,11 @@ class Server:
         self._leader_ai_proxy_cleanup_task = asyncio.create_task(
             self._cleanup_ai_proxy_config()
         )
+
+        if self._config.gateway_mode != GatewayModeEnum.disabled:
+            self._leader_upstream_names_task = asyncio.create_task(
+                keep_upstream_names_tidy(self._config)
+            )
 
         # System Load Collector
         self._start_system_load_collector()
