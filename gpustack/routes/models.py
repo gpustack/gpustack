@@ -178,6 +178,7 @@ from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
     TargetStateEnum,
+    validate_model_route_name,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
@@ -228,7 +229,6 @@ from gpustack.utils.command import (
     BackendSeed,
     find_last_parameter,
     find_parameter,
-    sglang_run_command_args,
 )
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
@@ -1292,15 +1292,10 @@ async def validate_model_in(
     )
 
     if not pause_only:
-        # An adapter name SGLang cannot read back, judged on the merged
-        # deployment: a stored name still has to load after an edit that does
-        # not mention it. A request that only stops the deployment is left
-        # alone, and so is one that sets its own --lora-paths.
-        validate_sglang_lora_names(
-            effective,
-            backend_family=family,
-            stopping_only=stopping_only,
-        )
+        # An adapter that would need a route name the route schema cannot
+        # hold is refused here, on every backend, instead of failing when the
+        # route is written.
+        validate_lora_route_names(effective, stopping_only=stopping_only)
         if (
             canonical_builtin_backend_name(family)
             in (
@@ -1487,63 +1482,38 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
             )
 
 
-def validate_sglang_lora_names(
-    effective: ModelSpecBase,
-    backend_family: Optional[str] = None,
-    *,
-    stopping_only: bool = False,
+def validate_lora_route_names(
+    effective: ModelSpecBase, *, stopping_only: bool = False
 ) -> None:
-    """Refuse an SGLang adapter name the engine cannot read back.
+    """Refuse an adapter name that cannot become a model route.
 
-    SGLang reads each ``--lora-paths`` entry as ``<name>=<path>``, so a name
-    holding ``=`` is cut short at startup. Judged on the merged deployment, so
-    a stored adapter is caught when a later edit makes the deployment SGLang or
-    starts it. Two cases are left alone: a deployment that sets its own
-    ``--lora-paths``, where GPUStack renders no entry of its own, and a request
-    that only stops an unchanged deployment, and an image or video model,
-    which launches without --lora-paths.
+    A deployment with ``enable_model_route`` gets one route per adapter, named
+    ``<base>:<lora>``. A name the route schema cannot hold is refused here, at
+    the request boundary, rather than failing when the route is written: that
+    happens after the model row is built and comes back as a generic 500.
+    A deployment without a model route keeps accepting the same names, and a
+    request that only stops an existing deployment is never refused.
     """
-    if backend_family != BackendEnum.SGLANG or stopping_only:
+    if stopping_only or not getattr(effective, "enable_model_route", False):
         return
-    # An image or video model launches through _build_command_args_for_diffusion,
-    # which emits no --lora-paths at all, so no entry reaches the engine.
-    if is_image_or_video_model(effective):
-        return
-    lora_list = getattr(effective, "lora_list", None)
-    if not lora_list:
-        return
-    if find_parameter(
-        getattr(effective, "backend_parameters", None) or [],
-        ["lora-paths", "lora_paths"],
-    ):
-        return
-    # The launch command carries them too, and the worker injects nothing when
-    # it does; sglang_run_command_args is how it reads that command.
-    if find_parameter(
-        sglang_run_command_args(
-            getattr(effective, "run_command", None),
-            getattr(effective, "env", None),
-        ),
-        ["lora-paths", "lora_paths"],
-        tokenized=True,
-    ):
-        return
-
-    prefix = f"{getattr(effective, 'name', '') or ''}:"
-    for item in lora_list:
+    base_name = getattr(effective, "name", "") or ""
+    for item in getattr(effective, "lora_list", None) or []:
         entry = LoraListEntry.model_validate(item) if isinstance(item, dict) else item
         short_name = (entry.lora_name or "").strip()
+        prefix = f"{base_name}:"
         if prefix != ":" and short_name.startswith(prefix):
             short_name = short_name[len(prefix) :]
-        if "=" in short_name:
+        route_name = lora_route_name_for(base_name, short_name)
+        try:
+            validate_model_route_name(route_name, field_name="lora_name")
+        except ValueError as exc:
             raise BadRequestException(
                 message=(
-                    f"lora_name '{short_name}' must not contain '='. SGLang reads "
-                    f"each --lora-paths entry as '<name>=<path>', so the engine "
-                    f"would take only the text before the '=' as the adapter name "
-                    f"and fail to load it at startup."
+                    f"LoRA adapter name '{short_name}' cannot be used as a model "
+                    f"route: {exc}. Turn off enable_model_route to deploy the "
+                    f"adapter without a route of its own."
                 )
-            )
+            ) from exc
 
 
 def normalize_lora_list(
