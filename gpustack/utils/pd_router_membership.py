@@ -252,7 +252,9 @@ def plan_membership_update_policy(
             suppressed_parameters,
         )
 
-        overridden = suppressed_parameters(router_role) | {
+        overridden = (
+            suppressed_parameters(router_role) if router_role is not None else set()
+        ) | {
             flag
             for flag, _ in argument_groups(
                 executable.backend_parameters or [], tokenized=True

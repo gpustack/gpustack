@@ -1268,7 +1268,10 @@ def test_reported_membership_policy_equals_bound_recipe_policy(
 
 
 @pytest.mark.asyncio
-async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monkeypatch):
+async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
+    monkeypatch, caplog
+):
+    from contextlib import asynccontextmanager
     from datetime import datetime, timezone
     from sqlalchemy import event
     from sqlalchemy.ext.asyncio import create_async_engine
@@ -1276,12 +1279,14 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
     from sqlmodel.ext.asyncio.session import AsyncSession
 
     from gpustack.routes import models as model_routes
+    from gpustack.schemas.common import PaginatedList, Pagination
     from gpustack.schemas.model_revisions import ModelRevision
     from gpustack.schemas.models import (
         DisaggregationSpec,
         Model,
         ModelPublic,
         PDRevisionState,
+        RoleDefaultSuppressions,
         RoleSpec,
         SourceEnum,
     )
@@ -1342,6 +1347,40 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
     ).plan
     assert epd_plan is not None
 
+    suppressed_roles = [
+        RoleSpec(name="prefill"),
+        RoleSpec(name="decode"),
+        RoleSpec(
+            name="router",
+            default_suppressions=RoleDefaultSuppressions(
+                backend_parameters=["--decode"]
+            ),
+        ),
+    ]
+    suppressed_draft = ModelPublic(
+        id=5,
+        name="vllm-suppressed",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vLLM",
+        image_name="example/engine:release",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="pd"),
+        roles=suppressed_roles,
+        created_at=now,
+        updated_at=now,
+    )
+    suppressed_resolution = resolve_pd_deployment(
+        suppressed_draft,
+        {"nvidia"},
+        {},
+        {},
+        router_platforms={"linux/amd64"},
+    )
+    assert suppressed_resolution.plan is not None
+    assert (
+        suppressed_resolution.membership_update == PDRouterMembershipUpdateEnum.RESTART
+    )
+
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.begin() as conn:
@@ -1388,24 +1427,98 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
                 roles=sglang_roles,
                 pd_revision_state=None,
             )
+            stopped = Model(
+                id=4,
+                name="sglang-stopped",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="SGLang",
+                replicas=0,
+                disaggregation=DisaggregationSpec(
+                    mode="sglang-mooncake", topology="pd"
+                ),
+                roles=sglang_roles,
+                pd_revision_state=PDRevisionState(),
+            )
+            suppressed = Model(
+                id=5,
+                name="vllm-suppressed",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="vLLM",
+                image_name="example/engine:release",
+                replicas=1,
+                disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="pd"),
+                roles=suppressed_roles,
+                pd_revision_state=PDRevisionState(running_revision_id=50),
+            )
+            corrupt = Model(
+                id=6,
+                name="sglang-corrupt-plan",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="SGLang",
+                replicas=1,
+                disaggregation=DisaggregationSpec(
+                    mode="sglang-mooncake", topology="pd"
+                ),
+                roles=sglang_roles,
+                pd_revision_state=PDRevisionState(running_revision_id=60),
+            )
+            plain = Model(
+                id=7,
+                name="non-pd",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="vLLM",
+                replicas=1,
+            )
+            all_models = [bound, starting, legacy, stopped, suppressed, corrupt, plain]
             session.add_all(
                 [
-                    bound,
-                    starting,
-                    legacy,
+                    *all_models,
                     ModelRevision(
                         id=10,
                         model_id=1,
                         revision=1,
-                        spec={},
+                        spec={
+                            "roles": [r.model_dump(mode="json") for r in sglang_roles]
+                        },
                         plan=sglang_plan.model_dump(mode="json"),
                     ),
                     ModelRevision(
                         id=20,
                         model_id=2,
                         revision=1,
-                        spec={},
+                        spec={"roles": [r.model_dump(mode="json") for r in epd_roles]},
                         plan=epd_plan.model_dump(mode="json"),
+                    ),
+                    ModelRevision(
+                        id=40,
+                        model_id=4,
+                        revision=1,
+                        spec={
+                            "roles": [r.model_dump(mode="json") for r in sglang_roles]
+                        },
+                        plan=sglang_plan.model_dump(mode="json"),
+                    ),
+                    ModelRevision(
+                        id=50,
+                        model_id=5,
+                        revision=1,
+                        spec={
+                            "roles": [
+                                r.model_dump(mode="json") for r in suppressed_roles
+                            ]
+                        },
+                        plan=suppressed_resolution.plan.model_dump(mode="json"),
+                    ),
+                    ModelRevision(
+                        id=60,
+                        model_id=6,
+                        revision=1,
+                        spec={},
+                        plan={"invalid": True},
                     ),
                 ]
             )
@@ -1418,17 +1531,28 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
                 queries.append(statement)
 
             _, statuses, active_plans = await list_pd_revision_summaries(
-                session, [bound, starting, legacy]
+                session, all_models
             )
             assert len(queries) == 2
             assert "model_revisions.spec" not in " ".join(queries)
-            assert set(statuses) == {1, 2}
+            assert set(statuses) == {1, 2, 4, 5, 6}
             assert active_plans[1] == sglang_plan.model_dump(mode="json")
             assert active_plans[2] == epd_plan.model_dump(mode="json")
+            assert active_plans[4] == sglang_plan.model_dump(mode="json")
 
-            ctx = SimpleNamespace(is_admin=True, is_org_admin=True)
+            ctx = SimpleNamespace(
+                is_admin=True,
+                is_org_admin=True,
+                user=SimpleNamespace(kind="user"),
+            )
             monkeypatch.setattr(
                 model_routes, "assert_resource_visible", lambda *a, **k: None
+            )
+            monkeypatch.setattr(
+                model_routes, "tenant_list_conditions", lambda *a, **k: []
+            )
+            monkeypatch.setattr(
+                model_routes, "cluster_scoped_system", lambda _ctx: False
             )
             monkeypatch.setattr(
                 model_routes, "model_members_stale", AsyncMock(return_value=False)
@@ -1436,6 +1560,48 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
             monkeypatch.setattr(
                 model_routes, "is_lora_list_stale", lambda _model: False
             )
+
+            @asynccontextmanager
+            async def fake_async_session():
+                yield session
+
+            monkeypatch.setattr(model_routes, "async_session", fake_async_session)
+            monkeypatch.setattr(
+                Model,
+                "paginated_by_query",
+                AsyncMock(
+                    return_value=PaginatedList(
+                        items=all_models,
+                        pagination=Pagination(
+                            page=1,
+                            perPage=20,
+                            total=len(all_models),
+                            totalPage=1,
+                        ),
+                    )
+                ),
+            )
+
+            with caplog.at_level("WARNING", logger="gpustack.server.model_revisions"):
+                listed = await model_routes.get_models(
+                    ctx=ctx,
+                    params=params(),
+                    search=None,
+                    categories=None,
+                    cluster_id=None,
+                    state=None,
+                    backend=None,
+                    include_pd_status=True,
+                )
+            by_id = {item.id: item for item in listed.items}
+            assert by_id[1].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
+            assert by_id[2].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
+            assert by_id[3].pd_membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
+            assert by_id[4].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
+            assert by_id[5].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
+            assert by_id[6].pd_membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
+            assert by_id[7].pd_membership_update is None
+            assert "Invalid persisted PD plan for model 6" in caplog.text
 
             async def one_by_id(sess, model_id, **_kwargs):
                 return await sess.get(Model, model_id)
@@ -1446,12 +1612,15 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
                 classmethod(lambda cls, s, mid, **kw: one_by_id(s, mid, **kw)),
             )
 
-            bound.instances = []
-            starting.instances = []
-            legacy.instances = []
+            for item in all_models:
+                item.instances = []
             bound_detail = await model_routes.get_model(session, ctx, 1)
             starting_detail = await model_routes.get_model(session, ctx, 2)
             legacy_detail = await model_routes.get_model(session, ctx, 3)
+            stopped_detail = await model_routes.get_model(session, ctx, 4)
+            suppressed_detail = await model_routes.get_model(session, ctx, 5)
+            corrupt_detail = await model_routes.get_model(session, ctx, 6)
+            plain_detail = await model_routes.get_model(session, ctx, 7)
 
             assert (
                 bound_detail.pd_membership_update
@@ -1471,5 +1640,23 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monke
                 legacy_detail.pd_membership_update
                 == PDRouterMembershipUpdateEnum.DYNAMIC
             )
+            assert (
+                stopped_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert stopped_detail.pd_running_plan is None
+            assert (
+                suppressed_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert (
+                suppressed_detail.pd_running_plan.membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert (
+                corrupt_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.DYNAMIC
+            )
+            assert plain_detail.pd_membership_update is None
     finally:
         await engine.dispose()

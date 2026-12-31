@@ -1,6 +1,7 @@
 """Deployment configuration snapshots, history reads and transactional writes."""
 
 from copy import deepcopy
+import logging
 from typing import Any, Dict, Optional, Sequence, Union
 
 from pydantic import ValidationError
@@ -20,7 +21,9 @@ from gpustack.schemas.models import (
     PDPlanSummary,
     PDRevisionState,
     PDRevisionStatus,
+    RoleSpec,
     default_backend,
+    find_role,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
@@ -30,6 +33,8 @@ from gpustack.schemas.deployment_document import (
     deployment_config_view,
 )
 from gpustack.validation.scheduler import server_validation
+
+logger = logging.getLogger(__name__)
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -177,8 +182,8 @@ def build_rollback_preview(
         changes=changes,
         changed=bool(changes) or plan_changed,
         plan_changed=plan_changed,
-        current_plan=public_pd_plan(latest.plan),
-        target_plan=public_pd_plan(target.plan),
+        current_plan=public_pd_plan(latest.plan, spec=latest.spec),
+        target_plan=public_pd_plan(target.plan, spec=target.spec),
     )
 
 
@@ -379,7 +384,28 @@ async def pd_revision_has_live_members(
     return (await session.exec(statement)).first() is not None
 
 
-def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
+def _router_role_from_spec(spec: Optional[Dict[str, Any]]) -> Optional[RoleSpec]:
+    """Extract the router RoleSpec from a persisted revision spec when valid."""
+    if not isinstance(spec, dict):
+        return None
+    for entry in spec.get("roles") or []:
+        if isinstance(entry, RoleSpec):
+            if entry.name == "router":
+                return entry
+        elif isinstance(entry, dict) and entry.get("name") == "router":
+            try:
+                return RoleSpec.model_validate(entry)
+            except ValidationError:
+                return None
+    return None
+
+
+def public_pd_plan(
+    data: Optional[Dict[str, Any]],
+    *,
+    spec: Optional[Dict[str, Any]] = None,
+    router_role: Optional[RoleSpec] = None,
+) -> Optional[PDPlanSummary]:
     """Expose component identities without execution inputs."""
     if data is None:
         return None
@@ -389,11 +415,16 @@ def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
         return None
     from gpustack.utils.pd_router_membership import plan_membership_update_policy
 
+    effective_router_role = (
+        router_role if router_role is not None else _router_role_from_spec(spec)
+    )
     return PDPlanSummary(
         mode=plan.mode,
         topology=plan.topology,
         router=plan.router,
-        membership_update=plan_membership_update_policy(plan),
+        membership_update=plan_membership_update_policy(
+            plan, router_role=effective_router_role
+        ),
         features=plan.features,
         roles={
             name: PDPlanRoleSummary(
@@ -414,6 +445,10 @@ def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
 def model_pd_membership_update(
     model: ModelBase,
     plan_data: Optional[Dict[str, Any]] = None,
+    *,
+    spec: Optional[Dict[str, Any]] = None,
+    router_role: Optional[RoleSpec] = None,
+    use_model_router_role: bool = True,
 ) -> Optional[PDRouterMembershipUpdateEnum]:
     """Resolve the Router membership policy reported for one PD deployment."""
     if getattr(model, "disaggregation", None) is None:
@@ -421,14 +456,26 @@ def model_pd_membership_update(
     if plan_data is not None:
         try:
             plan = PDDeploymentPlan.model_validate(plan_data)
-        except ValidationError:
-            pass
+        except ValidationError as exc:
+            logger.warning(
+                "Invalid persisted PD plan for model %s; falling back to mode-level "
+                "membership policy",
+                getattr(model, "id", None),
+                exc_info=exc,
+            )
         else:
             from gpustack.utils.pd_router_membership import (
                 plan_membership_update_policy,
             )
 
-            return plan_membership_update_policy(plan)
+            effective_router_role = router_role
+            if effective_router_role is None and spec is not None:
+                effective_router_role = _router_role_from_spec(spec)
+            if effective_router_role is None and use_model_router_role:
+                effective_router_role = find_role(model, "router")
+            return plan_membership_update_policy(
+                plan, router_role=effective_router_role
+            )
     from gpustack.server.pd.router_membership import membership_policy
 
     return membership_policy(model)

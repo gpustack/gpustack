@@ -364,16 +364,26 @@ async def get_models(
         )
         if not include_pd_status:
             return result
-        _, statuses, active_plans = await list_pd_revision_summaries(
+        heads, statuses, active_plans = await list_pd_revision_summaries(
             session, result.items
         )
         rows = []
         for model in result.items:
             row = ModelPublic.model_validate(model)
+            use_model_router_role = True
             if model.pd_revision_state is not None:
                 row.pd_revision_status = statuses.get(model.id)
+                head = heads.get(model.id)
+                active_id = (
+                    model.pd_revision_state.running_revision_id
+                    or model.pd_revision_state.target_revision_id
+                    or (head.id if head is not None else None)
+                )
+                use_model_router_role = head is not None and active_id == head.id
             row.pd_membership_update = model_pd_membership_update(
-                row, active_plans.get(model.id)
+                row,
+                active_plans.get(model.id),
+                use_model_router_role=use_model_router_role,
             )
             rows.append(row)
         return ModelsPublic(items=rows, pagination=result.pagination)
@@ -500,26 +510,27 @@ async def get_model(
     public.has_stale_lora_instances = is_lora_list_stale(model)
     public.pd_revision_status = await pd_revision_status(session, model)
     binding = model.pd_revision_state
-    active_plan = None
+    active_revision = None
     if binding is not None and binding.running_revision_id:
         active = await model_revision_by_id(
             session, model.id, binding.running_revision_id
         )
         if active is not None:
-            public.pd_running_plan = public_pd_plan(active.plan)
-            active_plan = active.plan
-    if active_plan is None and binding is not None:
+            public.pd_running_plan = public_pd_plan(active.plan, spec=active.spec)
+            active_revision = active
+    if active_revision is None and binding is not None:
         if binding.target_revision_id:
-            target = await model_revision_by_id(
+            active_revision = await model_revision_by_id(
                 session, model.id, binding.target_revision_id
             )
-            if target is not None:
-                active_plan = target.plan
         else:
-            latest = await latest_revision(session, model.id, for_update=False)
-            if latest is not None:
-                active_plan = latest.plan
-    public.pd_membership_update = model_pd_membership_update(public, active_plan)
+            active_revision = await latest_revision(session, model.id, for_update=False)
+    public.pd_membership_update = model_pd_membership_update(
+        public,
+        active_revision.plan if active_revision is not None else None,
+        spec=active_revision.spec if active_revision is not None else None,
+        use_model_router_role=active_revision is None,
+    )
     return public
 
 
