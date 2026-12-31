@@ -140,6 +140,9 @@ server:
   # the Higress sub-chart off explicitly alongside it:
   #   --set server.enabled=false --set higress-core.enabled=false
   enabled: true
+  # A parent chart can render the named Server template with additional args
+  # and env entries. Disable this render when the parent takes ownership.
+  renderStatefulSet: true
   ingress:
     # example: gpustack.example.com
     hostname: null

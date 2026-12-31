@@ -12,6 +12,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import gpustack.schemas  # noqa: F401
+from gpustack.extension import Plugin, PluginContext
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.scorers import (
@@ -37,6 +38,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.server.server import Server
 from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
 
 State = ModelInstanceStateEnum
@@ -368,3 +370,70 @@ async def test_waking_an_instance_waits_for_siblings_after_a_failure(
 
 
 # --- registration ---
+
+
+def test_the_first_policy_offered_is_used():
+    offered = Policy()
+
+    class Silent(Plugin):
+        pass
+
+    class Offering(Plugin):
+        @classmethod
+        def scheduling_policy(cls, ctx):
+            return offered
+
+    def server(*plugins):
+        subject = object.__new__(Server)
+        contexts = {
+            plugin.__name__: PluginContext(
+                name=plugin.__name__, app=None, cfg=None, plugin_cls=plugin
+            )
+            for plugin in plugins
+        }
+        state = SimpleNamespace(plugin_contexts=contexts)
+        subject._app = SimpleNamespace(state=state)
+        return subject
+
+    assert server()._scheduling_policy() is None
+    assert server(Silent)._scheduling_policy() is None
+    assert server(Silent, Offering)._scheduling_policy() is offered
+
+
+@pytest.mark.asyncio
+async def test_a_new_best_waiter_gets_its_own_evaluation_grace(monkeypatch):
+    from gpustack.scheduler import policy
+
+    low, middle, high = [item(i) for i in (1, 2, 3)]
+    queue = ranked(
+        {i: DispatchPriority(i * 100, i * 100_000) for i in (1, 2, 3)}, grace=1
+    )
+    queue.announce([high])
+    await queue.put(low)
+    timeouts = []
+    now = 0
+
+    async def advance(waiting, timeout):
+        nonlocal now
+        waiting.close()
+        timeouts.append(timeout)
+        now += timeout
+        if len(timeouts) == 1:
+            await queue.put(middle)
+        else:
+            await queue.put(high)
+            queue.evaluated(high.id)
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(
+        policy,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            wait_for=advance,
+            TimeoutError=asyncio.TimeoutError,
+        ),
+    )
+
+    assert (await queue.get()).id == high.id
+    assert timeouts == [1, 1]
