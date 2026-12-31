@@ -240,7 +240,8 @@ def vllm_launch_model(
     entrypoint = []
     auto_image_version = None
     if is_frozen_pd_role(model, role):
-        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role) or []
+        frozen_entrypoints = getattr(model, "_frozen_pd_entrypoints", None) or {}
+        entrypoint = frozen_entrypoints.get(role) or []
     elif definition is not None:
         auto_image_version = vllm_auto_image_version(model, definition)
         backend = get_backend(model)

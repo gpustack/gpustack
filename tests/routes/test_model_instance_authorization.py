@@ -119,6 +119,27 @@ async def _request(api, method, **fields):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("executor", ["ray", "mp"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+async def test_org_owner_cannot_set_scheduled_vllm_executor(api, method, executor):
+    if method == "PUT":
+        api.instance.distributed_servers = DistributedServers(
+            vllm_executor_backend="mp" if executor == "ray" else "ray"
+        )
+    response = await _request(
+        api, method, distributed_servers={"vllm_executor_backend": executor}
+    )
+    assert response.status_code == (400 if method == "POST" else 409)
+    assert response.json()["message"] == (
+        "Managed workloads are initialized by the Server"
+        if method == "POST"
+        else "vLLM executor is server-owned"
+    )
+    api.create.assert_not_awaited()
+    api.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["other_tenant", "missing", "missing_id"])
 async def test_create_rejects_inaccessible_parent(api, case):
     if case == "other_tenant":

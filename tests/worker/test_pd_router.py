@@ -1477,6 +1477,7 @@ def test_static_hybrid_router_keeps_original_role_scope_after_router_projection(
         _update_model_instance=Mock(),
     )
     server._vllm_pd_launch_model = InferenceServer._vllm_pd_launch_model.__get__(server)
+    server._pd_role_backend = InferenceServer._pd_role_backend.__get__(server)
     rendered = InferenceServer._apply_managed_router(
         server, role_effective_model(model, "router")
     )

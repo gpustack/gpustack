@@ -194,7 +194,7 @@ async def test_stale_video_metadata_is_reported_without_skipping_model_evaluatio
     monkeypatch.setattr(scheduler, "environment_pairing_factors", lambda *a, **k: [])
     monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
     monkeypatch.setattr(
-        scheduler, "set_model_gpus_per_replica", lambda _, *, backend_family: False
+        scheduler, "set_model_gpus_per_replica", lambda _, **kwargs: False
     )
 
     assert await scheduler.evaluate_pretrained_config(model)

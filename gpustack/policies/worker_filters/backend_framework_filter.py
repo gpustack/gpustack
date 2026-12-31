@@ -32,10 +32,17 @@ class BackendFrameworkFilter(WorkerFilter):
     supports the worker's runtime_framework.
     """
 
-    def __init__(self, model: Model, *, accelerator_free: bool = False):
+    def __init__(
+        self,
+        model: Model,
+        *,
+        accelerator_free: bool = False,
+        platform_catalog_only: bool = False,
+    ):
         self.model = model
         self.backend_name = get_backend(model)
         self._accelerator_free = accelerator_free
+        self._platform_catalog_only = platform_catalog_only
         self.runner_overrides: Optional[List[RunnerOverrideEntry]] = None
 
     def _get_gpu_query_conditions(
@@ -82,13 +89,13 @@ class BackendFrameworkFilter(WorkerFilter):
         model owner's row, whose keys override the Platform ones. Rows owned
         by other principals are ignored.
         """
-        # getattr, NOT direct access: the scheduler deploys persisted
-        # Model rows, but the evaluator drives this same filter through
-        # find_candidate with a ModelSpec (compatibility checks before a
-        # model exists), which carries no owner_principal_id — pydantic
-        # raises AttributeError on direct access. Unowned specs fall back
-        # to Platform-only visibility.
-        owner_id = getattr(self.model, "owner_principal_id", None)
+        # A group Preview may stamp a placeholder owner onto its role model.
+        # Its original scope still determines which catalog rows are visible.
+        owner_id = (
+            None
+            if self._platform_catalog_only
+            else getattr(self.model, "owner_principal_id", None)
+        )
         platform_row = None
         owner_row = None
         for b in inference_backends:

@@ -122,6 +122,58 @@ def test_vllm_plan_keeps_entrypoint_with_role_command():
     assert (parallelism.tp, parallelism.pp, parallelism.dp) == (1, 4, 3)
 
 
+@pytest.mark.parametrize(
+    "options,parameters,error",
+    [
+        ("--dpe", [], "load balancing mode in backend_parameters"),
+        ("--dph", [], "load balancing mode in backend_parameters"),
+        ("--dpm", [], "load balancing mode in backend_parameters"),
+        (
+            "--tp=2",
+            ["--dpe", "--dp=2"],
+            "cannot use --tensor-parallel-size from the entrypoint or run command",
+        ),
+        ("--tp=2", ["--dpe", "--tp=1", "--dp=2"], None),
+    ],
+)
+@pytest.mark.parametrize("source", ["entrypoint", "run_command"])
+def test_vllm_pd_resolution_validates_managed_launch(
+    options, parameters, error, source
+):
+    from gpustack.server.pd.mode_resolver import (
+        resolution_can_commit,
+        resolve_pd_deployment,
+    )
+
+    draft = deployment()
+    draft.image_name = None
+    draft.backend_version = "0.31.0"
+    draft.roles[0].backend_parameters = parameters
+    definition = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={
+                "0.31.0": {
+                    "image_name": "example/engine:0.31.0",
+                    source: (
+                        f"vllm serve {options}" if source == "entrypoint" else options
+                    ),
+                }
+            }
+        ),
+    )
+    resolution = resolve_pd_deployment(draft, {"nvidia"}, {"vLLM": definition}, {})
+    if error is None:
+        assert resolution.plan is not None, resolution.reasons
+        return
+    assert not resolution_can_commit(resolution)
+    assert any(
+        reason.role == "prefill" and error in reason.message
+        for candidate in resolution.candidates
+        for reason in candidate.reasons
+    ), resolution
+
+
 def test_epd_encoder_default_preserves_tensor_parallelism_from_entrypoint():
     from gpustack.schemas.models import RoleSpec
     from gpustack.schemas.pd_mode_resolution import PDResolvedRole

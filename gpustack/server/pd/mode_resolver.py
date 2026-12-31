@@ -123,6 +123,7 @@ from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
 from gpustack.utils.pd_router_launch import has_explicit_pull_reference
+from gpustack.utils.vllm_topology import manual_dp_enabled, validate_pd_lb_command
 from gpustack.utils.version import (
     is_worker_version_compatible,
     pick_runtime_version,
@@ -962,16 +963,32 @@ def _validate_feature_requirements(
 
 
 def _validate_resolved_pairing(deployment, roles, backend_families) -> List[str]:
+    vllm_args = {
+        name: _vllm_resolved_arguments(role)
+        for name, role in roles.items()
+        if name in _engine_role_names(deployment.disaggregation.topology)
+        and (role.backend_family or role.backend) == BackendEnum.VLLM
+    }
+    for name, arguments in vllm_args.items():
+        role = roles[name]
+        if not manual_dp_enabled(role.env):
+            try:
+                validate_pd_lb_command(
+                    arguments, role_parameter_rows(role.backend_parameters)
+                )
+            except ValueError as exc:
+                raise PDRoleConflict(
+                    "invalid_configuration", str(exc), name, "backend_parameters"
+                ) from exc
     if (
         deployment.disaggregation.mode == PDModeEnum.VLLM_MOONCAKE
         and not roles["router"].run_command
     ):
         validate_static_hybrid_local_dp(
             {
-                name: _vllm_resolved_arguments(role)
-                for name, role in roles.items()
+                name: arguments
+                for name, arguments in vllm_args.items()
                 if name in ("prefill", "decode")
-                and (role.backend_family or role.backend) == BackendEnum.VLLM
             }
         )
     projected = [

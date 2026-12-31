@@ -972,6 +972,7 @@ async def test_non_ascii_instance_name_stays_header_encodable():
         ),
         (BackendEnum.CUSTOM, [], None, None, 'sub-Custom'),
         ('vendor-vllm', [], None, 'ray', 'ray-worker'),
+        (BackendEnum.VLLM, [], BackendEnum.VLLM, 'mp', 'sub-vLLM'),
     ],
 )
 async def test_legacy_subordinate_container_names_use_scoped_role_executor(

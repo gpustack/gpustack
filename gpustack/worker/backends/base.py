@@ -892,10 +892,8 @@ class InferenceServer(ABC):
             variables,
             dp_rank=dp_rank,
             backend_family=self._backend_family,
-            resolve_vllm_launch=(
-                self._vllm_pd_launch_model
-                if self.inference_backend is not None
-                else None
+            resolve_role_backend=(
+                self._pd_role_backend if self.inference_backend is not None else None
             ),
         )
         if cacheable:
@@ -1180,12 +1178,16 @@ class InferenceServer(ABC):
         """Read the selected launch for one role without changing its peers' spec."""
         if is_frozen_pd_role(model, role):
             return model
-        definition = (
+        return vllm_launch_model(model, role, self._pd_role_backend(model, role))
+
+    def _pd_role_backend(
+        self, model: ModelSpecBase, role: str
+    ) -> Optional[InferenceBackend]:
+        return (
             self.inference_backend
             if role == self._model_instance.role
             else self._engine_inference_backend(model)
         )
-        return vllm_launch_model(model, role, definition)
 
     def _engine_inference_backend(self, spec) -> Optional[InferenceBackend]:
         """Resolve the selected image backend in the deployment owner's scope.

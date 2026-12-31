@@ -129,7 +129,7 @@ def vllm_placement_arguments(
     private = getattr(model, "__pydantic_private__", None) or {}
     entrypoint = private.get("_vllm_entrypoint_args")
     if entrypoint is None and role is not None:
-        entrypoint = getattr(model, "_frozen_pd_entrypoints", {}).get(role)
+        entrypoint = (getattr(model, "_frozen_pd_entrypoints", None) or {}).get(role)
     command_env = private.get("_vllm_command_env")
     return vllm_launch_arguments(
         model.backend_parameters,

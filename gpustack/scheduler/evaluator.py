@@ -227,6 +227,7 @@ def _mark_external_metadata_failed(model: Optional[ModelSpecBase] = None) -> Non
 
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 evaluate_cache = TTLCache(
     maxsize=envs.MODEL_EVALUATION_CACHE_MAX_SIZE, ttl=envs.MODEL_EVALUATION_CACHE_TTL
@@ -1319,9 +1320,13 @@ async def _resolve_placed_launch_extra_args(
     effective: ModelSpecBase,
     role_name: Optional[str],
     candidate: ModelInstanceScheduleCandidate,
+    *,
+    owner_principal_id: Any = _UNSET,
 ) -> Optional[List[str]]:
     """Render entrypoint and run_command args ahead of user backend_parameters."""
-    template = await vllm_launch_template(session, effective, role_name=role_name)
+    template = await vllm_launch_template(
+        session, effective, role_name=role_name, owner_principal_id=owner_principal_id
+    )
     extra_args, resolvable = _render_launch_command(template, effective, candidate)
     return extra_args if resolvable and extra_args else None
 
@@ -1419,7 +1424,11 @@ async def _check_placed_vllm_local_kv_cache(
     ] = []
     for effective, role_name, placed_candidate, placed_workers in checks:
         extra_arguments = await _resolve_placed_launch_extra_args(
-            session, effective, role_name, placed_candidate
+            session,
+            effective,
+            role_name,
+            placed_candidate,
+            owner_principal_id=model.owner_principal_id,
         )
         for placed_worker in placed_workers:
             validation = EngineValidation.for_model(effective)
@@ -1765,6 +1774,7 @@ async def evaluate_group(
         model_instances,
         cache_instances,
         session=session,
+        owner_principal_id=model.owner_principal_id,
         port_snapshots=(
             await port_budget.worker_port_snapshots(
                 workers, retiring_by_worker=retiring_by_worker
@@ -2009,7 +2019,9 @@ def _needs_gguf_file_path(model: ModelSpec) -> bool:
     return False
 
 
-async def _set_default_pool_width(model: ModelSpec, family: str) -> bool:
+async def _set_default_pool_width(
+    model: ModelSpec, family: str, backend_families: Mapping[str, str]
+) -> bool:
     # File discovery can select GGUF and its metadata can still select Omni.
     # A width inferred before then would look like an explicit pin.
     if family == BackendEnum.VLLM and model.gpu_selector:
@@ -2018,8 +2030,12 @@ async def _set_default_pool_width(model: ModelSpec, family: str) -> bool:
         if is_gguf_model(model) and not is_omni_model(model, backend_family=family):
             if not model.categories:
                 return False
-            return await scheduler.set_gguf_pool_width(model, family)
-    return await scheduler.set_placement_gpus_per_replica(model, backend_family=family)
+            return await scheduler.set_gguf_pool_width(
+                model, family, backend_families=backend_families
+            )
+    return await scheduler.set_placement_gpus_per_replica(
+        model, backend_family=family, backend_families=backend_families
+    )
 
 
 async def set_gguf_model_file_path(config: Config, model: ModelSpec):
@@ -2719,6 +2735,7 @@ async def _evaluate_model_architecture(
             model,
             workers=workers,
             backend_family=get_backend_family(model, backend_families),
+            backend_families=backend_families,
         )
     elif not is_audio_model(model):
         await scheduler.evaluate_pretrained_config(
@@ -2955,7 +2972,9 @@ async def set_default_spec(
         and not is_omni_model(model, backend_family=family)
     ):
         return modified
-    gpus_per_replica_modified = await _set_default_pool_width(model, family)
+    gpus_per_replica_modified = await _set_default_pool_width(
+        model, family, backend_families
+    )
     return modified or gpus_per_replica_modified
 
 
@@ -3287,9 +3306,6 @@ def _runtime_placeholder_passthrough(
     return passthrough
 
 
-_UNSET = object()
-
-
 @dataclass(frozen=True)
 class _ResolvedLaunchTemplate:
     entrypoint_args: List[str]
@@ -3368,6 +3384,7 @@ async def vllm_version_placement_model(
     role: Optional[str] = None,
     *,
     cached_catalog: bool = False,
+    owner_principal_id: Any = _UNSET,
 ) -> ModelSpecBase:
     """Project the launch inputs used to size a vLLM instance or PD member."""
     from gpustack.utils.vllm_topology import (
@@ -3387,7 +3404,11 @@ async def vllm_version_placement_model(
         return model
 
     template = await vllm_launch_template(
-        session, model, role_name=role, cached_catalog=cached_catalog
+        session,
+        model,
+        role_name=role,
+        cached_catalog=cached_catalog,
+        owner_principal_id=owner_principal_id,
     )
     if not template.resolvable:
         raise VLLMBackendUnavailable(
@@ -3464,7 +3485,9 @@ async def _engine_launch_template(
     if is_frozen_pd_role(spec, role_name):
         env = dict(spec.env or {})
         return _ResolvedLaunchTemplate(
-            entrypoint_args=getattr(spec, "_frozen_pd_entrypoints", {}).get(role_name)
+            entrypoint_args=(getattr(spec, "_frozen_pd_entrypoints", None) or {}).get(
+                role_name
+            )
             or [],
             run_command=spec.run_command,
             render_env=env,

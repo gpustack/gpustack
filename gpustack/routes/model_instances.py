@@ -191,7 +191,10 @@ async def _is_vllm_ray_subordinate(session, model_instance: ModelInstance) -> bo
     family = await resolve_backend_family_name(
         session, backend, model.owner_principal_id, cached=False
     )
-    return family == BackendEnum.VLLM and model_executor_backend(effective) == 'ray'
+    return (
+        family == BackendEnum.VLLM
+        and model_executor_backend(effective, role=role) == 'ray'
+    )
 
 
 def _default_display_name(
@@ -1921,6 +1924,8 @@ async def create_model_instance(
                 is not None
                 or model_instance_in.distributed_servers.group_recovery is not None
                 or model_instance_in.distributed_servers.recovery_backend is not None
+                or model_instance_in.distributed_servers.vllm_executor_backend
+                is not None
             )
         )
     ):

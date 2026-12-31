@@ -6420,6 +6420,19 @@ class ServeManager(ContainerLogPersister):
 
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
+        if (
+            definition is None
+            and mi.role in ('encoder', 'prefill', 'decode')
+            and model.disaggregation is not None
+            and not is_frozen_pd_role(model, mi.role)
+            and not is_built_in_backend(get_backend(model))
+        ):
+            # Dispatch needs the independent definition to know whether this
+            # role uses vLLM's connector and distributed port layout.
+            raise RuntimeError(
+                f"Backend '{get_backend(model)}' is unavailable for role "
+                f"'{mi.role}'. Retry after the Worker backend catalog is available."
+            )
         family = backend_family_for_launch(model, definition, role=mi.role)
         if family == BackendEnum.VLLM:
             model = self._with_vllm_pd_launch(mi, model, definition)
@@ -6437,11 +6450,14 @@ class ServeManager(ContainerLogPersister):
             or getattr(model, '_vllm_entrypoint_args', None) is not None
         ):
             return model
+        if is_frozen_pd_role(model, mi.role):
+            return vllm_launch_model(model, mi.role, None)
         if definition is _BACKEND_NOT_LOADED:
-            definition = (
-                None
-                if is_frozen_pd_role(model, mi.role)
-                else self._get_engine_backend(mi, model, include_built_in=True)
+            definition = self._get_engine_backend(mi, model, include_built_in=True)
+        if definition is None:
+            raise RuntimeError(
+                f"vLLM backend '{get_backend(model)}' is unavailable for role "
+                f"'{mi.role}'. Retry after the Worker backend catalog is available."
             )
         return vllm_launch_model(model, mi.role, definition)
 
@@ -6543,9 +6559,8 @@ class ServeManager(ContainerLogPersister):
         if not include_built_in and not independent:
             return None
         family = frozen_backend_family(model)
-        if is_frozen_pd_role(model, mi.role) and (
-            backend in (BackendEnum.SGLANG, BackendEnum.VLLM)
-            or family == BackendEnum.VLLM
+        if backend in (BackendEnum.SGLANG, BackendEnum.VLLM) and is_frozen_pd_role(
+            model, mi.role
         ):
             return InferenceBackend(backend_name=backend, backend_family=family)
         definition = self._inference_backend_manager.get_backend_by_name(

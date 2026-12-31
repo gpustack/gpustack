@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
-from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.schemas.inference_backend import InferenceBackend, is_built_in_backend
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
@@ -39,7 +39,10 @@ from gpustack.schemas.models import (
     BackendEnum,
     RoleEffectiveModel,
     find_role,
+    frozen_backend_family,
     get_backend,
+    get_backend_family,
+    is_frozen_pd_role,
     role_effective_model,
     require_backend_family,
 )
@@ -64,6 +67,10 @@ from gpustack.utils.command import (
     safe_split,
 )
 from gpustack.utils.context_length import vllm_placement_arguments
+from gpustack.utils.inference_backend import (
+    backend_family_from_definition,
+    vllm_launch_model,
+)
 from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     managed_lb_parallelism,
@@ -77,6 +84,8 @@ from gpustack.utils.template import render, render_values
 from gpustack.worker.kv_transfer import KV_TRANSFER_CONFIG_FLAG
 
 logger = logging.getLogger(__name__)
+
+RoleBackendResolver = Callable[[ModelSpecBase, str], Optional[InferenceBackend]]
 
 _WHOLE_PLACEHOLDER = re.compile(r"^\{\{[A-Za-z_][A-Za-z0-9_.]*\}\}$")
 """A value that is nothing but one placeholder. Such a value renders to its
@@ -457,10 +466,41 @@ def _render_bound_kv_override(effective, context, where, *, template_only=False)
     )
 
 
-def _injection_model(model, mode, role_name, backend_family, resolve_vllm_launch):
+def _role_launch_model(
+    effective: ModelSpecBase,
+    role_name: str,
+    resolve_role_backend: Optional[RoleBackendResolver],
+    *,
+    backend_family: Optional[str] = None,
+) -> Tuple[ModelSpecBase, str]:
+    """Resolve the role's engine family and attach its vLLM launch inputs."""
+    if is_frozen_pd_role(effective, role_name):
+        role = find_role(effective, role_name)
+        return effective, (
+            frozen_backend_family(effective, role)
+            or backend_family
+            or get_backend_family(effective, {}, role)
+        )
+
+    backend = get_backend(effective)
+    definition = None
+    if resolve_role_backend is not None and (
+        (backend_family or backend) == BackendEnum.VLLM
+        or (backend_family is None and not is_built_in_backend(backend))
+    ):
+        definition = resolve_role_backend(effective, role_name)
+    family = backend_family or backend_family_from_definition(
+        backend, definition, role=role_name
+    )
+    if family == BackendEnum.VLLM and definition is not None:
+        effective = vllm_launch_model(effective, role_name, definition)
+    return effective, family
+
+
+def _injection_model(model, mode, role_name, backend_family, resolve_role_backend):
     effective = role_effective_model(model, role_name)
-    family = require_backend_family(
-        get_backend(effective), backend_family, role=role_name
+    effective, family = _role_launch_model(
+        effective, role_name, resolve_role_backend, backend_family=backend_family
     )
     if (
         effective.backend
@@ -472,8 +512,6 @@ def _injection_model(model, mode, role_name, backend_family, resolve_vllm_launch
             f"PD mode '{mode.name}' cannot configure backend '{effective.backend}' "
             f"on role '{role_name}'."
         )
-    if family == BackendEnum.VLLM and resolve_vllm_launch is not None:
-        effective = resolve_vllm_launch(effective, role_name)
     return effective, family
 
 
@@ -485,7 +523,7 @@ def render_pd_injection(
     *,
     backend_family: Optional[str] = None,
     dp_rank: Optional[int] = None,
-    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]] = None,
+    resolve_role_backend: Optional[RoleBackendResolver] = None,
 ) -> Optional[PDInjection]:
     """Render this instance's role of `pd-modes.yaml` into env / args / files.
 
@@ -512,8 +550,8 @@ def render_pd_injection(
     fragments share the same connector identity; omitting it preserves legacy
     and SGLang injection behavior.
 
-    `resolve_vllm_launch` attaches the selected backend's launch inputs to each
-    vLLM role projection. Frozen projections already carry those inputs.
+    `resolve_role_backend` supplies the backend definition selected by each role
+    with live launch settings. Frozen projections carry their own family and argv.
 
     `peers` is only meaningful for a router. It is accepted so the signature
     is the one the router path will call, and ignored here: a router's role is
@@ -535,7 +573,7 @@ def render_pd_injection(
         )
 
     effective, family = _injection_model(
-        model, mode, role_name, backend_family, resolve_vllm_launch
+        model, mode, role_name, backend_family, resolve_role_backend
     )
     user_owns_kv_config = _user_owns_kv_transfer_config(role, effective)
     topology = _managed_parallelism(
@@ -552,8 +590,8 @@ def render_pd_injection(
         effective,
         rank_variables,
         topology=topology,
-        is_vllm=family == BackendEnum.VLLM,
-        resolve_vllm_launch=resolve_vllm_launch,
+        backend_family=family,
+        resolve_role_backend=resolve_role_backend,
     )
     if mode.name == "vllm-mooncake" and role_name == "prefill" and dp_rank is not None:
         band = (instance.named_ports or {}).get("bootstrap")
@@ -865,8 +903,8 @@ def _pd_variables(
     variables: Dict[str, object],
     *,
     topology: Optional[ValidatedTopology],
-    is_vllm: bool,
-    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]],
+    backend_family: str,
+    resolve_role_backend: Optional[RoleBackendResolver],
 ) -> Dict[str, object]:
     """The deployment context plus everything only the catalog's consumer can
     resolve. Flat and dotted, because that is the renderer's contract."""
@@ -879,15 +917,20 @@ def _pd_variables(
     context.update(_disaggregation_variables(getattr(model, "disaggregation", None)))
     context.update(_kv_lease_variables(mode))
     own_fields = _role_fields(
-        effective, instance.role, instance, topology=topology, is_vllm=is_vllm
+        effective,
+        instance.role,
+        instance,
+        topology=topology,
+        is_vllm=backend_family == BackendEnum.VLLM,
     )
     context.update(
         _cross_role_variables(
             model,
             instance,
             own_fields,
-            is_vllm=is_vllm,
-            resolve_vllm_launch=resolve_vllm_launch,
+            running_backend=get_backend(effective),
+            running_family=backend_family,
+            resolve_role_backend=resolve_role_backend,
         )
     )
     if mode.connector_variants:
@@ -1044,8 +1087,9 @@ def _cross_role_variables(
     instance,
     own_fields: Dict[str, object],
     *,
-    is_vllm: bool,
-    resolve_vllm_launch: Optional[Callable[[ModelSpecBase, str], ModelSpecBase]],
+    running_backend: str,
+    running_family: str,
+    resolve_role_backend: Optional[RoleBackendResolver],
 ) -> Dict[str, object]:
     """`{{roles.<role>.<field>}}` — the coupling Mooncake needs and NIXL does
     not: prefill's connector config carries decode's parallelism and vice
@@ -1077,10 +1121,19 @@ def _cross_role_variables(
         if name == running_role:
             fields = own_fields
         else:
-            vllm_role = is_vllm and name in ("encoder", "prefill", "decode")
             projected = role_effective_model(model, name)
-            if vllm_role and resolve_vllm_launch is not None:
-                projected = resolve_vllm_launch(projected, name)
+            family = None
+            if name in ("encoder", "prefill", "decode"):
+                projected, family = _role_launch_model(
+                    projected,
+                    name,
+                    resolve_role_backend,
+                    backend_family=(
+                        running_family
+                        if get_backend(projected) == running_backend
+                        else None
+                    ),
+                )
             # A peer spanning Workers needs an explicit parallelism because its
             # topology differs from the running member's allocation.
             borrows_from = None if _selector_spans_workers(role) else instance
@@ -1089,7 +1142,7 @@ def _cross_role_variables(
                 name,
                 borrows_from,
                 pinned_cards=_selector_cards_per_replica(role),
-                is_vllm=vllm_role,
+                is_vllm=family == BackendEnum.VLLM,
             )
         for field, value in fields.items():
             context[f"roles.{name}.{field}"] = value

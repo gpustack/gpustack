@@ -1328,6 +1328,65 @@ def test_start_model_instance_persists_named_ports(tmp_path, monkeypatch):
     assert patch_dict["named_ports"]["kv_side_channel"].base in patch_dict["ports"]
 
 
+@pytest.mark.parametrize('backend', [BackendEnum.VLLM, 'vendor-vllm'])
+def test_missing_vllm_pd_backend_can_retry_without_publishing_ports(
+    tmp_path, monkeypatch, backend
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import ModelInstanceStateEnum
+
+    manager = _manager()
+    manager._serve_log_dir = str(tmp_path)
+    mi = _instance(cards=2)
+    mi.group_id = 'pd-with-live-backend'
+    mi.state = ModelInstanceStateEnum.SCHEDULED
+    model = _pd_model(backend=backend, backend_version='nightly', restart_on_error=True)
+    definition = InferenceBackend.model_validate(
+        {
+            'backend_name': backend,
+            'backend_family': BackendEnum.VLLM if backend != BackendEnum.VLLM else None,
+            'version_configs': {
+                'nightly': {'entrypoint': 'vllm serve --data-parallel-size=2'}
+            },
+        }
+    )
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    lookup.side_effect = [None, definition]
+    manager._clientset.models.get.return_value = model
+    manager._clientset.model_instances.get.return_value = mi
+    monkeypatch.setattr(network, 'is_port_available', lambda *args, **kwargs: True)
+
+    def apply_report(instance, **fields):
+        for name, value in fields.items():
+            setattr(instance, name, value)
+
+    with (
+        patch.object(
+            manager, '_report_model_instance', side_effect=apply_report
+        ) as report,
+        patch.object(manager, '_start_container_log_persistence'),
+        patch('gpustack.worker.serve_manager.multiprocessing.Process') as process,
+    ):
+        process.return_value.pid = 4242
+        manager._start_model_instance(mi)
+
+        process.assert_not_called()
+        assert mi.id in manager._error_model_instances
+        assert mi.id not in manager._assigned_ports
+        assert mi.port is None and not mi.ports and not mi.named_ports
+        assert mi.state == ModelInstanceStateEnum.ERROR
+        assert str(backend) in mi.state_message and 'unavailable' in mi.state_message
+        assert set(report.call_args.kwargs) == {'state', 'state_message'}
+
+        manager._restart_error_model_instance(mi)
+        assert mi.state == ModelInstanceStateEnum.SCHEDULED
+        manager._start_model_instance(mi)
+
+    assert lookup.call_count == 2
+    assert process.call_args.kwargs['args'][6] is definition
+    assert report.call_args.kwargs['named_ports']['kv_side_channel'].count == 2
+
+
 @pytest.mark.parametrize('spans_workers', [False, True])
 def test_independent_sglang_managed_start_publishes_component_ports(
     monkeypatch, tmp_path, spans_workers

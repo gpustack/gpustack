@@ -128,7 +128,7 @@ async def test_unselected_backend_routes_gguf_to_gguf_evaluation(config, monkeyp
     monkeypatch.setattr(scheduler, "evaluate_gguf_model", evaluate_gguf)
     assert await evaluate_model_metadata(config, model, []) == (True, [])
     evaluate_gguf.assert_awaited_once_with(
-        model, workers=[], backend_family=BackendEnum.CUSTOM
+        model, workers=[], backend_family=BackendEnum.CUSTOM, backend_families=None
     )
     assert model.backend is None
 
@@ -630,7 +630,7 @@ def test_non_vllm_family_ignores_vllm_placement_flags_in_command(family):
 
 
 def test_pd_default_width_accounts_for_every_engine_sharing_the_pool():
-    from gpustack.schemas.models import RoleSpec
+    from gpustack.schemas.models import RoleSpec, role_effective_model
 
     model = make_model(
         gpus_per_replica=None,
@@ -642,8 +642,10 @@ def test_pd_default_width_accounts_for_every_engine_sharing_the_pool():
             RoleSpec(name="router"),
         ],
     )
-    assert set_model_gpus_per_replica(model)
-    assert model.gpu_selector.gpus_per_replica == 2
+    assert not set_model_gpus_per_replica(model)
+    assert model.gpu_selector.gpus_per_replica is None
+    for name in ("prefill", "decode"):
+        assert scheduler.model_gpus_per_replica(role_effective_model(model, name)) == 2
 
 
 def _build_selector_for_set_gpu_count(model) -> VLLMResourceFitSelector:

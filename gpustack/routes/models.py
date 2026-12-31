@@ -222,6 +222,11 @@ from gpustack.server.lora_model_routes import (
     serves_other_targets,
 )
 from gpustack.validation.pd import validate_pd_config
+from gpustack.validation.pd.common import (
+    OWNER_SCOPE_UNSET,
+    pd_catalog_owner,
+    saved_pd_role,
+)
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
 from gpustack.utils.command import (
@@ -1082,7 +1087,7 @@ def _sglang_validation_view(
 
     entrypoint = []
     command, env = model.run_command, model.env
-    if role and pd_plan is not None and (resolved := pd_plan.roles.get(role.name)):
+    if role and (resolved := saved_pd_role(pd_plan, role.name)):
         # A bound role owns its command and must not inherit a newer catalog.
         entrypoint = resolved.entrypoint
         command, env = resolved.run_command, resolved.env
@@ -1223,7 +1228,7 @@ async def validate_model_in(
     *,
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
-    owner_principal_id: Optional[int] = None,
+    owner_principal_id: Any = OWNER_SCOPE_UNSET,
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
@@ -1239,7 +1244,7 @@ async def validate_model_in(
     effective = effective_model_spec(model_in, stored)
     # Resolved whatever the caller preloaded: the seeded commands are read
     # in the same scope below.
-    owner = stored.owner_principal_id if stored is not None else owner_principal_id
+    owner = pd_catalog_owner(effective, owner_principal_id, stored=stored)
     if backend_families is None:
         backend_families = await load_model_backend_families(
             session, effective, owner, cached=False
@@ -1321,9 +1326,10 @@ async def validate_model_in(
         model_in,
         cluster_id=cluster_id,
         stored=stored,
-        owner_principal_id=owner_principal_id,
+        owner_principal_id=owner,
         backend_families=backend_families,
         plan_verified=plan_verified,
+        pd_plan=pd_plan,
         for_evaluation=for_evaluation,
         skip_runtime_availability=stopping_existing,
         stopping_only=stopping_only,

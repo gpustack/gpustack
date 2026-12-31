@@ -310,6 +310,103 @@ def test_custom_mode_injects_nothing():
     )
 
 
+@pytest.mark.parametrize('running_role', ['prefill', 'decode'])
+@pytest.mark.parametrize('independent', [False, True])
+@pytest.mark.parametrize('frozen', [False, True])
+def test_mixed_pd_connector_uses_each_roles_engine_family(
+    monkeypatch, running_role, independent, frozen
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+    from gpustack.schemas.pd_modes import PDMode, PDModeRole
+
+    version = '0.31.0-mixed'
+    vllm_backend = 'tenant-vllm' if independent else 'vLLM'
+    sglang_backend = 'tenant-sglang' if independent else 'SGLang'
+    command = '{{model_path}} --tensor_parallel_size=3'
+    entrypoint = ['vllm', 'serve', '--dp=2']
+    definitions = {
+        'prefill': InferenceBackend.model_validate(
+            {
+                'backend_name': vllm_backend,
+                'backend_family': 'vLLM' if independent else None,
+                'version_configs': {
+                    version: {
+                        'entrypoint': ' '.join(entrypoint),
+                        'run_command': command,
+                    }
+                },
+            }
+        ),
+        'decode': InferenceBackend(
+            backend_name=sglang_backend,
+            backend_family='SGLang' if independent else None,
+        ),
+    }
+    model = _model(
+        mode=PDModeEnum.CUSTOM,
+        roles=[
+            RoleSpec(name='prefill', backend=vllm_backend, backend_version=version),
+            RoleSpec(
+                name='decode',
+                backend=sglang_backend,
+                backend_parameters=['--tp-size=5', '--dp-size=3'],
+            ),
+        ],
+    )
+    mode = PDMode(
+        name='custom',
+        roles={
+            role: PDModeRole(
+                env={
+                    'PREFILL_LAYOUT': (
+                        '{{roles.prefill.tensor_parallel_size}}:'
+                        '{{roles.prefill.data_parallel_size}}'
+                    ),
+                    'DECODE_LAYOUT': (
+                        '{{roles.decode.tensor_parallel_size}}:'
+                        '{{roles.decode.data_parallel_size}}'
+                    ),
+                }
+            )
+            for role in ('prefill', 'decode')
+        },
+    )
+    monkeypatch.setattr('gpustack.worker.pd_injection.get_pd_mode', lambda _: mode)
+
+    if frozen:
+        model.roles[0].run_command = command
+        model._frozen_pd_entrypoints = {'prefill': entrypoint, 'decode': []}
+        if independent:
+            model._frozen_pd_engine_roles = {
+                role: PDResolvedRole(
+                    backend=definition.backend_name,
+                    backend_family=definition.backend_family,
+                    command_source='backend_version',
+                )
+                for role, definition in definitions.items()
+            }
+        definitions['prefill'].version_configs.root.clear()
+
+    server = _backend(model, _instance(running_role, gpu_indexes=[0, 1]))
+    server._pd_template_variables = lambda: {}
+    server.inference_backend = definitions[running_role]
+    peer = definitions['decode' if running_role == 'prefill' else 'prefill']
+    server._engine_inference_backend = Mock(return_value=peer)
+
+    assert server._pd_injection().env == {
+        'PREFILL_LAYOUT': '3:2',
+        'DECODE_LAYOUT': '5:3',
+    }
+    if frozen:
+        server._engine_inference_backend.assert_not_called()
+    elif independent or running_role == 'decode':
+        assert (
+            server._engine_inference_backend.call_args.args[0].backend
+            == peer.backend_name
+        )
+
+
 def test_an_unallocated_port_band_stops_the_launch(caplog):
     """The renderer still leaves the placeholder rather than blanking it — a
     blank port is a plausible-looking wrong value — but the launch no longer

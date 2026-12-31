@@ -87,6 +87,7 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
+_MODEL_CATALOG_OWNER = object()
 
 # Reuse static hardware-profile offers across identical idle workers only once
 # a fleet is large enough that repeated per-worker selector passes dominate.
@@ -245,6 +246,7 @@ class GroupCapacity:
         cache_instances: Sequence[object] = (),
         *,
         session: Optional[AsyncSession] = None,
+        owner_principal_id: Any = _MODEL_CATALOG_OWNER,
         backend_families: Optional[Mapping[str, str]] = None,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
@@ -253,6 +255,11 @@ class GroupCapacity:
         self._config = config
         self._model = model
         self._session = session
+        self._catalog_owner_principal_id = (
+            getattr(model, "owner_principal_id", None)
+            if owner_principal_id is _MODEL_CATALOG_OWNER
+            else owner_principal_id
+        )
         self._pretrained_configs: Dict[Any, Any] = {}
         self._model_weight_sizes: Dict[Any, int] = {}
         self._lookup_tensors: Dict[Any, Dict[str, Dict[str, Any]]] = {}
@@ -1425,6 +1432,7 @@ class GroupCapacity:
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
+            private.get("_inherits_gpu_pool", False) if has_gpu_selector else None,
             overrides,
         )
         self._projection_keys[role] = key
@@ -1634,7 +1642,13 @@ class GroupCapacity:
             # A catalog outage propagates to the caller so Preview can retry
             # and the scheduler can keep the whole group pending.
             return (
-                await vllm_version_placement_model(self._session, model, family, role),
+                await vllm_version_placement_model(
+                    self._session,
+                    model,
+                    family,
+                    role,
+                    owner_principal_id=self._catalog_owner_principal_id,
+                ),
                 None,
             )
         if family == BackendEnum.SGLANG:
@@ -1699,7 +1713,11 @@ class GroupCapacity:
 
         chain = WorkerFilterChain(
             placement_worker_filters(
-                model, role, backend_family=family, cpu_only=cpu_only
+                model,
+                role,
+                backend_family=family,
+                cpu_only=cpu_only,
+                platform_catalog_only=self._catalog_owner_principal_id is None,
             )
         )
         platform_workers, platform_messages = filter_pd_artifact_workers(

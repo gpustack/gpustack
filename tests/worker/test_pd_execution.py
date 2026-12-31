@@ -83,22 +83,44 @@ def test_frozen_pd_parameters_reach_worker_as_argv(argv):
 
 @pytest.mark.parametrize("live_family", ["SGLang", None])
 def test_bound_family_controls_worker_launch_after_backend_edit(live_family):
-    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.inference_backend import InferenceBackend, ParameterFormatEnum
     from gpustack.schemas.models import get_backend_family
     from gpustack.worker.serve_manager import ServeManager, _instance_server_class
     from gpustack.worker.backends.vllm import VLLMServer
 
     bound = _custom_execution(
         "pd",
-        {"backend": "vendor", "backend_family": "vLLM", "backend_version": "nightly"},
+        {
+            "backend": "vendor",
+            "backend_family": "vLLM",
+            "backend_version": "nightly",
+            "entrypoint": ["/saved/entrypoint", "serve"],
+            "run_command": "{{model_path}} --tp={{WIDTH}}",
+            "backend_parameters": ["--max-model-len", "8192"],
+            "env": {"WIDTH": "2"},
+        },
     )
     model = role_effective_model(bound, "prefill")
-    instance = SimpleNamespace(role="prefill", pd_revision_id=2)
+    instance = SimpleNamespace(role="prefill", pd_revision_id=2, port=40000)
     manager = object.__new__(ServeManager)
+    manager._get_model = Mock(return_value=model)
     manager._inference_backend_manager = Mock()
-    manager._inference_backend_manager.get_backend_by_name.return_value = (
-        InferenceBackend(backend_name="vendor", backend_family=live_family)
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    definition = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor",
+            "backend_family": live_family,
+            "parameter_format": ParameterFormatEnum.EQUAL,
+            "version_configs": {
+                "nightly": {
+                    "entrypoint": "/current/entrypoint",
+                    "run_command": "{{model_path}} --tp=8",
+                    "env": {"WIDTH": "8"},
+                }
+            },
+        }
     )
+    lookup.return_value = definition
     family = manager._get_engine_family(instance, model)
     assert _instance_server_class(None, instance, family) is VLLMServer
     assert get_backend_family(model, {}) == "vLLM"
@@ -106,10 +128,30 @@ def test_bound_family_controls_worker_launch_after_backend_edit(live_family):
     assert model.backend_version == "nightly"
     assert "_frozen_pd_engine_roles" not in model.model_dump()
 
-    manager._inference_backend_manager.get_backend_by_name.return_value = None
-    definition = manager._get_engine_backend(instance, model)
-    assert definition.backend_name == "vendor"
-    assert definition.backend_family == "vLLM"
+    allocation, launch_definition = manager._get_launch_model(instance)
+    assert launch_definition is definition
+    assert allocation._vllm_entrypoint_args == ["/saved/entrypoint", "serve"]
+    assert allocation._vllm_command_env == {"WIDTH": "2"}
+
+    server = object.__new__(VLLMServer)
+    server._model_spec, server._model = bound, model
+    server._model_instance = instance
+    server._model_path = "/saved/weights"
+    server.inference_backend = launch_definition
+    server._pd_injection = lambda **_: None
+    server._pd_template_variables = dict
+    server._template_variables = dict
+    assert server._get_configured_entrypoint() == ["/saved/entrypoint", "serve"]
+    assert server.build_versioned_command_args([]) == (
+        ["/saved/weights", "--tp=2"],
+        False,
+    )
+    assert server._flatten_backend_param() == ["--max-model-len=8192"]
+
+    lookup.return_value = None
+    fallback = manager._get_engine_backend(instance, model)
+    assert fallback.backend_name == "vendor"
+    assert fallback.backend_family == "vLLM"
 
 
 @pytest.mark.parametrize("topology", ["pd", "epd"])

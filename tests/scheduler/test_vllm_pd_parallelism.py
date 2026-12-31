@@ -136,14 +136,17 @@ async def _assert_placements(config, model, workers, widths, families=None):
     assert placed, messages
     preview = await _preview(config, model, workers, families)
     assert preview.total, preview.messages
-    for row in _members(model):
-        candidate = placed[row.id]
-        (evaluated,) = preview.candidates_by_role[row.role]
-        single, notes = await _single(config, model, workers, families, row.role)
+    rows = _members(model)
+    for role, width in widths.items():
+        candidates = [placed[row.id] for row in rows if row.role == role]
+        evaluated = preview.candidates_by_role[role]
+        assert [candidate.gpu_indexes for candidate in candidates] == [
+            candidate.gpu_indexes for candidate in evaluated
+        ]
+        assert all(len(candidate.gpu_indexes) == width for candidate in candidates)
+        single, notes = await _single(config, model, workers, families, role)
         assert single, notes
-        assert len(candidate.gpu_indexes) == widths[row.role]
-        assert candidate.gpu_indexes == evaluated.gpu_indexes
-        assert len(single.gpu_indexes) == widths[row.role]
+        assert len(single.gpu_indexes) == width
 
 
 @pytest.mark.asyncio
@@ -531,3 +534,144 @@ async def test_pd_group_and_preview_budget_command_dp_side_channels(
     if not fits:
         assert any("port" in message for message in messages)
         assert any("port" in message for message in preview.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefill_replicas,cards", [(1, 2), (2, 4)])
+async def test_implicit_pd_width_divides_a_shared_gpu_pool_among_roles(
+    config, deployment, prefill_replicas, cards
+):
+    model, _, _, _ = deployment
+    workers = _fleet("H100x8", 1, cards=cards)
+    model.roles[0].replicas = prefill_replicas
+    model.gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(cards)]
+    )
+
+    await _assert_placements(config, model, workers, {"prefill": 1, "decode": 1})
+    assert model.gpu_selector.gpus_per_replica is None
+
+
+@pytest.mark.asyncio
+async def test_own_gpu_pool_uses_only_its_role_replicas(config, deployment):
+    model, workers, _, _ = deployment
+    worker = workers[0]
+    model.roles[0].replicas = 2
+    model.roles[0].gpu_selector = GPUSelector(
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)]
+    )
+    model.gpu_selector = GPUSelector(
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4, 8)]
+    )
+
+    await _assert_placements(config, model, workers, {"prefill": 2, "decode": 4})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, "vendor-vllm"])
+async def test_vllm_role_on_custom_deployment_keeps_shared_width_unpinned(
+    config, deployment, monkeypatch, backend
+):
+    model, workers, _, _ = deployment
+    model.backend = BackendEnum.CUSTOM.value
+    model.disaggregation = DisaggregationSpec(mode="custom")
+    prefill, _ = model.roles
+    prefill.backend = backend
+    prefill.run_command = "--tp=2"
+    model.gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(8)]
+    )
+    backend_families = (
+        {backend: BackendEnum.VLLM} if backend != BackendEnum.VLLM else {}
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+
+    draft = ModelSpec.model_validate(model)
+    await evaluator.set_default_spec(
+        _read_only_session(), draft, workers, backend_families=backend_families
+    )
+    assert draft.gpu_selector.gpus_per_replica is None
+
+    model.gpu_selector = draft.gpu_selector
+    await _assert_placements(
+        config, model, workers, {"prefill": 2, "decode": 4}, backend_families
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_owner,width", [(None, 1), (17, 2)])
+async def test_pd_preview_preserves_original_backend_catalog_owner(
+    config, deployment, monkeypatch, catalog_owner, width
+):
+    model, _, definition, lookup = deployment
+    workers = _fleet("A100x2", 1, cards=2)
+    from gpustack.schemas.principals import _platform_principal_id
+
+    platform_definition = definition.model_copy(deep=True)
+    platform_definition.owner_principal_id = None
+    platform_definition.version_configs.root[model.backend_version].run_command = (
+        "--tp=1"
+    )
+    definition.owner_principal_id = 17
+    definition.version_configs.root[model.backend_version].run_command = "--tp=2"
+    default_org_definition = definition.model_copy(
+        update={"owner_principal_id": _platform_principal_id()}
+    )
+    lookup.side_effect = lambda session, backend, owner, **kw: (
+        platform_definition if owner is None else definition
+    )
+    framework_commands = []
+
+    async def filter_workers(framework, workers):
+        configs = framework._visible_version_configs(
+            [platform_definition, default_org_definition, definition]
+        )
+        framework_commands.append(configs[model.backend_version].run_command)
+        return workers, []
+
+    monkeypatch.setattr(scheduler.BackendFrameworkFilter, "filter", filter_workers)
+    draft = ModelSpec.model_validate(model).model_copy(
+        update={"owner_principal_id": catalog_owner}
+    )
+
+    preview = await _preview(config, draft, workers, {})
+    if width == 1:
+        assert preview.total, preview.messages
+        assert all(
+            len(candidate.gpu_indexes) == width
+            for candidates in preview.candidates_by_role.values()
+            for candidate in candidates
+        )
+    else:
+        assert preview.total is None
+    assert [call.args[2] for call in lookup.await_args_list] == [catalog_owner] * 2
+    assert framework_commands == [f"--tp={width}"] * 2
+
+
+@pytest.mark.asyncio
+async def test_offer_cache_distinguishes_inherited_and_role_owned_gpu_pools(
+    config, deployment
+):
+    model, workers, _, _ = deployment
+    worker = workers[0]
+    model.roles.append(RoleSpec(name="encoder", replicas=1))
+    model.gpu_selector = GPUSelector(
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)]
+    )
+    model.roles[1].gpu_selector = model.gpu_selector.model_copy()
+    capacity = GroupCapacity(
+        config,
+        model,
+        workers,
+        [],
+        session=_read_only_session(),
+        resource_view=ResourceView([]),
+    )
+
+    for role, width in (("prefill", 2), ("decode", 4)):
+        assert await capacity.sizing(role, [worker.id]) == {worker.id: 1}
+        (offer,) = await capacity.commit(role, [worker.id], [])
+        assert len(offer.gpu_indexes) == width
+    assert len(capacity._worker_offer_cache) == 2

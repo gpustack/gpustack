@@ -153,3 +153,154 @@ async def test_pd_model_routes_validate_router_configuration(
         persist.assert_not_awaited()
         save.assert_not_awaited()
         session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "replicas"), [("PUT", 0), ("PUT", 1), ("POST", 1)])
+async def test_node_gather_validates_bound_launch(monkeypatch, method, replicas):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.model_revisions import ModelRevision
+    from gpustack.schemas.models import GatherSpec, PDRevisionState, SourceEnum
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan, PDResolvedRole
+    from gpustack.schemas.workers import Worker
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.server.model_revisions import deployment_spec
+    from gpustack.topology.tree import NODE_LAYER
+
+    payload = {
+        "name": "pd",
+        "source": "local_path",
+        "local_path": "/model",
+    }
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    stored = Model(
+        **{**payload, "source": SourceEnum.LOCAL_PATH},
+        id=7,
+        cluster_id=1,
+        owner_principal_id=42,
+        created_at=now,
+        updated_at=now,
+        backend=BackendEnum.VLLM,
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+        gather=GatherSpec(layer=NODE_LAYER, strategy="MustGather"),
+        roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+        distributed_inference_across_workers=True,
+        pd_revision_state=PDRevisionState(
+            running_revision_id=3, last_successful_revision_id=3, execution_id="running"
+        ),
+    )
+    planned_tp, catalog_tp = ("2", "8") if method == "PUT" else ("8", "2")
+    plan = PDDeploymentPlan(
+        mode="vllm-nixl",
+        topology="pd",
+        router="vLLM Router",
+        catalog_digest="catalog",
+        mode_spec=get_pd_mode("vllm-nixl"),
+        roles={
+            role.name: PDResolvedRole(
+                backend="vLLM",
+                backend_version="0.31.0",
+                command_source="backend_version",
+                run_command="serve --tp={{TP}}",
+                env={"TP": planned_tp},
+            )
+            for role in stored.roles
+        },
+    )
+    revision = ModelRevision(
+        id=3,
+        model_id=7,
+        revision=1,
+        spec=deployment_spec(stored),
+        plan=plan.model_dump(mode="json"),
+    )
+    resolver = AsyncMock(
+        return_value=InferenceBackend(
+            backend_name="vLLM",
+            default_version="0.31.0",
+            version_configs=VersionConfigDict(
+                root={
+                    "0.31.0": {
+                        "image_name": "example/engine",
+                        "run_command": f"serve --tp={catalog_tp}",
+                    }
+                }
+            ),
+        )
+    )
+    monkeypatch.setattr(evaluator, "load_backend_definition", resolver)
+    workers = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    gpu_devices=[SimpleNamespace(vendor="nvidia") for _ in range(2)]
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr(Worker, "all_by_field", workers)
+    monkeypatch.setattr(models, "lock_model", AsyncMock(return_value=stored))
+    monkeypatch.setattr(models, "ensure_baseline", AsyncMock(return_value=revision))
+    monkeypatch.setattr(models, "record_update", AsyncMock(return_value=revision))
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(models, "assert_model_routes_accept_contract", AsyncMock())
+    monkeypatch.setattr(
+        models.ModelRoute, "one_by_fields", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(models, "validate_shared_kv_cache", AsyncMock())
+    monkeypatch.setattr(models, "revoke_model_access_cache", AsyncMock())
+    monkeypatch.setattr(
+        models, "_resolve_target_org", AsyncMock(return_value=(42, None))
+    )
+    monkeypatch.setattr(models, "_assert_model_name_available", AsyncMock())
+    monkeypatch.setattr(models, "prepare_pd_plan_probe", AsyncMock())
+    monkeypatch.setattr(models, "confirm_pd_plan", AsyncMock(return_value=plan))
+    persist = AsyncMock()
+    monkeypatch.setattr(models, "_persist_model_create", persist)
+    update = AsyncMock()
+    monkeypatch.setattr(
+        models, "ModelService", lambda _: SimpleNamespace(update=update)
+    )
+    session = SimpleNamespace(
+        exec=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock()
+    )
+    ctx = SimpleNamespace(
+        current_principal_id=42, user=SimpleNamespace(id=99, kind=PrincipalType.USER)
+    )
+    app = FastAPI()
+    app.include_router(models.router, prefix="/v2/models")
+    register_handlers(app)
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_tenant_context] = lambda: ctx
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        if method == "PUT":
+            response = await client.put(
+                "/v2/models/7", json={**payload, "replicas": replicas}
+            )
+        else:
+            response = await client.post(
+                "/v2/models",
+                json={
+                    **payload,
+                    "cluster_id": stored.cluster_id,
+                    "backend": stored.backend,
+                    "roles": [role.model_dump(mode="json") for role in stored.roles],
+                    "disaggregation": stored.disaggregation.model_dump(mode="json"),
+                    "gather": stored.gather.model_dump(mode="json"),
+                    "env": stored.env,
+                    "enable_model_route": False,
+                    "pd_plan_commit": {"preview_token": "confirmed"},
+                },
+            )
+    assert response.status_code == (200 if method == "PUT" else 400), response.text
+    workers.assert_awaited_once()
+    resolver.assert_not_awaited()
+    if method == "PUT":
+        update.assert_awaited_once()
+    else:
+        assert "'prefill' needs 8 GPUs" in response.json()["message"]
+        persist.assert_not_awaited()
