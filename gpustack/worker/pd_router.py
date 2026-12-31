@@ -690,6 +690,60 @@ def managed_router_health_path(model, role_name: Optional[str]) -> Optional[str]
     return router.health_path if router is not None else None
 
 
+def _log_unresolved_router_version(model, mode_name: str, router) -> None:
+    """Warn once at router launch when version-based selection fell back."""
+    if getattr(model, "_frozen_pd_mode", None) is not None or router is None:
+        return
+    from gpustack.schemas.models import find_role
+    from gpustack.schemas.pd_modes import (
+        _normalize_router_version,
+        pd_model_backend_selection,
+    )
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.utils.version import version_in_range
+
+    base_mode = get_pd_mode(mode_name)
+    if base_mode is None or not base_mode.router_variants:
+        return
+    version, _ = pd_model_backend_selection(model)
+    entrypoint = shlex.join(router.entrypoint or [])
+    if version:
+        normalized = _normalize_router_version(version)
+        if any(
+            version_in_range(normalized, variant.backend_versions) is None
+            for variant in base_mode.router_variants
+        ):
+            logger.warning(
+                "Could not parse backend version %r for PD mode '%s'; "
+                "defaulting managed router launch to '%s'. Pin a numeric "
+                "backend_version, runner image_name, or explicit router "
+                "run_command if this image expects another router.",
+                version,
+                mode_name,
+                entrypoint,
+            )
+        return
+    router_role = find_role(model, "router")
+    inherited_model = (
+        None
+        if router_role and (getattr(router_role, "backend", None) or "").strip()
+        else model
+    )
+    opaque_image = (getattr(router_role, "image_name", None) or "").strip() or (
+        getattr(inherited_model, "image_name", None) or ""
+    ).strip()
+    if opaque_image:
+        logger.warning(
+            "Could not derive SGLang version from custom image %r for PD mode "
+            "'%s'; defaulting managed router launch to '%s'. Pin a versioned "
+            "runner tag or explicit router run_command if this image expects "
+            "another router.",
+            opaque_image,
+            mode_name,
+            entrypoint,
+        )
+
+
 def apply_managed_router(
     model,
     role_name: Optional[str],
@@ -801,6 +855,7 @@ def apply_managed_router(
             )
         )
     else:
+        _log_unresolved_router_version(model, mode_name, mode.router)
         plan = render_router(
             mode,
             variables,

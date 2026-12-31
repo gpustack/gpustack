@@ -1,3 +1,4 @@
+import logging
 import re
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
@@ -8,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.motor_artifacts import MotorRecipeImage
+
+logger = logging.getLogger(__name__)
 
 _PLACEHOLDER = re.compile(
     r"^\{\{[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\}\}$"
@@ -1255,8 +1258,19 @@ class PDMode(BaseModel):
 
             normalized = _normalize_router_version(backend_version)
             for variant in self.router_variants:
-                if version_in_range(normalized, variant.backend_versions) is True:
+                matched = version_in_range(normalized, variant.backend_versions)
+                if matched is True:
                     return variant.router
+                if matched is None:
+                    logger.debug(
+                        "Could not parse PD backend version %r (normalized %r) "
+                        "against router variant range %r for mode '%s'; "
+                        "falling back to default router",
+                        backend_version,
+                        normalized,
+                        variant.backend_versions,
+                        self.name,
+                    )
         return self.router
 
     def router_for_model(

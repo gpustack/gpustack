@@ -1305,6 +1305,62 @@ def test_declaring_the_control_plane_where_no_net_device_is_injected_fails():
         parse_pd_mode_catalog(document)
 
 
+def test_control_plane_accepts_net_device_in_any_router_variant_and_names_mode_only():
+    mode_name = PDModeEnum.VLLM_MOONCAKE.value
+    base_router = {
+        "membership_update": "restart",
+        "protocol": "same_dispatch",
+        "image": "{{runner_image}}",
+        "entrypoint": ["sgl-router"],
+        "connection_args": ["--host", "{{worker_ip}}", "--port", "{{port}}"],
+        "peers": {"style": "sglang_worker_urls"},
+        "health_path": "/readyz",
+    }
+    variant_with_nic = {
+        "backend_versions": "<1.0.0",
+        "router": {
+            **base_router,
+            "connection_args": [
+                "--host",
+                "{{worker_ip}}",
+                "--port",
+                "{{port}}",
+                "--nic",
+                "{{net_device}}",
+            ],
+        },
+    }
+    document = _document(
+        [
+            {
+                "name": mode_name,
+                "transport": "Mooncake",
+                "backends": list(_SHIPPED_BACKENDS[mode_name]),
+                "gpu_filters": {"vendor": "nvidia"},
+                "net_device_plane": "control",
+                "router": base_router,
+                "router_variants": [variant_with_nic],
+            }
+        ]
+    )
+    catalog = parse_pd_mode_catalog(document)
+    assert catalog.mode(mode_name).net_device_plane == PDNetDevicePlaneEnum.CONTROL
+
+    routerless = _document(
+        [
+            {
+                "name": mode_name,
+                "backends": list(_SHIPPED_BACKENDS[mode_name]),
+                "net_device_plane": "control",
+            }
+        ]
+    )
+    with pytest.raises(
+        PDModeCatalogError, match=f"'{mode_name}' declares net_device_plane"
+    ):
+        parse_pd_mode_catalog(routerless)
+
+
 def test_the_plane_round_trips_through_serialization():
     """The endpoint serves `model_dump()` back, and re-validating our own output
     has to be a no-op."""

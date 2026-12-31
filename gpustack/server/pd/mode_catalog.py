@@ -765,17 +765,16 @@ def _assert_net_device_plane_is_read_somewhere(modes: List[PDMode]) -> None:
     for mode in modes:
         if mode.net_device_plane is not PDNetDevicePlaneEnum.CONTROL:
             continue
-        if "{{net_device}}" in iter_placeholders(mode.roles):
+        if "{{net_device}}" in iter_placeholders(mode.roles) or any(
+            "{{net_device}}" in iter_placeholders(router)
+            for _, router in mode.all_routers()
+        ):
             continue
-        routers = list(mode.all_routers()) or [("router", None)]
-        for scope, router in routers:
-            if "{{net_device}}" in iter_placeholders(router):
-                continue
-            problems.append(
-                f"'{mode.name}' ({scope}) declares net_device_plane "
-                f"'{mode.net_device_plane.value}' but injects no "
-                "{{net_device}} anywhere, so the declaration changes nothing"
-            )
+        problems.append(
+            f"'{mode.name}' declares net_device_plane "
+            f"'{mode.net_device_plane.value}' but injects no "
+            "{{net_device}} anywhere, so the declaration changes nothing"
+        )
     if problems:
         raise PDModeCatalogError("; ".join(problems))
 

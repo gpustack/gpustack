@@ -294,6 +294,46 @@ def test_sglang_router_role_command_skips_native_preflight(monkeypatch, mode):
     probe.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    'kwargs,expected_fragment',
+    [
+        pytest.param(
+            {'backend_version': 'legacy-custom'},
+            "Could not parse backend version 'legacy-custom'",
+            id='unparseable-version',
+        ),
+        pytest.param(
+            {'image_name': 'registry.example.com/team/sglang:custom'},
+            "Could not derive SGLang version from custom image 'registry.example.com/team/sglang:custom'",
+            id='opaque-image',
+        ),
+        pytest.param({'backend_version': '1.0.0'}, None, id='known-native'),
+        pytest.param({'backend_version': '0.5.23'}, None, id='known-legacy'),
+    ],
+)
+def test_sglang_router_launch_warns_when_version_falls_back(
+    monkeypatch, caplog, kwargs, expected_fragment
+):
+    model = _planless_model('sglang-mooncake', **kwargs)
+    server = _planless_router_server(model)
+    monkeypatch.setattr(
+        'gpustack.worker.sglang_pd_router.validate_sglang_peer_readiness', Mock()
+    )
+
+    with caplog.at_level('WARNING', logger='gpustack.worker.pd_router'):
+        InferenceServer._apply_managed_router(server, server._model)
+
+    router_records = [
+        record
+        for record in caplog.records
+        if record.name == 'gpustack.worker.pd_router'
+    ]
+    if expected_fragment is None:
+        assert router_records == []
+    else:
+        assert any(expected_fragment in record.message for record in router_records)
+
+
 def test_native_sglang_router_render_reports_missing_peers():
     recipe = next(
         recipe
