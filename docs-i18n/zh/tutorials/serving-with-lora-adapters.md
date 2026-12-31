@@ -125,6 +125,10 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 GPUStack 会自动注入这些参数，通常无需在 `Backend Parameters` 中重复填写。只有需要覆盖默认值，例如提高 `maxLoraRank` 时，才需在 `Advanced` → `Backend Parameters` 中添加参数。
 
+!!! note
+
+    使用 vLLM 时，在 `Backend Parameters` 中设置 `--lora-modules` 会替换 `LoRA Adapters` 中的整个列表。请在新列表中列出所有需要提供服务的适配器。除非你显式指定，否则 GPUStack 不会设置 `--max-loras` 和 `--max-lora-rank`。[vLLM 0.35.0](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/#max-lora-rank) 的默认 rank 上限为 16。如果有适配器的 rank 超过 16，请将 `--max-lora-rank` 显式设为 vLLM 支持的值，且不低于所有适配器中的最大 rank。
+
 完整说明和限制见各后端官方文档：
 
 - vLLM：[LoRA Adapters](https://docs.vllm.ai/en/stable/features/lora/)
