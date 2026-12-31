@@ -642,20 +642,19 @@ def is_heartbeat_offline(
 
 
 def check_registry_reachable(address: str) -> bool:
-    """
-    Check if the registry is reachable.
-    To avoid frequent checks, cache the result for a short period via global lock.
-
-    Returns:
-        bool: True if the registry is reachable, False otherwise.
-    """
-    url = f"{address}/v2/"
+    """Accept a successful registry ping or a Registry V2 auth challenge."""
     try:
-        resp = requests.get(url, timeout=3)
-        reachable = resp.status_code < 500
+        resp = requests.get(f"{address}/v2/", timeout=3)
     except Exception:
-        reachable = False
-    return reachable
+        # Registry discovery is optional at startup, even with an invalid CA bundle.
+        return False
+    if resp.status_code == 401:
+        # Quay serves a valid Registry V2 challenge with an HTML response body.
+        return bool(resp.headers.get("WWW-Authenticate"))
+    if resp.status_code != 200:
+        return False
+    media_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    return media_type != "text/html"
 
 
 @lru_cache(maxsize=1)
