@@ -195,7 +195,7 @@ async def get_model_revision(
     result = ModelRevisionPublic(
         **item.model_dump(exclude={"spec", "plan"}),
         spec=deployment_config_view(item.spec),
-        plan=public_pd_plan(item.plan),
+        plan=public_pd_plan(item.plan, spec=item.spec),
     )
     return result
 

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import shlex
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -19,6 +20,7 @@ from gpustack.schemas.pd_modes import (
     PDPeerStyleEnum,
     PDRouter,
     PDRouterMembershipUpdateEnum,
+    PDRouterProtocolEnum,
 )
 from gpustack.utils.pd_router_command import (
     references_router_peers,
@@ -27,7 +29,8 @@ from gpustack.utils.pd_router_command import (
 )
 
 if TYPE_CHECKING:
-    from gpustack.schemas.models import Model
+    from gpustack.schemas.models import Model, RoleSpec
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +193,18 @@ def startup_router_tracks_encoder(
     return bool(peers and "encoder" in peers.required_roles)
 
 
+def _has_dynamic_override(mode: PDMode, overridden: set[str]) -> bool:
+    """Return True when overridden flags disable dynamic membership registration."""
+    return bool(
+        overridden.intersection(
+            [
+                *mode.router.platform_owned_flags,
+                *mode.router.membership_api.requires_args,
+            ]
+        )
+    )
+
+
 def membership_update_policy(
     model: "Model", mode: Optional[PDMode]
 ) -> PDRouterMembershipUpdateEnum:
@@ -211,11 +226,48 @@ def membership_update_policy(
     if mode.router.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC:
         from gpustack.validation.pd.effective import overridden_parameters
 
-        if overridden_parameters(router).intersection(
-            [
-                *mode.router.platform_owned_flags,
-                *mode.router.membership_api.requires_args,
-            ]
-        ):
+        if _has_dynamic_override(mode, overridden_parameters(router)):
+            return PDRouterMembershipUpdateEnum.RESTART
+    return mode.router.membership_update
+
+
+def plan_membership_update_policy(
+    plan: "PDDeploymentPlan",
+    *,
+    router_role: Optional["RoleSpec"] = None,
+) -> PDRouterMembershipUpdateEnum:
+    """Resolve the effective Router membership policy of a bound PD plan."""
+    mode = plan.mode_spec
+    executable = plan.roles.get("router")
+    if mode is None or mode.router is None or executable is None:
+        return PDRouterMembershipUpdateEnum.MANUAL
+    if mode.router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
+        command = executable.run_command or shlex.join(executable.entrypoint or [])
+        uses_backend_command = executable.command_source in (
+            "backend_version",
+            "backend_default",
+        )
+        defaults = {} if uses_backend_command else mode.router.env
+        policy = router_command_management(command, env={**defaults, **executable.env})
+        if policy == "manual":
+            return PDRouterMembershipUpdateEnum.MANUAL
+        if policy == "restart":
+            return PDRouterMembershipUpdateEnum.RESTART
+    if mode.router.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC:
+        from gpustack.validation.pd.effective import (
+            argument_groups,
+            suppressed_parameters,
+        )
+
+        overridden = (
+            suppressed_parameters(router_role) if router_role is not None else set()
+        ) | {
+            flag
+            for flag, _ in argument_groups(
+                executable.backend_parameters or [], tokenized=True
+            )
+            if flag
+        }
+        if _has_dynamic_override(mode, overridden):
             return PDRouterMembershipUpdateEnum.RESTART
     return mode.router.membership_update
