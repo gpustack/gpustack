@@ -32,11 +32,11 @@ from tests.utils.mock import mock_async_session
 
 @pytest.fixture
 def clean_registry_cache():
-    registration.cache.clear()
+    registration.determine_default_registry.cache_clear()
     try:
         yield
     finally:
-        registration.cache.clear()
+        registration.determine_default_registry.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -178,8 +178,9 @@ def test_determine_default_registry_cache_is_thread_safe_and_deduplicates(
     assert not t1.is_alive() and not t2.is_alive()
     assert not errors
     assert results == ["quay.io", "quay.io"]
-    # Both threads should share a single pair of registry probes (docker hub + quay).
-    assert probe_calls == 2
+    # Both threads should share one sequence of registry probes
+    # (docker hub + quay.nju.edu.cn + quay).
+    assert probe_calls == 3
 
 
 def test_determine_default_registry_short_circuits_and_respects_override(
