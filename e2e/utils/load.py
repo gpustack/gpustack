@@ -1119,9 +1119,12 @@ class LoadDriver:
                 if first_chunk_at is None:
                     first_chunk_at = time.time()
                 record.chunks += 1
-                stream_error = self._process_stream_chunk(
-                    json.loads(payload), record, content
-                )
+                try:
+                    chunk = json.loads(payload)
+                except ValueError:
+                    stream_error = payload[:300]
+                    break
+                stream_error = self._process_stream_chunk(chunk, record, content)
                 if stream_error:
                     break
                 # Leaving the response block closes the connection, which
@@ -1131,18 +1134,24 @@ class LoadDriver:
         if first_chunk_at is not None:
             record.ttft_ms = round((first_chunk_at - record.started_at) * 1000, 1)
         record.content_chars = sum(len(part) for part in content)
-        if record.aborted:
-            record.error = "aborted"
-        elif stream_error:
+        self._classify_stream_outcome(record, done, stream_error, bool(content))
+
+    @staticmethod
+    def _classify_stream_outcome(
+        record: RequestRecord, done: bool, stream_error: str, has_content: bool
+    ) -> None:
+        if stream_error:
             record.error = "stream_error"
             record.error_detail = stream_error
+        elif record.aborted:
+            record.error = "aborted"
         elif not done:
             record.error = (
                 "stream_broken" if not record.finish_reason else "stream_no_done"
             )
         elif not record.finish_reason:
             record.error = "stream_no_finish"
-        elif not content and not record.completion_tokens:
+        elif not has_content and not record.completion_tokens:
             record.error = "empty_response"
 
     @staticmethod

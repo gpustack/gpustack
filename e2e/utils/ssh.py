@@ -10,6 +10,20 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
+_SECRET_FLAGS = ("--database-url", "--token", "--bootstrap-password")
+
+
+def _redact_secrets(args: list) -> list:
+    """Return a copy of ``args`` with secret-bearing option values masked."""
+    redacted = list(args)
+    for i, arg in enumerate(redacted):
+        for flag in _SECRET_FLAGS:
+            if arg == flag and i + 1 < len(redacted):
+                redacted[i + 1] = "***"
+            elif arg.startswith(f"{flag}="):
+                redacted[i] = f"{flag}=***"
+    return redacted
+
 
 class ExecutorError(Exception):
     """Command execution error."""
@@ -68,10 +82,13 @@ class SSHExecutor:
         Returns:
             Completed process result
         """
+        safe_args = _redact_secrets(args)
         if self.is_remote:
             cmd_str = shlex.join(args)
+            log_cmd_str = shlex.join(safe_args)
             if sudo:
                 cmd_str = f"sudo {cmd_str}"
+                log_cmd_str = f"sudo {log_cmd_str}"
             cmd = [
                 "ssh",
                 "-p",
@@ -90,12 +107,15 @@ class SSHExecutor:
                 self.ssh_host,
                 cmd_str,
             ]
+            log_cmd = cmd[:-1] + [log_cmd_str]
         elif sudo:
             cmd = ["sudo"] + args
+            log_cmd = ["sudo"] + safe_args
         else:
             cmd = args
+            log_cmd = safe_args
 
-        logger.debug(f"Executing: {shlex.join(cmd)}")
+        logger.debug(f"Executing: {shlex.join(log_cmd)}")
 
         if on_line is None:
             result = subprocess.run(
@@ -160,6 +180,7 @@ class SSHExecutor:
 
         deadline = time.monotonic() + timeout
         timed_out = False
+        finished = False
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -171,6 +192,7 @@ class SSHExecutor:
                     continue
                 data = os.read(fd, 65536)
                 if not data:
+                    finished = True
                     break
                 pending.extend(data)
                 # docker pull refreshes one visual line via \r; emit each
@@ -190,10 +212,11 @@ class SSHExecutor:
                     chunks.append(chunk)
                     on_line(chunk.rstrip("\n"))
         finally:
-            if timed_out:
-                process.kill()
-                # Reap the killed process and drop the pipe so neither
-                # lingers until GC.
+            if timed_out or not finished:
+                if process.poll() is None:
+                    process.kill()
+                # Reap the child and close the pipe on timeout and on any
+                # abnormal exit so neither lingers when a callback raises.
                 process.wait()
                 process.stdout.close()
         if timed_out:

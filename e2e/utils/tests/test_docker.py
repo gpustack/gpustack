@@ -135,3 +135,28 @@ def test_inspect_container_tolerates_digest_query_failure():
     inspected = manager.inspect_container("server")
 
     assert inspected["image_digest"] == ""
+
+
+def test_docker_redact_secrets_masks_tokens_and_passwords():
+    from e2e.utils.docker import _redact_secrets
+
+    original = [
+        "docker",
+        "run",
+        "img",
+        "--bootstrap-password",
+        "pw-secret",
+        "--token=tok-secret",
+        "--database-url",
+        "postgres://secret",
+        "--env",
+        "FOO=bar",
+    ]
+    redacted = _redact_secrets(original)
+    text = " ".join(redacted)
+    assert "pw-secret" not in text
+    assert "tok-secret" not in text
+    assert "postgres://secret" not in text
+    assert "--token=***" in redacted
+    assert "FOO=bar" in redacted
+    assert "pw-secret" in original  # input list not mutated

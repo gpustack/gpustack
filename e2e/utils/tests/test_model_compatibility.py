@@ -307,6 +307,45 @@ def test_matching_role_layout_is_reused_without_update():
     client.update_model.assert_not_called()
 
 
+def test_catalog_stopped_leftover_with_different_replicas_is_scaled_back_and_reused():
+    client = Mock()
+    client.get_model_by_name.return_value = _model(replicas=0)
+    helper = ModelHelper(client)
+    helper.scale_model = Mock()
+
+    model, created = helper.get_or_deploy_catalog_model(
+        "Qwen3-Embedding-0.6B",
+        name="e2e-model",
+        backend="vLLM",
+        replicas=2,
+        wait=False,
+    )
+
+    assert created is False
+    assert model["id"] == 1
+    helper.scale_model.assert_called_once_with(1, replicas=1, wait=False)
+    client.create_model.assert_not_called()
+    client.update_model.assert_not_called()
+
+
+def test_catalog_reuse_still_rejects_non_replica_mismatch():
+    client = Mock()
+    client.get_model_by_name.return_value = _model(replicas=0)
+    helper = ModelHelper(client)
+    helper.scale_model = Mock()
+
+    with pytest.raises(ModelCompatibilityError):
+        helper.get_or_deploy_catalog_model(
+            "Qwen3-Embedding-0.6B",
+            name="e2e-model",
+            backend="SGLang",
+            replicas=2,
+            wait=False,
+        )
+
+    helper.scale_model.assert_not_called()
+
+
 def test_leftover_role_replicas_are_converged_on_reuse():
     client = Mock()
     client.get_model_by_name.return_value = _model(roles=_server_roles(prefill=2))

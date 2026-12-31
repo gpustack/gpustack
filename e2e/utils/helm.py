@@ -6,7 +6,7 @@ import logging
 import re
 import shlex
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from e2e.utils.config import HelmConfig
 from e2e.utils.ssh import SSHExecutor
@@ -480,64 +480,117 @@ class HelmCluster:
         A release without our ownership label is attributable only when it
         is the bootstrap release inside a namespace the suite already owns
         (our server created it via Register Cluster). The namespace itself
-        must either be absent, carry our ownership label, or contain a
-        suite-owned release.
+        must either be absent (explicit NotFound), carry our ownership
+        label, or contain a suite-owned release.
+
+        Operator CRDs and APIServices are cluster-scoped and shared: refuse
+        when another namespace holds a GPUStack release, or when such CRDs /
+        APIServices exist with no suite-owned release or suite label here.
         """
         release_filter = (
             f"^({re.escape(self.config.release)}|" f"{re.escape(BOOTSTRAP_RELEASE)})$"
         )
-        base_args = ["list", "-n", namespace, "--all", "-f", release_filter]
+        base_args = ["list", "-A", "--all", "-f", release_filter]
         listing = self.helm(base_args + ["-o", "json"], timeout=60, check=False)
         owned = self.helm(
             base_args + ["--selector", f"{self.OWNERSHIP_LABEL}=true", "-o", "json"],
             timeout=60,
             check=False,
         )
-        all_names = self._listed_release_names(listing)
-        owned_names = self._listed_release_names(owned)
-        if all_names is None or owned_names is None:
+        all_refs = self._listed_release_refs(listing, namespace)
+        owned_refs = self._listed_release_refs(owned, namespace)
+        if all_refs is None or owned_refs is None:
             logger.warning(
-                f"Could not attribute helm releases in {namespace} from "
+                "Could not attribute helm releases across namespaces from "
                 "list output; refusing cleanup"
             )
             return False
 
-        ns_result = self.kubectl(
-            ["get", "namespace", namespace, "-o", "json"],
-            timeout=60,
-            check=False,
-        )
-        namespace_labeled = False
-        namespace_exists = ns_result.returncode == 0
-        if namespace_exists:
-            try:
-                labels = (json.loads(ns_result.stdout) or {}).get("metadata", {}).get(
-                    "labels"
-                ) or {}
-            except ValueError:
-                logger.warning(f"Unreadable namespace {namespace} metadata")
-                return False
-            namespace_labeled = labels.get(self.OWNERSHIP_LABEL) == "true"
-
-        namespace_owned = namespace_labeled or bool(owned_names)
+        ns_state = self._namespace_state(namespace)
+        if ns_state is None:
+            return False
+        namespace_exists, namespace_labeled = ns_state
+        local_owned = {name for ns, name in owned_refs if ns == namespace}
+        namespace_owned = namespace_labeled or bool(local_owned)
         if namespace_exists and not namespace_owned:
             logger.warning(
                 f"Namespace {namespace} exists without suite ownership; "
                 "refusing cleanup"
             )
             return False
-        owned_set = set(owned_names)
-        for name in all_names:
-            if name in owned_set:
+
+        for ref_ns, name in all_refs:
+            if ref_ns != namespace:
+                logger.warning(
+                    f"Release {name} in namespace {ref_ns} shares cluster "
+                    "operator CRDs/APIServices; refusing cleanup"
+                )
+                return False
+            if name in local_owned:
                 continue
             if name == BOOTSTRAP_RELEASE and namespace_owned:
                 continue
             logger.warning(f"Release {name} in {namespace} is not suite-owned")
             return False
+
+        if not namespace_owned and self._unowned_operator_objects_present():
+            logger.warning(
+                "Operator CRDs/APIServices exist with no suite-owned release "
+                f"or suite label in {namespace}; refusing cleanup"
+            )
+            return False
         return True
 
+    def _namespace_state(self, namespace: str) -> Optional[Tuple[bool, bool]]:
+        """(exists, suite_labeled), or None when cleanup must refuse."""
+        ns_result = self.kubectl(
+            ["get", "namespace", namespace, "-o", "json"],
+            timeout=60,
+            check=False,
+        )
+        if ns_result.returncode != 0:
+            err = f"{ns_result.stderr}\n{ns_result.stdout}".lower()
+            if "not found" in err or "notfound" in err:
+                return False, False
+            logger.warning(
+                f"Namespace {namespace} lookup failed: {ns_result.stderr.strip()}"
+            )
+            return None
+        try:
+            labels = (json.loads(ns_result.stdout) or {}).get("metadata", {}).get(
+                "labels"
+            ) or {}
+        except ValueError:
+            logger.warning(f"Unreadable namespace {namespace} metadata")
+            return None
+        return True, labels.get(self.OWNERSHIP_LABEL) == "true"
+
+    def _unowned_operator_objects_present(self) -> bool:
+        """True when operator CRDs/APIServices exist or cannot be ruled out."""
+        crds = self.kubectl(["get", "crd", "-o", "name"], timeout=60, check=False)
+        if crds.returncode != 0:
+            logger.warning("Could not list CRDs; refusing cleanup")
+            return True
+        if any(
+            line.strip().endswith(OPERATOR_CRD_SUFFIX)
+            for line in crds.stdout.splitlines()
+        ):
+            return True
+        apiservices = self.kubectl(
+            ["get", "apiservice", "-o", "name"], timeout=60, check=False
+        )
+        if apiservices.returncode != 0:
+            logger.warning("Could not list APIServices; refusing cleanup")
+            return True
+        return any(
+            line.strip().split("/", 1)[-1] in OPERATOR_APISERVICES
+            for line in apiservices.stdout.splitlines()
+        )
+
     @staticmethod
-    def _listed_release_names(result) -> Optional[List[str]]:
+    def _listed_release_refs(
+        result, default_namespace: str
+    ) -> Optional[List[Tuple[str, str]]]:
         if result.returncode != 0:
             return None
         try:
@@ -548,12 +601,15 @@ class HelmCluster:
             return []
         if not isinstance(entries, list):
             return None
-        names = []
+        refs = []
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 return None
-            names.append(entry["name"])
-        return names
+            ns = entry.get("namespace") or default_namespace
+            if not isinstance(ns, str):
+                return None
+            refs.append((ns, entry["name"]))
+        return refs
 
     def _is_our_release_annotation(self, annotations: dict) -> bool:
         ours = {self.config.release, BOOTSTRAP_RELEASE}

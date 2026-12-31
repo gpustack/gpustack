@@ -744,3 +744,84 @@ def test_stream_error_chunk_and_missing_finish_reason_fail(
     assert record.error == expected_error
     outcome = request_outcome(record.error, "", False, record.finish_reason or "")
     assert (outcome in EXPECTED_OUTCOMES) == (expected_error == "")
+
+
+def test_aborted_stream_with_error_chunk_records_error(tmp_path):
+    from e2e.utils.load import EXPECTED_OUTCOMES, request_outcome
+
+    driver, _ = _configured_driver(tmp_path)
+    record = RequestRecord(
+        started_at=time.time(),
+        worker=0,
+        kind="short",
+        stream=True,
+        aborted=True,
+        expected_client_error=False,
+    )
+    lines = [
+        'data: {"error":{"message":"error before abort break"}}',
+        'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        "data: [DONE]",
+    ]
+
+    driver._send_stream(_StreamClient(lines), {}, record)
+
+    assert record.error == "stream_error"
+    assert (
+        request_outcome(record.error, "", False, record.finish_reason or "")
+        not in EXPECTED_OUTCOMES
+    )
+
+
+def test_aborted_clean_stream_still_records_aborted(tmp_path):
+    from e2e.utils.load import EXPECTED_OUTCOMES, request_outcome
+
+    driver, _ = _configured_driver(tmp_path)
+    record = RequestRecord(
+        started_at=time.time(),
+        worker=0,
+        kind="short",
+        stream=True,
+        aborted=True,
+        expected_client_error=False,
+    )
+    lines = [
+        'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        'data: {"choices":[{"delta":{"content":"more"}}]}',
+    ]
+
+    driver._send_stream(_StreamClient(lines), {}, record)
+
+    assert record.error == "aborted"
+    assert (
+        request_outcome(record.error, "", False, record.finish_reason or "")
+        in EXPECTED_OUTCOMES
+    )
+
+
+def test_malformed_sse_data_line_becomes_stream_error(tmp_path):
+    from e2e.utils.load import EXPECTED_OUTCOMES, request_outcome
+
+    driver, _ = _configured_driver(tmp_path)
+    record = RequestRecord(
+        started_at=time.time(),
+        worker=0,
+        kind="short",
+        stream=True,
+        aborted=False,
+        expected_client_error=False,
+    )
+    lines = [
+        'data: {"choices":[{"delta":{"content":"hi"}}]}',
+        "data: {malformed json",
+        "data: [DONE]",
+    ]
+
+    driver._send_stream(_StreamClient(lines), {}, record)
+
+    assert record.error == "stream_error"
+    assert "malformed" in record.error_detail
+    assert (
+        request_outcome(record.error, "", False, record.finish_reason or "")
+        not in EXPECTED_OUTCOMES
+    )

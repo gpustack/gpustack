@@ -628,9 +628,15 @@ separate files under `artifacts_dir`.
 `.github/workflows/e2e-runner-release.yml` runs the same validation as three
 jobs. It is active on merge through `workflow_dispatch` (manual dispatch
 requires repository write access) and `repository_dispatch` (event type
-`runner-release`, authenticated by a repository-scoped token); it has no
-`pull_request` or `pull_request_target` trigger, so fork pull requests cannot
-reach the self-hosted GPU runners. Jobs: `plan` (diff the baseline catalog —
+`runner-release`, authenticated by a repository-scoped token). Its lack of a
+`pull_request` trigger is not by itself fork protection: `pull_request`
+workflows execute workflow files from the pull request, so a fork could edit
+`pr.yml` `runs-on` to a GPU runner label. Self-hosted GPU runners must
+instead be registered with two repository/runner prerequisites: (1) in a
+runner group restricted to this workflow (selected workflows allowlist),
+and (2) with Actions approval policy set to require approval for all
+external contributors' workflow runs before fork jobs can execute. Jobs:
+`plan` (diff the baseline catalog —
 the lockfile's gpustack-runner — against a candidate package and plan one
 validate job per added or changed coordinate), `validate` (the pytest release
 run on the self-hosted GPU machine matched by `e2e/release_hardware.yaml`, with

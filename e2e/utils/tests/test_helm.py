@@ -24,11 +24,18 @@ class _StubExecutor:
     namespace, the way the real finalize subresource removes it.
     """
 
-    def __init__(self, listings=None, namespace_exists=False, namespace_labels=None):
+    def __init__(
+        self,
+        listings=None,
+        namespace_exists=False,
+        namespace_labels=None,
+        namespace_error=None,
+    ):
         self.commands = []
         self.listings = listings or {}
         self.namespace_exists = namespace_exists
         self.namespace_labels = namespace_labels or {}
+        self.namespace_error = namespace_error
 
     @staticmethod
     def _result(command, value, default):
@@ -56,6 +63,11 @@ class _StubExecutor:
             if argv[0] == "get":
                 kind = argv[1]
                 if kind == "namespace":
+                    if self.namespace_error is not None:
+                        rc, err = self.namespace_error
+                        return subprocess.CompletedProcess(
+                            command, rc, stdout="", stderr=err
+                        )
                     if self.namespace_exists:
                         body = json.dumps(
                             {
@@ -315,3 +327,87 @@ def test_stuck_namespace_is_finalized_only_after_the_bounded_wait(monkeypatch):
     _cluster(executor).cleanup_release()
 
     assert any("finalize" in part for cmd in executor.commands for part in cmd)
+
+
+@pytest.mark.parametrize("foreign_name", ["gpustack-server", BOOTSTRAP_RELEASE])
+def test_gpu_release_in_another_namespace_refuses_cleanup(foreign_name):
+    # GPUStack is installed in ai-prod while our configured namespace is absent.
+    executor = _StubExecutor(
+        listings={
+            "helm:list": json.dumps([{"name": foreign_name, "namespace": "ai-prod"}]),
+            "get:crd": (
+                "customresourcedefinitions.apiextensions.k8s.io/"
+                "models.worker.gpustack.ai\n"
+            ),
+            "get:apiservice": "apiservices.apiregistration.k8s.io/v1.gpustack.ai\n",
+        }
+    )
+
+    with pytest.raises(HelmClusterError, match="not installed by this suite"):
+        _cluster(executor).cleanup_release()
+
+    assert not any("delete" in cmd for cmd in executor.commands if "kubectl" in cmd)
+    assert not any("patch" in cmd for cmd in executor.commands if "kubectl" in cmd)
+    assert not any("uninstall" in cmd for cmd in executor.commands if "helm" in cmd)
+
+
+@pytest.mark.parametrize("target_kind", ["crds", "apiservices"])
+def test_operator_cluster_objects_without_suite_attribution_are_not_deleted(
+    target_kind,
+):
+    # No releases and no configured namespace, but cluster operator objects exist.
+    listings = (
+        {
+            "get:crd": (
+                "customresourcedefinitions.apiextensions.k8s.io/"
+                "gpuinstances.worker.gpustack.ai\n"
+            )
+        }
+        if target_kind == "crds"
+        else {
+            "get:apiservice": (
+                "apiservices.apiregistration.k8s.io/v1.worker.gpustack.ai\n"
+            )
+        }
+    )
+    executor = _StubExecutor(listings=listings)
+
+    with pytest.raises(HelmClusterError, match="not installed by this suite"):
+        _cluster(executor).cleanup_release()
+
+    assert not any("delete" in cmd for cmd in executor.commands if "kubectl" in cmd)
+    assert not any("patch" in cmd for cmd in executor.commands if "kubectl" in cmd)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error from server (Timeout): namespaces \"gpustack-system\" timed out",
+        "Error from server (Forbidden): namespaces is forbidden",
+        "dial tcp: i/o timeout",
+    ],
+)
+def test_namespace_lookup_non_notfound_error_refuses_cleanup(stderr):
+    executor = _StubExecutor(namespace_error=(1, stderr))
+
+    with pytest.raises(HelmClusterError, match="not installed by this suite"):
+        _cluster(executor).cleanup_release()
+
+    assert not any("delete" in cmd for cmd in executor.commands if "kubectl" in cmd)
+
+
+def test_namespace_listings_use_all_namespaces_and_all_statuses():
+    executor = _StubExecutor(
+        listings={
+            "helm:list": '[{"name":"gpustack-server","namespace":"gpustack-system"}]',
+            "helm:list selector": '[{"name":"gpustack-server","namespace":"gpustack-system"}]',
+        }
+    )
+
+    _cluster(executor).cleanup_release()
+
+    lists = [cmd for cmd in executor.commands if "helm" in cmd and "list" in cmd]
+    assert len(lists) == 2
+    for cmd in lists:
+        assert "-A" in cmd
+        assert "--all" in cmd

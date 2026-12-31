@@ -987,20 +987,32 @@ class GPUStackClient:
         if extra_headers:
             headers.update(extra_headers)
         self._ensure_session()
-        with self._client.stream(
-            "POST", endpoint, json=data, headers=headers
-        ) as response:
-            if response.status_code >= 400:
-                body = response.read().decode(errors="replace")
-                raise GPUStackClientError(
-                    f"Request failed: POST {endpoint} - "
-                    f"{response.status_code}: {body}",
-                    status_code=response.status_code,
-                )
-            for line in response.iter_lines():
-                if not line.startswith("data: "):
+        for attempt in range(2):
+            with self._client.stream(
+                "POST", endpoint, json=data, headers=headers
+            ) as response:
+                if (
+                    response.status_code == 401
+                    and attempt == 0
+                    and self.admin_password
+                    and not self.api_key
+                ):
+                    # Session expired (e.g. server restarted); re-login once
+                    self._session_cookie = None
+                    self._ensure_session()
                     continue
-                yield line[len("data: ") :].strip()
+                if response.status_code >= 400:
+                    body = response.read().decode(errors="replace")
+                    raise GPUStackClientError(
+                        f"Request failed: POST {endpoint} - "
+                        f"{response.status_code}: {body}",
+                        status_code=response.status_code,
+                    )
+                for line in response.iter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    yield line[len("data: ") :].strip()
+                return
 
     def _chat_completion_stream_events(
         self,

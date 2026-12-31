@@ -465,3 +465,28 @@ class TestCodeCompletionBehaviorAndSandbox:
                 cases=[((3,), 5)],
                 timeout=1.5,
             )
+
+    def test_sandbox_passes_minimal_env_without_parent_secrets(self, monkeypatch):
+        monkeypatch.setenv("E2E_SECRET_SENTINEL_TOKEN", "super-secret-token")
+        code = (
+            "def add_two(a):\n"
+            "    import os\n"
+            "    leaked = os.environ.get('E2E_SECRET_SENTINEL_TOKEN')\n"
+            "    return -1 if leaked is not None else a + 2\n"
+        )
+        assert_code_completion(code, "add_two", cases=[((3,), 5)])
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "    raise SystemExit\n",
+            "    import sys\n    sys.exit(0)\n",
+        ],
+    )
+    def test_early_system_exit_cannot_skip_cases_and_pass(self, body):
+        with pytest.raises(AssertionError, match="failed cases"):
+            assert_code_completion(
+                "def add_two(a):\n" + body,
+                "add_two",
+                cases=[((3,), 5), ((-1,), 1)],
+            )

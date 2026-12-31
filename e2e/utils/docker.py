@@ -24,12 +24,18 @@ class DockerError(Exception):
 SHARED_SERVER_ROLE = "shared-server"
 
 
+_SECRET_FLAGS = ("--database-url", "--token", "--bootstrap-password")
+
+
 def _redact_secrets(args: list) -> list:
     """Return a copy of the command with secret-bearing values masked."""
     redacted = list(args)
-    for i, arg in enumerate(redacted[:-1]):
-        if arg == "--database-url":
-            redacted[i + 1] = "***"
+    for i, arg in enumerate(redacted):
+        for flag in _SECRET_FLAGS:
+            if arg == flag and i + 1 < len(redacted):
+                redacted[i + 1] = "***"
+            elif arg.startswith(f"{flag}="):
+                redacted[i] = f"{flag}=***"
     return redacted
 
 

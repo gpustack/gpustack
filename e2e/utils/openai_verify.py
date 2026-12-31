@@ -294,6 +294,8 @@ def extract_completion_code(content: str, function_name: str) -> str:
     return content
 
 
+_SANDBOX_DONE_MARKER = "__E2E_CASES_DONE__"
+
 _SANDBOX_RUNNER = (
     "import json, sys\n"
     "payload = json.loads(sys.stdin.read())\n"
@@ -305,7 +307,13 @@ _SANDBOX_RUNNER = (
     "    if got != expected:\n"
     "        print(f'{args} -> {got!r}, expected {expected!r}', file=sys.stderr)\n"
     "        sys.exit(1)\n"
+    f"print({_SANDBOX_DONE_MARKER!r})\n"
 )
+
+# python -I ignores PYTHON* variables and user site-packages, but does not
+# clear the environment: pass a minimal env so generated code cannot read
+# runner credentials or tokens from os.environ.
+_SANDBOX_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 
 
 def _extract_target_module(code: str, function_name: str) -> str:
@@ -372,9 +380,12 @@ def run_function_cases(
 ) -> None:
     """Evaluate ``function_name(*args) == expected`` in a timed subprocess.
 
-    Runs under ``python -I`` in a fresh child process with a hard timeout,
-    so model-generated loops or module-level surprises cannot hang or
-    persist on the test runner.
+    Runs under ``python -I`` with a minimal env and a hard timeout, and
+    requires a completion marker printed after every case ran (so a bare
+    ``SystemExit(0)`` in generated code cannot skip cases and pass). The
+    child still has the test user's filesystem/process permissions for the
+    bounded window — accepted residual risk for fixed suite prompts on
+    dedicated test hosts with no credentials in env.
     """
     payload = json.dumps(
         {"code": module_code, "function_name": function_name, "cases": cases}
@@ -386,14 +397,16 @@ def run_function_cases(
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=_SANDBOX_ENV,
         )
     except subprocess.TimeoutExpired as exc:
         raise AssertionError(
             f"Function {function_name!r} timed out after {timeout}s on {cases}"
         ) from exc
-    assert result.returncode == 0, (
-        f"Function {function_name!r} failed cases {cases}: "
-        f"{result.stderr.strip() or result.stdout.strip()}"
+    done = _SANDBOX_DONE_MARKER in result.stdout.splitlines()
+    assert result.returncode == 0 and done, (
+        f"Function {function_name!r} failed cases or exited before completion "
+        f"{cases}: {result.stderr.strip() or result.stdout.strip()}"
     )
 
 

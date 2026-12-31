@@ -596,7 +596,7 @@ class ModelHelper:
                 expected_fields={
                     key: value
                     for key, value in kwargs.items()
-                    if key != "backend_version"
+                    if key not in ("replicas", "backend_version")
                 },
             )
             logger.info(f"Model '{name}' already exists (id={model['id']}), reusing")
