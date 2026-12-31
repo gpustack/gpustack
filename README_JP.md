@@ -114,10 +114,9 @@ sudo docker run -d --name gpustack \
     --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
-    quay.nju.edu.cn/gpustack/gpustack
+    quay.nju.edu.cn/gpustack/gpustack \
+    --system-default-container-registry quay.nju.edu.cn
 ```
-
-以降、GPUStack はデフォルトのイメージを取得する際に、Docker Hub、`quay.nju.edu.cn`、`quay.io` の順に接続を確認します。最初に接続できたレジストリを 1 時間キャッシュします。イメージのダウンロードに失敗しても、レジストリの再選択は行いません。Quay に直接接続する場合は、コマンドのホスト名を `quay.io` に変更し、イメージ名の後に `--system-default-container-registry quay.io` を追加します。
 </details>
 
 GPUStack の起動ログを確認します：

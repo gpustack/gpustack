@@ -116,10 +116,9 @@ sudo docker run -d --name gpustack \
     --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
-    quay.nju.edu.cn/gpustack/gpustack
+    quay.nju.edu.cn/gpustack/gpustack \
+    --system-default-container-registry quay.nju.edu.cn
 ```
-
-后续拉取 GPUStack 默认镜像时，GPUStack 依次检查 Docker Hub、`quay.nju.edu.cn` 和 `quay.io`。如需固定使用 Quay 官方源，请将命令中的域名改为 `quay.io`，并在镜像名后加上 `--system-default-container-registry quay.io`。
 </details>
 
 检查 GPUStack 启动日志：

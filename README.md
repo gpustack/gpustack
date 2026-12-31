@@ -114,10 +114,9 @@ sudo docker run -d --name gpustack \
     --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
-    quay.nju.edu.cn/gpustack/gpustack
+    quay.nju.edu.cn/gpustack/gpustack \
+    --system-default-container-registry quay.nju.edu.cn
 ```
-
-For subsequent GPUStack images, GPUStack checks Docker Hub first, then `quay.nju.edu.cn`, then `quay.io`. To use Quay directly, replace the host in the command with `quay.io` and append `--system-default-container-registry quay.io`.
 </details>
 
 Check the GPUStack startup logs:

@@ -36,12 +36,9 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.nju.edu.cn/gpustack/gpustack
+        quay.nju.edu.cn/gpustack/gpustack \
+        --system-default-container-registry quay.nju.edu.cn
     ```
-
-    GPUStack, sonraki varsayılan imajları çekerken sırasıyla Docker Hub, `quay.nju.edu.cn` ve `quay.io` adreslerini kontrol eder. Erişilebilen ilk kayıt defterini bir saat boyunca önbellekte tutar. İmaj indirme işleminin başarısız olması yeni bir kontrol başlatmaz.
-
-    Kayıt defterini sabitlemek için komutun sonuna `--system-default-container-registry quay.nju.edu.cn` ekleyin. Quay’e doğrudan bağlanmak için hem imaj adında hem de parametre değerinde `quay.io` kullanın.
 
 GPUStack başlangıç günlüklerini kontrol edin:
 

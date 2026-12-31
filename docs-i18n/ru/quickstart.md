@@ -36,12 +36,9 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.nju.edu.cn/gpustack/gpustack
+        quay.nju.edu.cn/gpustack/gpustack \
+        --system-default-container-registry quay.nju.edu.cn
     ```
-
-    При последующей загрузке стандартных образов GPUStack сначала проверяет Docker Hub, затем `quay.nju.edu.cn` и, наконец, `quay.io`. Первый доступный реестр запоминается на один час. Сбой загрузки образа не запускает повторную проверку реестров.
-
-    Чтобы явно выбрать реестр, добавьте `--system-default-container-registry quay.nju.edu.cn` в конец команды. Для прямого подключения к Quay укажите `quay.io` и в имени образа, и в значении параметра.
 
 Проверьте журналы запуска GPUStack:
 
