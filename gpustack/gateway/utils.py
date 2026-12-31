@@ -2734,12 +2734,9 @@ def _legacy_ai_proxy_service_name(
             if worker.port is None and _is_valid_worker_address(address):
                 return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
             return None
-    address = (
-        model_instance.worker_advertise_address
-        or model_instance.worker_ip
-        or (worker.advertise_address if worker is not None else None)
-        or (worker.ip if worker is not None else None)
-    )
+    address = model_instance.worker_advertise_address or model_instance.worker_ip
+    if not address and worker is not None:
+        address = worker.advertise_address or worker.ip
     if model_instance.port is not None:
         if not _is_valid_worker_endpoint(address, model_instance.port):
             return None
@@ -2785,7 +2782,7 @@ def model_instances_ai_proxy_service_names(
     names: Set[str] = set()
     for model_instance in model_instances:
         if get_model_instance_workloads(model_instance) is not None:
-            endpoints = _prospective_model_instance_endpoints(model_instance)
+            endpoints = list(_prospective_model_instance_endpoints(model_instance))
             seen_keys = {
                 (endpoint.worker_id, endpoint.registry_name) for endpoint in endpoints
             }
