@@ -50,6 +50,7 @@ __all__ = [
 # registry itself stays free of plugin names. Externally shipped
 # (enterprise) plugins register via the ``gpustack.route_plugins``
 # entry-point group instead; see registry._load_entry_point_plugins.
+from gpustack.routes.plugins import context_length  # noqa: E402,F401
 from gpustack.routes.plugins import lb  # noqa: E402,F401
 from gpustack.routes.plugins import least_load  # noqa: E402,F401
 from gpustack.routes.plugins import session_affinity  # noqa: E402,F401

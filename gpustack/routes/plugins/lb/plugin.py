@@ -21,6 +21,7 @@ from gpustack.routes.plugins import (
     RouteReconcileContext,
     register_route_plugin,
 )
+from gpustack.routes.plugins.context_length import context_section
 from gpustack.routes.plugins.lb.config import LBPolicyConfig
 from gpustack.schemas.model_routes import ModelRoute
 
@@ -96,7 +97,7 @@ class LBPlugin(RoutePlugin):
     async def _derive_lb_mode(
         self, route: ModelRoute, session: AsyncSession
     ) -> Optional[str]:
-        """What the route's targets add up to: weighted
+        """What the route's targets add up to: context_length / weighted
         (business split) / scoring (capability policies) / invalid
         (mixed — LB refuses to render). None when the route has neither
         weights nor capability policies: plain round-robin has nothing
@@ -114,6 +115,9 @@ class LBPlugin(RoutePlugin):
         from gpustack.schemas.model_routes import (
             ModelRouteTarget,
         )
+
+        if context_section(route) is not None:
+            return "context_length"
 
         targets = await ModelRouteTarget.all_by_fields(
             session,
@@ -172,10 +176,10 @@ class LBPlugin(RoutePlugin):
         reaches the watch stream — the extra reconcile round it costs
         terminates here: the re-derived mode equals the stored one and
         no further write happens."""
-        mode = await self._derive_lb_mode(route, session)
         current = await ModelRoute.one_by_id(session, route.id)
         if current is None or current.deleted_at is not None:
             return
+        mode = await self._derive_lb_mode(current, session)
         meta = dict(current.meta or {})
         if mode is None:
             changed = meta.pop(LB_MODE_META_KEY, None) is not None

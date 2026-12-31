@@ -70,6 +70,10 @@ from gpustack.routes.plugins import (
     enrich_routes,
     enrich_targets,
 )
+from gpustack.routes.plugins.context_length import (
+    context_section,
+    validate_context_route,
+)
 from gpustack.routes.plugins.lb.plugin import LB_MODE_META_KEY
 
 logger = logging.getLogger(__name__)
@@ -512,6 +516,13 @@ def _merge_meta_update(
     return {**cleaned, **preserved}
 
 
+def _check_target_edit(route: ModelRoute) -> None:
+    if context_section(route) is not None:
+        raise InvalidException(
+            "Update context-length targets together via PUT /model-routes/{id}"
+        )
+
+
 async def _dispatch_route_hooks_or_400(
     session: AsyncSession, action: str, route: ModelRoute, sections: Any
 ) -> None:
@@ -520,12 +531,14 @@ async def _dispatch_route_hooks_or_400(
     check raises it) means the plugins section is client input — answer
     400 rather than letting it surface as a 500 from the handler's
     generic wrapper."""
+    route_name = route.name
     try:
         await dispatch_route_hooks(action, route, sections, session)
+        await validate_context_route(route, session)
     except ValueError as e:
         await session.rollback()
         raise InvalidException(
-            f"Invalid plugins section for ModelRoute '{route.name}': {e}"
+            f"Invalid plugins section for ModelRoute '{route_name}': {e}"
         )
 
 
@@ -1039,6 +1052,7 @@ async def add_model_route_targets(
         route,
         not_found_message=f"ModelRoute with id '{id}' not found.",
     )
+    _check_target_edit(route)
     _, touched_targets = await batch_handle_targets(
         session=session,
         route_id=route.id,
@@ -1565,6 +1579,7 @@ async def update_model_route_target(
         parent_route,
         not_found_message=f"ModelRouteTarget with id '{id}' not found.",
     )
+    _check_target_edit(parent_route)
     route_owner_principal_id = parent_route.owner_principal_id
     # don't need to update fallback_status_codes here, handled in set-fallback target
     targets = [
@@ -1628,6 +1643,7 @@ async def delete_model_route_target(
         route,
         not_found_message=f"ModelRouteTarget with id '{id}' not found.",
     )
+    _check_target_edit(route)
     try:
         await dispatch_target_hooks("delete", existing, None, session)
         await existing.delete(session=session, auto_commit=False)
@@ -1666,6 +1682,7 @@ async def set_fallback_target(
         existing.model_route,
         not_found_message=f"ModelRouteTarget with id '{id}' not found.",
     )
+    _check_target_edit(existing.model_route)
     if existing.fallback_status_codes == input.fallback_status_codes:
         return existing
     try:

@@ -38,6 +38,7 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import DestinationTupleList, scale_weight
 from gpustack.routes.plugins.artifacts import RouteArtifactCollector
+from gpustack.routes.plugins.context_length import ContextLengthConfig, context_section
 from gpustack.routes.plugins.lb.config import (
     LB_CONTEXT_CR_NAME as CONTEXT_CR_NAME,
     LBPolicyConfig,
@@ -142,6 +143,12 @@ async def render_route(
     targets: List[ModelRouteTarget] = await ModelRouteTarget.all_by_field(
         session, "route_id", route.id
     )
+    return await _render_targets(session, route, targets)
+
+
+async def _render_targets(
+    session: AsyncSession, route: ModelRoute, targets: List[ModelRouteTarget]
+) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]]:
     # The mixed-weights verdict is state-independent, exactly like
     # _derive_lb_mode and the API's write-time check: the same set of
     # candidate targets must classify identically everywhere, or the
@@ -211,6 +218,32 @@ async def render_route(
     if not candidates:
         return None
     return candidates, model_mappers
+
+
+async def _render_rule(
+    session: AsyncSession, route: ModelRoute
+) -> Optional[Dict[str, Any]]:
+    section = context_section(route)
+    if section is None:
+        rendered = await render_route(session, route)
+        if rendered is None:
+            return None
+        candidates, mappers = rendered
+        return {"candidates": candidates, "modelMappers": mappers}
+
+    config = ContextLengthConfig.model_validate(section)
+    targets = await ModelRouteTarget.all_by_field(session, "route_id", route.id)
+    routing = config.gateway_rule(targets)
+    branch_ids = {routing["shortTargetId"], routing["longTargetId"]}
+    branches = [t for t in targets if str(t.id) in branch_ids]
+    # Keep the rule even when neither branch is live. The finisher rejects
+    # an empty candidate set instead of falling back to static routing.
+    candidates, mappers = await _render_targets(session, route, branches) or ([], {})
+    return {
+        "contextLengthRouting": routing,
+        "candidates": candidates,
+        "modelMappers": mappers,
+    }
 
 
 def cluster_header_envoy_filter(
@@ -323,19 +356,9 @@ async def sync_model_route_lb(
         # extras (capabilities, health overrides), and
         # ``enabled: false`` is the single opt-out.
         if policy_config is None or policy_config.enabled:
-            rendered = await render_route(session, model_route)
-            if rendered is not None:
-                candidates, model_mappers = rendered
-                rule_config = {
-                    "candidates": candidates,
-                    "modelMappers": model_mappers,
-                }
-                if policy_config is not None:
-                    # the per-route policy knobs ride the same rule — a
-                    # matchRule config overrides the CR defaultConfig,
-                    # so health/reject/maxBodyBytes take effect per
-                    # route without a deployment-level precedence rule
-                    rule_config.update(policy_config.to_gateway_rule())
+            rule_config = await _render_rule(session, fresh_route or model_route)
+            if rule_config is not None and policy_config is not None:
+                rule_config.update(policy_config.to_gateway_rule())
 
     collector.set_rules(
         cr_name=CONTEXT_CR_NAME,
