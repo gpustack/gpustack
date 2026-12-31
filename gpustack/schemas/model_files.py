@@ -114,6 +114,11 @@ class ModelFilePublic(
     id: int
     # Server-owned index preserved by GET and model file watch events.
     source_index: Optional[str] = None
+    # Server-derived cluster scope denormalized from worker on create; kept
+    # off ModelFileBase / Create / Update so clients cannot smuggle overrides.
+    cluster_id: Optional[int] = None
+    # Hydrated on read and watch from Worker.name (not stored on model_files).
+    worker_name: Optional[str] = None
     # The owning Org, denormalized from worker → cluster on create.
     # Lives on the row but is intentionally absent from ModelFileBase
     # (and therefore from Create / Update payloads) since clients

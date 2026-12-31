@@ -4,6 +4,10 @@ translation_status: translated
 
 # 推理 API { #inference-apis }
 
+!!! note
+
+    新部署（或 PD 分离整组）首次变为 `RUNNING` 后的约 1 秒内，网关仍在下发新建路由与上游集群。落在该极短窗口内的请求可能返回 HTTP `503`，客户端应对 `503` 响应执行常规重试。
+
 ## OpenAI 兼容 API { #openai-compatible-apis }
 
 GPUStack 在 `/v1` 端点提供 [OpenAI 兼容 API](https://platform.openai.com/docs/api-reference)。

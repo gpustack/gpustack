@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from gpustack.config.config import GatewayModeEnum
 from gpustack.gateway import utils as mcp_handler
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
 from gpustack.schemas.models import ModelInstanceStateEnum
@@ -422,6 +423,7 @@ async def test_controller_wires_schedule_reconcile_to_lb_and_cancels_on_delete()
     controller = ModelRouteController.__new__(ModelRouteController)
     controller._config = SimpleNamespace(
         get_namespace=lambda: "gpustack",
+        gateway_mode=GatewayModeEnum.embedded,
         gateway_namespace="higress-system",
         gateway_ingress_class="higress",
     )
@@ -485,6 +487,9 @@ async def test_controller_wires_schedule_reconcile_to_lb_and_cancels_on_delete()
                 "gpustack.server.controllers.mcp_handler.ensure_model_ingress",
                 AsyncMock(),
             )
+        )
+        stack.enter_context(
+            patch.object(mcp_handler, "add_model_ingress_destinations", AsyncMock())
         )
         stack.enter_context(
             patch(

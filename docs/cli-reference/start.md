@@ -48,8 +48,9 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` value | `docker.io`                            | Default container registry for GPUStack to pull system and inference images.<br/>Keep all GPUStack business images under the `gpustack` namespace; if a multi-level namespace is required, keep `gpustack` as the last level, e.g. `awesome.com/amazing-group/amazing-subgroup/gpustack`. Then set this flag (or the server/worker `system_default_container_registry` config key, or the `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` environment variable) to the parent path, e.g. `awesome.com/amazing-group/amazing-subgroup`.<br/>To move the default GPUStack worker, runner, and runtime images to another namespace, set the server/worker `container_namespace` config key. Use `--image-repo` and `--benchmark-image-repo` for repository-specific overrides. |
 | `--container-namespace` value               | (empty)                                | Default namespace for GPUStack worker, runner, runtime, benchmark, and cache service images. Can also be set through the `container_namespace` config key or the `GPUSTACK_CONTAINER_NAMESPACE` environment variable. |
 | `--image-repo` value                        | `gpustack/gpustack`                    | Override the default image repository for the GPUStack container. Do not include the tag in the value; GPUStack appends the version tag automatically.<br/>If the image `gpustack/gpustack:<tag>` lives outside the `gpustack` namespace, e.g. `awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`, first point `--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup` to the registry with the parent namespace, then set this flag (or the server/worker `image_repo` config key, or the `GPUSTACK_IMAGE_REPO` environment variable) to `gpustack-ai/gpustack`. |
-| `--gateway-mode` value                      | `auto`                                 | Gateway running mode. Options: embedded, in-cluster, external, disabled, or auto (default).                                           |
+| `--gateway-mode` value                      | `auto`                                 | Gateway running mode. Options: embedded, incluster, external, disabled, or auto (default).                                           |
 | `--gateway-kubeconfig` value                | (empty)                                | Path to the kubeconfig file for gateway. Only useful for external gateway-mode.                                                       |
+| `--gateway-upstream-server-address` value            | (empty)                                | Comma-separated `host:port` addresses (e.g. `10.0.0.10:8080,10.0.0.11:8080`) that an external gateway uses to reach GPUStack servers for the `gpustack` upstream and cold-start entry upstreams. Use either IP addresses, or full DNS names (e.g. `lb.internal:8080`) that share one port. When unset, defaults to `<advertise-address>:<api-port>`. Required when running multiple servers with `--gateway-mode=external`. |
 | `--gateway-namespace` value                 | `higress-system`                       | The namespace where the gateway component is deployed.                                                                                |
 | `--trusted-proxy-cidrs` value               | (empty)                                | CIDR networks of proxies deployed in front of the gateway (repeat the flag for multiple networks). The client IP resolution walks `X-Forwarded-For` from the right through these proxies; when unset, only the address the gateway itself observed is used, so client-supplied forwarding headers cannot spoof the source address. List a subnet only when the proxy in front appends `X-Forwarded-For` itself. |
 | `--service-discovery-name` value            | (empty)                                | The name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.                     |
@@ -57,6 +58,12 @@ gpustack start [OPTIONS]
 | `--disable-tracing`                         | `False`                                | Disable GPUStack-managed trace export and embedded Tempo.                                                                             |
 | `--trace-otlp-endpoint` value               | (empty)                                | OTLP/gRPC `host:port` for exporting traces to an external receiver. Overrides embedded Tempo when set.                                |
 | `--log-otlp-endpoint` value                 | (empty)                                | Full OTLP/HTTP logs URL (e.g., `http://<collector-host>:4318/v1/logs`) to enable structured log collection and export.                |
+
+!!! note "External Higress Gateway"
+
+    - Do not share one external Higress gateway between two GPUStack instances. Although `gpustack-upstreams` paths are isolated by namespace, `McpBridge`, model entry names, and `WasmPlugin` CRs are shared across the gateway.
+    - Install the Higress `EnvoyFilter` CRD and grant GPUStack permission to manage `EnvoyFilter` resources in the gateway namespace. GPUStack requires the internal-headers filter before publishing gateway routes and plugins.
+    - The `gpustack-internal-headers` `EnvoyFilter` applies to the entire gateway listener, so other routes sharing an external Higress gateway with GPUStack will no longer receive `x-envoy-internal` from private-IP requests.
 
 ### Server Options
 
@@ -94,7 +101,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | Allow cookies and credentials in cross-origin requests.                                                                                                                                                                                                                                                                                       |
 | `--allow-origins` value                          | `["*"]`                                          | Origins allowed for cross-origin requests. Specify the flag multiple times for multiple origins. Example: `--allow-origins https://example.com --allow-origins https://api.example.com`                                                                                                                                                       |
 | `--allow-methods` value                          | `["GET", "POST"]`                                | HTTP methods allowed in cross-origin requests. Specify the flag multiple times for multiple methods. Example: `--allow-methods GET --allow-methods POST`                                                                                                                                                                                      |
-| `--allow-headers` value                          | `["Authorization", "Content-Type", "X-API-Key"]` | HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type`                                                                                                                                  |
+| `--allow-headers` value                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type`                                                                                                                                  |
 | `--oidc-issuer` value                            | (empty)                                          | OpenID Connect issuer URL.                                                                                                                                                                                                                                                                                                                    |
 | `--oidc-client-id` value                         | (empty)                                          | OpenID Connect client ID.                                                                                                                                                                                                                                                                                                                     |
 | `--oidc-client-secret` value                     | (empty)                                          | OpenID Connect client secret.                                                                                                                                                                                                                                                                                                                 |
@@ -186,17 +193,18 @@ the [environment variables documentation](../environment-variables.md).
 
 !!! warning "Gateway usage-report authentication"
 
-    Upgrade the server, the `gpustack-token-usage` module and its generated
-    configuration together. The module's 1.7.0 configuration uses
-    `report_header_add` exclusively for plugin-generated reports; `header_add`
-    remains a forwarding credential and cannot authorize usage ingestion.
+    Upgrade the server, the `gpustack-token-usage` module, and its generated
+    configuration together. The module uses `report_header_add` exclusively
+    for its reports. The forwarding credential in `header_add` is separate
+    from the credential used to authorize usage ingestion.
     Never place the report credential in forwarding or ext-auth headers.
 
-    Custom module URLs must point to the matching 1.7.0 build. Bundled deployments
-    require a plugin package containing that build. Mixed versions can lose usage
-    records when retries are exhausted. To roll back, stop inference traffic,
-    block external access to the internal metrics endpoint and restore the
-    server, module and configuration together. No database migration is required.
+    Use module version 1.9.0 or later, including with custom module URLs.
+    Bundled deployments require a plugin package containing a supported build.
+    Mixed versions can lose usage records when retries are exhausted. To roll back,
+    stop inference traffic, block external access to the internal metrics endpoint,
+    and restore the server, module, and configuration together. No database migration
+    is required.
 
 You can configure start options using a YAML-format config file when starting GPUStack server or worker. Here is a
 complete example:
@@ -237,7 +245,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

@@ -211,7 +211,7 @@ async def _inject_allocated_into_event(event: Event):
     _inject_allocated(worker, await _lookup_allocated(worker.id))
 
 
-def _build_worker_list_filters(name, uuid, cluster_id, search):
+def _build_worker_list_filters(name, uuid, cluster_id, search, state=None):
     fuzzy_fields = {"name": search} if search else {}
     fields = {}
     if name:
@@ -220,6 +220,8 @@ def _build_worker_list_filters(name, uuid, cluster_id, search):
         fields["worker_uuid"] = uuid
     if cluster_id:
         fields["cluster_id"] = cluster_id
+    if state:
+        fields["state"] = state
     return fields, fuzzy_fields
 
 
@@ -237,7 +239,7 @@ def _normalize_worker_order_by(order_by):
 
 
 def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
-    """Track membership so label edits remove or add workers in a watched list."""
+    """Track membership so label or state edits remove or add workers in a watched list."""
     matched_ids = set()
 
     def matches(worker):
@@ -287,6 +289,7 @@ async def get_workers(
     uuid: str = None,
     me: Optional[bool] = None,
     cluster_id: Optional[DatabaseId] = None,
+    state: Optional[WorkerStateEnum] = None,
     label: Annotated[
         Optional[
             List[Annotated[str, StringConstraints(pattern=r"^$|^[^=]+=[\s\S]*$")]]
@@ -303,7 +306,9 @@ async def get_workers(
         ),
     ] = None,
 ):
-    fields, fuzzy_fields = _build_worker_list_filters(name, uuid, cluster_id, search)
+    fields, fuzzy_fields = _build_worker_list_filters(
+        name, uuid, cluster_id, search, state
+    )
     label_filter_groups: Dict[str, List[LabelFilter]] = {}
     for value in label or []:
         if value:
@@ -318,7 +323,7 @@ async def get_workers(
     if params.watch:
         watch_filter = None
         event_transform = _inject_allocated_into_event
-        if label_filter_groups:
+        if label_filter_groups or state:
             watch_filter, event_transform = _worker_label_watch(
                 label_filter_groups, fields, fuzzy_fields
             )

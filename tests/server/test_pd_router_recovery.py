@@ -166,6 +166,9 @@ async def test_managed_restart_resolves_family_before_rebinding_launch_inputs(
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
     monkeypatch.setattr(controllers, 'model_spec_digest', AsyncMock(return_value='new'))
     monkeypatch.setattr(
+        controllers, 'matches_model_spec', AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
         InferenceBackend, 'one_by_fields', AsyncMock(side_effect=[None, definition])
     )
     service = ModelInstanceService(AsyncMock())
@@ -509,7 +512,9 @@ async def test_static_sglang_epd_retries_transient_encoder_registration(
     monkeypatch.setattr(sglang_epd, "reconcile_sglang_encoders", reconcile)
     static_reasons = []
 
-    async def static_membership(session, model, instances, encoder_reason):
+    async def static_membership(
+        session, model, instances, encoder_reason, *, policy_model=None
+    ):
         # The startup peers still match; only the Encoder wait holds the group.
         static_reasons.append(encoder_reason)
         pd_membership.record(

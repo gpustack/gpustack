@@ -27,6 +27,10 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_tracing_envoyfilter,
 )
 
+# An empty list would make every private address internal to Envoy.
+NO_INTERNAL_ADDRESSES = {
+    "cidr_ranges": [{"address_prefix": "192.0.2.1", "prefix_len": 32}]
+}
 HELM = shutil.which("helm")
 SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -258,7 +262,7 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
             "ROUTE_CONFIGURATION",
         ]
         hcm = patches[0]["patch"]["value"]["typed_config"]
-        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert hcm["internal_address_config"] == NO_INTERNAL_ADDRESSES
         assert "tracing" not in hcm
 
 
@@ -1534,6 +1538,24 @@ class TestServerAndWorker:
         assert f"docker.io/gpustack/gpustack-operator:{__operator_version__}" in images
         assert "docker.io/gpustack/mirrored-kueue:v0.18.11" in images
 
+    def test_workers_can_read_the_node_memory_cgroups(self):
+        (worker,) = [
+            doc["spec"]["template"]["spec"]
+            for doc in render("--set", "worker.enabled=true")
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        ]
+        volumes = {volume["name"]: volume for volume in worker["volumes"]}
+        mounts = {
+            mount["name"]: mount for mount in worker["containers"][0]["volumeMounts"]
+        }
+        assert volumes["host-cgroup"]["hostPath"] == {
+            "path": "/sys/fs/cgroup",
+            "type": "Directory",
+        }
+        assert mounts["host-cgroup"]["mountPath"] == "/run/gpustack/host-cgroup"
+        assert mounts["host-cgroup"]["readOnly"] is True
+
     def test_workers_address_the_in_release_server(self):
         docs = render("--set", "worker.enabled=true")
         env = container_env(docs, "DaemonSet", "gpustack-worker")
@@ -2736,6 +2758,30 @@ class TestWorkerOperatorSettingsAccess:
     """The worker SA carries the server's operator-settings calls through the
     cluster proxy, so it must be able to read and patch ``gpustack.ai``
     Settings."""
+
+    def test_worker_can_evict_the_pods_it_creates(self):
+        """Without this, a replica that autoscaling removes could not leave."""
+        roles = [
+            d
+            for d in render("--set", "worker.enabled=true")
+            if d["kind"] in ("Role", "ClusterRole")
+        ]
+        # An aggregated ClusterRole takes its rules from other roles and lists none.
+        (evicts,) = [
+            role
+            for role in roles
+            if any(
+                "pods/eviction" in rule.get("resources", [])
+                for rule in role.get("rules") or []
+            )
+        ]
+        verbs = {
+            resource: set(rule["verbs"])
+            for rule in evicts["rules"]
+            for resource in rule.get("resources", [])
+        }
+        assert verbs["pods/eviction"] == {"create"}
+        assert "create" in verbs["pods"]
 
     def test_worker_can_read_and_patch_settings(self):
         docs = render("--set", "worker.enabled=true")

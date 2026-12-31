@@ -743,6 +743,9 @@ def test_worker_backend_sets_preferred_index_for_vgpu_when_maintenance_present(
     )
     monkeypatch.setattr(backend_base, "get_model_instance_workloads", lambda _mi: None)
     monkeypatch.setattr(backend_base, "pod_log_labels", lambda *_args: {})
+    monkeypatch.setattr(
+        backend_base.InferenceServer, "_leave_unless_wanted", lambda self: None
+    )
 
     worker_with_maint = WorkerPublic.model_validate(
         {

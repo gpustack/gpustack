@@ -24,6 +24,7 @@ from gpustack.worker.motor_router_metrics import (
     add_motor_router_metric,
     has_motor_router_ingress_counter,
 )
+from gpustack.utils.engine_endpoints import local_engine_host, sleep_loopback_host
 from gpustack.utils.metrics import (
     get_builtin_metrics_config,
     get_runtime_metrics_config,
@@ -425,7 +426,7 @@ class RuntimeMetricsAggregator:
             return model_instance.backend_version
 
         api_endpoint = api_endpoint or (
-            f"{router_peer_url_host(model_instance.worker_ip)}:{_api_port(model_instance)}"
+            f"{router_peer_url_host(local_engine_host(model_instance))}:{_api_port(model_instance)}"
         )
         if api_endpoint != endpoint:
             # Version APIs belong to the API listener, which can use a different
@@ -577,15 +578,16 @@ class RuntimeMetricsAggregator:
                         mi.pid,
                         mi.spec_digest,
                     )
-                endpoint = (
-                    f"{router_peer_url_host(self._worker.ip)}:{source.metrics_port}"
-                )
+                host = (
+                    sleep_loopback_host(mi) if mi.worker_id == worker_id else None
+                ) or self._worker.ip
+                endpoint = f"{router_peer_url_host(host)}:{source.metrics_port}"
                 if endpoint in conflicting:
                     continue
                 context = _RuntimeMetricsEndpoint(
                     mi,
                     source,
-                    self._worker.ip,
+                    host,
                     self._worker.name,
                     runtime,
                     runtime_family,

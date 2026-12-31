@@ -3,6 +3,7 @@ import shlex
 from collections import defaultdict
 from copy import copy
 from dataclasses import replace
+from math import prod
 from typing import (
     AbstractSet,
     Dict,
@@ -385,7 +386,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._vram_claim = 0
         self._ram_claim = 0
         self._offloaded_ram = 0
-        self._matched_workers: List[Worker] = []
         self._messages = []
         self._event_collector = EventCollector(self._model, logger)
 
@@ -467,12 +467,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         ):
             self._model = _project_standalone_command_parallelism(self._model)
 
-        world_size, strategies = self.get_world_size_from_backend_parameters(
-            self._model
-        )
-        self._set_gpu_count(world_size, strategies)
+        parallelism = self._parallelism_gpu_sizes(self._model)
+        world_size = prod(parallelism.values()) if parallelism else None
+        self._set_gpu_count(world_size, list(parallelism))
         self._manual_count_override = (
             world_size is not None and self._gpu_count != world_size
+        )
+        self._gpu_count_parallelism = (
+            {
+                {"num-gpus": "num-gpus", "tp-size": "TP"}.get(name, name.upper()): size
+                for name, size in parallelism.items()
+            }
+            if not self._manual_count_override
+            else {}
         )
 
     async def _init_model_parameters(self, workers: List[Worker]):
@@ -488,14 +495,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         return not language_only
 
-    @staticmethod
+    @classmethod
     def get_world_size_from_backend_parameters(
+        cls,
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
+        sizes = cls._parallelism_gpu_sizes(model)
+        return (prod(sizes.values()), list(sizes)) if sizes else (None, None)
+
+    @staticmethod
+    def _parallelism_gpu_sizes(model: Model) -> Dict[str, int]:
         if is_image_or_video_model(model):
             width, strategy = sglang_diffusion_width((), model.backend_parameters)
             if width is not None and strategy is not None:
-                return width, [strategy]
+                return {strategy: width}
         tp = find_last_int_parameter(model.backend_parameters, _TP_OPTIONS)
         pp = find_last_int_parameter(model.backend_parameters, _PP_OPTIONS)
         dp = find_last_int_parameter(model.backend_parameters, _DP_OPTIONS)
@@ -515,22 +528,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 else ranks // (attention_dp or 1)
             )
 
-        if tp or pp or dp:
-            world_size = 1
-            strategies = []
-            if tp:
-                strategies.append("tp")
-                world_size *= tp
-            if pp:
-                strategies.append("pp")
-                world_size *= pp
-            if dp:
-                strategies.append("dp")
-                world_size *= dp
-
-            return world_size, strategies
-
-        return None, None
+        return {
+            name: size for name, size in (("tp", tp), ("pp", pp), ("dp", dp)) if size
+        }
 
     def _get_nnodes(self) -> Optional[int]:
         nnodes = find_last_parameter(self._model.backend_parameters, ["nnodes"])
@@ -781,9 +781,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
     def _set_messages(self):
         """Set scheduling messages for SGLang."""
-        if self._messages:
-            return
-
         event_messages = {
             EVENT_ACTION_DEFAULT: "",
             EVENT_ACTION_MANUAL_MULTI: "",
@@ -820,45 +817,28 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             fractions_by_capacity=self._fractions_by_capacity,
         )
 
-        self._messages.append(messages)
+        self._add_message(messages)
 
     def _add_message(self, message: str):
         # Several GPU sets can be rejected for the same reason.
         if message not in self._messages:
             self._messages.append(message)
 
-    def _gpu_count_shortfall(self) -> Optional[str]:
-        """Check the reported inventory before runtime memory excludes devices."""
-        if (
-            self._is_diffusion
-            or self._selected_gpu_workers
-            or (self._gpu_count or 0) <= 1
-        ):
-            return None
-        distributed = self._model.distributed_inference_across_workers
-        groups = group_workers_by_gpu_type(self._matched_workers)
-        reported = 0
-        for group in groups.values():
-            counts = [_worker_gpu_count(worker) for worker in group]
-            reported = max(reported, sum(counts) if distributed else max(counts))
-        if not 0 < reported < self._gpu_count:
-            return None
-        requirement = f"SGLang requires {self._gpu_count} GPUs per replica"
-        same_type = " of the same type" if len(groups) > 1 else ""
-        if not distributed:
-            return (
-                f"{requirement} on a single worker, but no matching worker "
-                f"reports more than {reported}{same_type}."
-            )
-        return f"{requirement}, but the matching workers report only {reported}{same_type}."
-
     def get_messages(self) -> List[str]:
-        # GroupCapacity collects get_notes() from individual Worker probes.
-        # Only the final placement can describe the whole matching fleet.
-        messages = self._with_blocked_gpus(self._messages)
-        if messages and (shortfall := self._gpu_count_shortfall()):
-            return [f"{ListMessageBuilder(shortfall)}\n", *messages]
-        return messages
+        shortfall = self._get_gpu_count_messages(
+            self._gpu_count,
+            self._gpu_count_parallelism,
+            allow_distributed=bool(
+                (
+                    self._selected_gpu_workers
+                    or self._model.distributed_inference_across_workers
+                )
+                and not self._is_diffusion
+                and self._get_nnodes() != 1
+                and not self._requires_local_publishers
+            ),
+        )
+        return [*shortfall, *self._with_blocked_gpus(self._messages)]
 
     def get_notes(self) -> List[str]:
         return self._messages
@@ -872,6 +852,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         # Initialize model parameters.
         await self._init_model_parameters(workers)
+        self._record_gpu_count_workers(workers)
 
         lookup_estimate = LookupTableEstimate()
         if self._is_diffusion:
@@ -879,7 +860,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._model, self._config.huggingface_token, workers
             )
         else:
-            self._matched_workers = workers
             workers = self.cal_mem_fraction_static(workers)
             if not workers:
                 self._set_messages()
@@ -978,7 +958,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                             self._usable_vram_per_gpu(candidate), default=None
                         )
                     candidate.pretrained_config = self._pretrained_config
-                return self._prefer_manual_candidates(candidates)
+                candidates = self._prefer_manual_candidates(candidates)
+                self._record_gpu_count_result(candidates)
+                return candidates
 
         self._set_messages()
         return []
@@ -2093,7 +2075,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._worker_ram_fits(worker, {}, gpu_type):
             return []
 
-        if not worker.status.gpu_devices:
+        if not worker.status or not worker.status.gpu_devices:
             return []
 
         for _, gpu in enumerate(worker.status.gpu_devices):
@@ -2189,33 +2171,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     )
                 )
                 candidates.extend(worker_candidates)
-
-        if (
-            not candidates
-            and self._is_diffusion
-            and self._gpu_count
-            and self._gpu_count > 1
-        ):
-            max_worker_gpus = max(
-                (
-                    len(worker.status.gpu_devices or []) if worker.status else 0
-                    for workers_of_type in workers_by_gpu_type.values()
-                    for worker in workers_of_type
-                ),
-                default=0,
-            )
-            if max_worker_gpus < self._gpu_count:
-                self._event_collector.add(
-                    EventLevelEnum.INFO,
-                    EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU,
-                    str(
-                        ListMessageBuilder(
-                            f"SGLang Diffusion requires {self._gpu_count} GPUs on a "
-                            f"single worker, but the largest available worker has "
-                            f"{max_worker_gpus}."
-                        )
-                    ),
-                )
 
         return candidates
 

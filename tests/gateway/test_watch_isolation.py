@@ -515,6 +515,9 @@ class TestEnsure:
             "ensure_watch_isolation_resources",
         ):
             monkeypatch.setattr(gateway, name, AsyncMock())
+        monkeypatch.setattr(
+            gateway, "ensure_internal_headers_filter", AsyncMock(return_value=True)
+        )
         monkeypatch.setattr(gateway, "get_async_k8s_config", lambda cfg: None)
         monkeypatch.setattr(gateway.k8s_client, "ApiClient", lambda **kw: MagicMock())
 

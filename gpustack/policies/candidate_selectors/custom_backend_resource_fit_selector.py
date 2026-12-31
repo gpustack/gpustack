@@ -205,7 +205,13 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         return max(self._vram_claim, int(total * self._whole_card_fraction))
 
     def get_messages(self) -> List[str]:
-        """Get scheduling messages."""
+        if self._cpu_only:
+            return self.get_notes()
+        return self.get_notes() + self._get_gpu_count_messages(
+            self._gpu_count, {}, allow_distributed=False
+        )
+
+    def get_notes(self) -> List[str]:
         return self._messages
 
     def _should_check_vision_tp_divisibility(self) -> bool:
@@ -259,6 +265,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
             self._vram_claim = 0
             self._ram_claim = ROUTER_DEFAULT_MEMORY
         else:
+            self._record_gpu_count_workers(workers)
             # Estimate VRAM requirements using actual model weight
             self._vram_claim = await estimate_model_vram(
                 self._model, self._config.huggingface_token, workers
@@ -327,6 +334,7 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
 
             candidates = candidate_func(workers)
             if candidates:
+                self._record_gpu_count_result(candidates)
                 # Prepare diagnostic messages for the user
                 self._set_messages()
                 return candidates

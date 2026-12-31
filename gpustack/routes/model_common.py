@@ -1,6 +1,17 @@
 from enum import Enum
 from typing import Any, List, Optional, Union
-from sqlalchemy import String, and_, bindparam, cast, literal, or_
+from sqlalchemy import JSON as GenericJSON
+from sqlalchemy import (
+    String,
+    and_,
+    bindparam,
+    case,
+    cast,
+    literal,
+    not_,
+    or_,
+    type_coerce,
+)
 from sqlmodel import func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.mysql import JSON
@@ -115,6 +126,89 @@ def model_state_stream_filter(
     if state == ModelStateFilterEnum.NOT_READY:
         return not is_ready and total > 0
     return True
+
+
+class ScalingModeFilterEnum(str, Enum):
+    """Values of the ``?scaling_mode=`` list filter: who sets the replica count.
+
+    ``autoscaling`` includes the deployments on which it is paused.
+    """
+
+    MANUAL = "manual"
+    SCHEDULED = "scheduled"
+    AUTOSCALING = "autoscaling"
+    AUTOSCALING_PAUSED = "autoscaling_paused"
+
+
+def _is_set(column, key: str):
+    """SQL for a true flag of a JSON object, false when the object is missing."""
+    document = type_coerce(column, GenericJSON)
+    # A field that was never set is stored as a JSON null. openGauss refuses to
+    # look into anything but an object, where the others return NULL. Trim
+    # leading whitespace so a hand-formatted JSON object still matches.
+    is_object = func.ltrim(cast(document, String)).like("{%")
+    value = case((is_object, cast(document[key].as_string(), String(8))))
+    # SQLite has no JSON booleans and returns a number. An empty string is NULL on
+    # openGauss, and the negation of the filter would then match no row.
+    return func.coalesce(value, "false").in_(["true", "1"])
+
+
+def scaling_mode_condition(mode: Optional[ScalingModeFilterEnum]):
+    """SQL condition for ``GET /v2/models?scaling_mode=``."""
+    if mode is None:
+        return None
+    autoscaled = _is_set(Model.autoscaling_policy, "enabled")
+    scheduled = _is_set(Model.scaling_schedule, "enabled")
+    if mode == ScalingModeFilterEnum.AUTOSCALING:
+        return autoscaled
+    if mode == ScalingModeFilterEnum.AUTOSCALING_PAUSED:
+        return and_(autoscaled, _is_set(Model.autoscaling_policy, "paused"))
+    if mode == ScalingModeFilterEnum.SCHEDULED:
+        # Beside autoscaling a schedule is only a floor.
+        return and_(scheduled, not_(autoscaled))
+    return and_(not_(autoscaled), not_(scheduled))
+
+
+def scaling_mode_stream_filter(
+    data: Any, mode: Optional[ScalingModeFilterEnum]
+) -> bool:
+    """Python-side mirror of :func:`scaling_mode_condition` for watch streams."""
+    # An ID-only DELETED event has neither field and has to get through.
+    if mode is None or not hasattr(data, "autoscaling_policy"):
+        return True
+    policy, schedule = data.autoscaling_policy, data.scaling_schedule
+    autoscaled = policy is not None and policy.enabled
+    scheduled = schedule is not None and schedule.enabled
+    return {
+        ScalingModeFilterEnum.AUTOSCALING: autoscaled,
+        ScalingModeFilterEnum.AUTOSCALING_PAUSED: autoscaled and policy.paused,
+        ScalingModeFilterEnum.SCHEDULED: scheduled and not autoscaled,
+        ScalingModeFilterEnum.MANUAL: not autoscaled and not scheduled,
+    }[mode]
+
+
+class RunModeFilterEnum(str, Enum):
+    """Values of the ``?run_mode=`` list filter: whose GPUs a deployment uses."""
+
+    STANDARD = "standard"
+    POOL = "pool"
+
+
+def run_mode_condition(mode: Optional[RunModeFilterEnum]):
+    """SQL condition for ``GET /v2/models?run_mode=``."""
+    if mode is None:
+        return None
+    if mode == RunModeFilterEnum.POOL:
+        return Model.resource_pool_id.is_not(None)
+    return Model.resource_pool_id.is_(None)
+
+
+def run_mode_stream_filter(data: Any, mode: Optional[RunModeFilterEnum]) -> bool:
+    """Python-side mirror of :func:`run_mode_condition` for watch streams."""
+    # An ID-only DELETED event lacks the field and has to get through.
+    if mode is None or not hasattr(data, "resource_pool_id"):
+        return True
+    return (data.resource_pool_id is not None) == (mode == RunModeFilterEnum.POOL)
 
 
 def state_stream_filter(

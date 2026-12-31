@@ -21,7 +21,7 @@ from gpustack.schemas.models import (
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
 )
-from gpustack.worker.backends import custom
+from gpustack.worker.backends import base, custom
 from tests.utils.model import new_model_instance
 
 GIB = 1024**3
@@ -107,6 +107,9 @@ def expected_resources(frontend, request):
 
 def capture_workload(monkeypatch, backend, env=None):
     plans = []
+    if not hasattr(backend, "_clientset"):
+        backend._clientset = MagicMock()
+    backend._clientset.model_instances.get.return_value = backend._model_instance
     monkeypatch.setattr(custom, "create_workload", plans.append)
     if env is None:
         env = {
@@ -129,7 +132,12 @@ def test_frontend_plan_uses_ram_default_and_explicit_resource_overrides(
 ):
     # Even a stale instance binding cannot turn this service into a GPU request.
     frontend._model_instance.gpu_indexes = [0]
+    monkeypatch.setattr(base, "_is_kubernetes_deployer", lambda: True)
     plan = capture_workload(monkeypatch, frontend)
+    assert not {
+        base.REQUIRED_ACCELERATOR_ANNOTATION,
+        base.REQUIRED_ACCELERATOR_INDEX,
+    }.intersection(plan.annotations or {})
     assert plan.instance_type is None
     container = plan.containers[0]
     assert container.resources == expected_resources
@@ -261,6 +269,10 @@ def test_kubernetes_conversion_requests_no_gpu_resource(
     }
     assert container.security_context.privileged
     assert not any("instance-type" in key for key in pod.metadata.labels)
+    assert not {
+        "device.gpustack.ai/accelerator.required-id",
+        "device.gpustack.ai/accelerator.required-index",
+    }.intersection(pod.metadata.annotations or {})
     env = {item.name: item.value for item in container.env}
     assert env["CUDA_VISIBLE_DEVICES"] == "-1"
     assert env["NVIDIA_VISIBLE_DEVICES"] == "all"

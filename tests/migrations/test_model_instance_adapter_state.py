@@ -10,7 +10,12 @@ from alembic.script import ScriptDirectory
 TABLE = 'model_instances'
 LEGACY = 'motor_membership_state'
 ADAPTER = 'adapter_state'
-UNSET_FIELDS = {'pd_revision_id': None, 'scheduler_validation_result': None}
+UNSET_FIELDS = {
+    'pd_revision_id': None,
+    'scheduler_validation_result': None,
+    'boot_id': None,
+    'sleep_status': None,
+}
 
 
 @pytest.fixture

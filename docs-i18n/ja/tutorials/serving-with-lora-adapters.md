@@ -126,6 +126,10 @@ LoRA のサポートにはバックエンドごとの違いがあります。
 
 GPUStack が自動注入するため、通常は `Backend Parameters` への再指定は不要です。`maxLoraRank` を増やすなどデフォルトを上書きする場合のみ、`Advanced` → `Backend Parameters` に追加します。
 
+!!! note
+
+    vLLM では、`Backend Parameters` で `--lora-modules` を指定すると、`LoRA Adapters` のリスト全体が置き換わります。提供するアダプターをすべて新しいリストに含めてください。明示的に指定しない限り、GPUStack は `--max-loras` と `--max-lora-rank` を設定しません。[vLLM 0.35.0](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/#max-lora-rank) のランク上限のデフォルト値は 16 です。ランクが 16 を超えるアダプターがある場合は、`--max-lora-rank` に、すべてのアダプターの最大ランク以上で vLLM がサポートする値を明示的に指定してください。
+
 すべての詳細と制限は、各バックエンドの公式ドキュメントをご覧ください。
 
 - vLLM：[LoRA アダプター](https://docs.vllm.ai/en/stable/features/lora/)

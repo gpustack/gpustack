@@ -104,9 +104,11 @@ def _capture_observable_engine_launch(
     model_env=None,
     image_override=None,
     version_override=None,
+    version_configs=None,
     backend_version_image=None,
     independent_backend=None,
     run_command=None,
+    mounted_loras=None,
     entrypoint=None,
     device_info=None,
     local_trace_proxy=False,
@@ -129,7 +131,7 @@ def _capture_observable_engine_launch(
             headers={"Authorization": "Bearer worker-key"}
         )
     effective_version = version_override or version
-    version_configs = {}
+    version_configs = dict(version_configs or {})
     if entrypoint or backend_version_image:
         version_configs[effective_version] = VersionConfig(
             image_name=backend_version_image,
@@ -142,7 +144,7 @@ def _capture_observable_engine_launch(
             default_version=effective_version,
             version_configs=VersionConfigDict(root=version_configs),
         )
-        if run_command or entrypoint or backend_version_image
+        if run_command or version_configs
         else None
     )
     server._model_path = "/models/llm"
@@ -150,6 +152,7 @@ def _capture_observable_engine_launch(
     instance = new_model_instance(1, "llm-1", 1, worker_id=1, gpu_indexes=[0])
     instance.port = 40000
     instance.ports = [40000]
+    instance.mounted_loras = mounted_loras
     server._model_instance = instance
     server._model = new_model(
         1,
@@ -2421,6 +2424,72 @@ def test_set_cache_env_respects_user_override(
     assert not (tmp_path / subdirectory).exists()
 
 
+@pytest.mark.parametrize("backend_class, variable, subdirectory", CACHE_ENV_BACKENDS)
+def test_set_cache_env_keeps_the_value_set_on_the_worker(
+    tmp_path, monkeypatch, backend_class, variable, subdirectory
+):
+    monkeypatch.setenv(variable, "/fast-disk/cache")
+    backend = backend_class.__new__(backend_class)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    env = {}
+    backend._set_cache_env(env, variable, subdirectory)
+
+    assert env == {variable: "/fast-disk/cache"}
+    assert not (tmp_path / subdirectory).exists()
+
+
+@pytest.mark.parametrize(
+    "env, obstacle",
+    [
+        ({}, "file"),
+        ({}, "read-only"),
+        ({"GPUSTACK_MODEL_RUNTIME_UID": "999999"}, None),
+    ],
+)
+def test_set_cache_env_leaves_out_an_unusable_directory(
+    tmp_path, monkeypatch, caplog, env, obstacle
+):
+    """The engine must start without a cache rather than not at all."""
+    if obstacle == "file":
+        (tmp_path / "vllm").write_text("")
+    if obstacle == "read-only":
+        monkeypatch.setattr("os.access", lambda *_: False)
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    given = dict(env)
+    backend._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+
+    assert env == given
+    assert "VLLM_CACHE_ROOT will not be set" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "mirrored, in_container, mounted",
+    [(False, False, True), (False, True, False), (True, True, False)],
+)
+def test_compile_cache_is_mounted_for_a_worker_on_the_host(
+    tmp_path, monkeypatch, mirrored, in_container, mounted
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", mirrored
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base._in_container", lambda: in_container
+    )
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._model_path = "/models/qwen/model"
+    backend._model = types.SimpleNamespace(volume_mounts=None)
+    backend._pd_injection = lambda: None
+
+    backend._set_cache_env({}, "VLLM_CACHE_ROOT", "vllm")
+    paths = [m.path for m in backend._get_configured_mounts()]
+
+    assert (str(tmp_path / "vllm") in paths) is mounted
+
+
 def _vllm_backend_with_kv_cache(
     extended_kv_cache,
     cache_config=None,
@@ -4029,6 +4098,242 @@ def test_read_lora_max_rank_missing_or_broken_returns_none(tmp_path):
     no_rank = _write_adapter_config(tmp_path / "no_rank", {"base_model_name": "x"})
     assert read_lora_max_rank([missing, str(broken), no_rank]) is None
     assert read_lora_max_rank([None, ""]) is None
+
+
+@pytest.mark.parametrize(
+    "parameters,expected",
+    [
+        (["--lora-modules=custom=/custom"], ["--lora-modules=custom=/custom"]),
+        (
+            ["--lora_modules first=/first second=/second"],
+            ["--lora_modules", "first=/first", "second=/second"],
+        ),
+        (
+            ["--lora-modules", '{"name": "custom", "path": "/a --disable-lora"}'],
+            ["--lora-modules", '{"name": "custom", "path": "/a --disable-lora"}'],
+        ),
+        (
+            ["--lora-modules a=/a --max-lora-rank=64 --max-loras 2"],
+            ["--lora-modules", "a=/a", "--max-lora-rank=64", "--max-loras", "2"],
+        ),
+        (
+            ["--lora-modules a=/a --enable-lora-bias"],
+            ["--lora-modules", "a=/a", "--enable-lora-bias"],
+        ),
+    ],
+)
+def test_vllm_lora_modules_override(tmp_path, monkeypatch, parameters, expected):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm.read_lora_max_rank",
+        lambda paths: pytest.fail("An override must not read managed adapter ranks"),
+    )
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        parameters=parameters,
+    )
+    arguments = launch["command_args"]
+    assert arguments.count("--enable-lora") == 1
+    start = arguments.index(expected[0])
+    assert arguments[start : start + len(expected)] == expected
+    other_args = arguments[:start] + arguments[start + len(expected) :]
+    assert [arg for arg in other_args if "lora" in arg] == ["--enable-lora"]
+    assert not any("/managed" in arg for arg in arguments)
+
+
+@pytest.mark.parametrize("in_command", [False, True])
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--enable-lora",
+        "--disable-lora",
+        "--no-enable-lora",
+        "--enable_lora=false",
+        "--disable_lora",
+        "--no_enable_lora",
+    ],
+)
+def test_vllm_lora_override_respects_explicit_flag(tmp_path, in_command, flag):
+    modules = "--lora-modules=custom=/custom"
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        run_command=f"/models/llm {flag}" if in_command else None,
+        parameters=[modules] if in_command else [flag, modules],
+    )
+    assert [arg for arg in launch["command_args"] if "lora" in arg] == [flag, modules]
+
+
+@pytest.mark.parametrize(
+    "entrypoint,expected_flags",
+    [
+        ("vllm serve --no-enable-lora", ["--no-enable-lora"]),
+        ("vllm serve --no_enable_lora", ["--no_enable_lora"]),
+        ("vllm serve --enable-lora", ["--enable-lora"]),
+        ("vllm serve --enable-lora-bias", ["--enable-lora-bias", "--enable-lora"]),
+        ("vllm serve", ["--enable-lora"]),
+    ],
+)
+def test_vllm_lora_override_version_entrypoint(tmp_path, entrypoint, expected_flags):
+    modules = ["--lora-modules", '{"name": "custom", "path": "/custom"}']
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        parameters=modules,
+        version_override="0.32.0",
+        version_configs={
+            "0.32.0": VersionConfig(entrypoint=entrypoint),
+            "0.31.0": VersionConfig(entrypoint="vllm serve --disable-lora"),
+        },
+    )
+    argv, args = InferenceServer._override_entrypoint(
+        launch["command"], launch["command_args"], launch["command_script"]
+    )
+    assert args is None
+    assert argv[: len(launch["command"])] == shlex.split(entrypoint)
+    assert [arg for arg in argv if "lora" in arg] == [*expected_flags, modules[0]]
+    assert _arg_value(argv, modules[0]) == modules[1]
+    assert not any("/managed" in arg for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "mode,headless",
+    [
+        ("external", False),
+        ("hybrid", False),
+        ("hybrid", True),
+        ("multi_port_external", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "flag,run_command,extra,expected",
+    [
+        ("--enable-lora", "vllm serve /models/llm", [], "--enable-lora"),
+        ("--no_enable_lora", "vllm serve /models/llm", [], "--enable-lora"),
+        ("--no_enable_lora", "/models/llm", [], "--no-enable-lora"),
+        ("--enable-lora", "/models/llm", [], "--enable-lora"),
+        (
+            "--enable-lora",
+            "vllm serve /models/llm --no-enable-lora",
+            [],
+            "--no-enable-lora",
+        ),
+        (
+            "--enable-lora",
+            "vllm serve /models/llm",
+            ["--disable-lora", "--max-loras=2", "--max-lora-rank=64"],
+            "--disable-lora",
+        ),
+    ],
+)
+def test_managed_vllm_lora_override_entrypoint(
+    monkeypatch, mode, headless, flag, run_command, extra, expected
+):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm.read_lora_max_rank",
+        lambda paths: pytest.fail("An override must not read managed adapter ranks"),
+    )
+    backend, plan = _external_backend()
+    mi = backend._model_instance
+    mi.gpu_indexes = [1, 3, 5, 7]
+    mi.mounted_loras = [_lora("llm:managed", "/managed")]
+    mi.named_ports["_vllm_external_api"] = PortBand(
+        base=40000, count=1 if mode == "hybrid" else 2
+    )
+    mi.named_ports["_vllm_multi_port_external_supervisor"] = PortBand(base=40030)
+    if headless:
+        mi.worker_ip = backend._worker.ip
+        backend._worker = types.SimpleNamespace(id=8, ip="10.0.0.8")
+        mi.distributed_servers.subordinate_workers = [
+            ModelInstanceSubordinateWorker(
+                worker_id=8, worker_ip="10.0.0.8", gpu_indexes=mi.gpu_indexes
+            )
+        ]
+        mi.named_ports["_vllm_external_store"] = PortBand(base=40100)
+    modules = [
+        "--lora-modules",
+        '{"name": "custom", "path": "/custom"}',
+        '{"name": "second", "path": "/second"}',
+    ]
+    backend._model_path = "/models/llm"
+    backend._model = new_model(
+        1,
+        "llm",
+        huggingface_repo_id="org/llm",
+        backend=BackendEnum.VLLM,
+        backend_version="0.32.0",
+        run_command=run_command,
+        backend_parameters=[
+            f'--data-parallel-{mode.replace("_", "-")}-lb',
+            *(["--dp=1", "--tp=8"] if headless else ["--dp=2", "--tp=2"]),
+            *modules,
+            *extra,
+        ],
+    )
+    backend.inference_backend = InferenceBackend(
+        backend_name=BackendEnum.VLLM,
+        version_configs=VersionConfigDict(
+            root={"0.32.0": VersionConfig(entrypoint=f"vllm serve {flag}")}
+        ),
+    )
+    command = backend._get_configured_entrypoint()
+    assert command == ["vllm", "serve", flag]
+    arguments, _ = backend._build_command_args(40000, False, entrypoint=command)
+    configure = getattr(backend, f"_configure_{mode}_workload")
+    configure(plan, command, arguments)
+    container = plan.containers[0]
+    if mode == "external" or headless:
+        tasks = next(
+            f.content for f in container.files if f.path.endswith("tasks.json")
+        )
+        commands = [task["argv"] for task in json.loads(tasks)["tasks"]]
+    else:
+        commands = [container.execution.command + (container.execution.args or [])]
+    assert len(commands) == (2 if mode == "external" else 1)
+    counts = [argv.count("--enable-lora") for argv in commands]
+    assert counts == [int(expected == "--enable-lora")] * len(commands)
+    for argv in commands:
+        assert argv.count("serve") == 1
+        start = argv.index("--lora-modules")
+        assert argv[start : start + len(modules)] == modules
+        assert not any("/managed" in arg for arg in argv)
+        limits = [arg for arg in extra if arg.startswith("--max-lora")]
+        options = [arg for arg in argv if arg.startswith("--") and "lora" in arg]
+        assert sorted(options) == sorted([expected, "--lora-modules", *limits])
+
+
+def test_vllm_lora_modules_without_mounts(tmp_path):
+    modules = "--lora-modules=custom=/custom"
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, "vllm", parameters=[modules]
+    )
+    assert [arg for arg in launch["command_args"] if "lora" in arg] == [modules]
+
+
+@pytest.mark.parametrize(
+    "run_command", [None, "/models/llm --lora-modules custom=/custom"]
+)
+def test_vllm_mounted_lora_defaults(tmp_path, run_command):
+    adapter = _write_adapter_config(tmp_path / "managed", {"r": 64})
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", adapter)],
+        run_command=run_command,
+    )
+    arguments = launch["command_args"]
+    assert arguments.count("--enable-lora") == 1
+    assert arguments.count("--lora-modules") == 1
+    assert _arg_value(arguments, "--max-loras") == "1"
+    assert _arg_value(arguments, "--max-lora-rank") == "64"
+    module = _arg_value(arguments, "--lora-modules")
+    if run_command:
+        assert module == "custom=/custom"
+    else:
+        assert json.loads(module)["path"] == adapter
 
 
 def test_vllm_injects_max_lora_rank(tmp_path):
@@ -7779,13 +8084,19 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
     monkeypatch.setattr(
         base_module, 'transform_workload_plan', lambda config, plan, registry: plan
     )
+    asked = []
+    monkeypatch.setattr(
+        _StubServer, '_leave_unless_wanted', lambda self: asked.append(1)
+    )
     cpu = WorkloadPlan(name='smg', containers=[])
     engine = WorkloadPlan(name='engine', containers=[])
     assert (
         backend._transform_workload_plan(cpu, accelerator_free=True).instance_type
         is None
     )
+    assert asked == [], 'only what takes a GPU has to be wanted still'
     assert backend._transform_workload_plan(engine).instance_type == 'gpu-instance-type'
+    assert asked == [1]
 
 
 @pytest.mark.parametrize(
@@ -9214,3 +9525,145 @@ def test_sglang_worker_rechecks_resolved_version_with_server_mode(config, caplog
         backend._model_instance.scheduler_validation_result = decision
         with pytest.raises(ValueError, match="0.5.22"):
             backend._start()
+
+
+@pytest.mark.parametrize(
+    "backend, version, devices, params, distributed, disabled, expected",
+    [
+        ("vllm", "0.35.0", ["cann"], [], False, False, True),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann", "cann"],
+            ["--tensor-parallel-size=2"],
+            False,
+            False,
+            True,
+        ),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann", "cann"],
+            ["--pipeline-parallel-size=2"],
+            False,
+            False,
+            True,
+        ),
+        ("vllm", "0.35.0", ["cann", "cann"], [], True, False, False),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann"],
+            ["--additional-config.weight_nz_mode=1"],
+            False,
+            False,
+            False,
+        ),
+        ("vllm", "0.35.0", ["cann"], [], False, True, False),
+        ("sglang", "0.5.22", ["cann"], [], False, False, False),
+        ("vllm", "0.35.0", ["rocm"], [], False, False, False),
+        ("vllm", "0.35.0", ["cuda"], [], False, False, True),
+    ],
+)
+def test_standard_native_sleep_supports_ascend_vllm(
+    backend, version, devices, params, distributed, disabled, expected
+):
+    from gpustack.schemas.autoscaling import AutoscalingPolicy, AutoscalingSleep
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    backend_class = VLLMServer if backend == "vllm" else SGLangServer
+    engine = object.__new__(backend_class)
+    engine._model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        backend=BackendEnum.VLLM if backend == "vllm" else BackendEnum.SGLANG,
+        backend_version=version,
+        backend_parameters=params,
+        autoscaling_policy=AutoscalingPolicy(
+            enabled=True, sleep=AutoscalingSleep(enabled=True)
+        ),
+    )
+    engine._model_instance = new_model_instance(
+        1,
+        "m-1",
+        1,
+        worker_id=1,
+        gpu_indexes=list(range(len(devices))),
+        computed_resource_claim=ComputedResourceClaim(native_sleep_disabled=disabled),
+    )
+    if distributed:
+        engine._model_instance.distributed_servers = DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)]
+        )
+    engine._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(type=kind) for kind in devices
+    ]
+    assert engine._enable_native_sleep() is expected
+
+
+@pytest.mark.parametrize(
+    "mirrored,container", [(False, False), (True, True), (False, True)]
+)
+def test_ascend_compile_cache_persists_compatible_paths_and_mounts(
+    tmp_path,
+    monkeypatch,
+    mirrored,
+    container,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", mirrored
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base._in_container", lambda: container
+    )
+    backend = object.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._model_path = None
+    backend._model = types.SimpleNamespace(volume_mounts=None)
+    backend._pd_injection = lambda: None
+    backend._get_selected_gpu_devices = lambda: []
+    env = {}
+    backend._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+    backend._set_ascend_env(env)
+    targets = {
+        "VLLM_CACHE_ROOT": "vllm",
+        "TRITON_CACHE_DIR": "triton",
+        "ASCEND_CACHE_PATH": "ascend",
+        "TORCHAIR_CACHE_HOME": "torchair",
+    }
+    paths = {str(tmp_path / name) for name in targets.values()}
+    for key, name in targets.items():
+        assert env[key] == str(tmp_path / name)
+        assert (tmp_path / name).is_dir()
+    mounts = {item.path for item in backend._get_configured_mounts()}
+    assert mounts == (set() if mirrored or container else paths)
+
+
+def test_ascend_compile_cache_respects_overrides_and_checks_each_directory(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/worker/triton")
+    backend = object.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._get_selected_gpu_devices = lambda: []
+    checked = []
+
+    def writable(path, uid, gid):
+        checked.append((path, uid, gid))
+        return not path.endswith("/torchair")
+
+    monkeypatch.setattr("gpustack.worker.backends.base.writable_by", writable)
+    env = {
+        "ASCEND_CACHE_PATH": "/engine/ascend",
+        "GPUSTACK_MODEL_RUNTIME_UID": "101",
+        "GPUSTACK_MODEL_RUNTIME_GID": "102",
+    }
+    backend._set_ascend_env(env)
+    assert env["TRITON_CACHE_DIR"] == "/worker/triton"
+    assert env["ASCEND_CACHE_PATH"] == "/engine/ascend"
+    assert "TORCHAIR_CACHE_HOME" not in env
+    assert checked == [(str(tmp_path / "torchair"), 101, 102)]
+    assert not (tmp_path / "triton").exists()
+    assert not (tmp_path / "ascend").exists()

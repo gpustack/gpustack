@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten'",
@@ -131,6 +131,32 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/1a/cc/ac0bed8e562e7407fe55c3ba85a4dce86e6dbd8730887bd1e406a6c5c18a/alembic-1.18.5.tar.gz", hash = "sha256:1554982221dd17e9a749b53902407578eb305e453f71999e8c7f0a48389fff8e", size = 2060480, upload-time = "2026-06-25T15:20:54.888Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/96/78/5fe6dc3a3a5b2f5a2a4faef8bfe336d5fa049a38884ab3172e0098160c01/alembic-1.18.5-py3-none-any.whl", hash = "sha256:06d8ba9d04558022f5395e9317de03d270f3dced49cee01f89fe7a13c26f14bc", size = 264664, upload-time = "2026-06-25T15:20:56.673Z" },
+]
+
+[[package]]
+name = "allure-pytest"
+version = "2.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "allure-python-commons" },
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0b/36/5c129f5681dc6d6383da4461ffeb85284e5115be3fac6e4ffb454c4ee58e/allure_pytest-2.17.0.tar.gz", hash = "sha256:289e597f64047ee1491f6b9391819afa9286361cad9fb1d2abbe55d921fb7c35", size = 18548, upload-time = "2026-12-28T23:08:45.679Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b8/11/4d2ef460b005ea8dbb3069bd8223903d46abd762b9e03b57387762e5ee3d/allure_pytest-2.17.0-py3-none-any.whl", hash = "sha256:21c60aa2bc265c4408885bb5bb547dca40e281fb3966cfc47cf143d297c30889", size = 13006, upload-time = "2026-12-28T23:08:44.992Z" },
+]
+
+[[package]]
+name = "allure-python-commons"
+version = "2.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "attrs" },
+    { name = "pluggy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/48/40/f9eff4e77cf3be9aa3bccadae51bd4c87eecba47869693b82c6a5eabe85a/allure_python_commons-2.17.0.tar.gz", hash = "sha256:7fbcace8308604133041caa43e4b18456a5d2aece9d765f86d19fb34a70c6efe", size = 16419, upload-time = "2026-12-28T23:08:39.025Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a8/0d/6570d19938e1e1c43954697ef4e9d7b7e7fddee6e010854086a9d679974a/allure_python_commons-2.17.0-py3-none-any.whl", hash = "sha256:d77e176436409aeb8d4f47cffbb548b83f12074e0ff93308874e928cfc05dcdf", size = 17477, upload-time = "2026-12-28T23:08:38.083Z" },
 ]
 
 [[package]]
@@ -1091,6 +1117,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "allure-pytest" },
     { name = "black" },
     { name = "coverage", extra = ["toml"] },
     { name = "deptry" },
@@ -1110,6 +1137,7 @@ dev = [
     { name = "pillow" },
     { name = "pre-commit" },
     { name = "pytest" },
+    { name = "pytest-assume" },
     { name = "pytest-xdist" },
     { name = "shellcheck-py" },
     { name = "twine" },
@@ -1214,6 +1242,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "allure-pytest", specifier = ">=2.16.2" },
     { name = "black", specifier = ">=26.10.1" },
     { name = "coverage", extras = ["toml"], specifier = ">=7.5.1" },
     { name = "deptry", specifier = ">=0.16.1" },
@@ -1233,6 +1262,7 @@ dev = [
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "pre-commit", specifier = ">=3.7.1" },
     { name = "pytest", specifier = ">=8.2.0" },
+    { name = "pytest-assume", specifier = ">=2.4.3" },
     { name = "pytest-xdist", specifier = ">=3.9.0" },
     { name = "shellcheck-py", specifier = ">=0.10.0.1" },
     { name = "twine", specifier = ">=5.1.1" },
@@ -1417,8 +1447,8 @@ name = "httpcore2"
 version = "2.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "h11", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
-    { name = "truststore", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "h11" },
+    { name = "truststore" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cb/f3/1db7aa2bc2524062192bb0e0323969492d1883152a232fe36eea65f4e35c/httpcore2-2.13.1.tar.gz", hash = "sha256:e0aa977abe17e69a3b820a24542a6fa88702676d83880b8d194dcd18408e5103", size = 68071, upload-time = "2026-09-23T07:47:22.372Z" }
 wheels = [
@@ -1578,7 +1608,7 @@ name = "importlib-metadata"
 version = "9.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zipp", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "zipp" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a9/01/15bb152d77b21318514a96f43af312635eb2500c96b55398d020c93d86ea/importlib_metadata-9.0.0.tar.gz", hash = "sha256:a4f57ab599e6a2e3016d7595cfd72eb4661a5106e787a95bcc90c7105b831efc", size = 56405, upload-time = "2026-03-20T06:42:56.999Z" }
 wheels = [
@@ -3162,6 +3192,19 @@ wheels = [
 ]
 
 [[package]]
+name = "pytest-assume"
+version = "2.4.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+    { name = "six" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4a/95/28dcc584679367b15360e1b7b3167311f80cc735b8b2f5ecfa89b7319d10/pytest-assume-2.4.3.tar.gz", hash = "sha256:983e90537660fd7aa18bb554693523020272e7edeee3e40435593297bcc6347e", size = 8695, upload-time = "2021-06-24T17:13:00.321Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/5d/ecd54af3d3dc3f69e9cf527449a51bd5ca39cd47aaeab9a74e55603a9ce1/pytest_assume-2.4.3-py3-none-any.whl", hash = "sha256:09074220213b87cf1f400609701a44b75078b4e69588c7227e061ff9b3ecf54b", size = 5980, upload-time = "2021-06-24T17:12:59.186Z" },
+]
+
+[[package]]
 name = "pytest-asyncio"
 version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3584,8 +3627,8 @@ name = "secretstorage"
 version = "3.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cryptography", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
-    { name = "jeepney", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "cryptography" },
+    { name = "jeepney" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
 wheels = [
@@ -4135,7 +4178,7 @@ name = "wmi"
 version = "1.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pywin32", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "pywin32" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d4/66/6364deb0a03415f96c66803d8c4379f808f2401da3bdb183348487b10510/WMI-1.5.1.tar.gz", hash = "sha256:b6a6be5711b1b6c8d55bda7a8befd75c48c12b770b9d227d31c1737dbf0d40a6", size = 26254, upload-time = "2020-04-28T08:22:58.096Z" }
 wheels = [

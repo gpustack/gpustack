@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     SpeculativeAlgorithmEnum,
     SpeculativeConfig,
 )
+from gpustack.schemas.workers import WorkerStatus
 from tests.fixtures.workers.fixtures import (
     linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1,
     linux_nvidia_1_4090_24gx1,
@@ -712,7 +713,7 @@ async def test_reloaded_sglang_model_placement(
             assert candidate is None
             diagnostic = " ".join(messages)
             assert "requires 2 GPUs per replica" in diagnostic
-            assert "report only 1" in diagnostic
+            assert "provide only 1 eligible GPU" in diagnostic
         else:
             assert candidate is not None, messages
             assert not candidate.overcommit
@@ -740,19 +741,19 @@ async def test_reloaded_sglang_model_placement(
             True,
             [linux_nvidia_1_4090_24gx1(), linux_rocm_1_7800_16gx1()],
             2,
-            "only 1 of the same type",
+            "only 1 eligible GPU of the same type",
         ),
         (
             False,
             [linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1()],
             2,
-            "more than 1 of the same type",
+            "more than 1 eligible GPU of the same type",
         ),
         (
             True,
             [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
             3,
-            "report only 2",
+            "provide only 2 eligible GPUs",
         ),
     ],
 )
@@ -774,13 +775,143 @@ async def test_sglang_gpu_shortfall_respects_placement_constraints(
     )
     assert candidate is None
     diagnostic = " ".join(messages)
-    assert f"requires {pp} GPUs per replica" in diagnostic
+    assert f"requires {pp} GPUs per replica (TP=1, PP={pp})" in diagnostic
     assert reason in diagnostic
 
 
 @pytest.mark.asyncio
-async def test_sglang_runtime_vram_shortage_preserves_gpu_count(
+@pytest.mark.parametrize(
+    "params,devices,required,available,parallelism",
+    [
+        (["--tp=1"], 0, "1 GPU", "0 GPUs", "TP=1"),
+        (["--tp=1", "--pp-size=2"], 0, "2 GPUs", "0 GPUs", "TP=1, PP=2"),
+        (["--tp=1", "--pp-size=2"], 1, "2 GPUs", "1 GPU", "TP=1, PP=2"),
+        (
+            ["--tp=2", "--pp-size=1", "--dp-size=2"],
+            2,
+            "4 GPUs",
+            "2 GPUs",
+            "TP=2, PP=1, DP=2",
+        ),
+    ],
+)
+async def test_sglang_automatic_shortfall_includes_vram_diagnostics(
+    config, manual_sglang_metadata, params, devices, required, available, parallelism
+):
+    worker = linux_nvidia_5_a100_80gx2()
+    worker.status.gpu_devices = worker.status.gpu_devices[:devices]
+    model = make_model(backend=BackendEnum.SGLANG, backend_parameters=params)
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    assert await selector.select_candidates([worker]) == []
+
+    diagnostic = " ".join(selector.get_messages())
+    eligible_available = available.replace(" GPU", " eligible GPU")
+    assert f"requires {required} per replica ({parallelism})" in diagnostic
+    assert f"provide only {eligible_available}" in diagnostic
+    assert "GiB of VRAM" in diagnostic
+    assert f"provide only {eligible_available}" not in " ".join(selector.get_notes())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "empty_status", [WorkerStatus(), WorkerStatus(gpu_devices=[]), None]
+)
+@pytest.mark.parametrize(
+    "spare_pin,params,parallelism,layout_hint",
+    [
+        (False, ["--tp=1", "--pp-size=2"], "TP=1, PP=2", None),
+        (True, ["--tp=1", "--pp-size=2"], "TP=1, PP=2", "cannot fit 2 GPUs"),
+        (True, [], "gpus_per_replica=2", "needs 2 GPUs in an equal count per Worker"),
+    ],
+)
+async def test_sglang_manual_pool_shortfall_keeps_vram_diagnostics(
+    config,
+    manual_sglang_metadata,
+    empty_status,
+    spare_pin,
+    params,
+    parallelism,
+    layout_hint,
+):
+    worker_a = linux_nvidia_5_a100_80gx2().model_copy(update={"name": "A"})
+    worker_b = linux_nvidia_6_a100_80gx2().model_copy(
+        update={"name": "B", "status": empty_status}
+    )
+    worker_c = linux_nvidia_7_a100_80gx2().model_copy(update={"name": "C"})
+    gpu_ids = ["A:cuda:0", "B:cuda:0"]
+    if spare_pin:
+        gpu_ids.append("C:cuda:0")
+    model = make_model(
+        backend=BackendEnum.SGLANG,
+        backend_parameters=params,
+        gpu_ids=gpu_ids,
+        gpus_per_replica=2,
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    assert await selector.select_candidates([worker_a, worker_b]) == []
+
+    diagnostic = " ".join(selector.get_messages())
+    assert f"requires 2 GPUs per replica ({parallelism})" in diagnostic
+    assert "provide only 1 eligible GPU in the selected pool" in diagnostic
+    assert "Selected workers reporting no GPUs: B." in diagnostic
+    assert "GiB of VRAM" in diagnostic
+    if layout_hint:
+        assert layout_hint in diagnostic
+    assert "provide only 1 eligible GPU" not in " ".join(selector.get_notes())
+
+    if not spare_pin:
+        return
+
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    [candidate] = await selector.select_candidates([worker_a, worker_b, worker_c])
+    assert {candidate.worker.name, candidate.subordinate_workers[0].worker_name} == {
+        "A",
+        "C",
+    }
+    assert "provide only" not in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_sglang_manual_multi_worker_overcommit_is_not_a_gpu_shortfall(
     config, manual_sglang_metadata
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = new_model(
+        1,
+        "manual-multi-worker-overcommit",
+        replicas=2,
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=["--tp=1", "--pp-size=2", "--mem-fraction-static=0.5"],
+        distributed_inference_across_workers=False,
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{worker.name}:cuda:0" for worker in workers], gpus_per_replica=2
+        ),
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(100 << 30)},
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    assert await selector.select_candidates(workers) == []
+    diagnostic = "\n".join(selector.get_messages())
+    assert "Found 1 candidate" in diagnostic
+    assert "does not allow overcommit" in diagnostic
+    assert "requires 2 GPUs per replica" not in diagnostic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_sglang_runtime_vram_shortage_preserves_gpu_count(
+    config, manual_sglang_metadata, manual
 ):
     workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
     for worker in workers:
@@ -789,6 +920,7 @@ async def test_sglang_runtime_vram_shortage_preserves_gpu_count(
     model = make_model(
         backend=BackendEnum.SGLANG,
         backend_parameters=["--tp=1", "--pp-size=2", "--chunked-prefill-size=16384"],
+        gpu_ids=[f"{worker.name}:cuda:0" for worker in workers] if manual else None,
     )
     selector = SGLangResourceFitSelector(
         config, model, [], resource_view=ResourceView([])

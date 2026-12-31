@@ -70,6 +70,8 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.bus import Event
 from gpustack.schemas.models import (
+    EVICTION_REFUSED,
+    STOP_OBSTACLES,
     BackendEnum,
     DistributedServers,
     Model,
@@ -2503,10 +2505,23 @@ def _merge_legacy_stop_report(instance, ctx, report, current_worker):
             message="Stop confirmation does not match the current stop barrier"
         )
     servers = instance.distributed_servers.model_copy(deep=True)
+    if report.refused is not None:
+        return servers
     servers.legacy_stop.confirmed_worker_ids = sorted(
         set(guard.confirmed_worker_ids) | {worker.id}
     )
     return servers
+
+
+def _legacy_stop_fields(instance, ctx, report, current_worker):
+    servers = _merge_legacy_stop_report(instance, ctx, report, current_worker)
+    source = {"distributed_servers": servers}
+    if report.refused is not None:
+        message = report.refused
+        if not message.startswith(STOP_OBSTACLES):
+            message = f"{EVICTION_REFUSED}: {message}"
+        source["state_message"] = message
+    return source
 
 
 def _preserve_router_identity(
@@ -2601,6 +2616,24 @@ def _gpu_binding_fields_changed(stored, incoming) -> bool:
 def _restore_gpu_binding_fields(stored, target) -> None:
     for field in _GPU_BINDING_FIELDS:
         setattr(target, field, getattr(stored, field))
+
+
+def _take_over_start_without_sleep(target, reported) -> None:
+    """Note in the stored claim that the Worker starts a replica without the options
+    for sleep.
+
+    Only the Worker learns that the engine does not know them. It never turns them on,
+    so a report from before that does not take it back.
+    """
+    claim = target.computed_resource_claim
+    if claim is None or reported is None:
+        return
+    if claim.pool_sleep and reported.pool_sleep is False:
+        target.computed_resource_claim = claim.model_copy(update={"pool_sleep": False})
+    elif target.gpu_type == "cann" and reported.native_sleep_disabled is True:
+        target.computed_resource_claim = claim.model_copy(
+            update={"native_sleep_disabled": True}
+        )
 
 
 def _has_valid_rekey_devices(target) -> bool:
@@ -2942,7 +2975,10 @@ def _preserve_worker_binding_fields(
         and reporting_worker_id == instance.worker_id
         and _is_valid_gpu_type_selector_rekey(instance, update)
     ):
+        reported = update.computed_resource_claim
         _restore_gpu_binding_fields(instance, update)
+        if reporting_worker_id == instance.worker_id:
+            _take_over_start_without_sleep(update, reported)
 
     _preserve_subordinate_bindings(
         instance,
@@ -2995,6 +3031,9 @@ def _preserve_managed_fields(
             if reported is not None and reported != stored_value:
                 raise ConflictException(message=f"{label} is server-owned")
             setattr(update.distributed_servers, field, stored_value)
+        update.distributed_servers.stop_epoch = getattr(
+            instance.distributed_servers, "stop_epoch", None
+        )
     if (
         update.distributed_servers is not None
         and update.distributed_servers.stop_requested
@@ -3059,6 +3098,9 @@ def _preserve_managed_fields(
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
+        # A snapshot may be older than the drain, or than its end. The Server
+        # alone withdraws a replica and takes it back.
+        update.draining_since = instance.draining_since
         return
     # A legacy snapshot may omit the manifest. Preserve it even if the snapshot
     # carries distributed_servers=null or an old subordinate status list.
@@ -3290,8 +3332,14 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     if reported_state != ModelInstanceStateEnum.RUNNING:
         return {}
     # A subordinate's full snapshot includes the parent's state, but only
-    # the primary can confirm that the inference endpoint is serving.
-    if worker.id != instance.worker_id or instance.draining_since is not None:
+    # the primary can confirm that the inference endpoint is serving. A replica
+    # that drains does not come up again, but one whose Worker was away for a
+    # moment goes on answering what it has left.
+    ends = (
+        instance.draining_since is not None
+        and instance.state != ModelInstanceStateEnum.UNREACHABLE
+    )
+    if worker.id != instance.worker_id or ends:
         return {"state": instance.state, "state_message": instance.state_message}
     if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:
@@ -3327,6 +3375,27 @@ def _legacy_snapshot_readiness(instance, update, worker):
         instance, worker, update.state
     ).items():
         setattr(update, key, value)
+
+
+def _guard_sleep(instance: ModelInstance, source) -> None:
+    """Keep reports from changing whether an engine sleeps.
+
+    The Server alone puts engines to sleep and wakes them. A report that
+    changes a sleeping instance's state may only report container failure.
+    """
+    if isinstance(source, dict):
+        state = source.get("state", instance.state)
+        source.pop("sleep_status", None)
+    else:
+        state = source.state if "state" in source.model_fields_set else instance.state
+        source.sleep_status = instance.sleep_status
+    sleeping = instance.state == ModelInstanceStateEnum.SLEEPING
+    if state == instance.state or state is None:
+        return
+    if sleeping and state != ModelInstanceStateEnum.ERROR:
+        raise ConflictException(message="The Server wakes a sleeping instance")
+    if state == ModelInstanceStateEnum.SLEEPING:
+        raise ConflictException(message="The Server puts instances to sleep")
 
 
 async def _persist_instance_update(service, instance, source):
@@ -3493,11 +3562,9 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             ctx.user.id,
         )
     elif stop_report:
-        source = {
-            "distributed_servers": _merge_legacy_stop_report(
-                model_instance, ctx, model_instance_in, current_worker
-            )
-        }
+        source = _legacy_stop_fields(
+            model_instance, ctx, model_instance_in, current_worker
+        )
     elif member_report:
         if get_model_instance_workloads(model_instance) is not None:
             source = await _managed_report_fields(
@@ -3521,6 +3588,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             health_snapshot,
         )
     if not router_failure:
+        _guard_sleep(model_instance, source)
         await _preserve_model_config_snapshot(
             session, model_instance, model_instance_in, source, ctx
         )
@@ -3767,6 +3835,12 @@ async def _managed_report_fields(
             source["state"] = model_instance_in.state
         if model_instance_in.state_message is not None:
             source["state_message"] = model_instance_in.state_message
+    elif (
+        model_instance.draining_since is not None
+        and model_instance.distributed_servers.stop_requested
+        and (model_instance_in.state_message or "").startswith(STOP_OBSTACLES)
+    ):
+        source["state_message"] = model_instance_in.state_message
     return source
 
 

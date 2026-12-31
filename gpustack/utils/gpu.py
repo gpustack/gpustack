@@ -1,9 +1,10 @@
 import copy
 import re
 
-from typing import Tuple, Union, List, Callable
+from typing import Tuple, Union, List, Callable, Optional
 
 from gpustack.schemas.benchmark import GPUSnapshots
+from gpustack.schemas.models import GPUTypeSelector
 from gpustack.schemas.workers import GPUDeviceStatus, WorkerBase
 
 pattern = r"^(?P<worker_name>.+):(?P<device>[^:]+):(?P<gpu_index>\d+)$"
@@ -285,3 +286,21 @@ def summary_gpu_snapshots(gpu_snapshots: GPUSnapshots) -> Tuple[str, str]:
     )
     gpu_vendor_summary = ", ".join(sorted(set(gpu_vendors)))
     return gpu_summary, gpu_vendor_summary
+
+
+def is_whole_card_claim(selector: Optional[GPUTypeSelector]) -> bool:
+    """Whether this `gpu_type_selector` asks for entire cards.
+
+    All three slicing dimensions at rest: no partition profile, and both
+    percentages zero or unset. This is the same condition
+    `VGPUResourceFitSelector._get_slice_vram` uses to return the full card
+    VRAM, kept as a function so the factory and the selector cannot disagree
+    about which mode they are in.
+    """
+    if selector is None:
+        return False
+    if selector.accelerator_partitioned_profile:
+        return False
+    memory = selector.accelerator_sliced_memory_percentage or 0
+    cores = selector.accelerator_sliced_cores_percentage or 0
+    return memory == 0 and cores == 0

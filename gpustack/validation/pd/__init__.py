@@ -5,6 +5,7 @@ interpretation is also available to the scheduler, controller and worker from
 the corresponding modules without importing the admission dependencies.
 """
 
+import logging
 from typing import Any, List, Optional, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -14,6 +15,8 @@ from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpda
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.validation.pd.common import OWNER_SCOPE_UNSET, pd_catalog_owner
 from gpustack.validation.scheduler import skip_legacy_pairing
+
+logger = logging.getLogger(__name__)
 
 
 async def validate_pd_config(
@@ -64,9 +67,15 @@ async def validate_pd_config(
     from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 
     effective = effective_model_spec(model_in, stored)
+    scope = pd_catalog_owner(effective, owner_principal_id, stored=stored)
     if not plan_verified and not for_evaluation:
         _validate_legacy_pd_options(effective, stored=stored)
-    scope = pd_catalog_owner(effective, owner_principal_id, stored=stored)
+        if not skip_runtime_availability:
+            await _refuse_a_legacy_router_that_cannot_start(
+                session, effective, cluster_id=cluster_id, owner=scope, stored=stored
+            )
+    if scope is not None:
+        effective = effective.model_copy(update={'owner_principal_id': scope})
     validate_roles(
         model_in,
         stored=stored,
@@ -126,6 +135,79 @@ async def validate_pd_config(
         owner_principal_id=scope,
         pd_plan=pd_plan,
     )
+
+
+_SGLANG_GATEWAY = 'SGLang Model Gateway'
+_SGLANG_GATEWAY_ENTRYPOINT = ['python3', '-m', 'sglang_router.launch_router']
+
+
+async def _refuse_a_legacy_router_that_cannot_start(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    *,
+    cluster_id: Optional[int],
+    owner: Optional[int],
+    stored: Optional[Model],
+) -> None:
+    """Refuse a deployment without a plan whose Router would exit at start.
+
+    Without a plan the Router is the one its mode names. For the SGLang modes
+    that is the Python SGLang Model Gateway, run from the engine's Runner, and
+    a catalog Runner that does not list it does not ship it: the SGLang 1.0.0
+    Runners carry only the native sgl-router. Resolving the deployment with the
+    Gateway as its Router says exactly that. Anything the resolution cannot
+    tell is let through.
+    """
+    from gpustack.schemas.models import find_role
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_resolver import load_pd_deployment_resolution
+
+    disaggregation = model.disaggregation
+    router = find_role(model, 'router')
+    if disaggregation is None or router is None or owner is None:
+        return
+    mode = get_pd_mode(disaggregation.mode.value)
+    if (
+        mode is None
+        or mode.router is None
+        or mode.router.entrypoint != _SGLANG_GATEWAY_ENTRYPOINT
+        or router.backend
+        or router.image_name
+        or (router.run_command or '').strip()
+    ):
+        return
+    probe = model.model_copy(deep=True)
+    find_role(probe, 'router').backend = _SGLANG_GATEWAY
+    if cluster_id is None:
+        cluster_id = getattr(model, 'cluster_id', None)
+    if cluster_id is None and stored is not None:
+        cluster_id = getattr(stored, 'cluster_id', None)
+    try:
+        resolution = await load_pd_deployment_resolution(
+            session,
+            probe,
+            owner_principal_id=owner,
+            cluster_id=cluster_id,
+            stored=stored,
+            skip_remote_probes=True,
+            compute_available_features=False,
+        )
+    except Exception:
+        logger.debug(
+            "Could not check whether the Router of deployment %s can start",
+            model.name,
+            exc_info=True,
+        )
+        return
+    if any(reason.code == 'sglang_gateway_missing' for reason in resolution.reasons):
+        raise BadRequestException(
+            message=(
+                "The engine image does not include the SGLang Model Gateway this "
+                "deployment's Router runs without an execution plan. Call POST "
+                "/v2/pd-deployments/resolve first, then submit the deployment "
+                "with its pd_plan_commit."
+            )
+        )
 
 
 def _validate_legacy_pd_options(

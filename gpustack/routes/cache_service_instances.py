@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import APIRouter
@@ -15,6 +16,10 @@ from gpustack.api.tenant import (
     bypass_tenant_filter,
     cluster_scoped_system,
 )
+from gpustack.routes.worker_identity import (
+    fetch_worker_identities,
+    resolve_worker_identity,
+)
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
@@ -25,10 +30,12 @@ from gpustack.schemas.cache_services import (
 )
 from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import PrincipalType
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType, is_id_only
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.services import CacheServiceInstanceService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -46,6 +53,51 @@ async def _project_instance_history(event: Event) -> None:
         for name, value in (event.changed_fields or {}).items()
         if name in _PUBLIC_HISTORY_FIELDS
     }
+
+
+def _to_instance_public(
+    instance: CacheServiceInstance,
+    worker_name: Optional[str] = None,
+    worker_ip: Optional[str] = None,
+) -> CacheServiceInstancePublic:
+    return CacheServiceInstancePublic.model_validate(
+        instance, from_attributes=True
+    ).model_copy(update={"worker_name": worker_name, "worker_ip": worker_ip})
+
+
+async def _hydrate_instance_event(event: Event) -> None:
+    if event.type == EventType.DELETED:
+        return
+    data = event.data
+    if isinstance(data, dict):
+        if is_id_only(data):
+            return
+        worker_id = data.get("worker_id")
+    else:
+        worker_id = getattr(data, "worker_id", None)
+    worker_name: Optional[str] = None
+    worker_ip: Optional[str] = None
+    if worker_id is not None:
+        try:
+            worker_name, worker_ip = await resolve_worker_identity(worker_id)
+        except Exception as e:
+            logger.warning(
+                f"Failed to resolve worker identity for cache service instance "
+                f"watch event (worker_id={worker_id}): {e}"
+            )
+    if isinstance(data, CacheServiceInstancePublic):
+        event.data = data.model_copy(
+            update={"worker_name": worker_name, "worker_ip": worker_ip}
+        )
+    elif isinstance(data, dict):
+        event.data = {**data, "worker_name": worker_name, "worker_ip": worker_ip}
+    else:
+        event.data = _to_instance_public(data, worker_name, worker_ip)
+
+
+async def _project_and_hydrate_instance_event(event: Event) -> None:
+    await _project_instance_history(event)
+    await _hydrate_instance_event(event)
 
 
 def _system_instance_stream_filter(
@@ -156,9 +208,9 @@ async def get_cache_service_instances(
                 send_delete_for_previously_delivered=True,
                 route_key=("worker_id", worker_id) if worker_id else None,
                 event_transform=(
-                    None
+                    _hydrate_instance_event
                     if ctx.user is not None and ctx.user.kind == PrincipalType.SYSTEM
-                    else _project_instance_history
+                    else _project_and_hydrate_instance_event
                 ),
             ),
             media_type="text/event-stream",
@@ -187,13 +239,23 @@ async def get_cache_service_instances(
                     )
                 )
             )
-        return await CacheServiceInstance.paginated_by_query(
+        result = await CacheServiceInstance.paginated_by_query(
             session=session,
             fields=fields,
             extra_conditions=extra_conditions,
             page=params.page,
             per_page=params.perPage,
         )
+        worker_identities = await fetch_worker_identities(
+            session, (item.worker_id for item in result.items)
+        )
+        items = [
+            _to_instance_public(
+                item, *worker_identities.get(item.worker_id, (None, None))
+            )
+            for item in result.items
+        ]
+        return CacheServiceInstancesPublic(items=items, pagination=result.pagination)
 
 
 @router.get("/{id}", response_model=CacheServiceInstancePublic)
@@ -209,7 +271,10 @@ async def get_cache_service_instance(
     instance = await CacheServiceInstance.one_by_id(session, id)
     await _assert_instance_visible(session, ctx, instance)
 
-    return instance
+    worker_identities = await fetch_worker_identities(session, [instance.worker_id])
+    return _to_instance_public(
+        instance, *worker_identities.get(instance.worker_id, (None, None))
+    )
 
 
 @router.put("/{id}", response_model=CacheServiceInstancePublic)
@@ -239,4 +304,7 @@ async def update_cache_service_instance(
             message=f"Failed to update cache service instance: {e}"
         )
 
-    return instance
+    worker_identities = await fetch_worker_identities(session, [instance.worker_id])
+    return _to_instance_public(
+        instance, *worker_identities.get(instance.worker_id, (None, None))
+    )

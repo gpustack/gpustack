@@ -1,0 +1,528 @@
+schema_version: 1
+cases:
+  - id: vllm-model-inference
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_model_deploy_and_inference
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-catalog-embedding
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_catalog_embedding_deploy
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-catalog-reranker
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_catalog_reranker_deploy
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-extended-kv-cache
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_deploy_with_local_extended_kv_cache
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-speculative-decoding
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_deploy_with_ngram_speculative_decoding
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-fp8-quantized
+    engine: vllm
+    nodeid: tests/model/test_model_deploy.py::TestVLLMDeploy::test_vllm_deploy_fp8_quantized_model
+    rules:
+      # Support requires the real compute capability to be declared
+      # (--target-compute-capability): a T4 declaring 7.5 is excluded
+      # cleanly here instead of failing inside the engine.
+      - match:
+          accelerator: cuda
+          compute_capability: ["8.0", "8.6", "8.9", "9.0", "10.0", "12.0"]
+        status: supported
+      - match: {accelerator: cuda}
+        status: unsupported
+        reason: FP8 requires compute capability >= 8.0, declared via --target-compute-capability
+      - match: {accelerator: rocm}
+        status: supported
+        hardware: {min_gpus: 2, min_gpus_per_worker: 2}
+      - match: {accelerator: cann}
+        status: unsupported
+        reason: FP8 checkpoints are not supported on Ascend
+
+  - id: sglang-model-inference
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_model_deploy_and_inference
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-embedding
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_deploy_embedding_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-reranker
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_deploy_reranker_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-extended-kv-cache
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_deploy_with_local_extended_kv_cache
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-speculative-decoding
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_deploy_with_ngram_speculative_decoding
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-fp8-quantized
+    engine: sglang
+    nodeid: tests/model/test_model_deploy.py::TestSGLangDeploy::test_sglang_deploy_fp8_quantized_model
+    rules:
+      # SGLang has no Ampere FP8 fallback, so the bar is higher than vLLM's.
+      - match:
+          accelerator: cuda
+          compute_capability: ["8.9", "9.0", "10.0", "12.0"]
+        status: supported
+      - match: {accelerator: cuda}
+        status: unsupported
+        reason: SGLang FP8 requires compute capability >= 8.9, declared via --target-compute-capability
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: FP8 checkpoints are not supported on Ascend}
+
+  - id: vllm-dense-tracer
+    engine: vllm
+    nodeid: tests/model/test_dense_smoke.py::TestVLLMDenseSmoke::test_dense_p0_tracer
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-tracer
+    engine: sglang
+    nodeid: tests/model/test_dense_smoke.py::TestSGLangDenseSmoke::test_dense_p0_tracer
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-openai-chat-nonstream
+    engine: vllm
+    nodeid: tests/model/test_dense_openai_api.py::TestVLLMDenseOpenAIAPI::test_chat_nonstream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-openai-chat-stream
+    engine: vllm
+    nodeid: tests/model/test_dense_openai_api.py::TestVLLMDenseOpenAIAPI::test_chat_stream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-openai-completions-nonstream
+    engine: vllm
+    nodeid: tests/model/test_dense_openai_api.py::TestVLLMDenseOpenAIAPI::test_completions_nonstream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-openai-completions-stream
+    engine: vllm
+    nodeid: tests/model/test_dense_openai_api.py::TestVLLMDenseOpenAIAPI::test_completions_stream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-openai-models-listing
+    engine: vllm
+    nodeid: tests/model/test_dense_openai_api.py::TestVLLMDenseOpenAIAPI::test_models_listing_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-p0
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_p0_correctness
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-memory-system
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_memory_and_system
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-special-chars
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_special_characters
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-long-io
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_long_io
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-code-completion
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_code_completion
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-correctness-session-isolation
+    engine: vllm
+    nodeid: tests/model/test_dense_correctness.py::TestVLLMDenseCorrectness::test_dense_session_isolation
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-openai-chat-nonstream
+    engine: sglang
+    nodeid: tests/model/test_dense_openai_api.py::TestSGLangDenseOpenAIAPI::test_chat_nonstream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-openai-chat-stream
+    engine: sglang
+    nodeid: tests/model/test_dense_openai_api.py::TestSGLangDenseOpenAIAPI::test_chat_stream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-openai-completions-nonstream
+    engine: sglang
+    nodeid: tests/model/test_dense_openai_api.py::TestSGLangDenseOpenAIAPI::test_completions_nonstream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-openai-completions-stream
+    engine: sglang
+    nodeid: tests/model/test_dense_openai_api.py::TestSGLangDenseOpenAIAPI::test_completions_stream_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-openai-models-listing
+    engine: sglang
+    nodeid: tests/model/test_dense_openai_api.py::TestSGLangDenseOpenAIAPI::test_models_listing_contract
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-p0
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_p0_correctness
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-memory-system
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_memory_and_system
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-special-chars
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_special_characters
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-long-io
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_long_io
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-code-completion
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_code_completion
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-correctness-session-isolation
+    engine: sglang
+    nodeid: tests/model/test_dense_correctness.py::TestSGLangDenseCorrectness::test_dense_session_isolation
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-load-sequential
+    engine: vllm
+    nodeid: tests/model/test_dense_load.py::TestVLLMDenseLoad::test_dense_sequential_stability
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: vllm-dense-load-concurrent
+    engine: vllm
+    nodeid: tests/model/test_dense_load.py::TestVLLMDenseLoad::test_dense_concurrent_load
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-load-sequential
+    engine: sglang
+    nodeid: tests/model/test_dense_load.py::TestSGLangDenseLoad::test_dense_sequential_stability
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: sglang-dense-load-concurrent
+    engine: sglang
+    nodeid: tests/model/test_dense_load.py::TestSGLangDenseLoad::test_dense_concurrent_load
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: unsupported, reason: Dense core matrix is validated on CUDA only so far}
+
+  - id: mindie-model-inference
+    engine: mindie
+    nodeid: tests/model/test_model_deploy.py::TestMindIEDeploy::test_mindie_model_deploy_and_inference
+    rules:
+      - {match: {accelerator: cuda}, status: unsupported, reason: MindIE is supported only on Ascend}
+      - {match: {accelerator: rocm}, status: unsupported, reason: MindIE is supported only on Ascend}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-image-generation
+    engine: vllm
+    nodeid: tests/model/test_multimodal.py::TestMultimodalVLLM::test_deploy_image_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: Z-Image-Turbo is not supported on ROCm}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tts
+    engine: vllm
+    nodeid: tests/model/test_multimodal.py::TestMultimodalVLLM::test_tts_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-asr
+    engine: vllm
+    nodeid: tests/model/test_multimodal.py::TestMultimodalVLLM::test_asr_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-image-generation
+    engine: sglang
+    nodeid: tests/model/test_multimodal.py::TestMultimodalSGLang::test_deploy_image_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-asr
+    engine: sglang
+    nodeid: tests/model/test_multimodal.py::TestMultimodalSGLang::test_asr_model
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang has no supported ROCm runner}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-non-streaming
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_non_streaming_tool_call
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-not-needed
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_no_tool_call_when_not_needed
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-streaming
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_streaming_tool_call
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-parallel-auto
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_parallel_tool_calls_auto
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-parallel-required
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_parallel_tool_calls_required
+    rules:
+      # The strict xfail keeps the case visible in ordinary runs; a trusted
+      # release run must have zero skips, so exclude it here until the
+      # engine grammar is fixed.
+      - {match: {accelerator: cuda}, status: unsupported, reason: vLLM required-mode grammar truncates parallel calls (issue 60769)}
+      - {match: {accelerator: rocm}, status: unsupported, reason: vLLM required-mode grammar truncates parallel calls (issue 60769)}
+      - {match: {accelerator: cann}, status: unsupported, reason: vLLM required-mode grammar truncates parallel calls (issue 60769)}
+
+  - id: vllm-tool-complex-arguments
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_complex_tool_arguments
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-multi-turn
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_multi_turn_tool_result
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-choice
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_tool_choice
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-tool-concurrent
+    engine: vllm
+    nodeid: tests/model/test_tool_call.py::TestVLLMToolCall::test_concurrent_tool_calls
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-route-lifecycle
+    engine: vllm
+    nodeid: tests/route/test_routes.py::TestRouteLifecycle::test_route_lifecycle
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-fallback-route
+    engine: vllm
+    nodeid: tests/route/test_routes.py::TestFallbackRoute::test_fallback_route_normal_access
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: supported}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: vllm-pd-deploy
+    engine: vllm
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationVLLM::test_pd_deploy_and_inference
+    rules:
+      - {match: {accelerator: cuda}, status: supported, hardware: {min_gpus: 2}}
+      - {match: {accelerator: rocm}, status: unsupported, reason: PD disaggregation has no supported ROCm recipe}
+      - {match: {accelerator: cann}, status: supported, hardware: {min_gpus: 2}}
+
+  - id: vllm-pd-role-scaling
+    engine: vllm
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationVLLM::test_pd_role_scaling
+    rules:
+      - {match: {accelerator: cuda}, status: supported, hardware: {min_gpus: 2}}
+      - {match: {accelerator: rocm}, status: unsupported, reason: PD disaggregation has no supported ROCm recipe}
+      - {match: {accelerator: cann}, status: supported, hardware: {min_gpus: 2}}
+
+  - id: vllm-pd-validation
+    engine: vllm
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationVLLM::test_pd_deployment_validation
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: PD disaggregation has no supported ROCm recipe}
+      - {match: {accelerator: cann}, status: supported}
+
+  - id: sglang-pd-deploy
+    engine: sglang
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationSGLang::test_pd_deploy_and_inference
+    rules:
+      - {match: {accelerator: cuda}, status: supported, hardware: {min_gpus: 2}}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}
+      - {match: {accelerator: cann}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}
+
+  - id: sglang-pd-role-scaling
+    engine: sglang
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationSGLang::test_pd_role_scaling
+    rules:
+      - {match: {accelerator: cuda}, status: supported, hardware: {min_gpus: 2}}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}
+      - {match: {accelerator: cann}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}
+
+  - id: sglang-pd-validation
+    engine: sglang
+    nodeid: tests/distributed/test_pd.py::TestPDDisaggregationSGLang::test_pd_deployment_validation
+    rules:
+      - {match: {accelerator: cuda}, status: supported}
+      - {match: {accelerator: rocm}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}
+      - {match: {accelerator: cann}, status: unsupported, reason: SGLang PD recipes are supported only on NVIDIA}

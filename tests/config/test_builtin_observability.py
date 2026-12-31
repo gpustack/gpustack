@@ -425,6 +425,7 @@ def test_incluster_gateway_scrape_job_uses_pod_discovery(tmp_path, monkeypatch):
         if r.get("action") == "keep"
     }
     assert keeps[("__meta_kubernetes_pod_name",)] == ".*higress-gateway.*"
+    assert keeps[("__meta_kubernetes_pod_phase",)] == "Running"
     # No relabel regex may contain a backreference: Prometheus compiles them
     # with RE2 and refuses to load the whole config file otherwise.
     for rule in job["relabel_configs"]:

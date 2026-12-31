@@ -943,6 +943,7 @@ _SOURCE_GROUPS = {
     "vllm-recipes": "vllm",
     "vllm-omni": "vllm",
     "sgl-cookbook": "sglang",
+    "hygon-cookbook": "hygon",
     CUSTOM_CATALOG_SOURCE: CUSTOM_RECIPE_SOURCE,
 }
 
