@@ -1152,8 +1152,8 @@ requires-dist = [
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "google-genai", specifier = ">=2.34.0,<3" },
     { name = "gpustack-higress-plugins", specifier = "==0.7.4" },
-    { name = "gpustack-runner", specifier = "==0.1.35" },
-    { name = "gpustack-runtime", specifier = "==0.2.14.post1" },
+    { name = "gpustack-runner", specifier = "==0.1.35.post2" },
+    { name = "gpustack-runtime", specifier = "==0.2.14.post2" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httptools", specifier = ">=0.6.4" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
@@ -1263,7 +1263,7 @@ wheels = [
 
 [[package]]
 name = "gpustack-runner"
-version = "0.1.35"
+version = "0.1.35.post2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1271,14 +1271,14 @@ dependencies = [
     { name = "packaging" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2d/c5/82d3c4363aa15a6a2a97137369629ed5a7854f5c2c671484e6fd83af6c2c/gpustack_runner-0.1.35.tar.gz", hash = "sha256:84af3889f6709bcbeb327a6861dd8e40fba8d0eb9a1194fdeefd12dff56be1eb", size = 13761337, upload-time = "2026-12-25T08:24:12.273Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/a4/de4c4e47d601d09984f8a38da3d518803aadfe6e386d1e07a740f0097914/gpustack_runner-0.1.35.post2.tar.gz", hash = "sha256:ba45a8ac29da8f307b63bc0a63669b268b7f2c01104090057ad48200bed01282", size = 13961562, upload-time = "2026-12-30T15:54:29.092Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/43/f7/471681b62dd68d027e3ad67f3f84581b77c635d812e1722d4792c628968a/gpustack_runner-0.1.35-py3-none-any.whl", hash = "sha256:8f953cf30e3080d45a6f2ab1b74d2779c9cdac8962a61fb6a588a918a8a7eed8", size = 40919, upload-time = "2026-12-25T08:24:10.005Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/3e/471a5eba872ddf974ae89a4eb2f003e321fd8b8a7061d1f537d9917ce89f/gpustack_runner-0.1.35.post2-py3-none-any.whl", hash = "sha256:ae32fe2abdbd26758a7082dcb797db35418d329d6e8a2251e4349568cec787d3", size = 41620, upload-time = "2026-12-30T15:54:27.294Z" },
 ]
 
 [[package]]
 name = "gpustack-runtime"
-version = "0.2.14.post1"
+version = "0.2.14.post2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1293,9 +1293,9 @@ dependencies = [
     { name = "pyzes" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3f/e3/5fef8365b3371da8f06208b83f4a85653934c0447a7299f41dcf804daa93/gpustack_runtime-0.2.14.post1.tar.gz", hash = "sha256:dc5b04f345cc3eb34b6b131d641c774c91e49362f6f2a94d913e6b54961435c6", size = 1826081, upload-time = "2026-12-25T07:50:20.202Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/cc/4104cb372a983f8d5107471fe203a59aaf70bfc489bb476d420d1f4803e3/gpustack_runtime-0.2.14.post2.tar.gz", hash = "sha256:89829ec1ae2348d4986a8b3521e1a06ae497645f640c5a46cede699cfa2893bf", size = 1827606, upload-time = "2026-12-30T12:48:27.6Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/83/aee7d26cf88f298c8919ad84f39a5995c6b7f48e95330cce796a92e76a0d/gpustack_runtime-0.2.14.post1-py3-none-any.whl", hash = "sha256:6166e8df25e736c407b36fe02fb3d523db58e313a57bae76099df74448d59ab3", size = 1582038, upload-time = "2026-12-25T07:50:18.713Z" },
+    { url = "https://files.pythonhosted.org/packages/59/91/d0ec7bdfe43541b1a5449b3518e296cfa7de13195465560d669d0ef08735/gpustack_runtime-0.2.14.post2-py3-none-any.whl", hash = "sha256:f3ac477e77347dab45d4a1e908de04eef2e80d9eda01835e5635901ea322d80d", size = 1582332, upload-time = "2026-12-30T12:48:26.456Z" },
 ]
 
 [[package]]
