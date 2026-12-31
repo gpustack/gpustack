@@ -2106,8 +2106,8 @@ def _extract_serve_tokens(
     return None, None, "not an sglang serve command"
 
 
-def _clean_hygon_params(
-    backend: str, tokens: List[str]
+def _clean_hygon_params(  # noqa: C901
+    backend: str, tokens: List[str], repo_id: str = ""
 ) -> Tuple[List[str], Optional[int], Optional[str]]:
     """Normalize flags, strip machine-specific topology flags and validate."""
     short = _HYGON_SHORT_FLAGS[backend]
@@ -2115,7 +2115,10 @@ def _clean_hygon_params(
     i = 0
     while i < len(tokens):
         token = tokens[i]
-        if token == "--numa-node" or token.startswith("--numa-node="):
+        if token.startswith("--numa-node="):
+            i += 1
+            continue
+        if token == "--numa-node":
             i += 1
             while i < len(tokens) and not _is_flag(tokens[i]):
                 i += 1
@@ -2128,16 +2131,25 @@ def _clean_hygon_params(
     normalized = normalize_params(cleaned)
     nnodes: Optional[int] = None
     deduped: List[str] = []
-    seen: Set[str] = set()
+    seen_flags: Set[str] = set()
+    repo_key = repo_id.strip().rstrip("/").lower()
     for param in normalized:
-        name, sep, value = param.partition("=")
+        name, _, value = param.partition("=")
         if name == "--nnodes" and value.isdigit():
             nnodes = int(value)
         if name in ("--kv-transfer-config", "--disaggregation-mode"):
             return [], None, "PD disaggregation not supported"
-        if param not in seen:
-            seen.add(param)
-            deduped.append(param)
+        if name in ("--tokenizer", "--tokenizer-path") and value:
+            val_key = value.strip().rstrip("/").lower()
+            if repo_key and val_key == repo_key:
+                continue
+            if val_key.startswith("hygon/"):
+                return [], None, "references external ModelScope tokenizer"
+        if _is_flag(param):
+            if param in seen_flags:
+                continue
+            seen_flags.add(param)
+        deduped.append(param)
 
     params = strip_platform_params(backend, deduped)
     for param in params:
@@ -2149,13 +2161,18 @@ def _clean_hygon_params(
     return params, nnodes, None
 
 
-def _hygon_strategy(
-    backend: str, params: List[str], gpus: int, workers: int
-) -> Dict[str, str]:
-    info = maintained_strategy(backend, params, gpus)
-    if workers > 1 and info["strategy"].startswith("single_node_"):
-        info["strategy"] = "multi_node_" + info["strategy"][len("single_node_") :]
-    return info
+def _clean_hygon_env(
+    env: Dict[str, str],
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """Strip host-specific env vars and reject local config file paths."""
+    kept: Dict[str, str] = {}
+    for k, v in env.items():
+        if k in HYGON_STRIP_ENV or "$" in v or "<" in v or "/workspace/" in v:
+            continue
+        if PLACEHOLDER_PATH in v or _HYGON_LOCAL_PATH.search(v):
+            return None, "references local config file"
+        kept[k] = v
+    return public_env(kept), None
 
 
 @dataclass
@@ -2217,7 +2234,10 @@ class HygonImporter:
             backend, label, _, nic, image_col = cols[:5]
             if "mlx" not in nic.lower():
                 continue
-            image = image_col.strip("`").split()[-1]
+            parts = image_col.strip("`").split()
+            if not parts:
+                continue
+            image = parts[-1]
             match = _HYGON_BASE_IMAGES[backend].search(image)
             if not match:
                 continue
@@ -2262,6 +2282,7 @@ class HygonImporter:
             line = raw_line.strip()
             if re.match(r"^\|\s*模型\s*\|", line):
                 in_table = True
+                current_repo = None
                 continue
             if not in_table:
                 continue
@@ -2281,6 +2302,8 @@ class HygonImporter:
                     if "modelscope" in link.group(3).lower()
                     else "huggingface"
                 )
+            elif cols[0]:
+                current_repo = None
             if not current_repo:
                 continue
             launch = self._parse_row(
@@ -2353,21 +2376,15 @@ class HygonImporter:
         if err or env is None or tokens is None:
             self._report.skip(key, err or "unparseable command")
             return None
-        params, nnodes, err = _clean_hygon_params(backend, tokens)
+        params, nnodes, err = _clean_hygon_params(backend, tokens, repo_id)
         if err:
             self._report.skip(key, err)
             return None
 
-        clean_env = public_env(
-            {
-                k: v
-                for k, v in env.items()
-                if k not in HYGON_STRIP_ENV
-                and "$" not in v
-                and "<" not in v
-                and "/workspace/" not in v
-            }
-        )
+        clean_env, err = _clean_hygon_env(env)
+        if err or clean_env is None:
+            self._report.skip(key, err or "invalid env")
+            return None
 
         gpu_match = re.match(r"^(\d+)", gpus_raw.strip())
         if not gpu_match:
@@ -2429,7 +2446,7 @@ class HygonImporter:
             latest = [e for e in entries if e["version"] == newest]
             by_layout: Dict[Tuple[int, int, str], Dict[str, Any]] = {}
             for entry in latest:
-                strategy = _hygon_strategy(
+                strategy = maintained_strategy(
                     entry["backend"],
                     entry["params"],
                     entry["gpus_per_worker"] * entry["workers"],
@@ -2606,7 +2623,7 @@ class HygonImporter:
             entry["gpus_per_worker"],
             entry["workers"],
         )
-        strategy_info = _hygon_strategy(
+        strategy_info = maintained_strategy(
             entry["backend"],
             entry["params"],
             entry["gpus_per_worker"] * entry["workers"],
@@ -3196,6 +3213,8 @@ def _reverse_modelscope_orgs(path: Path = MODELSCOPE_FILE) -> Dict[str, str]:
     document = yaml.safe_load(path.read_text()) or {}
     reverse: Dict[str, str] = {}
     for hf_org, ms_orgs in (document.get("organizations") or {}).items():
+        if not ms_orgs:
+            continue
         for ms_org in [ms_orgs] if isinstance(ms_orgs, str) else ms_orgs:
             reverse.setdefault(str(ms_org).lower(), str(hf_org))
     return reverse

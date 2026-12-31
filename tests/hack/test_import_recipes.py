@@ -1943,6 +1943,7 @@ sglang serve --model-path org/New-8B --tp-size 8 --disaggregation-mode prefill
     assert multi["hardware"]["gpu_count"] == 8
     assert multi["hardware"]["worker_count"] == 2
     assert multi["strategy"] == "multi_node_tp_pp"
+    assert multi["strategy_label"] == "Multi-node Tensor Parallel + Pipeline Parallel"
     assert multi["env"] == {"SGLANG_USE_LIGHTOP": "1"}
     assert multi["backend_parameters"] == ["--tp-size=8", "--pp-size=2"]
     reasons = set(report.skipped.values())
@@ -2114,3 +2115,212 @@ vllm serve hygon/GLM-5-Mixed-w4a8 --tensor-parallel-size 8
     by_repo = {v["repo_id"]: v for v in recipe["variants"]}
     assert "source" not in by_repo["zai-org/GLM-5"]
     assert by_repo["hygon/GLM-5-Mixed-w4a8"]["source"] == "model_scope"
+
+
+def test_hygon_cookbook_rejects_host_path_env_and_strips_self_tokenizer(tmp_path):
+    sglang_table = _hygon_table(
+        [
+            (
+                _ms_link("hygon/New-8B-Channel-INT8-w8a8"),
+                "INT8 W8A8",
+                _ver_link("0.5.18"),
+                "BW1100",
+                "144G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("host-path-env"),
+            ),
+            (
+                "",
+                "INT8 W8A8",
+                _ver_link("0.5.18"),
+                "BW1000",
+                "64G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("self-tokenizer"),
+            ),
+            (
+                "",
+                "INT8 W8A8",
+                _ver_link("0.5.18"),
+                "K100_AI",
+                "64G",
+                "8",
+                "TP8",
+                "mlx",
+                _cmd_link("other-hygon-tokenizer"),
+            ),
+        ]
+    )
+    sglang_md = (
+        "# New-8B on SGLang\n\n## 模型列表\n\n"
+        + sglang_table
+        + """
+## 启动命令
+
+### Host Path Env
+
+```bash
+export ROCSHMEM_TOPO_FILE_FORCE=/xxx/topo.config
+export HIPBLASLT_TUNING_OVERRIDE_FILE=/xxxxx/ep16.config
+
+sglang serve --model-path hygon/New-8B-Channel-INT8-w8a8 --tp-size 8
+```
+
+### Self Tokenizer
+
+```bash
+sglang serve \\
+  --model-path hygon/New-8B-Channel-INT8-w8a8 \\
+  --tokenizer-path hygon/New-8B-Channel-INT8-w8a8 \\
+  --tp-size 8
+```
+
+### Other Hygon Tokenizer
+
+```bash
+sglang serve \\
+  --model-path hygon/New-8B-Channel-INT8-w8a8 \\
+  --tokenizer-path hygon/Other-Tokenizer \\
+  --tp-size 8
+```
+"""
+    )
+    hygon_dir = write_hygon_checkout(
+        tmp_path / "hygon", sglang_docs={"new-8b.md": sglang_md}
+    )
+    documents = {
+        **upstream(),
+        f"{MS}/models/hygon/New-8B-Channel-INT8-w8a8/resolve/master/config.json": CONFIG,
+    }
+    document, report = importer.import_recipes(
+        FakeFetcher(documents),
+        tmp_path / "recipes.yaml",
+        None,
+        TODAY,
+        90,
+        vllm_api=API,
+        hygon_checkout=hygon_dir,
+    )
+
+    (recipe,) = document["recipes"]
+    hygon_variants = [
+        v for v in recipe["variants"] if v["origin"]["source"] == importer.SOURCE_HYGON
+    ]
+    assert len(hygon_variants) == 1
+    kept = hygon_variants[0]
+    assert kept["hardware"]["id"] == "bw1000"
+    assert kept["backend_parameters"] == ["--tp-size=8"]
+    reasons = set(report.skipped.values())
+    assert {
+        "references local config file",
+        "references external ModelScope tokenizer",
+    } <= reasons
+
+
+def test_hygon_cookbook_parser_edge_cases(tmp_path):
+    # Positional tokens after multi-value flags must not be deduplicated, and
+    # --numa-node=<val> must not consume the following non-flag token.
+    params, _, err = importer._clean_hygon_params(
+        "SGLang",
+        [
+            "--tp-size",
+            "8",
+            "--numa-node=0",
+            "--cuda-graph-bs-decode",
+            "1",
+            "2",
+            "4",
+            "--other-bs",
+            "2",
+            "4",
+            "--trust-remote-code",
+            "--trust-remote-code",
+        ],
+        "org/New-8B",
+    )
+    assert err is None
+    assert params == [
+        "--tp-size=8",
+        "--cuda-graph-bs-decode=1",
+        "2",
+        "4",
+        "--other-bs=2",
+        "4",
+        "--trust-remote-code",
+    ]
+
+    # Empty image column in docker_images.md and null org alias must not crash.
+    docs = tmp_path / "hygon" / "docs" / "model-deployment"
+    docs.mkdir(parents=True)
+    (docs / "docker_images.md").write_text(
+        _hygon_docker_images() + "| vLLM | 0.99 | BW1000 | mlx | `` |\n",
+        encoding="utf-8",
+    )
+    # Table header and unlinked model cell reset current_repo instead of
+    # attributing rows to the previous checkpoint.
+    vllm_md = (
+        "# Edge\n\n## 模型列表\n\n"
+        + _hygon_table(
+            [
+                (
+                    _ms_link("org/New-8B"),
+                    "BF16",
+                    _ver_link("0.28.1"),
+                    "BW1000",
+                    "64G",
+                    "1",
+                    "TP1",
+                    "mlx",
+                    _cmd_link("cmd1"),
+                ),
+                (
+                    "UnlinkedModel",
+                    "BF16",
+                    _ver_link("0.28.1"),
+                    "BW1100",
+                    "96G",
+                    "1",
+                    "TP1",
+                    "mlx",
+                    _cmd_link("cmd1"),
+                ),
+            ]
+        )
+        + "\n## 第二个表\n\n"
+        + _hygon_table(
+            [
+                (
+                    "",
+                    "BF16",
+                    _ver_link("0.28.1"),
+                    "K100_AI",
+                    "64G",
+                    "1",
+                    "TP1",
+                    "mlx",
+                    _cmd_link("cmd1"),
+                )
+            ]
+        )
+        + "\n## 启动命令\n\n### cmd1\n\n```bash\n"
+        + "vllm serve org/New-8B --tensor-parallel-size 1\n```\n"
+    )
+    (docs / "vllm").mkdir()
+    (docs / "vllm" / "edge.md").write_text(vllm_md, encoding="utf-8")
+
+    hygon = importer.HygonImporter(
+        tmp_path / "hygon", importer.load_hardware(), importer.Report()
+    )
+    groups = hygon.groups(set())
+    assert len(groups) == 1
+    assert [entry["hardware_id"] for entry in groups[0].launches["org/New-8B"]] == [
+        "bw1000"
+    ]
+
+    ms_yaml = tmp_path / "modelscope.yaml"
+    ms_yaml.write_text("organizations:\n  org: null\n  zai-org: ZhipuAI\n")
+    assert importer._reverse_modelscope_orgs(ms_yaml) == {"zhipuai": "zai-org"}

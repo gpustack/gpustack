@@ -15,7 +15,7 @@ sources:
   sgl-cookbook:
     url: https://docs.sglang.io/cookbook/intro
     repository: https://github.com/sgl-project/sglang
-    ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+    ref: 9c584f946413089590957e5075171e3874b35fca
   hygon-cookbook:
     url: https://github.com/HYGON-AI/inference-cookbook-das
     repository: https://github.com/HYGON-AI/inference-cookbook-das.git
@@ -543,7 +543,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=b200&variant=clef&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: clef
@@ -576,7 +576,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=b300&variant=clef&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: clef
@@ -609,7 +609,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=h200&variant=clef&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: clef
@@ -671,7 +671,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=b200&variant=flash&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: flash
@@ -704,7 +704,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=b300&variant=flash&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: flash
@@ -737,7 +737,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Cloudflare/clef#hw=h200&variant=flash&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: flash
@@ -1218,7 +1218,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: bw1000
@@ -1293,7 +1293,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -2441,7 +2441,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: bw1000
@@ -2498,7 +2498,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: bw1000
@@ -2617,7 +2617,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -2720,7 +2720,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1100
@@ -2776,7 +2776,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: bw1100
@@ -2833,7 +2833,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -4749,7 +4749,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: k100_ai
@@ -6874,7 +6874,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -7128,7 +7128,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -7188,7 +7188,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -7243,7 +7243,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -7879,7 +7879,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -8159,7 +8159,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: flash-official
@@ -8197,7 +8197,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: flash-official
@@ -8237,7 +8237,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: flash-official
@@ -8280,7 +8280,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: flash
@@ -8318,7 +8318,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: flash
@@ -8360,7 +8360,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: flash
@@ -8399,7 +8399,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: flash-official
@@ -8437,7 +8437,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: flash-official
@@ -8475,7 +8475,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: flash-official
@@ -8518,7 +8518,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: flash
@@ -8556,7 +8556,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: flash
@@ -8598,7 +8598,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: flash
@@ -9641,7 +9641,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: balanced
       variant: flash-official
@@ -9679,7 +9679,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: flash-official
@@ -9718,7 +9718,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: low-latency
       variant: flash-official
@@ -9761,7 +9761,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: balanced
       variant: flash
@@ -9799,7 +9799,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: flash
@@ -9841,7 +9841,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb200&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: low-latency
       variant: flash
@@ -9880,7 +9880,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: flash-official
@@ -9918,7 +9918,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: flash-official
@@ -9957,7 +9957,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: flash-official
@@ -10000,7 +10000,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: flash
@@ -10038,7 +10038,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: flash
@@ -10079,7 +10079,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: flash
@@ -10116,7 +10116,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: balanced
       variant: flash-official
@@ -10152,7 +10152,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: high-throughput
       variant: flash-official
@@ -10189,7 +10189,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: low-latency
       variant: flash-official
@@ -10229,7 +10229,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: balanced
       variant: flash
@@ -10265,7 +10265,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: high-throughput
       variant: flash
@@ -10305,7 +10305,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h100&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: low-latency
       variant: flash
@@ -10343,7 +10343,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: flash-official
@@ -10379,7 +10379,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash-official
@@ -10417,7 +10417,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: flash-official
@@ -10463,7 +10463,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp8&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: flash
@@ -10505,7 +10505,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp8&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash
@@ -10545,7 +10545,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp8&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: flash
@@ -10585,7 +10585,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: flash
@@ -10621,7 +10621,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash
@@ -10662,7 +10662,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: flash
@@ -10716,7 +10716,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi300x&variant=flash&quant=fp8&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: balanced
       variant: flash
@@ -10770,7 +10770,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi300x&variant=flash&quant=fp8&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: high-throughput
       variant: flash
@@ -10820,7 +10820,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi300x&variant=flash&quant=fp8&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: low-latency
       variant: flash
@@ -10876,7 +10876,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: flash-official
@@ -10932,7 +10932,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash-official
@@ -10978,7 +10978,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash-official
@@ -11038,7 +11038,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp8&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: flash
@@ -11098,7 +11098,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp8&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash
@@ -11148,7 +11148,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp8&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash
@@ -11208,7 +11208,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: flash
@@ -11268,7 +11268,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash
@@ -11318,7 +11318,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=flash&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash
@@ -13462,7 +13462,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=4, EP
     hardware:
       id: bw1000
@@ -21956,7 +21956,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: pro-official
@@ -22001,7 +22001,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: pro-official
@@ -22043,7 +22043,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: pro-official
@@ -22089,7 +22089,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: pro
@@ -22133,7 +22133,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: pro
@@ -22177,7 +22177,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b200&variant=pro&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: pro
@@ -22220,7 +22220,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: pro-official
@@ -22264,7 +22264,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: pro-official
@@ -22305,7 +22305,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: pro-official
@@ -22352,7 +22352,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: pro
@@ -22396,7 +22396,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: pro
@@ -22440,7 +22440,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=b300&variant=pro&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: pro
@@ -22455,7 +22455,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=4
     hardware:
       id: bw1000
@@ -22520,239 +22520,6 @@ recipes:
       strategy: PP4TP8
       variant: INT8 W8A8
     quantization_key: none
-  - name: hygon:sglang:deepseek-v4-pro-channel-fp8-w8a8:bw1100:multi_node_tp_dpa_ep
-    backend: SGLang
-    backend_version: '>=0.5.12'
-    repo_id: hygon/DeepSeek-V4-Pro-Channel-FP8-w8a8
-    source: model_scope
-    quantization: fp8
-    label: DeepSeek-V4-Pro-Channel-FP8-w8a8
-    description: ''
-    mode: null
-    strategy: multi_node_tp_dpa_ep
-    strategy_label: Tensor Parallel + Data Parallel Attention + Expert Parallel
-    strategy_short: TP=16, DPA=16, EP=16
-    hardware:
-      id: bw1100
-      label: BW1100
-      vendor: hygon
-      gpu_count: 8
-      worker_count: 2
-      gpu_names:
-      - BW1100
-      - BW_1100
-      - BW-1100
-      - BW 1100
-      - BW1100 *
-    backend_parameters:
-    - --tokenizer-path=hygon/DeepSeek-V4-Pro-Channel-FP8-w8a8
-    - --tp-size=16
-    - --ep-size=16
-    - --dp-size=16
-    - --moe-dense-tp-size=1
-    - --enable-dp-attention
-    - --enable-dp-lm-head
-    - --dist-timeout=10000
-    - --watchdog-timeout=3600
-    - --mem-fraction-static=0.89
-    - --trust-remote-code
-    - --chunked-prefill-size=16384
-    - --speculative-algo=EAGLE
-    - --speculative-num-steps=3
-    - --speculative-eagle-topk=1
-    - --speculative-num-draft-tokens=4
-    - --disable-flashinfer-autotune
-    - --cuda-graph-max-bs=8
-    - --max-running-requests=128
-    - --skip-server-warmup
-    - --moe-a2a-backend=deepep
-    - --deepep-mode=auto
-    env:
-      SGLANG_DSV4_REQUEST_SCOPED_C128_STATE: 'true'
-      SGLANG_OPT_USE_ONLINE_COMPRESS: 'false'
-      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
-      PYTORCH_ALLOC_CONF: expandable_segments:True
-      HIPBLASLT_TUNING_OVERRIDE_FILE: /xxxxx/ep16.config
-      SGLANG_LIGHTOP_KVALLOC_KERNEL: '1'
-      SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH: '1'
-      SGLANG_LIGHTOP_TOPK: 'true'
-      SGLANG_OPT_USE_MULTI_STREAM_OVERLAP: 'false'
-      SGLANG_HEALTH_CHECK_TIMEOUT: '1000'
-      HSA_ENABLE_COREDUMP: '1'
-      ROCSHMEM_MAX_NUM_CONTEXTS: '60'
-      ROCSHMEM_HEAP_SIZE: '2684354560'
-      ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX: '288'
-      ROCSHMEM_TOPO_FILE_FORCE: /xxxxx/topo.config
-      MC_IB_GID_INDEX: '0'
-      MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
-      ROCSHMEM_IB_GID_INDEX: '0'
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: '64'
-      SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD: '0'
-      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=0x40000
-      HIP_KERNEL_BATCH_CEILING: '100'
-      GPU_FORCE_BLIT_COPY_SIZE: '16'
-      HSA_KERNARG_POOL_SIZE: '8388608'
-      ROC_AQL_QUEUE_SIZE: '131072'
-      SGLANG_ENABLE_SPEC_V2: '1'
-      SGLANG_USE_LIGHTOP: '1'
-      SGLANG_USE_OPT_CAT: '1'
-      SGLANG_USE_FUSED_MLA_CAT: '1'
-      SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT: '1'
-      SGLANG_USE_FUSED_DPSKV4_SILU_MUL_FP8_QUANT: '1'
-      SGLANG_USE_LINEAR_BF16_FP32_USE_BLASLT: '1'
-      SGLANG_ROCM_USE_AITER_TILELANG_MHC: '1'
-      SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE: '1'
-      SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM: '1'
-      SGLANG_USE_FP8_W8A8_MOE: '1'
-      SGLANG_USE_DEEPGEMM_MOE: '1'
-      SGLANG_USE_LIGHTOP_EP_SCATTER: 'false'
-      SGLANG_USE_LIGHTOP_EP_GATHER: 'false'
-      SGLANG_USE_LIGHTOP_EP_MOE_ALIGN: 'false'
-    features:
-    - tool_calling
-    - reasoning
-    default_features: []
-    default_modes: {}
-    requires_hf_access: false
-    verification: upstream-verified
-    origin:
-      source: hygon-cookbook
-      url: https://github.com/HYGON-AI/inference-cookbook-das/blob/1e01da1845f8157b4ed57a923406453e9f521e08/docs/model-deployment/sglang/deepseek-v4.md#deepseek-v4-pro-channel-fp8-w8a8-fp8-w8a8-sglang-0512-bw1100-144g-16x-dp16ep16-mlx
-      ref: 1e01da1845f8157b4ed57a923406453e9f521e08
-      hardware: BW1100
-      strategy: DP16EP16
-      variant: FP8 W8A8
-    quantization_key: none
-  - name: hygon:sglang:deepseek-v4-pro-channel-fp8-w8a8:bw1100:multi_node_tp_pp
-    backend: SGLang
-    backend_version: '>=0.5.12'
-    repo_id: hygon/DeepSeek-V4-Pro-Channel-FP8-w8a8
-    source: model_scope
-    quantization: fp8
-    label: DeepSeek-V4-Pro-Channel-FP8-w8a8
-    description: ''
-    mode: null
-    strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
-    strategy_short: TP=8, PP=2
-    hardware:
-      id: bw1100
-      label: BW1100
-      vendor: hygon
-      gpu_count: 8
-      worker_count: 2
-      gpu_names:
-      - BW1100
-      - BW_1100
-      - BW-1100
-      - BW 1100
-      - BW1100 *
-    backend_parameters:
-    - --trust-remote-code
-    - --tokenizer-path=hygon/DeepSeek-V4-Pro-Channel-FP8-w8a8
-    - --pp-size=2
-    - --tp-size=8
-    - --dist-timeout=1800
-    - --watchdog-timeout=3600
-    - --chunked-prefill-size=16384
-    - --mem-fraction-static=0.93
-    - --max-running-requests=128
-    - --disable-flashinfer-autotune
-    - --max-total-tokens=1048576
-    - --kv-cache-dtype=fp8_e4m3
-    env:
-      ROCSHMEM_MAX_NUM_CONTEXTS: '60'
-      ROCSHMEM_TOPO_FILE_FORCE: /xxx/topo.config
-      MC_IB_GID_INDEX: '0'
-      MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
-      ROCSHMEM_IB_GID_INDEX: '0'
-      ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX: '288'
-      ROCSHMEM_HEAP_SIZE: '3173741824'
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: '128'
-      SGLANG_ROCM_USE_AITER_TILELANG_MHC: '1'
-      GPU_MAX_HW_QUEUES: '2'
-    features:
-    - tool_calling
-    - reasoning
-    default_features:
-    - tool_calling
-    - reasoning
-    default_modes: {}
-    requires_hf_access: false
-    verification: upstream-verified
-    origin:
-      source: hygon-cookbook
-      url: https://github.com/HYGON-AI/inference-cookbook-das/blob/1e01da1845f8157b4ed57a923406453e9f521e08/docs/model-deployment/sglang/deepseek-v4.md#deepseek-v4-pro-channel-fp8-w8a8-fp8-w8a8-sglang-0512-bw1100-144g-16x-pp2tp8-mlx
-      ref: 1e01da1845f8157b4ed57a923406453e9f521e08
-      hardware: BW1100
-      strategy: PP2TP8
-      variant: FP8 W8A8
-    quantization_key: none
-  - name: hygon:sglang:deepseek-v4-pro-channel-int8-w8a8:bw1100:multi_node_tp_pp
-    backend: SGLang
-    backend_version: '>=0.5.12'
-    repo_id: hygon/DeepSeek-V4-Pro-Channel-INT8-w8a8
-    source: model_scope
-    quantization: int8
-    label: DeepSeek-V4-Pro-Channel-INT8-w8a8
-    description: ''
-    mode: null
-    strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
-    strategy_short: TP=8, PP=2
-    hardware:
-      id: bw1100
-      label: BW1100
-      vendor: hygon
-      gpu_count: 8
-      worker_count: 2
-      gpu_names:
-      - BW1100
-      - BW_1100
-      - BW-1100
-      - BW 1100
-      - BW1100 *
-    backend_parameters:
-    - --trust-remote-code
-    - --tokenizer-path=hygon/DeepSeek-V4-Pro-Channel-INT8-w8a8
-    - --pp-size=2
-    - --tp-size=8
-    - --dist-timeout=1800
-    - --watchdog-timeout=3600
-    - --chunked-prefill-size=16384
-    - --mem-fraction-static=0.93
-    - --max-running-requests=128
-    - --disable-flashinfer-autotune
-    - --max-total-tokens=1048576
-    - --kv-cache-dtype=fp8_e4m3
-    env:
-      ROCSHMEM_MAX_NUM_CONTEXTS: '60'
-      ROCSHMEM_TOPO_FILE_FORCE: /xxx/topo.config
-      MC_IB_GID_INDEX: '0'
-      MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
-      ROCSHMEM_IB_GID_INDEX: '0'
-      ROCSHMEM_GDA_NUM_QPS_DEFAULT_CTX: '288'
-      ROCSHMEM_HEAP_SIZE: '3173741824'
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: '128'
-      SGLANG_ROCM_USE_AITER_TILELANG_MHC: '1'
-      GPU_MAX_HW_QUEUES: '2'
-    features:
-    - tool_calling
-    - reasoning
-    default_features:
-    - tool_calling
-    - reasoning
-    default_modes: {}
-    requires_hf_access: false
-    verification: upstream-verified
-    origin:
-      source: hygon-cookbook
-      url: https://github.com/HYGON-AI/inference-cookbook-das/blob/1e01da1845f8157b4ed57a923406453e9f521e08/docs/model-deployment/sglang/deepseek-v4.md#deepseek-v4-pro-channel-int8-w8a8-int8-w8a8-sglang-0512-bw1100-144g-16x-pp2tp8-mlx
-      ref: 1e01da1845f8157b4ed57a923406453e9f521e08
-      hardware: BW1100
-      strategy: PP2TP8
-      variant: INT8 W8A8
-    quantization_key: none
   - name: sglang:deepseek-v4-pro-0813:gb300:balanced
     backend: SGLang
     backend_version: '>=1.0.1'
@@ -22787,7 +22554,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: pro-official
@@ -22828,7 +22595,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: pro-official
@@ -22869,7 +22636,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: pro-official
@@ -22915,7 +22682,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: pro
@@ -22956,7 +22723,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: pro
@@ -23000,7 +22767,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=gb300&variant=pro&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: pro
@@ -23038,7 +22805,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: pro-official
@@ -23075,7 +22842,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: pro-official
@@ -23113,7 +22880,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: pro-official
@@ -23154,7 +22921,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: pro
@@ -23191,7 +22958,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: pro
@@ -23233,7 +23000,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=h200&variant=pro&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: pro
@@ -23289,7 +23056,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro-official&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: pro-official
@@ -23345,7 +23112,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro-official&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: pro-official
@@ -23394,7 +23161,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro-official&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: pro-official
@@ -23454,7 +23221,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp8&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: pro
@@ -23514,7 +23281,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp8&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: pro
@@ -23564,7 +23331,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp8&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: pro
@@ -23624,7 +23391,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp4&strategy=balanced&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: pro
@@ -23684,7 +23451,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp4&strategy=high-throughput&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: pro
@@ -23735,7 +23502,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4#hw=mi355x&variant=pro&quant=fp4&strategy=low-latency&nodes=single&pdMode=prefill
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: pro
@@ -26126,7 +25893,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -26190,7 +25957,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: bw1000
@@ -26245,7 +26012,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=4, EP
     hardware:
       id: bw1100
@@ -26305,7 +26072,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=8, EP
     hardware:
       id: bw1100
@@ -26368,7 +26135,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=8, DP=2, EP
     hardware:
       id: bw1100
@@ -26494,7 +26261,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=4, EP
     hardware:
       id: bw1100
@@ -26553,7 +26320,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=8, EP
     hardware:
       id: bw1100
@@ -26615,7 +26382,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=4, EP
     hardware:
       id: bw1100
@@ -26674,7 +26441,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=4, DP=8, EP
     hardware:
       id: bw1100
@@ -31024,7 +30791,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b200&variant=flash-1017&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: flash-1017
@@ -31068,7 +30835,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b200&variant=flash-1017&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: flash-1017
@@ -31109,7 +30876,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b200&variant=flash-1214&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: flash-1214
@@ -31153,7 +30920,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b200&variant=flash-1214&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: flash-1214
@@ -31194,7 +30961,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b300&variant=flash-1017&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: flash-1017
@@ -31238,7 +31005,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b300&variant=flash-1017&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: flash-1017
@@ -31279,7 +31046,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b300&variant=flash-1214&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: flash-1214
@@ -31323,7 +31090,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=b300&variant=flash-1214&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: flash-1214
@@ -31364,7 +31131,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=gb300&variant=flash-1017&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: flash-1017
@@ -31408,7 +31175,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=gb300&variant=flash-1017&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: flash-1017
@@ -31449,7 +31216,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=gb300&variant=flash-1214&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: flash-1214
@@ -31493,7 +31260,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=gb300&variant=flash-1214&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: flash-1214
@@ -31538,7 +31305,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=h200&variant=flash-1017&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash-1017
@@ -31583,7 +31350,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=h200&variant=flash-1017&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: flash-1017
@@ -31628,7 +31395,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=h200&variant=flash-1214&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash-1214
@@ -31673,7 +31440,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=h200&variant=flash-1214&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: flash-1214
@@ -31726,7 +31493,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=mi355x&variant=flash-1017&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash-1017
@@ -31778,7 +31545,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=mi355x&variant=flash-1017&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash-1017
@@ -31831,7 +31598,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=mi355x&variant=flash-1214&quant=fp4&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash-1214
@@ -31883,7 +31650,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1#hw=mi355x&variant=flash-1214&quant=fp4&strategy=low-latency&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash-1214
@@ -44763,7 +44530,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.1-flash#hw=mi300x&variant=default&quant=fp8&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: high-throughput
       variant: default
@@ -44809,7 +44576,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.1-flash#hw=mi325x&variant=default&quant=fp8&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: high-throughput
       variant: default
@@ -44855,7 +44622,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.1-flash#hw=mi350x&variant=default&quant=fp8&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: high-throughput
       variant: default
@@ -44901,7 +44668,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.1-flash#hw=mi355x&variant=default&quant=fp8&strategy=high-throughput&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -45037,7 +44804,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=b200&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: null
       variant: null
@@ -45078,7 +44845,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=gb300&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: null
       variant: null
@@ -45117,7 +44884,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=h100&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: null
       variant: null
@@ -45158,7 +44925,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=h20-3e&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h20-3e
       strategy: null
       variant: null
@@ -45198,7 +44965,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=h200&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: null
       variant: null
@@ -45237,7 +45004,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/InclusionAI/Ling-3.2-flash#hw=h800&spec=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h800
       strategy: null
       variant: null
@@ -49127,7 +48894,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b200&strategy=high-throughput&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: null
@@ -49171,7 +48938,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b200&strategy=low-latency&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: null
@@ -49218,7 +48985,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b200&strategy=high-throughput&quant=bf16
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: null
@@ -49266,7 +49033,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b200&strategy=low-latency&quant=bf16
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: null
@@ -49309,7 +49076,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b300&strategy=high-throughput&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: null
@@ -49353,7 +49120,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b300&strategy=low-latency&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: null
@@ -49400,7 +49167,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b300&strategy=high-throughput&quant=bf16
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: null
@@ -49448,7 +49215,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=b300&strategy=low-latency&quant=bf16
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: null
@@ -49491,7 +49258,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=gb300&strategy=high-throughput&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: null
@@ -49535,7 +49302,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=gb300&strategy=low-latency&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: null
@@ -49577,7 +49344,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=h200&strategy=high-throughput&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: null
@@ -49620,7 +49387,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Meta/MuseSparkOpen#hw=h200&strategy=low-latency&quant=nvfp4
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: null
@@ -52343,7 +52110,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -52759,7 +52526,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: k100_ai
@@ -56034,7 +55801,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3#hw=b200&variant=default&quant=mxfp8&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: default
@@ -56077,7 +55844,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3#hw=b300&variant=default&quant=mxfp8&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: default
@@ -56270,7 +56037,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3#hw=gb200&variant=default&quant=mxfp8&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: balanced
       variant: default
@@ -56314,7 +56081,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3#hw=gb300&variant=default&quant=mxfp8&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: default
@@ -56354,7 +56121,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3#hw=h200&variant=default&quant=bf16&strategy=balanced&nodes=single
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: default
@@ -58083,7 +57850,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -58146,7 +57913,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1100
@@ -59552,7 +59319,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -60502,7 +60269,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=b200&variant=flash&quant=nvfp4&strategy=balanced&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: flash
@@ -60555,7 +60322,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=b200&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: flash
@@ -60604,7 +60371,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=b300&variant=flash&quant=nvfp4&strategy=balanced&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: flash
@@ -60656,7 +60423,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=b300&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: flash
@@ -60709,7 +60476,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=b300&variant=flash&quant=nvfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: flash
@@ -60758,7 +60525,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=gb200&variant=flash&quant=nvfp4&strategy=balanced&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: balanced
       variant: flash
@@ -60809,7 +60576,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=gb200&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: flash
@@ -60858,7 +60625,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=gb300&variant=flash&quant=nvfp4&strategy=balanced&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: flash
@@ -60908,7 +60675,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=gb300&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: flash
@@ -60961,7 +60728,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=gb300&variant=flash&quant=nvfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: flash
@@ -61005,7 +60772,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=h200&variant=flash&quant=nvfp4&strategy=balanced&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: flash
@@ -61050,7 +60817,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=h200&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: flash
@@ -61099,7 +60866,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi350x&variant=flash&quant=mxfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: low-latency
       variant: flash
@@ -61150,7 +60917,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi350x&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: high-throughput
       variant: flash
@@ -61199,7 +60966,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi350x&variant=flash&quant=nvfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: low-latency
       variant: flash
@@ -61248,7 +61015,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi355x&variant=flash&quant=mxfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash
@@ -61301,7 +61068,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi355x&variant=flash&quant=nvfp4&strategy=high-throughput&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: flash
@@ -61350,7 +61117,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/MiniMax/MiniMax-M3.1#hw=mi355x&variant=flash&quant=nvfp4&strategy=low-latency&nodes=single&spec=dspark
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: flash
@@ -63904,7 +63671,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: bw1000
@@ -64041,7 +63808,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -64775,7 +64542,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -65642,7 +65409,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: bw1000
@@ -66932,7 +66699,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -68693,7 +68460,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -69783,7 +69550,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: bw1000
@@ -69928,7 +69695,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -70239,7 +70006,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -70963,7 +70730,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -71028,7 +70795,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -71127,7 +70894,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Moonshotai/Kimi-K3#hw=mi350x&pdMode=unified&strategy=balanced&quant=mxfp4&mmTransport=auto&spec=dspark&hicache=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: balanced
       variant: null
@@ -71182,7 +70949,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Moonshotai/Kimi-K3#hw=mi355x&pdMode=unified&strategy=balanced&quant=mxfp4&mmTransport=auto&spec=dspark&hicache=off
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: null
@@ -83900,7 +83667,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1000
@@ -84700,7 +84467,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: k100_ai
@@ -88736,7 +88503,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -90039,7 +89806,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: bw1000
@@ -91628,7 +91395,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp
-    strategy_label: Tensor Parallel + Pipeline Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel
     strategy_short: TP=8, PP=2
     hardware:
       id: k100_ai
@@ -93489,7 +93256,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1000
@@ -93596,7 +93363,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: k100_ai
@@ -101351,7 +101118,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -101616,7 +101383,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: k100_ai
@@ -102982,7 +102749,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -103096,7 +102863,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -104993,7 +104760,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: k100_ai
@@ -120345,7 +120112,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=fp8&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -120389,7 +120156,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=fp8&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -120433,7 +120200,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -120477,7 +120244,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -120521,7 +120288,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -120565,7 +120332,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -120609,7 +120376,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -120653,7 +120420,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -120697,7 +120464,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=bf16&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -120741,7 +120508,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=dgx-spark&variant=default&quant=bf16&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -120784,7 +120551,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=fp8&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -120827,7 +120594,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=fp8&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -120870,7 +120637,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -120913,7 +120680,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -120956,7 +120723,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -120999,7 +120766,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -121042,7 +120809,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -121085,7 +120852,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -121128,7 +120895,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -121171,7 +120938,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -121216,7 +120983,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=h200&variant=default&quant=fp8&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -121261,7 +121028,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=h200&variant=default&quant=fp8&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -121306,7 +121073,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=h200&variant=default&quant=bf16&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -121351,7 +121118,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=h200&variant=default&quant=bf16&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -121529,7 +121296,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: high-throughput
       variant: default
@@ -121574,7 +121341,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: low-latency
       variant: default
@@ -121619,7 +121386,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: high-throughput
       variant: default
@@ -121664,7 +121431,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: high-throughput
       variant: default
@@ -121709,7 +121476,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: low-latency
       variant: default
@@ -121754,7 +121521,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtx5090&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: low-latency
       variant: default
@@ -121798,7 +121565,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=fp8&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -121842,7 +121609,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=fp8&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -121886,7 +121653,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -121930,7 +121697,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-bf16-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -121974,7 +121741,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -122018,7 +121785,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -122062,7 +121829,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-nvidia&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -122106,7 +121873,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=nvfp4-fp4-head&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -122150,7 +121917,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=bf16&nodes=single&spec=none&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -122194,7 +121961,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B#hw=rtxpro6000&variant=default&quant=bf16&nodes=single&spec=none&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -124994,7 +124761,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#hw=mi350x&variant=35b-a3b&quant=fp8&strategy=mtp
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: null
       variant: 35b-a3b
@@ -125051,7 +124818,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#hw=mi350x&variant=35b-a3b&quant=bf16&strategy=mtp
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi350x
       strategy: null
       variant: 35b-a3b
@@ -125108,7 +124875,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#hw=mi355x&variant=35b-a3b&quant=fp8&strategy=mtp
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: null
       variant: 35b-a3b
@@ -125165,7 +124932,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#hw=mi355x&variant=35b-a3b&quant=bf16&strategy=mtp
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: null
       variant: 35b-a3b
@@ -125272,7 +125039,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=fp8&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -125319,7 +125086,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=fp8&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -125366,7 +125133,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -125413,7 +125180,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -125460,7 +125227,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=bf16&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: high-throughput
       variant: default
@@ -125507,7 +125274,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=dgx-spark&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: dgx-spark
       strategy: low-latency
       variant: default
@@ -125553,7 +125320,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=fp8&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -125599,7 +125366,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=fp8&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -125645,7 +125412,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -125691,7 +125458,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -125737,7 +125504,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -125783,7 +125550,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=gb300&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -125831,7 +125598,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=h200&variant=default&quant=fp8&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -125879,7 +125646,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=h200&variant=default&quant=fp8&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -125927,7 +125694,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=h200&variant=default&quant=bf16&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -125975,7 +125742,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=h200&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -126026,7 +125793,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtx5090&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: high-throughput
       variant: default
@@ -126077,7 +125844,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtx5090&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtx5090
       strategy: low-latency
       variant: default
@@ -126124,7 +125891,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=fp8&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -126171,7 +125938,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=fp8&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -126218,7 +125985,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -126265,7 +126032,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=nvfp4&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -126312,7 +126079,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=bf16&nodes=single&spec=dspark&tier=high-throughput&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: high-throughput
       variant: default
@@ -126359,7 +126126,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/RadixArk/DaisyRose-27B#hw=rtxpro6000&variant=default&quant=bf16&nodes=single&spec=dspark&tier=low-latency&ssmDtype=float32
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: rtxpro6000
       strategy: low-latency
       variant: default
@@ -130015,7 +129782,6 @@ recipes:
       - BW1100 *
     backend_parameters:
     - --reasoning-parser=step3p5
-    - --tokenizer=hygon/Step-5-Preview-Channel-FP8-w8a8
     - --tensor-parallel-size=8
     - --moe-backend=triton
     - --enable-expert-parallel
@@ -133372,7 +133138,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dpa_ep
-    strategy_label: Tensor Parallel + Data Parallel Attention + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel Attention + Expert Parallel
     strategy_short: TP=16, DPA=2, EP=16
     hardware:
       id: bw1100
@@ -138667,7 +138433,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -138776,7 +138542,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -139255,7 +139021,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: k100_ai
@@ -140349,7 +140115,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -140411,7 +140177,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: bw1000
@@ -140472,7 +140238,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: bw1000
@@ -140528,7 +140294,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -140701,7 +140467,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -140822,7 +140588,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: bw1100
@@ -141369,7 +141135,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -141431,7 +141197,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: k100_ai
@@ -142437,7 +142203,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: default
@@ -142475,7 +142241,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: default
@@ -142514,7 +142280,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: default
@@ -142557,7 +142323,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=nvfp4&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: default
@@ -142596,7 +142362,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: default
@@ -142637,7 +142403,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b200&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: default
@@ -142680,7 +142446,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: default
@@ -142718,7 +142484,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -142757,7 +142523,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -142801,7 +142567,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=nvfp4&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: default
@@ -142840,7 +142606,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -142884,7 +142650,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -142925,7 +142691,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: default
@@ -142961,7 +142727,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -143000,7 +142766,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=b300&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -143100,7 +142866,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1000
@@ -143555,7 +143321,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: default
@@ -143593,7 +143359,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -143632,7 +143398,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -143675,7 +143441,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=nvfp4&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: balanced
       variant: default
@@ -143714,7 +143480,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -143758,7 +143524,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=gb300&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -143801,7 +143567,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=h200&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: balanced
       variant: default
@@ -143839,7 +143605,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=h200&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -143878,7 +143644,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=h200&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -143919,7 +143685,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi300x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: balanced
       variant: default
@@ -143959,7 +143725,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi300x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: high-throughput
       variant: default
@@ -143998,7 +143764,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi300x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: low-latency
       variant: default
@@ -144039,7 +143805,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: balanced
       variant: default
@@ -144079,7 +143845,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: high-throughput
       variant: default
@@ -144118,7 +143884,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: low-latency
       variant: default
@@ -144159,7 +143925,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: balanced
       variant: default
@@ -144199,7 +143965,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: high-throughput
       variant: default
@@ -144238,7 +144004,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi325x&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: low-latency
       variant: default
@@ -144279,7 +144045,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: default
@@ -144319,7 +144085,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -144358,7 +144124,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: default
@@ -144401,7 +144167,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=mxfp4&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: default
@@ -144451,7 +144217,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=mxfp4&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -144498,7 +144264,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=mxfp4&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: default
@@ -144545,7 +144311,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=mxfp4&strategy=mtp-314&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: mtp-314
       variant: default
@@ -144586,7 +144352,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: default
@@ -144626,7 +144392,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -144665,7 +144431,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2#hw=mi355x&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: default
@@ -146626,7 +146392,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -146688,7 +146454,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=32, EP
     hardware:
       id: bw1000
@@ -146750,7 +146516,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: bw1000
@@ -146808,7 +146574,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -146986,7 +146752,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -147099,7 +146865,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=16
     hardware:
       id: bw1100
@@ -147155,7 +146921,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: bw1100
@@ -147273,7 +147039,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -147333,7 +147099,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp
-    strategy_label: Tensor Parallel
+    strategy_label: Multi-node Tensor Parallel
     strategy_short: TP=32
     hardware:
       id: k100_ai
@@ -149106,7 +148872,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b200&variant=default&quant=nvfp4&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: balanced
       variant: default
@@ -149149,7 +148915,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b200&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: default
@@ -149194,7 +148960,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b200&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: default
@@ -149241,7 +149007,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b200&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: default
@@ -149284,7 +149050,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b200&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: default
@@ -149329,7 +149095,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: balanced
       variant: default
@@ -149369,7 +149135,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -149412,7 +149178,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -149459,7 +149225,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -149507,7 +149273,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -149554,7 +149320,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: default
@@ -149597,7 +149363,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=b300&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: default
@@ -149903,7 +149669,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=gb300&variant=default&quant=nvfp4&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -149951,7 +149717,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=gb300&variant=default&quant=nvfp4&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -149998,7 +149764,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=gb300&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: default
@@ -150041,7 +149807,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=gb300&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: default
@@ -150088,7 +149854,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=h200&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: default
@@ -150131,7 +149897,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=h200&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: default
@@ -150176,7 +149942,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi300x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: balanced
       variant: default
@@ -150220,7 +149986,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi300x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: high-throughput
       variant: default
@@ -150263,7 +150029,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi300x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi300x
       strategy: low-latency
       variant: default
@@ -150308,7 +150074,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: balanced
       variant: default
@@ -150352,7 +150118,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: high-throughput
       variant: default
@@ -150395,7 +150161,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: low-latency
       variant: default
@@ -150440,7 +150206,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: balanced
       variant: default
@@ -150484,7 +150250,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: high-throughput
       variant: default
@@ -150527,7 +150293,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi325x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi325x
       strategy: low-latency
       variant: default
@@ -150572,7 +150338,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=bf16&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: default
@@ -150616,7 +150382,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=bf16&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -150659,7 +150425,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=bf16&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: default
@@ -150704,7 +150470,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=fp8&strategy=balanced&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: balanced
       variant: default
@@ -150748,7 +150514,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=fp8&strategy=high-throughput&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: high-throughput
       variant: default
@@ -150795,7 +150561,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3#hw=mi355x&variant=default&quant=fp8&strategy=low-latency&nodes=single&pdMode=unified&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: mi355x
       strategy: low-latency
       variant: default
@@ -151783,7 +151549,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=8, DP=2, EP
     hardware:
       id: bw1000
@@ -151849,7 +151615,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -151909,7 +151675,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: bw1000
@@ -151970,7 +151736,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -152204,7 +151970,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_pp_ep
-    strategy_label: Tensor Parallel + Pipeline Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Pipeline Parallel + Expert Parallel
     strategy_short: TP=8, PP=2, EP
     hardware:
       id: bw1100
@@ -153205,7 +152971,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_dp_ep
-    strategy_label: Tensor Parallel + Data Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Data Parallel + Expert Parallel
     strategy_short: TP=8, DP=2, EP
     hardware:
       id: k100_ai
@@ -153328,7 +153094,7 @@ recipes:
     description: ''
     mode: null
     strategy: multi_node_tp_ep
-    strategy_label: Tensor Parallel + Expert Parallel
+    strategy_label: Multi-node Tensor Parallel + Expert Parallel
     strategy_short: TP=16, EP
     hardware:
       id: k100_ai
@@ -153892,7 +153658,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=high-throughput&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: null
@@ -153935,7 +153701,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=high-throughput&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: null
@@ -153982,7 +153748,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=low-latency&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: null
@@ -154029,7 +153795,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=low-latency&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: null
@@ -154071,7 +153837,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: high-throughput
       variant: null
@@ -154117,7 +153883,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b200&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b200
       strategy: low-latency
       variant: null
@@ -154160,7 +153926,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=high-throughput&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: null
@@ -154203,7 +153969,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=high-throughput&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: null
@@ -154250,7 +154016,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=low-latency&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: null
@@ -154297,7 +154063,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=low-latency&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: null
@@ -154339,7 +154105,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: high-throughput
       variant: null
@@ -154385,7 +154151,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=b300&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: b300
       strategy: low-latency
       variant: null
@@ -154429,7 +154195,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=high-throughput&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: null
@@ -154473,7 +154239,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=high-throughput&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: null
@@ -154520,7 +154286,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=low-latency&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: low-latency
       variant: null
@@ -154567,7 +154333,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=low-latency&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: low-latency
       variant: null
@@ -154610,7 +154376,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: high-throughput
       variant: null
@@ -154656,7 +154422,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb200&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb200
       strategy: low-latency
       variant: null
@@ -154699,7 +154465,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=high-throughput&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: null
@@ -154742,7 +154508,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=high-throughput&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: null
@@ -154789,7 +154555,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=low-latency&quant=nvfp4-nvda&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: null
@@ -154836,7 +154602,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=low-latency&quant=nvfp4&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: null
@@ -154879,7 +154645,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: high-throughput
       variant: null
@@ -154925,7 +154691,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=gb300&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=fp8-trtllm&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: gb300
       strategy: low-latency
       variant: null
@@ -154970,7 +154736,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=h100&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=bf16-tilelang&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: high-throughput
       variant: null
@@ -155018,7 +154784,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=h100&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=bf16-tilelang&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h100
       strategy: low-latency
       variant: null
@@ -155062,7 +154828,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=h200&strategy=high-throughput&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=bf16-tilelang&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: high-throughput
       variant: null
@@ -155110,7 +154876,7 @@ recipes:
     origin:
       source: sgl-cookbook
       url: https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash#hw=h200&strategy=low-latency&quant=fp8&pdMode=unified&conc=c4&kvDsaPair=bf16-tilelang&bcg=off&mmTransport=auto&hicache=off&parsers=auto
-      ref: bd23ec826e07ac1a347efd4e4200b45b3578d498
+      ref: 9c584f946413089590957e5075171e3874b35fca
       hardware: h200
       strategy: low-latency
       variant: null
