@@ -459,6 +459,28 @@ def _is_withheld_env_name(key: str) -> bool:
     return key not in sanitize_env({key: ""}) or _is_credential_env_name(key)
 
 
+# Settings of a deployment that change how its engine performs. A report has to
+# tell their values, which are a number or a switch.
+_REPORTED_SETTINGS = frozenset(
+    {
+        "GPUSTACK_DISABLE_METRICS",
+        "GPUSTACK_HOST_IPC",
+        "GPUSTACK_MANUAL_DP",
+        "GPUSTACK_MODEL_RAM_CLAIM",
+        "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB",
+        "GPUSTACK_MODEL_VRAM_CLAIM",
+    }
+)
+# No setting needs more digits. A longer number may be a credential.
+_PLAIN_SETTING = re.compile(
+    r"\s*(?:[0-9]{1,18}(?:\.[0-9]{1,6})?|true|false|yes|no|on|off)\s*", re.I
+)
+
+
+def _is_reported_setting(key: str, value: str) -> bool:
+    return key in _REPORTED_SETTINGS and bool(_PLAIN_SETTING.fullmatch(value))
+
+
 _REDACTION_PLACEHOLDERS = frozenset({"", _MASK, "[redacted]", "***"})
 _COMMON_ENV_VALUES = _REDACTION_PLACEHOLDERS | frozenset(
     {
@@ -626,7 +648,7 @@ def mask_env_values(
             # Every name the export sanitizer withholds (credential suffixes
             # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
             # naming a credential, and values carrying an embedded credential.
-            or _is_withheld_env_name(key)
+            or (_is_withheld_env_name(key) and not _is_reported_setting(key, value))
             or _has_embedded_env_credential(value, secrets)
             else redact_text(value, secrets)
         )
