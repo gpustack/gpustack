@@ -324,16 +324,28 @@ class WorkerSyncer:
 
         if check_unreachable is None:
             check_unreachable = self._should_check_unreachable(len(all_workers))
-        probed_ids: set[int] = set()
+        workers_to_probe = []
         if check_unreachable:
             workers_to_probe = [
                 worker for worker in all_workers if _should_probe_worker(worker)
             ]
-            probed_ids = {worker.id for worker in workers_to_probe}
-            tasks = [
-                self._set_worker_unreachable(worker) for worker in workers_to_probe
+        elif envs.WORKER_UNREACHABLE_CHECK_MODE != "disabled":
+            # Only a probe clears the flag, so keep probing workers marked before
+            # the fleet outgrew the auto threshold. No worker is newly marked
+            # above it, which bounds this set. Select by the flag rather than the
+            # state: maintenance mode hides it from the state, but the flag still
+            # blocks the inference path.
+            workers_to_probe = [
+                worker
+                for worker in all_workers
+                if worker.unreachable
+                and worker.deleted_at is None
+                and _should_probe_worker(worker)
             ]
-            await asyncio.gather(*tasks)
+        probed_ids = {worker.id for worker in workers_to_probe}
+        await asyncio.gather(
+            *(self._set_worker_unreachable(worker) for worker in workers_to_probe)
+        )
 
         maintenance_changed_ids = {
             worker.id

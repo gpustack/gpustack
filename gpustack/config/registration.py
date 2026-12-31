@@ -1,5 +1,7 @@
+import logging
 import os
 import time
+import uuid
 from cachetools import TTLCache, cached
 from typing import Optional
 from gpustack.client import ClientSet
@@ -11,8 +13,11 @@ from gpustack.utils.file import write_credential_file
 from gpustack.utils.uuid import get_legacy_uuid
 from gpustack.utils.network import check_registry_reachable
 
+logger = logging.getLogger(__name__)
+
 registration_token_filename = "token"
 worker_token_filename = "worker_token"
+registration_key_filename = "registration_key"
 
 
 def read_token(data_dir: str, filename) -> Optional[str]:
@@ -47,6 +52,32 @@ def read_registration_token(data_dir: str) -> Optional[str]:
 
 def write_registration_token(data_dir: str, token: str):
     write_token(data_dir, registration_token_filename, token)
+
+
+def get_or_create_registration_key(data_dir: str) -> str:
+    """Return the idempotency key of the registration in progress.
+
+    The key is written to ``data_dir`` before it is first sent, so a retry after
+    a lost response, including one from a restarted worker, resolves to the
+    worker the server already created. A stored worker_uuid does not replace the
+    key: when that worker was deleted on the server, registration creates a new
+    one. Clear the key once the identity the server returned is stored.
+    """
+    key = read_token(data_dir, registration_key_filename)
+    if not key:
+        key = str(uuid.uuid4())
+        write_token(data_dir, registration_key_filename, key)
+    return key
+
+
+def clear_registration_key(data_dir: str):
+    """Remove the key, best effort: a leftover key resolves to the same worker."""
+    try:
+        os.remove(os.path.join(data_dir, registration_key_filename))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning(f"Failed to remove the registration key: {e}")
 
 
 def registration_client(
