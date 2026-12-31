@@ -1934,7 +1934,10 @@ async def create_or_update_model_usage(
     # process flushes into it -- the API server and the usage-ingest service
     # each hold their own buffer -- so the read takes the row lock for the
     # transaction; without it two flushes into the same cell lose one side's
-    # counts.
+    # counts. ``api_key_id`` is part of the cell: a deleted key's tombstone
+    # and its same-value recreation resolve to different keys, and their
+    # same-day usage must not merge into the first key's row. A report
+    # without an id matches the rows without one, as with ``access_key``.
     current_usage = await ModelUsage.one_by_fields(
         session=session,
         for_update=True,
@@ -1947,6 +1950,7 @@ async def create_or_update_model_usage(
             "model_name": metric.model_name,
             "model_route_id": metric.model_route_id,
             "access_key": metric.access_key,
+            "api_key_id": metric.api_key_id,
             "operation": metric.operation,
             "consumer_principal_id": metric.consumer_principal_id,
             "cluster_id": metric.cluster_id,
@@ -2126,10 +2130,15 @@ def _resolve_reported_api_key(
     tombstone (so a report still in flight at flush resolves it) and the same
     custom value may be recreated as a new row beside it. A report naming the
     key by id gets exactly that row, live or tombstone. One without an id (an
-    older plugin) gets the live row; with none left, the tombstone, so the
-    deletion case that motivated the tombstone still attributes to the key's
-    owner. The lowest id breaks a tie, so the choice is the same on every
-    flush rather than whichever row the database happened to return last.
+    older plugin) gets the live row; with none left, the tombstone with the
+    latest ``deleted_at``, and the lowest id breaks a tie. The tombstone
+    deleted last is the key that was live most recently, which is the one a
+    report still in flight came from: the same value can be deleted under
+    one Org, recreated under another and deleted again before the flush, and
+    the oldest tombstone would bill the second Org's usage to the first.
+    Sorting by id first and taking ``max`` by ``deleted_at`` keeps the first
+    of equal timestamps, so the choice is the same on every flush rather than
+    whichever row the database happened to return last.
 
     ``None`` when the report names no key, or when the row its id points to
     is gone: a tombstone purged past its retention, or a key deleted before
@@ -2149,7 +2158,7 @@ def _resolve_reported_api_key(
     tombstones = sorted(
         (r for r in rows if r.deleted_at is not None), key=lambda r: r.id
     )
-    return tombstones[0] if tombstones else None
+    return max(tombstones, key=lambda r: r.deleted_at, default=None)
 
 
 def _build_metric_snapshot(

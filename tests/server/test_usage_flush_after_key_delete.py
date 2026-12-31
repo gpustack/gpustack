@@ -12,7 +12,7 @@ the whole ingest path.
 """
 
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -136,6 +136,7 @@ async def _key(
     access_key,
     owner_principal_id,
     deleted=False,
+    deleted_at=DELETED_AT,
 ):
     identity = dict(
         id=id,
@@ -147,7 +148,7 @@ async def _key(
     )
     if deleted:
         # What ``DeletedApiKeyService.record`` leaves behind.
-        session.add(DeletedApiKey(deleted_at=DELETED_AT, **identity))
+        session.add(DeletedApiKey(deleted_at=deleted_at, **identity))
     else:
         session.add(
             ApiKey(
@@ -300,6 +301,102 @@ async def test_a_report_without_an_id_takes_the_live_row(session):
 
     (rollup,), _ = await _stored(session)
     assert _attribution(rollup) == (4, "new-key", ORG_B_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_report_without_an_id_lands_on_the_tombstone_deleted_last(session):
+    """Org A's key is deleted, the same value is recreated under Org B, used
+    and deleted again before the flush. No live row is left, and the report
+    names no id: the tombstone deleted last is the key that was live when
+    the request ran, and the one billed. The oldest tombstone would bill
+    Org B's usage to Org A."""
+    await _key(
+        session,
+        id=3,
+        name="key-a",
+        access_key="ak-twice",
+        owner_principal_id=ORG_A_ID,
+        deleted=True,
+    )
+    await _key(
+        session,
+        id=4,
+        name="key-b",
+        access_key="ak-twice",
+        owner_principal_id=ORG_B_ID,
+        deleted=True,
+        deleted_at=DELETED_AT + timedelta(seconds=30),
+    )
+
+    await store_usage_metrics([_metric(access_key="ak-twice")])
+
+    (rollup,), _ = await _stored(session)
+    assert _attribution(rollup) == (4, "key-b", ORG_B_ID)
+    assert rollup.consumer_name == "org-b"
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_key_and_its_recreation_in_one_org_keep_separate_rollups(
+    session,
+):
+    """A key deleted and recreated under the same value in the same Org: the
+    reports share ``access_key`` and ``consumer_principal_id`` with it, so
+    only ``api_key_id`` in the rollup lookup keeps their rows apart."""
+    await _key(
+        session,
+        id=3,
+        name="old-key",
+        access_key="ak-recreated",
+        owner_principal_id=ORG_A_ID,
+        deleted=True,
+    )
+    await _key(
+        session,
+        id=4,
+        name="new-key",
+        access_key="ak-recreated",
+        owner_principal_id=ORG_A_ID,
+        deleted=True,
+        deleted_at=DELETED_AT + timedelta(seconds=30),
+    )
+
+    await store_usage_metrics(
+        [
+            _metric(access_key="ak-recreated", api_key_id=3),
+            _metric(access_key="ak-recreated", api_key_id=4),
+        ]
+    )
+
+    rollups, _ = await _stored(session)
+    assert {
+        (row.api_key_id, row.api_key_name, row.request_count) for row in rollups
+    } == {
+        (3, "old-key", 1),
+        (4, "new-key", 1),
+    }
+
+
+@pytest.mark.asyncio
+async def test_reports_without_an_id_accumulate_into_the_rollup_without_one(
+    session,
+):
+    """Cookie traffic names no key, and a report whose key row is gone keeps
+    its ``access_key`` with no id. Both roll up under a NULL ``api_key_id``,
+    and the lookup keeps matching that row: ``None`` compares as ``IS NULL``
+    rather than as a value nothing equals."""
+    for request_id in ("cookie-a", "cookie-b"):
+        await store_usage_metrics([_metric(request_id=request_id)])
+    for request_id in ("gone-a", "gone-b"):
+        await store_usage_metrics(
+            [_metric(access_key="ak-gone", request_id=request_id)]
+        )
+
+    rollups, _ = await _stored(session)
+    by_access_key = {row.access_key: row for row in rollups}
+    assert set(by_access_key) == {None, "ak-gone"}
+    for row in rollups:
+        assert row.api_key_id is None
+        assert row.request_count == 2
 
 
 @pytest.mark.asyncio

@@ -198,6 +198,32 @@ def test_resolver_without_an_id_prefers_the_live_row_then_any_tombstone():
     assert _resolve_reported_api_key(metric, {"ak": []}) is None
 
 
+def test_resolver_without_an_id_takes_the_tombstone_deleted_last():
+    """With no live row left, the tombstone with the latest ``deleted_at`` is
+    the key that was live most recently -- the one a report still in flight
+    came from -- whichever id it has and whichever order the rows arrive in.
+    The id breaks a tie only between rows deleted at the same instant."""
+    deleted_first = datetime(2026, 9, 11, 12, 0, 1)
+    deleted_last = datetime(2026, 9, 11, 12, 5, 0)
+    metric = ModelUsageMetrics(model="m", access_key="ak")
+
+    higher_id_deleted_last = (
+        _api_key(42, id=3, deleted_at=deleted_first),
+        _api_key(43, id=5, deleted_at=deleted_last),
+    )
+    lower_id_deleted_last = (
+        _api_key(42, id=5, deleted_at=deleted_first),
+        _api_key(43, id=3, deleted_at=deleted_last),
+    )
+    for older, newer in (higher_id_deleted_last, lower_id_deleted_last):
+        for rows in ([older, newer], [newer, older]):
+            assert _resolve_reported_api_key(metric, {"ak": rows}) is newer
+
+    same_instant = _api_key(44, id=9, deleted_at=deleted_last)
+    newer = higher_id_deleted_last[1]
+    assert _resolve_reported_api_key(metric, {"ak": [same_instant, newer]}) is newer
+
+
 def test_consumer_org_header_is_ignored_when_the_report_names_a_key():
     """A gateway report carries a client-controlled ``X-Organization-Id``
     too. Once it names a key -- by access key or by id -- the header is

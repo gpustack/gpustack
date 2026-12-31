@@ -272,11 +272,7 @@ def test_v24_uses_one_revision_after_monitoring():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    # One head, and the bundle is one revision on its path -- not a branch
-    # of its own after the monitoring fold-in.
-    (head,) = scripts.get_heads()
-    chain = [r.revision for r in scripts.iterate_revisions(head, "base")]
-    assert "b6e37a509d24" in chain
+    assert scripts.get_heads() == ["b6e37a509d24"]
     assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
 
@@ -446,7 +442,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 ],
             )
         command.stamp(config, "f8c4a291bd65")
-        command.upgrade(config, "b6e37a509d24")
+        command.upgrade(config, "head")
 
         with engine.begin() as connection:
             models = sa.Table("models", sa.MetaData(), autoload_with=connection)
@@ -480,7 +476,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 for ix in inspector.get_indexes("router_override_entries")
             )
 
-        command.upgrade(config, "b6e37a509d24")
+        command.upgrade(config, "head")
         with engine.connect() as connection:
             assert connection.execute(states).scalars().all() == [
                 current_state,

@@ -845,7 +845,22 @@ class DeletedApiKeyService:
     hard delete that follows commits both, so a key is never removed without
     its identity being kept for the usage reports still in flight, nor left
     with a tombstone while it is still there.
+
+    Every ``DELETE`` names rows a plain read has just found, by primary key.
+    Under InnoDB's REPEATABLE READ a ``DELETE`` that matches nothing takes a
+    gap lock, and the tombstone ``INSERT`` of a concurrent delete then waits
+    on it. The UI's batch delete sends one request per key in parallel, so a
+    delete that removed nothing before inserting could deadlock against its
+    neighbours, and MySQL would abort it with the key still live. A plain
+    read takes no lock, and a ``DELETE`` by primary key on a row that is
+    there locks that row alone.
     """
+
+    # ``purge`` reads the expired ids before deleting them. A database that
+    # has not deleted a key for a while hands it everything that aged past
+    # the retention at once, so the ids go to the ``DELETE`` in batches
+    # rather than as one statement's worth of bind parameters.
+    _DELETE_BATCH = 500
 
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -860,11 +875,9 @@ class DeletedApiKeyService:
         ``DELETED_API_KEY_RETENTION``.
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
-        count = 0
+        api_keys = list(api_keys)
+        await self._drop_tombstones_under([api_key.id for api_key in api_keys])
         for api_key in api_keys:
-            await self.session.exec(
-                delete(DeletedApiKey).where(DeletedApiKey.id == api_key.id)
-            )
             self.session.add(
                 DeletedApiKey(
                     id=api_key.id,
@@ -876,20 +889,44 @@ class DeletedApiKeyService:
                     deleted_at=now,
                 )
             )
-            count += 1
         await self.purge(now)
-        return count
+        return len(api_keys)
+
+    async def _drop_tombstones_under(self, ids: List[int]) -> int:
+        """Delete the tombstones under ``ids`` that exist; none when none do."""
+        if not ids:
+            return 0
+        existing = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(DeletedApiKey.id.in_(ids))
+            )
+        ).all()
+        return await self._delete(existing)
 
     async def purge(self, now: Optional[datetime] = None) -> int:
         """Delete the tombstones past their retention; return how many went."""
         if now is None:
             now = datetime.now(timezone.utc).replace(tzinfo=None)
-        result = await self.session.exec(
-            delete(DeletedApiKey).where(
-                DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+        expired = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(
+                    DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+                )
             )
-        )
-        return int(result.rowcount or 0)
+        ).all()
+        return await self._delete(expired)
+
+    async def _delete(self, ids: List[int]) -> int:
+        """``DELETE`` by primary key over ``ids`` in batches; nothing when empty."""
+        deleted = 0
+        for start in range(0, len(ids), self._DELETE_BATCH):
+            result = await self.session.exec(
+                delete(DeletedApiKey).where(
+                    DeletedApiKey.id.in_(ids[start : start + self._DELETE_BATCH])
+                )
+            )
+            deleted += int(result.rowcount or 0)
+        return deleted
 
 
 class ClusterService:

@@ -5,12 +5,17 @@
 past their retention on every write. ``UserService.delete`` records the keys
 the database cascade is about to take -- the user's own, and the ones that
 name the user's principal as owner -- before the delete commits.
+
+Every ``DELETE`` on the table names rows a plain read found, by primary key:
+under InnoDB's REPEATABLE READ a ``DELETE`` that matches nothing takes a gap
+lock, and the tombstone ``INSERT`` of a concurrent delete then waits on it.
 """
 
 from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -95,6 +100,23 @@ def _identity(row):
     )
 
 
+def _statements(session):
+    """The SQL statements the session's connection runs from here on."""
+    statements = []
+
+    def _capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(" ".join(statement.split()))
+
+    event.listen(session.get_bind(), "before_cursor_execute", _capture)
+    return statements
+
+
+def _deletes_on(statements):
+    return [
+        s for s in statements if s.upper().startswith("DELETE FROM DELETED_API_KEYS")
+    ]
+
+
 @pytest.mark.asyncio
 async def test_record_copies_the_identity_and_stamps_the_delete_time(session):
     key = await _key(session, name="team", access_key="ak-record")
@@ -120,6 +142,91 @@ async def test_record_replaces_a_tombstone_under_the_same_id(session):
 
     (tombstone,) = await _tombstones(session)
     assert _identity(tombstone) == (7, "ak-record", "team", True, USER_ID, ORG_ID)
+
+
+@pytest.mark.asyncio
+async def test_record_deletes_nothing_when_there_is_no_tombstone_to_replace_or_purge(
+    session,
+):
+    """The usual delete: no tombstone under the key's id and nothing past the
+    retention. SQLite cannot show the gap lock, so what is asserted is that
+    no ``DELETE`` reaches the table at all."""
+    statements = _statements(session)
+    key = await _key(session, name="team", access_key="ak-record")
+
+    await DeletedApiKeyService(session).record([key])
+    await session.commit()
+
+    assert _deletes_on(statements) == []
+    (tombstone,) = await _tombstones(session)
+    assert _identity(tombstone) == (key.id, "ak-record", "team", True, USER_ID, ORG_ID)
+
+
+@pytest.mark.asyncio
+async def test_purge_deletes_nothing_when_no_tombstone_is_expired(session):
+    await _tombstone(
+        session,
+        id=1,
+        access_key="ak-fresh",
+        age=DELETED_API_KEY_RETENTION - timedelta(days=1),
+    )
+    statements = _statements(session)
+
+    assert await DeletedApiKeyService(session).purge() == 0
+
+    assert _deletes_on(statements) == []
+    assert [row.id for row in await _tombstones(session)] == [1]
+
+
+@pytest.mark.asyncio
+async def test_the_deletes_that_do_run_name_rows_by_primary_key_only(session):
+    """A tombstone under the key's id is replaced and an expired one is purged;
+    each ``DELETE`` names the ids a read found, never a range on
+    ``deleted_at``."""
+    key = await _key(session, name="team", access_key="ak-record")
+    await _tombstone(
+        session,
+        id=key.id + 1000,
+        access_key="ak-stale",
+        age=DELETED_API_KEY_RETENTION + timedelta(days=1),
+    )
+    await _tombstone(session, id=key.id, access_key="ak-old", age=timedelta(days=1))
+    statements = _statements(session)
+
+    await DeletedApiKeyService(session).record([key])
+    await session.commit()
+
+    deletes = _deletes_on(statements)
+    assert deletes
+    for statement in deletes:
+        assert "deleted_api_keys.id IN" in statement
+        assert "deleted_at" not in statement
+    rows = {row.id: row for row in await _tombstones(session)}
+    assert set(rows) == {key.id}
+    assert rows[key.id].access_key == "ak-record"
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_of_expired_tombstones_is_deleted_in_batches(
+    session, monkeypatch
+):
+    """Everything that aged past the retention while no key was deleted goes
+    in one purge, so the ids reach the ``DELETE`` in batches rather than as
+    one statement's worth of bind parameters."""
+    monkeypatch.setattr(DeletedApiKeyService, "_DELETE_BATCH", 2)
+    for id in range(1, 6):
+        await _tombstone(
+            session,
+            id=id,
+            access_key=f"ak-stale-{id}",
+            age=DELETED_API_KEY_RETENTION + timedelta(days=1),
+        )
+    statements = _statements(session)
+
+    assert await DeletedApiKeyService(session).purge() == 5
+
+    assert len(_deletes_on(statements)) == 3
+    assert await _tombstones(session) == []
 
 
 @pytest.mark.asyncio
