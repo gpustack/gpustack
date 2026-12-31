@@ -34,6 +34,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.auth import gateway_metrics_token_auth
 from gpustack.routes import gateway_metrics
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
@@ -101,6 +102,7 @@ async def db(monkeypatch):
             ModelProvider,
             Principal,
             ApiKey,
+            DeletedApiKey,
             ModelRoute,
             ModelRouteTarget,
             Cluster,

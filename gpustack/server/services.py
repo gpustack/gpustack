@@ -1,7 +1,17 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union, Set
+from typing import (
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from cachetools import LRUCache
 from sqlalchemy import delete, event as sa_event, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +28,7 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DELETED_API_KEY_RETENTION, DeletedApiKey
 from gpustack.schemas.benchmark import (
     Benchmark,
     BenchmarkStateEnum,
@@ -297,7 +308,15 @@ class UserService:
         # table from the model. That is exactly why the cache is what's left:
         # losing this loop leaves every key of a deleted user authenticating
         # from its cached entry for the rest of the TTL.
-        apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
+        #
+        # The same rows are what a usage report still in flight resolves by,
+        # so each gets its tombstone first, in this transaction: the delete's
+        # commit takes the rows and keeps the copies. The tombstone table has
+        # no foreign keys, so the cascade cannot reach them. The read covers
+        # both foreign keys the cascade follows -- the key's user, and the
+        # principal it acts as (an Org is a principal too).
+        apikeys = await APIKeyService(self.session).get_by_principal_id(user.id)
+        await DeletedApiKeyService(self.session).record(apikeys)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
         await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
@@ -783,6 +802,31 @@ class APIKeyService:
             self.session.expunge(result)
         return results
 
+    async def get_by_principal_id(self, principal_id: int) -> List[ApiKey]:
+        """The keys deleting ``principal_id`` cascades away from ``api_keys``.
+
+        Both foreign keys into ``principals`` carry ``ON DELETE CASCADE``:
+        the key's user, and the principal it acts as -- an Org is a
+        principal too, and its keys name it as owner. Detached like
+        ``get_by_user_id``, for callers that read the rows after the cascade
+        has taken them.
+        """
+        results = await ApiKey.all_by_fields(
+            self.session,
+            fields={},
+            extra_conditions=[
+                or_(
+                    ApiKey.user_id == principal_id,
+                    ApiKey.owner_principal_id == principal_id,
+                )
+            ],
+        )
+        if results is None:
+            return []
+        for result in results:
+            self.session.expunge(result)
+        return results
+
     async def update(self, api_key: ApiKey, source: Union[dict, SQLModel, None] = None):
         result = await api_key.update(self.session, source)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
@@ -792,6 +836,60 @@ class APIKeyService:
         result = await api_key.delete(self.session)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
         return result
+
+
+class DeletedApiKeyService:
+    """Writes and purges the tombstones of deleted API keys.
+
+    ``record`` runs in the caller's transaction and does not commit: the
+    hard delete that follows commits both, so a key is never removed without
+    its identity being kept for the usage reports still in flight, nor left
+    with a tombstone while it is still there.
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def record(self, api_keys: Iterable[ApiKey]) -> int:
+        """Copy each key's identity into ``deleted_api_keys``; return the count.
+
+        A tombstone already under the same id is replaced. Ids are the keys'
+        own, and a database that reuses one (SQLite without AUTOINCREMENT,
+        MySQL before 8.0 after a restart) means the newer key is the one
+        in-flight reports name. Every write also purges the tombstones past
+        ``DELETED_API_KEY_RETENTION``.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        count = 0
+        for api_key in api_keys:
+            await self.session.exec(
+                delete(DeletedApiKey).where(DeletedApiKey.id == api_key.id)
+            )
+            self.session.add(
+                DeletedApiKey(
+                    id=api_key.id,
+                    access_key=api_key.access_key,
+                    name=api_key.name,
+                    is_custom=api_key.is_custom,
+                    user_id=api_key.user_id,
+                    owner_principal_id=api_key.owner_principal_id,
+                    deleted_at=now,
+                )
+            )
+            count += 1
+        await self.purge(now)
+        return count
+
+    async def purge(self, now: Optional[datetime] = None) -> int:
+        """Delete the tombstones past their retention; return how many went."""
+        if now is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        result = await self.session.exec(
+            delete(DeletedApiKey).where(
+                DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+            )
+        )
+        return int(result.rowcount or 0)
 
 
 class ClusterService:

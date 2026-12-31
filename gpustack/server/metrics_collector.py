@@ -2,7 +2,18 @@ import asyncio
 import logging
 import time
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import Any, Dict, List, Literal, Mapping, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import and_, delete, insert, select, text, update
@@ -14,6 +25,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack import envs
 from gpustack.server import db
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
@@ -228,6 +240,13 @@ class ModelUsageMetrics(BaseModel):
     provider_id: Optional[int] = None
     provider_name: Optional[str] = None
     provider_type: Optional[str] = None
+    # The key's row id as resolved at request time, beside ``access_key``.
+    # Flush reads the key by these two together: an ``access_key`` can be
+    # shared by a deleted key's tombstone and its recreated replacement, and
+    # the id says which one the request used. ``None`` on a report from a
+    # plugin that does not send it yet, and on cookie traffic, where there is
+    # no key at all.
+    api_key_id: Optional[int] = None
     access_key: Optional[str] = None
     # Inference operation type (chat_completion / embedding / rerank / ...).
     # None when the gateway report doesn't carry it; middleware-fed metrics
@@ -523,6 +542,7 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.model,
             metric.user_id,
             metric.access_key,
+            metric.api_key_id,
             metric.organization_id,
             metric.model_route_id,
             metric.cluster_id,
@@ -699,6 +719,7 @@ def _prefer_fallback(current: ModelUsageMetrics, candidate: ModelUsageMetrics) -
         and current.user_id == candidate.user_id
         and current.organization_id == candidate.organization_id
         and current.access_key == candidate.access_key
+        and current.api_key_id == candidate.api_key_id
         and not _has_final_usage(current)
         and _has_final_usage(candidate)
     )
@@ -2059,18 +2080,90 @@ def _validate_usage_metric(
     return True
 
 
+async def _tombstones_by_access_key(
+    session: AsyncSession, access_keys: Set[str]
+) -> List[DeletedApiKey]:
+    """The tombstones under ``access_keys``, for the same grouping as the
+    live rows: a key deleted before the flush must still resolve."""
+    if not access_keys:
+        return []
+    return (
+        (
+            await session.exec(
+                select(DeletedApiKey).where(DeletedApiKey.access_key.in_(access_keys))
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _keys_by_access_key(
+    api_keys: Sequence[Union[ApiKey, DeletedApiKey]],
+) -> Dict[str, List[Union[ApiKey, DeletedApiKey]]]:
+    """The loaded key rows grouped by access key, tombstones kept apart.
+
+    Built from every row the flush loaded: the live ``api_keys`` rows and
+    the ``deleted_api_keys`` tombstones. A key deleted before the flush is a
+    tombstone, and the report it authenticated must still resolve to it.
+    Rows sharing an access key -- a tombstone and the custom key recreated
+    under its value -- stay separate so ``_resolve_reported_api_key`` can
+    pick by id.
+    """
+    grouped: Dict[str, List[Union[ApiKey, DeletedApiKey]]] = {}
+    for key in api_keys:
+        grouped.setdefault(key.access_key, []).append(key)
+    return grouped
+
+
+def _resolve_reported_api_key(
+    metric: ModelUsageMetrics,
+    api_keys_by_access_key: Dict[str, List[Union[ApiKey, DeletedApiKey]]],
+) -> Optional[Union[ApiKey, DeletedApiKey]]:
+    """The key row a report was authenticated with, tombstones included.
+
+    Several rows can share an ``access_key``: a deleted key is kept as a
+    tombstone (so a report still in flight at flush resolves it) and the same
+    custom value may be recreated as a new row beside it. A report naming the
+    key by id gets exactly that row, live or tombstone. One without an id (an
+    older plugin) gets the live row; with none left, the tombstone, so the
+    deletion case that motivated the tombstone still attributes to the key's
+    owner. The lowest id breaks a tie, so the choice is the same on every
+    flush rather than whichever row the database happened to return last.
+
+    ``None`` when the report names no key, or when the row its id points to
+    is gone: a tombstone purged past its retention, or a key deleted before
+    tombstones existed. Nothing is left to resolve to in either case.
+    """
+    if metric.access_key is None:
+        return None
+    rows = api_keys_by_access_key.get(metric.access_key) or []
+    if metric.api_key_id is not None:
+        for row in rows:
+            if row.id == metric.api_key_id:
+                return row
+        return None
+    live = sorted((r for r in rows if r.deleted_at is None), key=lambda r: r.id)
+    if live:
+        return live[0]
+    tombstones = sorted(
+        (r for r in rows if r.deleted_at is not None), key=lambda r: r.id
+    )
+    return tombstones[0] if tombstones else None
+
+
 def _build_metric_snapshot(
     metric: ModelUsageMetrics,
     model_by_id: Dict[int, Model],
     provider_by_id: Dict[int, ModelProvider],
     user_by_id: Dict[int, Principal],
-    api_key_by_access_key: Dict[str, ApiKey],
+    api_keys_by_access_key: Dict[str, List[Union[ApiKey, DeletedApiKey]]],
     cluster_names_by_id: Dict[int, str],
     route_name_by_id: Dict[int, str],
     route_owner_by_id: Dict[int, int],
 ) -> dict:
     user = user_by_id.get(metric.user_id)
-    api_key = api_key_by_access_key.get(metric.access_key)
+    api_key = _resolve_reported_api_key(metric, api_keys_by_access_key)
     model = model_by_id.get(metric.model_id)
     provider = provider_by_id.get(metric.provider_id)
     # Route name is resolved from the live table; falls back to None when
@@ -2124,7 +2217,9 @@ def _build_metric_snapshot(
             # "All"-mode key carries ``owner_principal_id = NULL``; leaving
             # the field unset lets the no-Org fallback below attribute the
             # usage to the caller's personal domain instead of writing a
-            # NULL row.
+            # NULL row. A tombstone resolves here like a live row: its
+            # owner is what the request ran as, and that is what the usage
+            # must be billed to.
             if api_key.owner_principal_id is not None:
                 snapshot["consumer_principal_id"] = api_key.owner_principal_id
         if model_route_id is not None:
@@ -2167,15 +2262,18 @@ def _build_metric_snapshot(
     # The raw header is client-controlled, so it must be validated before it
     # becomes an attribution: a spoofed / stale id would silently mis-attribute
     # usage to the wrong (or a non-existent) principal. This branch is therefore
-    # gated on ``api_key is None`` — only the direct (cookie) path validates the
-    # header against ``get_tenant_context`` before stamping the metric (see
-    # ``_resolve_direct_consumer_org`` in ``api/middlewares.py``). The gateway /
-    # api_key path never trusts the raw header: a NULL-owner key leaves
-    # ``consumer_principal_id`` unset (above) and falls through to the
+    # gated on the report naming no key at all — neither an ``access_key`` nor
+    # an ``api_key_id`` — which is only the direct (cookie) path, where the
+    # header was validated against ``get_tenant_context`` before the metric
+    # was stamped (see ``_resolve_direct_consumer_org`` in
+    # ``api/middlewares.py``). The gateway path never trusts the raw header:
+    # a NULL-owner key leaves ``consumer_principal_id`` unset (above), and a
+    # key whose row is gone resolves to nothing; both fall through to the
     # personal-domain fallback below rather than the unvalidated header.
     if (
         "consumer_principal_id" not in snapshot
-        and api_key is None
+        and metric.access_key is None
+        and metric.api_key_id is None
         and metric.organization_id
     ):
         try:
@@ -2189,7 +2287,11 @@ def _build_metric_snapshot(
     #   * OSS regular users (never in an Org; the OSS UI omits the header),
     #   * cookie-authed Playground traffic with no Org header,
     #   * admin / "All"-scope callers whose api_key has a NULL owner (the
-    #     api_key branch above intentionally leaves the field unset for them).
+    #     api_key branch above intentionally leaves the field unset for them),
+    #   * a key with no row and no tombstone: one purged past its retention,
+    #     or deleted before tombstones existed. A deleted principal's keys
+    #     are tombstoned too, so that case is covered.
+    #
     # Recording to the personal domain keeps NULL off new rows and mirrors the
     # read side's self-scope filter (``consumer_principal_id == user.id OR IS
     # NULL``) so the caller sees their own usage. Enterprise Org traffic is
@@ -2216,7 +2318,9 @@ async def _resolve_consumer_info_by_id(
     kind onto ``ModelUsage`` lets the Organization breakdown keep the real name
     after a hard-delete and tag personal (USER) rows — parity with the other
     ``*_name`` denorms. ``name`` (slug) is used, NOT display_name, so the token
-    and resource tabs stay consistent.
+    and resource tabs stay consistent. ``api_keys`` is every row the flush
+    loaded, tombstones included: a report for a deleted key resolves to its
+    tombstone's owner, and that owner needs its display info here too.
     """
     consumer_ids: set = {
         k.owner_principal_id for k in api_keys if k.owner_principal_id is not None
@@ -2316,6 +2420,9 @@ async def store_usage_metrics(
                         else []
                     ),
                 )
+                # Same set, same session as the live rows: both kinds go into
+                # the grouping, and a report resolves to whichever it names.
+                tombstones = await _tombstones_by_access_key(session, dedup_access_keys)
                 route_name_by_id: Dict[int, str] = {}
                 route_base_model_id_by_id: Dict[int, int] = {}
                 route_owner_by_id: Dict[int, int] = {}
@@ -2338,7 +2445,7 @@ async def store_usage_metrics(
                     }
                 validated_user_ids = {u.id for u in users}
                 user_by_id = {u.id: u for u in users}
-                api_key_by_access_key = {k.access_key: k for k in api_keys}
+                api_keys_by_access_key = _keys_by_access_key([*api_keys, *tombstones])
                 model_by_id = {m.id: m for m in models}
                 lora_targets = await _reported_lora_targets(
                     session, all_metrics, model_by_id, route_name_by_id
@@ -2355,7 +2462,7 @@ async def store_usage_metrics(
                 provider_by_id = {p.id: p for p in providers}
 
                 consumer_info_by_id = await _resolve_consumer_info_by_id(
-                    session, api_keys, all_metrics, users
+                    session, [*api_keys, *tombstones], all_metrics, users
                 )
 
                 rollup_dropped = 0
@@ -2388,7 +2495,7 @@ async def store_usage_metrics(
                         model_by_id,
                         provider_by_id,
                         user_by_id,
-                        api_key_by_access_key,
+                        api_keys_by_access_key,
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,
@@ -2466,7 +2573,7 @@ async def store_usage_metrics(
                         model_by_id,
                         provider_by_id,
                         user_by_id,
-                        api_key_by_access_key,
+                        api_keys_by_access_key,
                         cluster_names_by_id,
                         route_name_by_id,
                         route_owner_by_id,

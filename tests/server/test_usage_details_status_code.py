@@ -18,6 +18,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.model_routes import ModelRoute
@@ -81,6 +82,7 @@ async def session(monkeypatch):
             ModelProvider,
             Principal,
             ApiKey,
+            DeletedApiKey,
             ModelRoute,
             Cluster,
             ModelUsage,

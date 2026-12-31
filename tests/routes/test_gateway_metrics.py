@@ -95,6 +95,45 @@ def test_report_gateway_metrics_rejects_oversized_batch(config, monkeypatch):
     accumulate.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected_ids"),
+    [
+        (
+            [
+                {"model": "qwen3-4b", "access_key": "ak", "api_key_id": 3},
+                {"model": "qwen3-4b", "access_key": "ak"},
+                {"model": "qwen3-4b", "api_key_id": 5},
+            ],
+            [3, None, 5],
+        ),
+        ({"model": "qwen3-4b"}, [None]),
+    ],
+)
+def test_report_gateway_metrics_carries_the_reported_key_id(
+    config, monkeypatch, payload, expected_ids
+):
+    """``api_key_id`` rides the report as sent -- nothing looks it up at
+    ingest -- and a report without it (an older plugin) is still accepted."""
+    accumulate = AsyncMock()
+    monkeypatch.setattr(gateway_metrics, "ingest_gateway_metrics", accumulate)
+
+    app = FastAPI()
+    app.state.server_config = config
+    exceptions.register_handlers(app)
+    app.include_router(gateway_metrics.router, prefix="/v2/usage")
+    client = TestClient(app)
+
+    response = client.post(
+        "/v2/usage/gateway-metrics",
+        json=payload,
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_metrics_token()},
+    )
+
+    assert response.status_code == 200
+    (items,) = accumulate.await_args.args
+    assert [item.api_key_id for item in items] == expected_ids
+
+
 def test_report_gateway_metrics_rejects_missing_gateway_token(config):
     app = FastAPI()
     app.state.server_config = config

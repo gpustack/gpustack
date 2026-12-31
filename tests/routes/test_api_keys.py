@@ -120,7 +120,9 @@ async def test_org_member_lists_only_own_api_keys_in_current_org(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_org_owner_can_delete_other_users_api_key_in_current_org(monkeypatch):
-    deleted = {}
+    """The key's identity is recorded as a tombstone before the hard delete
+    takes the row, through the same session."""
+    calls = []
     api_key = ApiKey(
         id=5,
         name="team-key",
@@ -134,13 +136,22 @@ async def test_org_owner_can_delete_other_users_api_key_in_current_org(monkeypat
 
     monkeypatch.setattr(ApiKey, "one_by_id", AsyncMock(return_value=api_key))
 
+    class FakeDeletedApiKeyService:
+        def __init__(self, session):
+            self.session = session
+
+        async def record(self, api_keys):
+            calls.append(("record", [key.id for key in api_keys]))
+            return len(calls)
+
     class FakeAPIKeyService:
         def __init__(self, session):
             self.session = session
 
         async def delete(self, api_key):
-            deleted["api_key_id"] = api_key.id
+            calls.append(("delete", api_key.id))
 
+    monkeypatch.setattr(api_keys, "DeletedApiKeyService", FakeDeletedApiKeyService)
     monkeypatch.setattr(api_keys, "APIKeyService", FakeAPIKeyService)
 
     await api_keys.delete_api_key(
@@ -149,7 +160,7 @@ async def test_org_owner_can_delete_other_users_api_key_in_current_org(monkeypat
         id=5,
     )
 
-    assert deleted["api_key_id"] == 5
+    assert calls == [("record", [5]), ("delete", 5)]
 
 
 @pytest.mark.asyncio

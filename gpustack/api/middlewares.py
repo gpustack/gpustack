@@ -798,6 +798,10 @@ async def record_model_usage(
         # delete; the unified flusher prefers this over re-reading the
         # live model row.
         cluster_id=getattr(model, "cluster_id", None),
+        # The key's row id, beside its access key, so the flush resolves the
+        # key this request used even if it was deleted and recreated under
+        # the same value before then.
+        api_key_id=api_key.id if api_key is not None else None,
         access_key=api_key.access_key if api_key is not None else None,
         operation=operation,
         organization_id=organization_id,
