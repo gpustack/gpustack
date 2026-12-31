@@ -11,8 +11,6 @@ from gpustack.exporter.proxy_metrics import (
     ProxyMetricsCollector,
     count_proxied_request,
     proxied_requests,
-    publish_for,
-    retire,
 )
 from gpustack.routes.openai import _counted_stream
 
@@ -64,31 +62,13 @@ async def test_a_stream_that_is_abandoned_or_fails_is_given_back():
     assert _counts(902, 1) == (0, 2)
 
 
-def test_what_another_process_forwards_is_added_to_the_own_requests():
+def test_a_proxy_snapshot_is_independent_of_later_requests():
     with count_proxied_request(903, 1):
-        publish_for("other", {(903, 1): 2}, {(903, 1): 5, (903, 2): 1})
-        assert _counts(903, 1) == (3, 6)
-        assert _counts(903, 2) == (0, 1)
         inflight, started = proxied_requests()
-        assert (inflight[903, 1], started[903, 1]) == (1, 1)
-    retire("other")
-
-
-def test_a_first_request_shows_before_it_counts_as_started():
-    publish_for("other", {(905, 1): 1}, {})
-    assert _counts(905, 1) == (1, 0)
-    retire("other")
-
-
-def test_a_process_that_is_gone_leaves_nothing_unfinished_but_its_total():
-    """The total is a counter: one that went back would look like new requests."""
-    publish_for("first", {(904, 1): 2}, {(904, 1): 5})
-    retire("first")
-    retire("first")
-    assert _counts(904, 1) == (0, 5)
-    publish_for("second", {(904, 1): 1}, {(904, 1): 1})
-    assert _counts(904, 1) == (1, 6)
-    retire("second")
+    with count_proxied_request(903, 1):
+        pass
+    assert (inflight[903, 1], started[903, 1]) == (1, 1)
+    assert _counts(903, 1) == (0, 2)
 
 
 def test_a_scrape_can_run_while_requests_come_in():

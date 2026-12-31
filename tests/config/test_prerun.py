@@ -18,6 +18,10 @@ from gpustack.observability import alloy, tempo
 
 HIGRESS_CONFIGMAP_PATH = Path("configmaps/higress-config.yaml")
 HIGRESS_FILTER_PATH = Path("envoyfilters/gpustack-otel-tracing.yaml")
+# An empty list would make every private address internal to Envoy.
+NO_INTERNAL_ADDRESSES = {
+    "cidr_ranges": [{"address_prefix": "192.0.2.1", "prefix_len": 32}]
+}
 TEMPO_PORT_FIELDS = (
     "builtin_tempo_otlp_port",
     "builtin_tempo_otlp_http_port",
@@ -832,7 +836,7 @@ def test_disabled_tracing_writes_edge_request_id_filter_without_configmap(
     config = yaml.safe_load((apiserver / HIGRESS_FILTER_PATH).read_text())
     manager_patch, route_patch = config["spec"]["configPatches"]
     manager = manager_patch["patch"]["value"]["typed_config"]
-    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert manager["internal_address_config"] == NO_INTERNAL_ADDRESSES
     assert "tracing" not in manager
     assert "internal_only_headers" not in route_patch["patch"]["value"]
 
@@ -879,7 +883,7 @@ def test_disabling_tracing_rewrites_filter_without_tracing_even_without_configma
     config = yaml.safe_load(filter_path.read_text())
     manager_patch, _ = config["spec"]["configPatches"]
     manager = manager_patch["patch"]["value"]["typed_config"]
-    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert manager["internal_address_config"] == NO_INTERNAL_ADDRESSES
     assert "tracing" not in manager
     assert not (apiserver / HIGRESS_CONFIGMAP_PATH).exists()
 
@@ -1316,7 +1320,7 @@ def test_gateway_removes_public_trace_context_before_tracing():
         p.patch.value["typed_config"] for p in patches if p.applyTo == "NETWORK_FILTER"
     )
     route = next(p.patch.value for p in patches if p.applyTo == "ROUTE_CONFIGURATION")
-    assert hcm["internal_address_config"] == {"cidr_ranges": []}
+    assert hcm["internal_address_config"] == NO_INTERNAL_ADDRESSES
     assert route["internal_only_headers"] == ["traceparent", "tracestate"]
     assert hcm["tracing"]["random_sampling"]["value"] == 100
 
