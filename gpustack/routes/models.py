@@ -228,6 +228,7 @@ from gpustack.utils.command import (
     BackendSeed,
     find_last_parameter,
     find_parameter,
+    sglang_run_command_args,
 )
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
@@ -1509,6 +1510,17 @@ def validate_sglang_lora_names(
     if find_parameter(
         getattr(effective, "backend_parameters", None) or [],
         ["lora-paths", "lora_paths"],
+    ):
+        return
+    # The launch command carries them too, and the worker injects nothing when
+    # it does; sglang_run_command_args is how it reads that command.
+    if find_parameter(
+        sglang_run_command_args(
+            getattr(effective, "run_command", None),
+            getattr(effective, "env", None),
+        ),
+        ["lora-paths", "lora_paths"],
+        tokenized=True,
     ):
         return
 

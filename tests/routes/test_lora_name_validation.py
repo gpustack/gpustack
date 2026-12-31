@@ -125,3 +125,106 @@ def test_stopping_an_existing_deployment_is_not_refused():
     validate_sglang_lora_names(
         model, backend_family=BackendEnum.SGLANG, stopping_only=True
     )
+
+
+# ── Through the route ──────────────────────────────────────────
+# The call site is what decides when the check runs, so these go through
+# validate_model_in rather than the helpers.
+
+
+def _stored(backend: str, lora_names: list, replicas: int = 1) -> Model:
+    return Model(
+        id=10,
+        name="qwen3",
+        cluster_id=1,
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        backend=backend,
+        replicas=replicas,
+        lora_list=[_entry(lora_name) for lora_name in lora_names],
+    )
+
+
+def _route_harness(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from gpustack.routes import models as model_routes
+
+    monkeypatch.setattr(
+        model_routes, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(model_routes, "validate_gpu_ids", AsyncMock(return_value=None))
+
+
+@pytest.mark.asyncio
+async def test_a_stop_only_put_on_a_stored_adapter_is_accepted(monkeypatch):
+    from gpustack.routes import models as model_routes
+
+    _route_harness(monkeypatch)
+    stored = _stored("SGLang", ["qwen3:a=b"])
+    stop_update = ModelUpdate.model_validate(
+        {
+            "name": "qwen3",
+            "source": "huggingface",
+            "huggingface_repo_id": "Qwen/Qwen3-0.6B",
+            "backend": "SGLang",
+            "lora_list": [
+                {"lora_name": "a=b", "source": "local_path", "local_path": "/data/lora"}
+            ],
+            "replicas": 0,
+        }
+    )
+
+    await model_routes.validate_model_in(None, stop_update, cluster_id=1, stored=stored)
+
+
+@pytest.mark.asyncio
+async def test_switching_to_sglang_without_a_lora_list_is_rejected(monkeypatch):
+    from gpustack.routes import models as model_routes
+
+    _route_harness(monkeypatch)
+    stored = _stored("vLLM", ["qwen3:a=b"])
+    switch = ModelUpdate.model_validate(
+        {
+            "name": "qwen3",
+            "source": "huggingface",
+            "huggingface_repo_id": "Qwen/Qwen3-0.6B",
+            "backend": "SGLang",
+        }
+    )
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await model_routes.validate_model_in(None, switch, cluster_id=1, stored=stored)
+
+    assert "must not contain '='" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_that_sets_its_own_lora_paths_is_accepted(monkeypatch):
+    from gpustack.routes import models as model_routes
+
+    _route_harness(monkeypatch)
+    model = _model(
+        "qwen3",
+        ["a=b"],
+        backend_parameters=['--lora-paths={"lora_name":"a=b","lora_path":"/data"}'],
+    )
+
+    await model_routes.validate_model_in(None, model, cluster_id=1)
+
+
+@pytest.mark.asyncio
+async def test_a_run_command_that_sets_its_own_lora_paths_is_accepted(monkeypatch):
+    from gpustack.routes import models as model_routes
+
+    _route_harness(monkeypatch)
+    model = _model(
+        "qwen3",
+        ["a=b"],
+        run_command=(
+            "python3 -m sglang.launch_server --lora-paths "
+            "'{\"lora_name\":\"a=b\",\"lora_path\":\"/data/lora\"}'"
+        ),
+    )
+
+    await model_routes.validate_model_in(None, model, cluster_id=1)
