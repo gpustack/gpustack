@@ -27,6 +27,7 @@ from gpustack.utils.db import (
     patch_pg_version_info,
 )
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.models import Model, ModelInstance
@@ -449,6 +450,7 @@ async def create_db_and_tables(engine: AsyncEngine):
             SQLModel.metadata.create_all,
             tables=[
                 ApiKey.__table__,
+                DeletedApiKey.__table__,
                 InferenceBackend.__table__,
                 ModelUsage.__table__,
                 Model.__table__,

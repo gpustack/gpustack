@@ -134,6 +134,13 @@ Bundles the pre-release schema changes for v2.4.0:
     operation enum value (plus widening MySQL ``model_usages.operation`` to
     ``VARCHAR(32)``) and the ``video_usage_jobs`` idempotency ledger.
 
+17. ``deleted_api_keys``: the identity of an API key kept for 30 days after
+    its delete, so a usage report still in flight at the flush resolves the
+    key that authenticated it instead of losing its owner. The rows carry
+    no foreign keys on purpose: the database cascade that takes ``api_keys``
+    on a principal or Org deletion must not reach them. Indexed on
+    ``access_key``, which is how the flush loads them beside the live rows.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -182,6 +189,8 @@ PAYLOAD_HASH = 'payload_hash'
 # beside the catalog sources' recipes.
 CUSTOM_RECIPES = 'custom_recipes'
 METRICS_CONFIGS = 'metrics_configs'
+DELETED_API_KEYS = 'deleted_api_keys'
+DELETED_API_KEYS_ACCESS_KEY_INDEX = 'ix_deleted_api_keys_access_key'
 
 # Tables that carry per-request or rolled-up model usage quantities.
 _USAGE_TABLES = (
@@ -501,6 +510,7 @@ def upgrade() -> None:
 
     _upgrade_revoked_sessions()
     _upgrade_metrics_config()
+    _upgrade_deleted_api_keys()
     _create_system_settings()
 
 
@@ -772,6 +782,7 @@ def _drop_system_settings() -> None:
 
 def downgrade() -> None:
     _drop_system_settings()
+    _downgrade_deleted_api_keys()
     _downgrade_metrics_config()
     _downgrade_revoked_sessions()
 
@@ -1460,6 +1471,44 @@ def _upgrade_metrics_config() -> None:
 def _downgrade_metrics_config() -> None:
     if table_exists(METRICS_CONFIGS):
         op.drop_table(METRICS_CONFIGS)
+
+
+def _upgrade_deleted_api_keys() -> None:
+    table = DELETED_API_KEYS
+    index = DELETED_API_KEYS_ACCESS_KEY_INDEX
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            # The key's own id, so a report naming ``api_key_id`` resolves to
+            # it; the sequence that produced it is not this table's to
+            # continue.
+            sa.Column('id', sa.Integer(), nullable=False, autoincrement=False),
+            sa.Column('access_key', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('is_custom', sa.Boolean(), nullable=False),
+            # Plain integers on purpose: no foreign key, so nothing cascades
+            # into a tombstone.
+            sa.Column('user_id', sa.Integer(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=True),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if not preexisting or not _revoked_sessions_index_exists(table, index):
+        with op.batch_alter_table(table, schema=None) as batch_op:
+            batch_op.create_index(index, ['access_key'], unique=False)
+
+
+def _downgrade_deleted_api_keys() -> None:
+    table = DELETED_API_KEYS
+    if not table_exists(table):
+        return
+    # The tombstones only serve the reports in flight at the time of the
+    # downgrade; beyond that flush window nothing reads them.
+    if _revoked_sessions_index_exists(table, DELETED_API_KEYS_ACCESS_KEY_INDEX):
+        with op.batch_alter_table(table, schema=None) as batch_op:
+            batch_op.drop_index(DELETED_API_KEYS_ACCESS_KEY_INDEX)
+    op.drop_table(table)
 
 
 def _widen_mysql_operation_varchar(conn, table_name: str, min_width: int) -> None:
