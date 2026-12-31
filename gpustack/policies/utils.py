@@ -288,9 +288,7 @@ def gpu_pool_width(model: Model) -> Optional[int]:
 def default_manual_gpu_count(model: Model, *, backend_family: str) -> int:
     """Size a manual pool for one replica when no parallel width was specified."""
     replicas = model.replicas or 1
-    if model.roles and (
-        not isinstance(model, RoleEffectiveModel) or model._inherits_gpu_pool
-    ):
+    if model.roles and not isinstance(model, RoleEffectiveModel):
         # A group's replicas field is an on/off switch. Only the engine
         # roles inheriting this pool compete for these cards.
         replicas = (

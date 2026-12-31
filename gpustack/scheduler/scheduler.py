@@ -481,7 +481,6 @@ class Scheduler:
                             model,
                             sorted_workers,
                             backend_family=get_backend_family(model, backend_families),
-                            backend_families=backend_families,
                         )
                         if await self.check_model_distributability(
                             session, model, instance, evaluation_identity
@@ -4888,7 +4887,6 @@ async def evaluate_gguf_model(
     workers: Optional[List[Worker]] = None,
     *,
     backend_family: Optional[str] = None,
-    backend_families: Optional[Mapping[str, str]] = None,
 ) -> bool:
 
     task_output = await calculate_gguf_model_resource_claim(
@@ -4953,9 +4951,7 @@ async def evaluate_gguf_model(
             model.distributed_inference_across_workers = True
 
         gpus_per_replica_modified = await set_gguf_pool_width(
-            model,
-            require_backend_family(get_backend(model), backend_family),
-            backend_families=backend_families,
+            model, require_backend_family(get_backend(model), backend_family)
         )
         should_update = should_update or gpus_per_replica_modified
 
@@ -5071,7 +5067,7 @@ async def evaluate_pretrained_config(
     modified = version_width is VLLMVersionWidth.UPDATED or modified
     try:
         width_changed = await set_placement_gpus_per_replica(
-            model, backend_family=family, backend_families=backend_families
+            model, backend_family=family
         )
     except EngineCompatibilityError:
         # MindIE parses engine rules while inferring a manual pool's width.
@@ -5546,9 +5542,7 @@ def model_gpus_per_replica(
     return None
 
 
-async def set_gguf_pool_width(
-    model: Model, family: str, *, backend_families: Optional[Mapping[str, str]] = None
-) -> bool:
+async def set_gguf_pool_width(model: Model, family: str) -> bool:
     """Size an unpinned GGUF pool once the model's category is known."""
     selector = model.gpu_selector
     if selector and not selector.gpus_per_replica:
@@ -5556,17 +5550,10 @@ async def set_gguf_pool_width(
         if width:
             model.gpu_selector = selector.model_copy(update={"gpus_per_replica": width})
             return True
-    return set_model_gpus_per_replica(
-        model, backend_family=family, backend_families=backend_families
-    )
+    return set_model_gpus_per_replica(model, backend_family=family)
 
 
-async def set_placement_gpus_per_replica(
-    model: Model,
-    *,
-    backend_family: str,
-    backend_families: Optional[Mapping[str, str]] = None,
-) -> bool:
+async def set_placement_gpus_per_replica(model: Model, *, backend_family: str) -> bool:
     """Use the same backend defaults as candidate selection for manual pools."""
     selector = model.gpu_selector
     if (
@@ -5585,35 +5572,20 @@ async def set_placement_gpus_per_replica(
                 backend_family=backend_family,
                 omni_args=declared_omni_arguments(placement),
             )
-    return set_model_gpus_per_replica(
-        model, backend_family=backend_family, backend_families=backend_families
-    )
+    return set_model_gpus_per_replica(model, backend_family=backend_family)
 
 
 def set_model_gpus_per_replica(
     model: Model,
     *,
     backend_family: Optional[str] = None,
-    backend_families: Optional[Mapping[str, str]] = None,
     omni_args: Optional[Sequence[str]] = None,
 ) -> bool:
     """Persist the inferred width only for a manually selected GPU pool."""
     if not model.gpu_selector or not model.gpu_selector.gpu_ids:
         return False
-    if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
-        return False
 
-    # vLLM roles that share a deployment's pool still size their own commands.
-    if model.roles and (
-        backend_family == BackendEnum.VLLM
-        or any(
-            role.gpu_selector is None
-            and not role_takes_no_accelerator(model, role.name)
-            and get_backend_family(model, backend_families or {}, role)
-            == BackendEnum.VLLM
-            for role in model.roles
-        )
-    ):
+    if model.gpu_selector.gpus_per_replica and model.gpu_selector.gpus_per_replica > 0:
         return False
 
     gpus_per_replica = model_gpus_per_replica(

@@ -414,15 +414,12 @@ class DeploymentPlanner:
             replicas = getattr(args, f"{name}_replicas") or 1
             ids = getattr(args, f"{name}_gpu_ids") or None
             role = {"replicas": replicas}
-            # Role selectors replace the entire inherited object. Leave it
-            # unset when the role uses the deployment's common GPU pool.
             if args.gpu_ids and ids and not set(ids).issubset(args.gpu_ids):
                 raise ValueError(
                     f"{name}_gpu_ids must be within the selected GPU pool."
                 )
-            if selector := _plan_gpu_selector(
-                ids, args.gpus_per_replica if ids or not args.gpu_ids else None
-            ):
+            role_ids = ids or args.gpu_ids or None
+            if selector := _plan_gpu_selector(role_ids, args.gpus_per_replica):
                 role["gpu_selector"] = selector
             roles[name] = role
             gpu_count += max(len(ids or []), replicas * (args.gpus_per_replica or 1))
@@ -468,8 +465,8 @@ class DeploymentPlanner:
         config = {"parameters": args.parameters}
         if args.worker_selector is not None:
             config["worker_selector"] = args.worker_selector
-        if selector := _plan_gpu_selector(
-            args.gpu_ids, args.gpus_per_replica if args.gpu_ids or not pd else None
+        if not pd and (
+            selector := _plan_gpu_selector(args.gpu_ids, args.gpus_per_replica)
         ):
             config["gpu_selector"] = selector
         if args.distributed_inference_across_workers is not None:
@@ -1238,6 +1235,20 @@ class DeploymentPlanner:
                 "roles.prefill.replicas and roles.decode.replicas."
             )
         payload = ModelCreate.model_validate(values)
+        if (
+            payload.roles
+            and payload.gpu_selector is not None
+            and (
+                payload.gpu_selector.gpu_ids
+                or payload.gpu_selector.label_selector
+                or payload.gpu_selector.gpus_per_replica is not None
+            )
+        ):
+            raise ValueError(
+                "PD deployments do not support top-level gpu_selector. "
+                "Configure gpu_selector on each engine role "
+                "(roles[].gpu_selector) instead."
+            )
         if payload.backend_parameters is None and _has_pd_engine_parameters(
             payload.roles
         ):

@@ -1432,7 +1432,6 @@ class GroupCapacity:
             isinstance(model, RoleEffectiveModel),
             replicas > 1,
             replicas if has_gpu_selector else None,
-            private.get("_inherits_gpu_pool", False) if has_gpu_selector else None,
             overrides,
         )
         self._projection_keys[role] = key

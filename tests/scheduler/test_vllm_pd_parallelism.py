@@ -409,15 +409,18 @@ async def test_frozen_pd_offer_caches_distinguish_role_entrypoints(
 
 
 @pytest.mark.asyncio
-async def test_shared_gpu_pool_keeps_independent_role_launch_widths(
+async def test_role_gpu_pools_keep_independent_role_launch_widths(
     config, deployment, monkeypatch
 ):
     model, workers, definition, _ = deployment
     version = definition.version_configs.root[model.backend_version]
     version.entrypoint = "vllm serve --tp=2"
     model.roles[1].run_command = "--tp=4"
-    model.gpu_selector = GPUSelector(
-        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(8)]
+    model.roles[0].gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(4)]
+    )
+    model.roles[1].gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(4, 8)]
     )
     monkeypatch.setattr(
         evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
@@ -427,9 +430,8 @@ async def test_shared_gpu_pool_keeps_independent_role_launch_widths(
     await evaluator.set_default_spec(
         _read_only_session(), draft, workers, backend_families={}
     )
-    assert draft.gpu_selector.gpus_per_replica is None
+    assert draft.gpu_selector is None
 
-    model.gpu_selector = draft.gpu_selector
     await _assert_placements(config, model, workers, {"prefill": 2, "decode": 4})
 
 
@@ -537,30 +539,14 @@ async def test_pd_group_and_preview_budget_command_dp_side_channels(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prefill_replicas,cards", [(1, 2), (2, 4)])
-async def test_implicit_pd_width_divides_a_shared_gpu_pool_among_roles(
-    config, deployment, prefill_replicas, cards
-):
-    model, _, _, _ = deployment
-    workers = _fleet("H100x8", 1, cards=cards)
-    model.roles[0].replicas = prefill_replicas
-    model.gpu_selector = GPUSelector(
-        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(cards)]
-    )
-
-    await _assert_placements(config, model, workers, {"prefill": 1, "decode": 1})
-    assert model.gpu_selector.gpus_per_replica is None
-
-
-@pytest.mark.asyncio
-async def test_own_gpu_pool_uses_only_its_role_replicas(config, deployment):
+async def test_role_gpu_pool_uses_only_its_own_role_replicas(config, deployment):
     model, workers, _, _ = deployment
     worker = workers[0]
     model.roles[0].replicas = 2
     model.roles[0].gpu_selector = GPUSelector(
         gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)]
     )
-    model.gpu_selector = GPUSelector(
+    model.roles[1].gpu_selector = GPUSelector(
         gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4, 8)]
     )
 
@@ -569,17 +555,20 @@ async def test_own_gpu_pool_uses_only_its_role_replicas(config, deployment):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", [BackendEnum.VLLM, "vendor-vllm"])
-async def test_vllm_role_on_custom_deployment_keeps_shared_width_unpinned(
+async def test_vllm_role_on_custom_deployment_uses_role_pool_and_command_width(
     config, deployment, monkeypatch, backend
 ):
     model, workers, _, _ = deployment
     model.backend = BackendEnum.CUSTOM.value
     model.disaggregation = DisaggregationSpec(mode="custom")
-    prefill, _ = model.roles
+    prefill, decode = model.roles
     prefill.backend = backend
     prefill.run_command = "--tp=2"
-    model.gpu_selector = GPUSelector(
-        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(8)]
+    prefill.gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(4)]
+    )
+    decode.gpu_selector = GPUSelector(
+        gpu_ids=[f"{workers[0].name}:cuda:{i}" for i in range(4, 8)]
     )
     backend_families = (
         {backend: BackendEnum.VLLM} if backend != BackendEnum.VLLM else {}
@@ -592,9 +581,8 @@ async def test_vllm_role_on_custom_deployment_keeps_shared_width_unpinned(
     await evaluator.set_default_spec(
         _read_only_session(), draft, workers, backend_families=backend_families
     )
-    assert draft.gpu_selector.gpus_per_replica is None
+    assert draft.gpu_selector is None
 
-    model.gpu_selector = draft.gpu_selector
     await _assert_placements(
         config, model, workers, {"prefill": 2, "decode": 4}, backend_families
     )
@@ -648,30 +636,3 @@ async def test_pd_preview_preserves_original_backend_catalog_owner(
         assert preview.total is None
     assert [call.args[2] for call in lookup.await_args_list] == [catalog_owner] * 2
     assert framework_commands == [f"--tp={width}"] * 2
-
-
-@pytest.mark.asyncio
-async def test_offer_cache_distinguishes_inherited_and_role_owned_gpu_pools(
-    config, deployment
-):
-    model, workers, _, _ = deployment
-    worker = workers[0]
-    model.roles.append(RoleSpec(name="encoder", replicas=1))
-    model.gpu_selector = GPUSelector(
-        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)]
-    )
-    model.roles[1].gpu_selector = model.gpu_selector.model_copy()
-    capacity = GroupCapacity(
-        config,
-        model,
-        workers,
-        [],
-        session=_read_only_session(),
-        resource_view=ResourceView([]),
-    )
-
-    for role, width in (("prefill", 2), ("decode", 4)):
-        assert await capacity.sizing(role, [worker.id]) == {worker.id: 1}
-        (offer,) = await capacity.commit(role, [worker.id], [])
-        assert len(offer.gpu_indexes) == width
-    assert len(capacity._worker_offer_cache) == 2

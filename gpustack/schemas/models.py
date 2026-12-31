@@ -1829,7 +1829,6 @@ class RoleEffectiveModel(ModelBase):
     id: Optional[int] = None
     # PD metadata reads can honor the deployment opt-out after replacing env.
     _deployment_skip_model_evaluation: Optional[bool] = PrivateAttr(default=None)
-    _inherits_gpu_pool: bool = PrivateAttr(default=False)
 
     # Deliberately left unhashable, which is what `Model` is too — SQLModel
     # sets `__hash__ = None` on a table class the same way pydantic does for
@@ -2131,8 +2130,6 @@ def role_effective_model(model, role_name: Optional[str]):
     if role_takes_no_accelerator(model, role_name):
         projected.gpu_selector = None
         projected.gpu_type_selector = None
-    elif role.gpu_selector is None and projected.gpu_selector is not None:
-        projected._inherits_gpu_pool = True
     if role_name == RoleNameEnum.KV_CONDUCTOR:
         projected.worker_selector = copy.deepcopy(role.worker_selector)
         projected.env = copy.deepcopy(role.env or {})

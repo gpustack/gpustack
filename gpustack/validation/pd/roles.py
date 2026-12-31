@@ -12,6 +12,7 @@ from gpustack.schemas.models import (
     PD_BACKENDS,
     BackendEnum,
     DisaggregationSpec,
+    GPUSelector,
     Model,
     ModelCreate,
     ModelSpecBase,
@@ -117,6 +118,7 @@ def validate_roles(  # noqa: C901
     launch = resolve_router_launch(effective)
     _validate_kv_conductor_role(effective)
     _validate_epd_roles(effective, backend_families=backend_families)
+    _reject_top_level_gpu_selector(effective, stored=stored)
     _reject_count_only_gpu_selectors(effective, stored=stored)
     for role in roles:
         if role.name == RoleNameEnum.KV_CONDUCTOR:
@@ -479,6 +481,53 @@ def _validate_epd_roles(
             raise BadRequestException(
                 message="Encoder does not accept extended KV cache or speculative decoding."
             )
+
+
+def _normalized_gpu_selector(
+    selector: Optional[GPUSelector],
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], Optional[int]]:
+    if selector is None:
+        return ((), (), None)
+    return (
+        tuple(selector.gpu_ids or ()),
+        tuple(sorted((selector.label_selector or {}).items())),
+        selector.gpus_per_replica,
+    )
+
+
+def _has_gpu_selector_value(selector: Optional[GPUSelector]) -> bool:
+    return _normalized_gpu_selector(selector) != ((), (), None)
+
+
+def _reject_top_level_gpu_selector(
+    effective: ModelSpecBase,
+    *,
+    stored: Optional[Model] = None,
+) -> None:
+    """Reject top-level gpu_selector on PD / role-bearing deployments.
+
+    GPU selection for role-bearing deployments belongs on each engine role
+    (`roles[].gpu_selector`), matching the deployment UI. An unchanged legacy
+    top-level selector echoed from an existing role-bearing row is allowed so
+    unrelated updates (start, stop, role scaling, env edits) are not blocked.
+    """
+    if not _has_gpu_selector_value(effective.gpu_selector):
+        return
+    if (
+        stored is not None
+        and bool(stored.roles)
+        and _has_gpu_selector_value(stored.gpu_selector)
+        and _normalized_gpu_selector(effective.gpu_selector)
+        == _normalized_gpu_selector(stored.gpu_selector)
+    ):
+        return
+    raise BadRequestException(
+        message=(
+            "PD deployments do not support top-level gpu_selector. "
+            "Configure gpu_selector on each engine role "
+            "(roles[].gpu_selector) instead."
+        )
+    )
 
 
 def _reject_count_only_gpu_selectors(

@@ -2019,9 +2019,7 @@ def _needs_gguf_file_path(model: ModelSpec) -> bool:
     return False
 
 
-async def _set_default_pool_width(
-    model: ModelSpec, family: str, backend_families: Mapping[str, str]
-) -> bool:
+async def _set_default_pool_width(model: ModelSpec, family: str) -> bool:
     # File discovery can select GGUF and its metadata can still select Omni.
     # A width inferred before then would look like an explicit pin.
     if family == BackendEnum.VLLM and model.gpu_selector:
@@ -2030,12 +2028,8 @@ async def _set_default_pool_width(
         if is_gguf_model(model) and not is_omni_model(model, backend_family=family):
             if not model.categories:
                 return False
-            return await scheduler.set_gguf_pool_width(
-                model, family, backend_families=backend_families
-            )
-    return await scheduler.set_placement_gpus_per_replica(
-        model, backend_family=family, backend_families=backend_families
-    )
+            return await scheduler.set_gguf_pool_width(model, family)
+    return await scheduler.set_placement_gpus_per_replica(model, backend_family=family)
 
 
 async def set_gguf_model_file_path(config: Config, model: ModelSpec):
@@ -2735,7 +2729,6 @@ async def _evaluate_model_architecture(
             model,
             workers=workers,
             backend_family=get_backend_family(model, backend_families),
-            backend_families=backend_families,
         )
     elif not is_audio_model(model):
         await scheduler.evaluate_pretrained_config(
@@ -2972,9 +2965,7 @@ async def set_default_spec(
         and not is_omni_model(model, backend_family=family)
     ):
         return modified
-    gpus_per_replica_modified = await _set_default_pool_width(
-        model, family, backend_families
-    )
+    gpus_per_replica_modified = await _set_default_pool_width(model, family)
     return modified or gpus_per_replica_modified
 
 

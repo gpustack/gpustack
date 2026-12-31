@@ -909,3 +909,167 @@ def test_pd_role_allows_gpus_per_replica_with_gpu_type_selector():
             replicas=1,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "selector_kwargs",
+    [
+        {"gpu_ids": ["worker-1:cuda:0"]},
+        {"gpu_ids": ["worker-1:cuda:0"], "gpus_per_replica": 1},
+        {"label_selector": {"gpu-tier": "a100"}},
+        {"label_selector": {"gpu-tier": "a100"}, "gpus_per_replica": 1},
+        {"gpus_per_replica": 2},
+    ],
+)
+def test_pd_rejects_top_level_gpu_selector(selector_kwargs):
+    from gpustack.schemas.models import GPUSelector
+
+    with rejects("PD deployments do not support top-level gpu_selector"):
+        validate_roles(
+            _model(
+                gpu_selector=GPUSelector(**selector_kwargs),
+                roles=[
+                    RoleSpec(name="prefill"),
+                    RoleSpec(name="decode"),
+                    RoleSpec(name="router"),
+                ],
+                disaggregation=_pd(),
+                replicas=1,
+            )
+        )
+
+
+def test_pd_allows_empty_top_level_gpu_selector_and_role_level_selectors():
+    from gpustack.schemas.models import GPUSelector
+
+    validate_roles(
+        _model(
+            gpu_selector=GPUSelector(),
+            roles=[
+                RoleSpec(
+                    name="prefill",
+                    gpu_selector=GPUSelector(
+                        gpu_ids=["worker-1:cuda:0"], gpus_per_replica=1
+                    ),
+                ),
+                RoleSpec(
+                    name="decode",
+                    gpu_selector=GPUSelector(label_selector={"gpu-tier": "a100"}),
+                ),
+                RoleSpec(name="router"),
+            ],
+            disaggregation=_pd(),
+            replicas=1,
+        )
+    )
+
+
+def test_pd_legacy_top_level_gpu_selector_allows_unchanged_and_clear_but_rejects_edits():
+    from gpustack.schemas.models import GPUSelector, Model, ModelUpdate
+
+    legacy_selector = GPUSelector(gpu_ids=["worker-1:cuda:0"], gpus_per_replica=1)
+    roles = [
+        RoleSpec(name="prefill"),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    stored = Model(
+        id=1,
+        name="pd",
+        source="local_path",
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=1,
+        gpu_selector=legacy_selector,
+        disaggregation=_pd(),
+        roles=roles,
+    )
+
+    # Sparse update (omitting gpu_selector) and unchanged echoed selector stay valid.
+    validate_roles(
+        ModelUpdate(
+            name="pd",
+            source="local_path",
+            local_path="/models/qwen",
+            replicas=0,
+        ),
+        stored=stored,
+    )
+    validate_roles(
+        _model(
+            gpu_selector=GPUSelector(
+                gpu_ids=["worker-1:cuda:0"], label_selector={}, gpus_per_replica=1
+            ),
+            roles=[
+                RoleSpec(name="prefill", replicas=2),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router", env={"LOG_LEVEL": "debug"}),
+            ],
+            disaggregation=_pd(),
+            replicas=1,
+        ),
+        stored=stored,
+    )
+
+    # Clearing top-level gpu_selector (migrating to role-level or auto) is allowed.
+    validate_roles(
+        _model(
+            gpu_selector=None,
+            roles=[
+                RoleSpec(
+                    name="prefill",
+                    gpu_selector=GPUSelector(
+                        gpu_ids=["worker-1:cuda:0"], gpus_per_replica=1
+                    ),
+                ),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router"),
+            ],
+            disaggregation=_pd(),
+            replicas=1,
+        ),
+        stored=stored,
+    )
+
+    # Changing the legacy top-level selector is rejected.
+    with rejects("PD deployments do not support top-level gpu_selector"):
+        validate_roles(
+            _model(
+                gpu_selector=GPUSelector(
+                    gpu_ids=["worker-1:cuda:1"], gpus_per_replica=1
+                ),
+                roles=roles,
+                disaggregation=_pd(),
+                replicas=1,
+            ),
+            stored=stored,
+        )
+
+    # Adding a top-level gpu_selector to a stored PD model without one is rejected.
+    stored_without_selector = stored.model_copy(update={"gpu_selector": None})
+    with rejects("PD deployments do not support top-level gpu_selector"):
+        validate_roles(
+            _model(
+                gpu_selector=legacy_selector,
+                roles=roles,
+                disaggregation=_pd(),
+                replicas=1,
+            ),
+            stored=stored_without_selector,
+        )
+
+    # Converting a standalone model with top-level gpu_selector to PD without
+    # clearing top-level gpu_selector is also rejected.
+    stored_standalone = stored.model_copy(
+        update={"roles": None, "disaggregation": None}
+    )
+    with rejects("PD deployments do not support top-level gpu_selector"):
+        validate_roles(
+            _model(
+                gpu_selector=legacy_selector,
+                roles=roles,
+                disaggregation=_pd(),
+                replicas=1,
+            ),
+            stored=stored_standalone,
+        )

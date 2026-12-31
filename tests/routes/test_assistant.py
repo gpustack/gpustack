@@ -7236,47 +7236,55 @@ def test_assistant_placement_uses_scheduler_candidates(
     assert instance["parallelism"] == {"tp": 4, "pp": 1, "dp": 1}
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_pd_common_pool_survives_role_projection(assistant_api, monkeypatch, direct):
+def test_pd_common_pool_expands_onto_engine_roles(assistant_api, monkeypatch):
     _, state = assistant_api
     state.managed_clusters = {1}
     monkeypatch.setattr(pd_modes, "cluster_vendors", AsyncMock(return_value={"nvidia"}))
     pool = ["w2:cuda:0", "w2:cuda:1"]
-    if direct:
-        calls = [
-            _tool(
-                "propose_deployment",
-                cluster_id=1,
-                repo_id="org/demo",
-                config={
-                    "disaggregation": {"mode": "vllm-nixl"},
-                    "gpu_selector": {"gpu_ids": pool},
-                    "roles": {
-                        "prefill": {
-                            "gpu_selector": {"gpu_ids": pool[:1], "gpus_per_replica": 1}
-                        },
-                        "decode": {"gpu_selector": {"gpus_per_replica": 1}},
-                        "router": {},
-                    },
-                },
-            )
-        ]
-    else:
-        calls = [
-            _tool(
-                "plan_deployment",
-                mode="pd",
-                model_query="org/demo",
-                gpu_ids=pool,
-                gpus_per_replica=1,
-                prefill_gpu_ids=pool[:1],
-            ),
-            _tool("propose_deployment", plan_id="plan_1"),
-        ]
-    reply, _ = _chat_tools(assistant_api, *calls)
+    reply, _ = _chat_tools(
+        assistant_api,
+        _tool(
+            "plan_deployment",
+            mode="pd",
+            model_query="org/demo",
+            gpu_ids=pool,
+            gpus_per_replica=1,
+            prefill_gpu_ids=pool[:1],
+        ),
+        _tool("propose_deployment", plan_id="plan_1"),
+    )
     payload = ModelCreate.model_validate(reply["actions"][0]["payload"])
+    assert payload.gpu_selector is None
     for role, ids in (("prefill", pool[:1]), ("decode", pool)):
         selector = role_effective_model(payload, role).gpu_selector
         assert selector.gpu_ids == ids
         assert selector.gpus_per_replica == 1
     assert role_effective_model(payload, "router").gpu_selector is None
+
+
+def test_pd_direct_proposal_rejects_top_level_gpu_selector(assistant_api, monkeypatch):
+    _, state = assistant_api
+    state.managed_clusters = {1}
+    monkeypatch.setattr(pd_modes, "cluster_vendors", AsyncMock(return_value={"nvidia"}))
+    pool = ["w2:cuda:0", "w2:cuda:1"]
+    reply, (proposal,) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="org/demo",
+            config={
+                "disaggregation": {"mode": "vllm-nixl"},
+                "gpu_selector": {"gpu_ids": pool},
+                "roles": {
+                    "prefill": {
+                        "gpu_selector": {"gpu_ids": pool[:1], "gpus_per_replica": 1}
+                    },
+                    "decode": {"gpu_selector": {"gpus_per_replica": 1}},
+                    "router": {},
+                },
+            },
+        ),
+    )
+    assert not reply.get("actions")
+    assert "top-level gpu_selector" in proposal["error"]
