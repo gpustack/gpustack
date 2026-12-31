@@ -338,6 +338,9 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     """Origin of configuration values; absent on reports without provenance."""
     # The instance's model name can differ from the renamed deployment's name.
     model_name: Optional[str] = None
+    # Which weights were launched. It outlives the deployment, which says the
+    # same only while it exists. Absent on reports without it.
+    model_source_index: Optional[str] = None
     resolved_path: Optional[str] = None
     # Which role of its model this member served. None for a plain deployment,
     # and the only thing that tells a group's members apart once the run is

@@ -228,6 +228,7 @@ async def test_mcp_bridge_registers_ingest_service_and_prunes_it_when_disabled(
     monkeypatch.setattr(
         "gpustack.gateway.gw_client.NetworkingHigressIoV1Api", lambda _: api
     )
+    monkeypatch.setattr("gpustack.gateway.utils._name_upstreams", AsyncMock())
 
     await ensure_mcp_resources(cfg, api_client=MagicMock())
 

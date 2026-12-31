@@ -237,6 +237,14 @@ class NetworkingIstioIoV1Alpha3Api:
 # answering with redirectable statuses.
 DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 
+# Response header telling Envoy not to retry the request on another upstream host.
+# Stripped on the route before returning the response to downstream clients.
+ENVOY_RATELIMITED_HEADER = "x-envoy-ratelimited"
+
+# Response header by which a Server asks for the opposite: it stops, and the
+# request it held was not sent to an engine, so another Server may take it.
+RETRY_ELSEWHERE_HEADER = "x-gpustack-retry-elsewhere"
+
 # Response header the LB plugin sets on its OWN rejection: "this request is
 # final, do not re-enter". The value is the verdict; gpustack-lb's reject.go
 # and this tuple must agree -- the redirect predicate below enumerates the
@@ -494,14 +502,17 @@ def get_ingress_fallback_envoyfilter(
                     match=object_match,
                     patch=Patch(
                         operation=OperationStringEnum.MERGE,
-                        value=get_4xx_5xx_fallback_value(
-                            ingress_name,
-                            fallback_header,
-                            extra_req_headers,
-                            include_response_headers=include_response_headers,
-                            max_internal_redirects=max_internal_redirects,
-                            fallback_status_codes=fallback_status_codes,
-                        ),
+                        value={
+                            **get_4xx_5xx_fallback_value(
+                                ingress_name,
+                                fallback_header,
+                                extra_req_headers,
+                                include_response_headers=include_response_headers,
+                                max_internal_redirects=max_internal_redirects,
+                                fallback_status_codes=fallback_status_codes,
+                            ),
+                            "response_headers_to_remove": [ENVOY_RATELIMITED_HEADER],
+                        },
                     ),
                 )
             ]

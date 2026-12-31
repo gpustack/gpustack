@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import ModelRoute
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import sync_gateway
@@ -70,6 +71,7 @@ async def test_ingress_write_order_by_direction(
     cfg = SimpleNamespace(
         gateway_namespace="higress-system",
         gateway_ingress_class="higress",
+        gateway_mode=GatewayModeEnum.embedded,
         get_namespace=lambda: "gpustack",
     )
     route = _route()

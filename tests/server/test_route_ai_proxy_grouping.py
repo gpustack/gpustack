@@ -1035,6 +1035,67 @@ def test_pending_tunnel_service_names_preserves_multi_workload_endpoints():
 
 
 @pytest.mark.asyncio
+async def test_sync_model_ai_proxy_skips_unchanged_cached_spec(monkeypatch):
+    """Repeated reconciles with an identical ai-proxy entry skip WasmPlugin reads."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    model = _model()
+    target = SimpleNamespace(
+        deleted_at=None,
+        state=TargetStateEnum.ACTIVE,
+    )
+    ensure = AsyncMock()
+    monkeypatch.setattr(
+        "gpustack.server.controllers.Model.one_by_id", AsyncMock(return_value=model)
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+        AsyncMock(return_value=[target]),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.calculate_model_ai_proxy_services",
+        AsyncMock(return_value={"model-42-0.static"}),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.cluster_registration_tokens",
+        AsyncMock(return_value=["tok"]),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.mcp_handler.ensure_wasm_plugin", ensure
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr("gpustack.server.controllers.time.monotonic", lambda: clock[0])
+    cfg = SimpleNamespace(gateway_namespace="ns")
+    cache = {}
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 1
+
+    # Somebody else may have changed the plugin in the meantime.
+    clock[0] += 300
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 2
+
+    # Changing the service set invalidates the cache and triggers a write.
+    monkeypatch.setattr(
+        "gpustack.server.controllers.calculate_model_ai_proxy_services",
+        AsyncMock(return_value={"model-42-1.static"}),
+    )
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("row", ["gone", "soft_deleted"])
 async def test_a_deleted_model_leaves_nothing_in_the_digest_cache(monkeypatch, row):
     model = _model()

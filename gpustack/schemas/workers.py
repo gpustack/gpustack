@@ -387,6 +387,8 @@ class WorkerStatus(SystemInfo):
     """Whether the Worker can confirm a Router has stopped before reassignment."""
     supports_non_model_workload: bool = False
     """Whether the Worker applies non-model container CPU and memory settings."""
+    checks_pod_memory: bool = False
+    """Whether the Worker checks the engine Pod's memory before a guarded sleep."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

@@ -12,6 +12,7 @@ from sqlmodel import col, text
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.models import (
+    AutoscalingPolicy,
     BackendEnum,
     Model,
     ModelCreate,
@@ -215,6 +216,12 @@ def test_placement_validated_when_a_window_scales_above_zero():
     # whether to validate gpu_selector must look at the whole schedule.
     sched = _schedule(baseline_replicas=0, rules=[_rule("0 9 * * *", HOUR, 5)])
     m = _model(replicas=0, schedule=sched)
+    assert _max_intended_replicas(m) == 5
+
+    # Beside autoscaling only the windows count.
+    m.scaling_schedule.baseline_replicas = 9
+    assert _max_intended_replicas(m) == 9
+    m.autoscaling_policy = AutoscalingPolicy(enabled=True)
     assert _max_intended_replicas(m) == 5
 
     # Without a schedule, a zero count still means "no instances" as before.

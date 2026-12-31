@@ -98,7 +98,10 @@ class ScalingScheduler:
     """
     Leader-only periodic task that drives model ``replicas`` on a cron
     timetable. It only sets the desired replica count; the existing model
-    reconcile loop (`sync_replicas`) performs the actual scale up/down.
+    reconcile loop (`sync_replicas`) performs the actual scale up/down. A
+    deployment a user stopped is left alone until the user starts it, and so is
+    one that is autoscaled: there the schedule is only a floor, which whoever
+    scales it keeps to.
     """
 
     def __init__(self, interval: Optional[int] = None):
