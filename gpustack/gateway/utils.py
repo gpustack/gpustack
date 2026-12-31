@@ -28,7 +28,7 @@ from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlmodel import col, select
 from starlette.datastructures import Headers
-from gpustack.config.config import Config
+from gpustack.config.config import Config, GatewayModeEnum
 from gpustack.gateway.plugins import plugin_entry
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway import ai_proxy_types
@@ -2705,6 +2705,7 @@ async def mirror_from_anchor_ingress(
 API_ROUTE_PATH = "/v2"
 API_INGRESS_SUFFIX = "-api"
 API_ENVOYFILTER_SUFFIX = "-disable-wasm"
+API_CLUSTER_BUFFER_ENVOYFILTER_SUFFIX = "-cluster-buffer"
 MINIMUM_HIGRESS_VERSION = (2, 2, 8)
 # The label the Higress chart stamps on everything it deploys.
 HIGRESS_VERSION_LABEL = "app.kubernetes.io/version"
@@ -2727,6 +2728,29 @@ def api_ingress_name() -> str:
 
 def api_envoyfilter_name() -> str:
     return f"{api_ingress_name()}{API_ENVOYFILTER_SUFFIX}"
+
+
+def api_cluster_buffer_envoyfilter_name() -> str:
+    return f"{api_ingress_name()}{API_CLUSTER_BUFFER_ENVOYFILTER_SUFFIX}"
+
+
+def api_upstream_cluster_names(cfg: Config, registry: McpBridgeRegistry) -> List[str]:
+    """Return the Envoy upstream cluster names that serve the GPUStack API.
+
+    Includes the McpBridge registry cluster (``outbound|80||gpustack.static`` in
+    embedded/external mode, ``outbound|<port>||gpustack.dns`` in-cluster) and,
+    in in-cluster mode, the Kubernetes Service cluster used by the Helm chart's
+    anchor and watch Ingresses.
+    """
+    clusters = [f"outbound|{registry.port or 80}||{registry.get_service_name()}"]
+    if cfg.gateway_mode == GatewayModeEnum.incluster:
+        svc_cluster = (
+            f"outbound|{cfg.get_api_port()}||"
+            f"{cfg.service_discovery_name}.{cfg.get_namespace()}.svc.cluster.local"
+        )
+        if svc_cluster not in clusters:
+            clusters.append(svc_cluster)
+    return clusters
 
 
 def api_route_name(cfg: Config) -> str:

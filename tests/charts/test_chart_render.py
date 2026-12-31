@@ -2759,3 +2759,33 @@ class TestWorkerOperatorSettingsAccess:
             and d["roleRef"]["name"] == role["metadata"]["name"]
         )
         assert binding["subjects"][0]["name"] == "gpustack-worker"
+
+
+class TestGatewayUpstreamConcurrencyThreshold:
+    """Bundled Higress Pilot exports DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD so
+    large worker fleets (5 persistent watches per worker) do not exhaust the
+    10,000 upstream circuit-breaker default at 2,000 workers."""
+
+    def _pilot_threshold(self, docs: list[dict]) -> str:
+        controller = next(
+            d
+            for d in docs
+            if d["kind"] == "Deployment"
+            and d["metadata"]["name"].endswith("higress-controller")
+        )
+        pilot = next(
+            c
+            for c in controller["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "discovery"
+        )
+        env = {e["name"]: e.get("value") for e in pilot.get("env") or []}
+        return env["DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD"]
+
+    def test_defaults_to_100000(self):
+        assert self._pilot_threshold(render()) == "100000"
+
+    def test_operator_override_propagates(self):
+        docs = render(
+            "--set", "higress-core.global.defaultUpstreamConcurrencyThreshold=250000"
+        )
+        assert self._pilot_threshold(docs) == "250000"
