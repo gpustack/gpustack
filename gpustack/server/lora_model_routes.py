@@ -206,7 +206,12 @@ def plan_lora_routes(routes: List[ModelRoute], desired: ModelSpecBase) -> LoraRo
 
 
 class LoraRouteNameConflict(BadRequestException):
-    """A different route already occupies the adapter's address in its Org."""
+    """A route cannot be created for the adapter.
+
+    Either another route already occupies its address in the Org, or the name
+    is not one a route can hold. Both are the caller's to fix, and both are
+    skipped rather than fatal when the reconciliation runs in the background.
+    """
 
 
 @asynccontextmanager
@@ -235,7 +240,10 @@ def _require_route_name(route_name: str) -> None:
     try:
         validate_model_route_name(route_name, field_name="lora_name")
     except ValueError as exc:
-        raise BadRequestException(
+        # The class the savepoint already catches, so a stored name that
+        # cannot be held is skipped by a background scan instead of aborting
+        # it, while a request still gets its 400.
+        raise LoraRouteNameConflict(
             message=(
                 f"LoRA adapter name '{route_name}' cannot be used as a model "
                 f"route: {exc}"

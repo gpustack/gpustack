@@ -43,7 +43,9 @@ from gpustack.schemas.principals import (
 )
 from gpustack.server.cache import get_cache_by_key_sync, set_cache_by_key_sync
 from gpustack.server.lora_model_routes import (
+    _require_route_name,
     cleanup_orphan_lora_routes,
+    lora_route_savepoint,
     create_lora_model_routes,
     is_primary_route,
     reconcile_lora_model_routes,
@@ -350,6 +352,25 @@ async def test_startup_isolates_an_adapter_name_conflict(session, conflicting_or
             assert by_name["new:adapter1"] == taken.id
         else:
             assert set(by_name) == {"primary:v1", "new:adapter1", "new:extra"}
+
+
+@pytest.mark.asyncio
+async def test_a_background_savepoint_skips_a_name_it_cannot_route(session, caplog):
+    # A row written before this check existed keeps a name no route can hold.
+    # The scan wraps each deployment in a savepoint, so it has to be skipped
+    # and logged there instead of aborting every other deployment.
+    with caplog.at_level("WARNING"):
+        async with lora_route_savepoint(session, 7):
+            _require_route_name("qwen3:a=b")
+
+    assert "qwen3:a=b" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_background_savepoint_still_raises_anything_else(session):
+    with pytest.raises(ValueError):
+        async with lora_route_savepoint(session, 7):
+            raise ValueError("a real failure")
 
 
 @pytest.mark.asyncio
