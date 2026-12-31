@@ -198,8 +198,9 @@ from gpustack.server.model_revisions import (
     execution_spec,
     ensure_baseline,
     latest_revision,
-    list_pd_revision_status,
+    list_pd_revision_summaries,
     lock_model,
+    model_pd_membership_update,
     model_revision_by_id,
     pd_revision_status,
     public_pd_plan,
@@ -363,12 +364,17 @@ async def get_models(
         )
         if not include_pd_status:
             return result
-        _, statuses = await list_pd_revision_status(session, result.items)
+        _, statuses, active_plans = await list_pd_revision_summaries(
+            session, result.items
+        )
         rows = []
         for model in result.items:
             row = ModelPublic.model_validate(model)
             if model.pd_revision_state is not None:
                 row.pd_revision_status = statuses.get(model.id)
+            row.pd_membership_update = model_pd_membership_update(
+                row, active_plans.get(model.id)
+            )
             rows.append(row)
         return ModelsPublic(items=rows, pagination=result.pagination)
 
@@ -494,12 +500,26 @@ async def get_model(
     public.has_stale_lora_instances = is_lora_list_stale(model)
     public.pd_revision_status = await pd_revision_status(session, model)
     binding = model.pd_revision_state
+    active_plan = None
     if binding is not None and binding.running_revision_id:
         active = await model_revision_by_id(
             session, model.id, binding.running_revision_id
         )
         if active is not None:
             public.pd_running_plan = public_pd_plan(active.plan)
+            active_plan = active.plan
+    if active_plan is None and binding is not None:
+        if binding.target_revision_id:
+            target = await model_revision_by_id(
+                session, model.id, binding.target_revision_id
+            )
+            if target is not None:
+                active_plan = target.plan
+        else:
+            latest = await latest_revision(session, model.id, for_update=False)
+            if latest is not None:
+                active_plan = latest.plan
+    public.pd_membership_update = model_pd_membership_update(public, active_plan)
     return public
 
 

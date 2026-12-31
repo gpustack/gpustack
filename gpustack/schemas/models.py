@@ -46,7 +46,7 @@ from gpustack.schemas.common import (
     UTCDateTime,
     pydantic_column_type,
 )
-from gpustack.schemas.pd_modes import PDMode
+from gpustack.schemas.pd_modes import PDMode, PDRouterMembershipUpdateEnum
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.links import (
     ModelInstanceDraftModelFileLink,
@@ -1713,6 +1713,7 @@ class PDPlanSummary(BaseModel):
     mode: str
     topology: str
     router: str
+    membership_update: Optional[PDRouterMembershipUpdateEnum] = None
     features: List[str] = PydanticField(default_factory=list)
     roles: Dict[str, PDPlanRoleSummary]
 
@@ -1755,6 +1756,7 @@ class ModelPublic(
     )
     pd_revision_status: Optional[PDRevisionStatus] = None
     pd_running_plan: Optional[PDPlanSummary] = None
+    pd_membership_update: Optional[PDRouterMembershipUpdateEnum] = None
 
     @field_validator("categories", mode="before")
     @classmethod

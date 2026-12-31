@@ -1062,3 +1062,414 @@ async def test_pd_preview_and_commit_forward_stored_for_unchanged_count_only_rol
     )
     assert rejected.status == "mismatch"
     assert any(r.code == "invalid_roles" for r in rejected.reasons)
+
+
+@pytest.mark.asyncio
+async def test_list_pd_modes_uses_default_recipe_policy_and_keeps_legacy_mode():
+    from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    result = await list_pd_modes(params=params(), search=None)
+    listed = {item.name: item for item in result.items}
+
+    for mode_name in (
+        PDModeEnum.SGLANG_MOONCAKE.value,
+        PDModeEnum.SGLANG_NIXL.value,
+    ):
+        assert (
+            listed[mode_name].router.membership_update
+            == PDRouterMembershipUpdateEnum.RESTART
+        )
+        # Legacy deployments without a saved plan still read get_pd_mode() at runtime.
+        assert (
+            get_pd_mode(mode_name).router.membership_update
+            == PDRouterMembershipUpdateEnum.DYNAMIC
+        )
+
+
+def _sglang_test_engine():
+    return SimpleNamespace(
+        service_version="0.5.23",
+        platform="linux/amd64",
+        docker_image="gpustack/runner:cuda13.0-sglang0.5.23",
+        image_manifest_digest="sha256:" + "b" * 64,
+        bundles=[
+            {
+                "name": "sgl-router",
+                "version": "0.1.0",
+                "entrypoint": "/usr/local/bin/sgl-router",
+                "launch_mode": "native_binary",
+                "args": [],
+                "cli_flags": [
+                    "--model-id",
+                    "--no-tokenizer",
+                    "--host",
+                    "--port",
+                    "--worker-urls",
+                ],
+            },
+            {
+                "name": "sglang-router",
+                "version": "0.3.2",
+                "entrypoint": "python3",
+                "args": ["-m", "sglang_router.launch_router"],
+                "cli_flags": [
+                    "--pd-disaggregation",
+                    "--host",
+                    "--port",
+                    "--prefill",
+                    "--decode",
+                    "--prometheus-host",
+                    "--prometheus-port",
+                ],
+            },
+        ],
+        dependencies={
+            "nixl": "1.0.0",
+            "mooncake-transfer-engine": "0.3.10",
+            "sgl-router": "0.1.0",
+            "sglang-router": "0.3.2",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "mode_name,topology,backend,vendor,router_overrides,expected",
+    [
+        ("sglang-mooncake", "pd", "SGLang", "nvidia", {}, "restart"),
+        (
+            "sglang-mooncake",
+            "pd",
+            "SGLang",
+            "nvidia",
+            {"backend": "SGLang Model Gateway"},
+            "dynamic",
+        ),
+        ("sglang-mooncake", "epd", "SGLang", "nvidia", {}, "restart"),
+        (
+            "sglang-mooncake",
+            "epd",
+            "SGLang",
+            "nvidia",
+            {"backend": "SGLang Model Gateway"},
+            "dynamic",
+        ),
+        ("sglang-nixl", "pd", "SGLang", "nvidia", {}, "restart"),
+        (
+            "sglang-nixl",
+            "pd",
+            "SGLang",
+            "nvidia",
+            {"backend": "SGLang Model Gateway"},
+            "dynamic",
+        ),
+        ("sglang-nixl", "epd", "SGLang", "nvidia", {}, "restart"),
+        (
+            "sglang-nixl",
+            "epd",
+            "SGLang",
+            "nvidia",
+            {"backend": "SGLang Model Gateway"},
+            "dynamic",
+        ),
+        ("vllm-nixl", "pd", "vLLM", "nvidia", {}, "dynamic"),
+        (
+            "vllm-nixl",
+            "pd",
+            "vLLM",
+            "nvidia",
+            {"backend_parameters": ["--enable-igw"]},
+            "restart",
+        ),
+        ("vllm-nixl", "epd", "vLLM", "nvidia", {}, "restart"),
+        ("vllm-mooncake", "pd", "vLLM", "nvidia", {}, "restart"),
+        ("vllm-ascend-mooncake", "pd", "vLLM", "ascend", {}, "dynamic"),
+        ("vllm-ascend-mooncake", "epd", "vLLM", "ascend", {}, "restart"),
+        (
+            "custom",
+            "pd",
+            "vLLM",
+            "nvidia",
+            {"run_command": "router --peers {{prefill_urls | join(',')}}"},
+            "restart",
+        ),
+        (
+            "custom",
+            "pd",
+            "vLLM",
+            "nvidia",
+            {"run_command": "router --port 8080"},
+            "manual",
+        ),
+    ],
+)
+def test_reported_membership_policy_equals_bound_recipe_policy(
+    mode_name, topology, backend, vendor, router_overrides, expected
+):
+    from datetime import datetime, timezone
+    from gpustack.schemas.model_revisions import PDExecutionConfig
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        ModelPublic,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.server.model_revisions import (
+        model_pd_membership_update,
+        public_pd_plan,
+    )
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from gpustack.server.pd.router_membership import membership_policy
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    roles = (
+        [RoleSpec(name="encoder"), RoleSpec(name="prefill"), RoleSpec(name="decode")]
+        if topology == "epd"
+        else [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+    )
+    roles.append(RoleSpec(name="router", **router_overrides))
+    now = datetime.now(timezone.utc)
+    model = ModelPublic(
+        id=1,
+        name="pd-model",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend=backend,
+        image_name=None if backend == "SGLang" else "example/engine:release",
+        disaggregation=DisaggregationSpec(mode=mode_name, topology=topology),
+        roles=roles,
+        created_at=now,
+        updated_at=now,
+    )
+    runners = {"SGLang": [_sglang_test_engine()]} if backend == "SGLang" else {}
+    resolution = resolve_pd_deployment(
+        model,
+        {vendor},
+        {},
+        runners,
+        router_platforms={"linux/amd64"},
+    )
+    assert resolution.plan is not None, resolution.reasons
+    projected = project_pd_execution_model(
+        model,
+        PDExecutionConfig(
+            revision=1,
+            spec=model.model_dump(mode="json"),
+            plan=resolution.plan,
+        ),
+    )
+    runtime_policy = membership_policy(projected)
+    plan_data = resolution.plan.model_dump(mode="json")
+
+    assert runtime_policy.value == expected
+    assert resolution.membership_update == runtime_policy
+    assert public_pd_plan(plan_data).membership_update == runtime_policy
+    assert model_pd_membership_update(model, plan_data) == runtime_policy
+
+
+@pytest.mark.asyncio
+async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(monkeypatch):
+    from datetime import datetime, timezone
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.routes import models as model_routes
+    from gpustack.schemas.model_revisions import ModelRevision
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        ModelPublic,
+        PDRevisionState,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
+    from gpustack.server.model_revisions import list_pd_revision_summaries
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    now = datetime.now(timezone.utc)
+    sglang_roles = [
+        RoleSpec(name="prefill"),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    sglang_draft = ModelPublic(
+        id=1,
+        name="sglang-bound",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="SGLang",
+        disaggregation=DisaggregationSpec(mode="sglang-mooncake", topology="pd"),
+        roles=sglang_roles,
+        created_at=now,
+        updated_at=now,
+    )
+    sglang_plan = resolve_pd_deployment(
+        sglang_draft,
+        {"nvidia"},
+        {},
+        {"SGLang": [_sglang_test_engine()]},
+        router_platforms={"linux/amd64"},
+    ).plan
+    assert sglang_plan is not None
+
+    epd_roles = [
+        RoleSpec(name="encoder"),
+        RoleSpec(name="prefill"),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    epd_draft = ModelPublic(
+        id=2,
+        name="vllm-epd-starting",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/model",
+        backend="vLLM",
+        image_name="example/engine:release",
+        disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="epd"),
+        roles=epd_roles,
+        created_at=now,
+        updated_at=now,
+    )
+    epd_plan = resolve_pd_deployment(
+        epd_draft,
+        {"nvidia"},
+        {},
+        {},
+        router_platforms={"linux/amd64"},
+    ).plan
+    assert epd_plan is not None
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[Model.__table__, ModelRevision.__table__],
+            )
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            bound = Model(
+                id=1,
+                name="sglang-bound",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="SGLang",
+                replicas=1,
+                disaggregation=DisaggregationSpec(
+                    mode="sglang-mooncake", topology="pd"
+                ),
+                roles=sglang_roles,
+                pd_revision_state=PDRevisionState(running_revision_id=10),
+            )
+            starting = Model(
+                id=2,
+                name="vllm-epd-starting",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="vLLM",
+                image_name="example/engine:release",
+                replicas=1,
+                disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="epd"),
+                roles=epd_roles,
+                pd_revision_state=PDRevisionState(target_revision_id=20),
+            )
+            legacy = Model(
+                id=3,
+                name="sglang-legacy",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="SGLang",
+                replicas=1,
+                disaggregation=DisaggregationSpec(
+                    mode="sglang-mooncake", topology="pd"
+                ),
+                roles=sglang_roles,
+                pd_revision_state=None,
+            )
+            session.add_all(
+                [
+                    bound,
+                    starting,
+                    legacy,
+                    ModelRevision(
+                        id=10,
+                        model_id=1,
+                        revision=1,
+                        spec={},
+                        plan=sglang_plan.model_dump(mode="json"),
+                    ),
+                    ModelRevision(
+                        id=20,
+                        model_id=2,
+                        revision=1,
+                        spec={},
+                        plan=epd_plan.model_dump(mode="json"),
+                    ),
+                ]
+            )
+            await session.commit()
+
+            queries = []
+
+            @event.listens_for(engine.sync_engine, "before_cursor_execute")
+            def count_queries(_, __, statement, *args):
+                queries.append(statement)
+
+            _, statuses, active_plans = await list_pd_revision_summaries(
+                session, [bound, starting, legacy]
+            )
+            assert len(queries) == 2
+            assert "model_revisions.spec" not in " ".join(queries)
+            assert set(statuses) == {1, 2}
+            assert active_plans[1] == sglang_plan.model_dump(mode="json")
+            assert active_plans[2] == epd_plan.model_dump(mode="json")
+
+            ctx = SimpleNamespace(is_admin=True, is_org_admin=True)
+            monkeypatch.setattr(
+                model_routes, "assert_resource_visible", lambda *a, **k: None
+            )
+            monkeypatch.setattr(
+                model_routes, "model_members_stale", AsyncMock(return_value=False)
+            )
+            monkeypatch.setattr(
+                model_routes, "is_lora_list_stale", lambda _model: False
+            )
+
+            async def one_by_id(sess, model_id, **_kwargs):
+                return await sess.get(Model, model_id)
+
+            monkeypatch.setattr(
+                Model,
+                "one_by_id",
+                classmethod(lambda cls, s, mid, **kw: one_by_id(s, mid, **kw)),
+            )
+
+            bound.instances = []
+            starting.instances = []
+            legacy.instances = []
+            bound_detail = await model_routes.get_model(session, ctx, 1)
+            starting_detail = await model_routes.get_model(session, ctx, 2)
+            legacy_detail = await model_routes.get_model(session, ctx, 3)
+
+            assert (
+                bound_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert bound_detail.pd_running_plan is not None
+            assert (
+                bound_detail.pd_running_plan.membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert (
+                starting_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.RESTART
+            )
+            assert starting_detail.pd_running_plan is None
+            assert (
+                legacy_detail.pd_membership_update
+                == PDRouterMembershipUpdateEnum.DYNAMIC
+            )
+    finally:
+        await engine.dispose()

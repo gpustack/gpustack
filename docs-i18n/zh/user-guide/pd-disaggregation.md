@@ -159,15 +159,15 @@ GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，�
 
 在部署上使用 `Restart` 应用更改。它会停止整个组，并让其按当前配置重新组成。不提供仅重启部分角色的操作，因为这正会产生上述新旧混配。
 
-如果没有待应用的配置更改，伸缩会修改各角色的实例数，而无需重启整个组。Router 行为取决于 `pd-modes.yaml` 中的 `router.membership_update`：
+如果没有待应用的配置更改，伸缩会修改各角色的实例数，而无需重启整个组。Router 行为取决于所选配方在 `pd-modes.yaml` 中的 `router.membership_update`：
 
-| 策略 | 内置模式 | 伸缩或成员恢复时的行为 |
+| 策略 | 内置配方 | 伸缩或成员恢复时的行为 |
 | --- | --- | --- |
-| `dynamic` | vLLM NIXL、SGLang Mooncake/NIXL、vLLM Ascend Mooncake | GPUStack 通过成员管理 API 更新 router。 |
-| `restart` | vLLM Mooncake | 新增 GPU 成员就绪后，GPUStack 替换 router，刷新启动时的对端和 bootstrap 元数据。移除或重启成员时，只要两侧均有可用对端，就立即触发刷新。保留的 GPU 实例继续运行，但服务会短暂不可用，正在处理的请求可能失败。 |
+| `dynamic` | vLLM NIXL（P/D）、vLLM Ascend Mooncake（P/D）、SGLang Mooncake/NIXL（`SGLang Model Gateway`） | GPUStack 通过成员管理 API 更新 router。 |
+| `restart` | vLLM Mooncake、SGLang Mooncake/NIXL（`sgl-router`，SGLang `>=0.5.23` 默认）、vLLM NIXL（E/P/D）、vLLM Ascend Mooncake（E/P/D） | 新增 GPU 成员就绪后，GPUStack 替换 router，刷新启动时的对端和 bootstrap 元数据。移除或重启成员时，只要两侧均有可用对端，就立即触发刷新。保留的 GPU 实例继续运行，但服务会短暂不可用，正在处理的请求可能失败。 |
 | `manual` | Custom | 操作人员更新 router 对端和 bootstrap 元数据，并在需要时重启 router。 |
 
-不含运行时参数占位符的静态 Router 命令采用手动成员管理；包含占位符的命令按上文规则更新。部署表单和副本编辑器显示来自目录的策略。删除实例时，如果恢复需要替换 router 或由操作人员处理，也会给出警告。
+不含运行时参数占位符的静态 Router 命令采用手动成员管理；包含占位符的命令按上文规则更新。部署表单和副本编辑器显示所选或已绑定配方的策略。删除实例时，如果恢复需要替换 router 或由操作人员处理，也会给出警告。
 
 静态 router 快照包含实例身份、重启代次、HTTP 地址和具名端口。因此，即使替换或重启发生在相同地址，仍会刷新 Mooncake bootstrap 元数据。没有快照的现有 router，会在对端就绪时替换一次。
 
