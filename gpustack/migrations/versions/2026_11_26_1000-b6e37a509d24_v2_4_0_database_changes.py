@@ -1499,10 +1499,18 @@ def _upgrade_video_operation_enum() -> None:
     conn = op.get_bind()
     dialect_name = getattr(getattr(conn, 'dialect', None), 'name', None)
     if dialect_name == 'postgresql':
+        # Read the labels from the catalog as plain names. enum_range() returns
+        # enum values, and PostgreSQL 16 and earlier reject a value added by a
+        # transaction that has not committed yet, which is the case for
+        # AUDIO_TRANSCRIPTION when every revision runs in one transaction on an
+        # empty database.
         existing = [
             row[0]
             for row in conn.execute(
-                sa.text("SELECT unnest(enum_range(NULL::operationenum))::text")
+                sa.text(
+                    "SELECT enumlabel FROM pg_enum "
+                    "WHERE enumtypid = 'operationenum'::regtype"
+                )
             ).fetchall()
         ]
         if _VIDEO_OPERATION_ENUM_VALUE not in existing:
