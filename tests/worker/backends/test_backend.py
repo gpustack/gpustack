@@ -104,9 +104,11 @@ def _capture_observable_engine_launch(
     model_env=None,
     image_override=None,
     version_override=None,
+    version_configs=None,
     backend_version_image=None,
     independent_backend=None,
     run_command=None,
+    mounted_loras=None,
     entrypoint=None,
     device_info=None,
     local_trace_proxy=False,
@@ -129,7 +131,7 @@ def _capture_observable_engine_launch(
             headers={"Authorization": "Bearer worker-key"}
         )
     effective_version = version_override or version
-    version_configs = {}
+    version_configs = dict(version_configs or {})
     if entrypoint or backend_version_image:
         version_configs[effective_version] = VersionConfig(
             image_name=backend_version_image,
@@ -142,7 +144,7 @@ def _capture_observable_engine_launch(
             default_version=effective_version,
             version_configs=VersionConfigDict(root=version_configs),
         )
-        if run_command or entrypoint or backend_version_image
+        if run_command or version_configs
         else None
     )
     server._model_path = "/models/llm"
@@ -150,6 +152,7 @@ def _capture_observable_engine_launch(
     instance = new_model_instance(1, "llm-1", 1, worker_id=1, gpu_indexes=[0])
     instance.port = 40000
     instance.ports = [40000]
+    instance.mounted_loras = mounted_loras
     server._model_instance = instance
     server._model = new_model(
         1,
@@ -4029,6 +4032,242 @@ def test_read_lora_max_rank_missing_or_broken_returns_none(tmp_path):
     no_rank = _write_adapter_config(tmp_path / "no_rank", {"base_model_name": "x"})
     assert read_lora_max_rank([missing, str(broken), no_rank]) is None
     assert read_lora_max_rank([None, ""]) is None
+
+
+@pytest.mark.parametrize(
+    "parameters,expected",
+    [
+        (["--lora-modules=custom=/custom"], ["--lora-modules=custom=/custom"]),
+        (
+            ["--lora_modules first=/first second=/second"],
+            ["--lora_modules", "first=/first", "second=/second"],
+        ),
+        (
+            ["--lora-modules", '{"name": "custom", "path": "/a --disable-lora"}'],
+            ["--lora-modules", '{"name": "custom", "path": "/a --disable-lora"}'],
+        ),
+        (
+            ["--lora-modules a=/a --max-lora-rank=64 --max-loras 2"],
+            ["--lora-modules", "a=/a", "--max-lora-rank=64", "--max-loras", "2"],
+        ),
+        (
+            ["--lora-modules a=/a --enable-lora-bias"],
+            ["--lora-modules", "a=/a", "--enable-lora-bias"],
+        ),
+    ],
+)
+def test_vllm_lora_modules_override(tmp_path, monkeypatch, parameters, expected):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm.read_lora_max_rank",
+        lambda paths: pytest.fail("An override must not read managed adapter ranks"),
+    )
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        parameters=parameters,
+    )
+    arguments = launch["command_args"]
+    assert arguments.count("--enable-lora") == 1
+    start = arguments.index(expected[0])
+    assert arguments[start : start + len(expected)] == expected
+    other_args = arguments[:start] + arguments[start + len(expected) :]
+    assert [arg for arg in other_args if "lora" in arg] == ["--enable-lora"]
+    assert not any("/managed" in arg for arg in arguments)
+
+
+@pytest.mark.parametrize("in_command", [False, True])
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--enable-lora",
+        "--disable-lora",
+        "--no-enable-lora",
+        "--enable_lora=false",
+        "--disable_lora",
+        "--no_enable_lora",
+    ],
+)
+def test_vllm_lora_override_respects_explicit_flag(tmp_path, in_command, flag):
+    modules = "--lora-modules=custom=/custom"
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        run_command=f"/models/llm {flag}" if in_command else None,
+        parameters=[modules] if in_command else [flag, modules],
+    )
+    assert [arg for arg in launch["command_args"] if "lora" in arg] == [flag, modules]
+
+
+@pytest.mark.parametrize(
+    "entrypoint,expected_flags",
+    [
+        ("vllm serve --no-enable-lora", ["--no-enable-lora"]),
+        ("vllm serve --no_enable_lora", ["--no_enable_lora"]),
+        ("vllm serve --enable-lora", ["--enable-lora"]),
+        ("vllm serve --enable-lora-bias", ["--enable-lora-bias", "--enable-lora"]),
+        ("vllm serve", ["--enable-lora"]),
+    ],
+)
+def test_vllm_lora_override_version_entrypoint(tmp_path, entrypoint, expected_flags):
+    modules = ["--lora-modules", '{"name": "custom", "path": "/custom"}']
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", "/managed")],
+        parameters=modules,
+        version_override="0.32.0",
+        version_configs={
+            "0.32.0": VersionConfig(entrypoint=entrypoint),
+            "0.31.0": VersionConfig(entrypoint="vllm serve --disable-lora"),
+        },
+    )
+    argv, args = InferenceServer._override_entrypoint(
+        launch["command"], launch["command_args"], launch["command_script"]
+    )
+    assert args is None
+    assert argv[: len(launch["command"])] == shlex.split(entrypoint)
+    assert [arg for arg in argv if "lora" in arg] == [*expected_flags, modules[0]]
+    assert _arg_value(argv, modules[0]) == modules[1]
+    assert not any("/managed" in arg for arg in argv)
+
+
+@pytest.mark.parametrize(
+    "mode,headless",
+    [
+        ("external", False),
+        ("hybrid", False),
+        ("hybrid", True),
+        ("multi_port_external", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "flag,run_command,extra,expected",
+    [
+        ("--enable-lora", "vllm serve /models/llm", [], "--enable-lora"),
+        ("--no_enable_lora", "vllm serve /models/llm", [], "--enable-lora"),
+        ("--no_enable_lora", "/models/llm", [], "--no-enable-lora"),
+        ("--enable-lora", "/models/llm", [], "--enable-lora"),
+        (
+            "--enable-lora",
+            "vllm serve /models/llm --no-enable-lora",
+            [],
+            "--no-enable-lora",
+        ),
+        (
+            "--enable-lora",
+            "vllm serve /models/llm",
+            ["--disable-lora", "--max-loras=2", "--max-lora-rank=64"],
+            "--disable-lora",
+        ),
+    ],
+)
+def test_managed_vllm_lora_override_entrypoint(
+    monkeypatch, mode, headless, flag, run_command, extra, expected
+):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.vllm.read_lora_max_rank",
+        lambda paths: pytest.fail("An override must not read managed adapter ranks"),
+    )
+    backend, plan = _external_backend()
+    mi = backend._model_instance
+    mi.gpu_indexes = [1, 3, 5, 7]
+    mi.mounted_loras = [_lora("llm:managed", "/managed")]
+    mi.named_ports["_vllm_external_api"] = PortBand(
+        base=40000, count=1 if mode == "hybrid" else 2
+    )
+    mi.named_ports["_vllm_multi_port_external_supervisor"] = PortBand(base=40030)
+    if headless:
+        mi.worker_ip = backend._worker.ip
+        backend._worker = types.SimpleNamespace(id=8, ip="10.0.0.8")
+        mi.distributed_servers.subordinate_workers = [
+            ModelInstanceSubordinateWorker(
+                worker_id=8, worker_ip="10.0.0.8", gpu_indexes=mi.gpu_indexes
+            )
+        ]
+        mi.named_ports["_vllm_external_store"] = PortBand(base=40100)
+    modules = [
+        "--lora-modules",
+        '{"name": "custom", "path": "/custom"}',
+        '{"name": "second", "path": "/second"}',
+    ]
+    backend._model_path = "/models/llm"
+    backend._model = new_model(
+        1,
+        "llm",
+        huggingface_repo_id="org/llm",
+        backend=BackendEnum.VLLM,
+        backend_version="0.32.0",
+        run_command=run_command,
+        backend_parameters=[
+            f'--data-parallel-{mode.replace("_", "-")}-lb',
+            *(["--dp=1", "--tp=8"] if headless else ["--dp=2", "--tp=2"]),
+            *modules,
+            *extra,
+        ],
+    )
+    backend.inference_backend = InferenceBackend(
+        backend_name=BackendEnum.VLLM,
+        version_configs=VersionConfigDict(
+            root={"0.32.0": VersionConfig(entrypoint=f"vllm serve {flag}")}
+        ),
+    )
+    command = backend._get_configured_entrypoint()
+    assert command == ["vllm", "serve", flag]
+    arguments, _ = backend._build_command_args(40000, False, entrypoint=command)
+    configure = getattr(backend, f"_configure_{mode}_workload")
+    configure(plan, command, arguments)
+    container = plan.containers[0]
+    if mode == "external" or headless:
+        tasks = next(
+            f.content for f in container.files if f.path.endswith("tasks.json")
+        )
+        commands = [task["argv"] for task in json.loads(tasks)["tasks"]]
+    else:
+        commands = [container.execution.command + (container.execution.args or [])]
+    assert len(commands) == (2 if mode == "external" else 1)
+    counts = [argv.count("--enable-lora") for argv in commands]
+    assert counts == [int(expected == "--enable-lora")] * len(commands)
+    for argv in commands:
+        assert argv.count("serve") == 1
+        start = argv.index("--lora-modules")
+        assert argv[start : start + len(modules)] == modules
+        assert not any("/managed" in arg for arg in argv)
+        limits = [arg for arg in extra if arg.startswith("--max-lora")]
+        options = [arg for arg in argv if arg.startswith("--") and "lora" in arg]
+        assert sorted(options) == sorted([expected, "--lora-modules", *limits])
+
+
+def test_vllm_lora_modules_without_mounts(tmp_path):
+    modules = "--lora-modules=custom=/custom"
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, "vllm", parameters=[modules]
+    )
+    assert [arg for arg in launch["command_args"] if "lora" in arg] == [modules]
+
+
+@pytest.mark.parametrize(
+    "run_command", [None, "/models/llm --lora-modules custom=/custom"]
+)
+def test_vllm_mounted_lora_defaults(tmp_path, run_command):
+    adapter = _write_adapter_config(tmp_path / "managed", {"r": 64})
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "vllm",
+        mounted_loras=[_lora("llm:managed", adapter)],
+        run_command=run_command,
+    )
+    arguments = launch["command_args"]
+    assert arguments.count("--enable-lora") == 1
+    assert arguments.count("--lora-modules") == 1
+    assert _arg_value(arguments, "--max-loras") == "1"
+    assert _arg_value(arguments, "--max-lora-rank") == "64"
+    module = _arg_value(arguments, "--lora-modules")
+    if run_command:
+        assert module == "custom=/custom"
+    else:
+        assert json.loads(module)["path"] == adapter
 
 
 def test_vllm_injects_max_lora_rank(tmp_path):

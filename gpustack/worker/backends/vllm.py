@@ -246,23 +246,48 @@ def _rust_frontend_supports_tracing(engine_version: Optional[str]) -> bool:
     return False
 
 
+def _vllm_command_argv(
+    entrypoint: Optional[List[str]], arguments: List[str], *, managed: bool
+) -> List[str]:
+    """A complete serve command replaces the entrypoint only in managed launches."""
+    argv = normalize_vllm_parameters(arguments, tokenized=True)
+    if (
+        managed
+        and len(argv) > 1
+        and Path(argv[0]).name in _VLLM_ENTRYPOINTS
+        and argv[1] == "serve"
+    ):
+        return argv
+    return normalize_vllm_parameters(entrypoint, tokenized=True) + argv
+
+
 def extend_vllm_mounted_lora_arguments(
     arguments: List[str],
     mounted_loras: Optional[list],
     base_model_name: str,
     backend_parameters: Optional[List[str]],
+    *,
+    entrypoint: Optional[List[str]] = None,
+    managed: bool = False,
+    tokenized: bool = False,
 ) -> None:
     """
     Inject vLLM LoRA flags from model instance mounted_loras.
 
-    Skips when the user already set --lora-modules in backend_parameters.
+    An explicit --lora-modules in backend_parameters replaces the mounted
+    adapters and their limits, but still needs LoRA enabled.
 
     vLLM expects adapters via --lora-modules {json} ... where each JSON object
     contains name, path, and base_model_name.
     """
     if not mounted_loras:
         return
-    if find_parameter(backend_parameters or [], ["lora-modules", "lora_modules"]):
+    parameters = normalize_vllm_parameters(backend_parameters, tokenized=tokenized)
+    if find_parameter(parameters, ["lora-modules"], tokenized=True):
+        command = _vllm_command_argv(entrypoint, arguments, managed=managed)
+        options = {arg.partition("=")[0] for arg in command + parameters}
+        if options.isdisjoint(("--enable-lora", "--disable-lora", "--no-enable-lora")):
+            arguments.append("--enable-lora")
         return
 
     modules = []
@@ -290,7 +315,7 @@ def extend_vllm_mounted_lora_arguments(
         for m in modules:
             arguments.append(json.dumps(m))
 
-    if not find_parameter(backend_parameters or [], ["max-lora-rank", "max_lora_rank"]):
+    if not find_parameter(parameters, ["max-lora-rank"], tokenized=True):
         max_rank = read_lora_max_rank([m["path"] for m in modules])
         if max_rank:
             extend_args_no_exist(
@@ -1082,13 +1107,7 @@ class VLLMServer(InferenceServer):
         keep_api_server_count=False,
     ) -> List[str]:
         """Keep non-managed options from a direct vllm serve command."""
-        argv = normalize_vllm_parameters(arguments, tokenized=True)
-        if not (
-            len(argv) > 1
-            and Path(argv[0]).name in _VLLM_ENTRYPOINTS
-            and argv[1] == "serve"
-        ):
-            argv = normalize_vllm_parameters(list(command or []) + argv, tokenized=True)
+        argv = _vllm_command_argv(command, arguments, managed=True)
         if (
             len(argv) < 3
             or Path(argv[0]).name not in _VLLM_ENTRYPOINTS
@@ -1803,7 +1822,10 @@ class VLLMServer(InferenceServer):
             arguments,
             self._model_instance.mounted_loras,
             self._model.name,
-            self._model.backend_parameters,
+            user_backend_parameters,
+            entrypoint=entrypoint,
+            managed=not legacy_launch,
+            tokenized=True,
         )
 
         # The deployment's request priority switch reaches the engine here:
