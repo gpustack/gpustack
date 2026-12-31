@@ -1,0 +1,50 @@
+name: airgap-sandbox
+
+services:
+  registry:
+    image: registry:2
+    restart: unless-stopped
+    environment:
+      # registry:2 refuses DELETE (405) unless this is set; pruning is done
+      # by prune-registry.sh (DELETE manifest + offline garbage-collect)
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    networks: [airgap-net, airgap-online]
+    ports:
+      - "${REGISTRY_PORT:-5000}:5000"
+    volumes:
+      - "${AIRGAP_DATA}/registry:/var/lib/registry"
+
+  workspace:
+    build: ./dind
+    image: airgap-dind:nvidia
+    privileged: true
+    init: true
+    restart: unless-stopped
+    networks: [airgap-net]
+    volumes:
+      - "${AIRGAP_DATA}/docker:/var/lib/docker"
+      - "${AIRGAP_DATA}/gpustack:/var/lib/gpustack"
+      - "./dind/daemon.json:/etc/docker/daemon.json:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  ui-proxy:
+    image: caddy:2
+    restart: unless-stopped
+    networks: [airgap-net, airgap-online]
+    ports:
+      - "${UI_PORT:-8080}:8080"
+    volumes:
+      - "./Caddyfile:/etc/caddy/Caddyfile:ro"
+
+networks:
+  airgap-net:
+    internal: true
+    name: airgap-net
+  airgap-online:
+    name: airgap-online
