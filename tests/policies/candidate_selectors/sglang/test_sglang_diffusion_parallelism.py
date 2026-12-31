@@ -281,17 +281,16 @@ async def test_diffusion_auto_refusal_handles_missing_worker_status(
         config, model, [], resource_view=ResourceView([])
     )
     statusless = worker.model_copy(update={"status": None})
-    monkeypatch.setattr(
-        "gpustack.policies.candidate_selectors.sglang_resource_fit_selector."
-        "group_workers_by_gpu_type",
-        lambda _workers: {"cuda": [statusless]},
-    )
-    assert (
-        selector.find_single_worker_multi_gpu_full_offloading_candidates([statusless])
-        == []
-    )
-    selector._set_messages()
-    assert "requires 2 GPUs on a single worker" in " ".join(selector.get_messages())
+    monkeypatch.setattr(selector, "_init_model_parameters", AsyncMock())
+
+    assert await selector.select_candidates([statusless]) == []
+
+    diagnostic = " ".join(selector.get_messages())
+    assert diagnostic.count("requires 2 GPUs") == 1
+    assert "(num-gpus=2) on a single worker" in diagnostic
+    assert "reports more than 0 GPUs" in diagnostic
+    assert "GiB of VRAM" in diagnostic
+    assert "requires 2 GPUs" not in " ".join(selector.get_notes())
 
 
 @pytest.mark.parametrize(

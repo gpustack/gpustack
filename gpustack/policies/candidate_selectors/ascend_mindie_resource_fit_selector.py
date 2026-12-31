@@ -169,7 +169,39 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         return None, None
 
     def get_messages(self) -> List[str]:
+        return self.get_notes() + self._get_gpu_count_messages(
+            self._gpu_count,
+            self._gpu_count_parallelism(),
+            allow_distributed=bool(
+                self._selected_gpu_workers
+                or self._model.distributed_inference_across_workers
+            ),
+            allowed_gpu_type=None if self._selected_gpu_workers else "cann",
+        )
+
+    def get_notes(self) -> List[str]:
         return self._diagnostic_messages
+
+    def _gpu_count_parallelism(self) -> Dict[str, int]:
+        params = self._serving_params
+        if params.world_size != self._gpu_count or not self._explicit_parallelism:
+            return {}
+        if params.pipeline_parallel_size > 1:
+            return {
+                "TP": params.tensor_parallel_size,
+                "PP": params.pipeline_parallel_size,
+            }
+        if params.moe_expert_parallel_size > 1:
+            return {
+                "MoE TP": params.moe_tensor_parallel_size,
+                "MoE EP": params.moe_expert_parallel_size,
+            }
+        parallelism = {"TP": params.tensor_parallel_size}
+        if params.data_parallel_size > 1:
+            parallelism["DP"] = params.data_parallel_size
+        elif params.context_parallel_size > 1:
+            parallelism["CP"] = params.context_parallel_size
+        return parallelism
 
     async def select_candidates(
         self,
@@ -191,6 +223,7 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
         # Filter workers based on estimated usage.
         candidates = await self._construct_candidates(estimated_usage, workers)
+        self._record_gpu_count_result(candidates)
         for candidate in candidates:
             self._attach_validation(candidate)
             candidate.pretrained_config = self._pretrained_config
@@ -527,7 +560,7 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         available_worker_devices_idx: Dict[Worker, Dict[int, GPUDeviceStatus]] = {}
         for worker in workers:
             # Skip if the worker does not have devices.
-            if not worker.status.gpu_devices:
+            if not worker.status or not worker.status.gpu_devices:
                 continue
 
             worker_alloc = await self.__get_worker_alloc(worker)
@@ -991,6 +1024,8 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         # Validate
         if not await self._validate_parallelized():
             return []
+
+        self._record_gpu_count_workers(workers)
 
         # Set default scheduling message
         self._scheduling_messages.append(
