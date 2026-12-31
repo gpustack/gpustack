@@ -1393,6 +1393,41 @@ class ModelRouteService:
         return route.access_policy, registration_token
 
     @locked_cached()
+    async def get_model_auth_info_by_id(
+        self, route_id: int
+    ) -> Optional[Tuple[AccessPolicyEnum, str]]:
+        """Resolve ``(access_policy, effective_name)`` for a model route by id.
+
+        Applies the same target-presence gate as
+        :meth:`get_model_auth_info_by_name` while resolving the route's
+        effective model name directly from the record and its owning Org.
+        """
+        route = await ModelRoute.one_by_id(self.session, route_id)
+        if route is None or route.deleted_at is not None:
+            return None
+        route_targets = await ModelRouteTarget.all_by_fields(
+            self.session,
+            fields={"route_id": route.id},
+        )
+        if len(route_targets) == 0:
+            return None
+        is_platform = (
+            route.owner_principal_id is None
+            or route.owner_principal_id == platform_principal_id()
+        )
+        owner = None
+        if not is_platform:
+            owner = await Principal.one_by_id(self.session, route.owner_principal_id)
+            if owner is None or owner.deleted_at is not None:
+                return None
+        model_name = effective_route_name(
+            route.name,
+            getattr(owner, "name", None),
+            is_platform,
+        )
+        return route.access_policy, model_name
+
+    @locked_cached()
     async def resolve_route_targets(self, name: str) -> List[RouteTargetResolution]:
         """Resolve a request model name to routing decisions, honoring an
         optional `<owner-name>/<route>` principal prefix.
@@ -1518,6 +1553,7 @@ class ModelRouteService:
             )
         ]
         lookups.append((ModelRouteService.get_live_target_model_ids, route_id))
+        lookups.append((ModelRouteService.get_model_auth_info_by_id, route_id))
         if defer:
             self._defer_route_evictions(lookups)
             return
@@ -1764,6 +1800,7 @@ class ModelService:
             )
         for route_id in route_ids:
             await delete_cache_by_key(route_service.get_live_target_model_ids, route_id)
+            await delete_cache_by_key(route_service.get_model_auth_info_by_id, route_id)
 
         return True
 

@@ -19,6 +19,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import Headers
 
 import gpustack.schemas  # noqa: F401  (registers every table)
+from gpustack.api.auth import GATEWAY_ROUTE_NAME_HEADER
 from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
 from gpustack.routes import token as token_route
 from gpustack.schemas.clusters import Cluster, ClusterProvider
@@ -347,3 +348,68 @@ async def test_slash_named_platform_route_authorizes_its_grantees(
     else:
         with pytest.raises(ForbiddenException):
             await _token_auth(session, caller, user_id, "vendor/model")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_id, route_id, allowed",
+    [
+        # Route 1 is platform-owned "foo" (granted to PLATFORM_GRANTEE);
+        # Route 2 is Org B's "foo" (effective name "orgb/foo", granted to ORG_B).
+        (ORG_B_MEMBER, 1, False),
+        (ORG_B_MEMBER, 2, True),
+        (PLATFORM_GRANTEE, 1, True),
+        (PLATFORM_GRANTEE, 2, False),
+    ],
+)
+async def test_route_name_header_authorizes_by_route_id_across_orgs(
+    same_named_private_routes, caller, user_id, route_id, allowed
+):
+    session = same_named_private_routes
+    caller["user"] = await UserService(session).get_by_id(user_id)
+    request = SimpleNamespace(
+        state=SimpleNamespace(),
+        headers=Headers(
+            {
+                GATEWAY_ROUTE_NAME_HEADER: (
+                    f"gpustack-system/ai-route-route-{route_id}.internal"
+                )
+            }
+        ),
+        cookies={},
+        app=SimpleNamespace(state=SimpleNamespace(jwt_manager=JWTManager("k" * 32))),
+    )
+    if allowed:
+        response = await token_route.server_auth(request, session)
+        assert response.status_code == 200
+    else:
+        with pytest.raises(ForbiddenException):
+            await token_route.server_auth(request, session)
+
+
+@pytest.mark.asyncio
+async def test_get_model_auth_info_by_id_resolves_policy_and_effective_name(session):
+    await _add_route(session, 10, "foo", PLATFORM, AccessPolicyEnum.AUTHED)
+    await _add_route(session, 11, "foo", ORG_B, AccessPolicyEnum.PUBLIC)
+    # Route without targets returns None, matching get_model_auth_info_by_name.
+    session.add(
+        ModelRoute(
+            id=12,
+            name="empty",
+            owner_principal_id=PLATFORM,
+            access_policy=AccessPolicyEnum.PUBLIC,
+        )
+    )
+    await session.commit()
+
+    service = ModelRouteService(session)
+    assert await service.get_model_auth_info_by_id(10) == (
+        AccessPolicyEnum.AUTHED,
+        "foo",
+    )
+    assert await service.get_model_auth_info_by_id(11) == (
+        AccessPolicyEnum.PUBLIC,
+        "orgb/foo",
+    )
+    assert await service.get_model_auth_info_by_id(12) is None
+    assert await service.get_model_auth_info_by_id(999) is None

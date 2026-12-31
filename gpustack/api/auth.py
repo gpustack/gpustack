@@ -121,6 +121,10 @@ GATEWAY_API_KEY_ID_HEADER = "X-GPUStack-Api-Key-Id"
 # fresh from source.address on every authorization call, overwriting any
 # client-supplied copy, so it names the connection the client is actually on.
 GATEWAY_DOWNSTREAM_CONN_HEADER = "X-GPUStack-Downstream-Conn"
+# Envoy's matched ``route_name`` forwarded by the gateway ext-auth plugin on
+# ``/token-auth`` requests so the server resolves the target resource by route
+# id instead of re-deriving it from ``x-higress-llm-model``.
+GATEWAY_ROUTE_NAME_HEADER = "X-GPUStack-Route-Name"
 basic_auth = HTTPBasic(auto_error=False)
 bearer_auth = HTTPBearer(auto_error=False)
 api_key_header_auth = APIKeyHeader(name="X-API-Key", auto_error=False)

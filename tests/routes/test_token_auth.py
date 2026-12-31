@@ -32,14 +32,33 @@ from gpustack.api.auth import (
     GATEWAY_AUTH_TOKEN_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
+    GATEWAY_ROUTE_NAME_HEADER,
 )
-from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
+from gpustack.api.exceptions import (
+    ForbiddenException,
+    NotFoundException,
+    UnauthorizedException,
+)
 from gpustack.extension import Plugin, PluginContext
-from gpustack.routes.token import _caller_priority, server_auth
+from gpustack.gateway.utils import model_route_ingress_prefix
+from gpustack.routes import token as token_module
+from gpustack.routes.token import (
+    MODEL_ROUTE_INGRESS_PREFIX,
+    _caller_priority,
+    parse_model_route_resource,
+    server_auth,
+)
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.model_routes import AccessPolicyEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.security import AUTH_CACHE_HEADER, JWTManager
+from gpustack.server.edge_auth import (
+    Decision,
+    EdgeAuthFamily,
+    PathMatch,
+    ResourceRef,
+    RouteMatch,
+)
 
 GATEWAY_TOKEN = "derived-gateway-token"
 ACCESS_KEY = "3192253c1f4a9b7e"
@@ -1194,3 +1213,599 @@ async def test_form_a_invalid_bearer_with_session_cookie_is_rejected(
         await server_auth(req, session=object())
 
     cookie_spy.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# EdgeAuthFamily: route-name resolution, fallbacks, resource cache, plugins
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "route_name, expected",
+    [
+        ("ai-route-route-42.internal", ResourceRef(kind="model_route", id=42)),
+        (
+            "gpustack-system/ai-route-route-42.internal",
+            ResourceRef(kind="model_route", id=42),
+        ),
+        (
+            "gpustack-system/ai-route-route-42.fallback.internal",
+            ResourceRef(kind="model_route", id=42),
+        ),
+        (
+            "ai-route-route-7.fallback.internal",
+            ResourceRef(kind="model_route", id=7),
+        ),
+        (
+            "tenant/sub/ai-route-route-99.internal",
+            ResourceRef(kind="model_route", id=99),
+        ),
+        ("", None),
+        ("gpustack-system/other-route-42.internal", None),
+        ("ai-route-route-.internal", None),
+        ("ai-route-route-abc.internal", None),
+        ("ai-route-route-42", None),
+        ("ai-route-route-42.other", None),
+        ("ai-route-route-0.internal", None),
+        ("ai-route-route--5.internal", None),
+        ("ai-route-route-2147483648.internal", None),
+        ("ai-route-route-42.fallback.internal.internal", None),
+    ],
+)
+def test_parse_model_route_resource(route_name, expected):
+    assert parse_model_route_resource(route_name) == expected
+
+
+def test_model_route_prefix_matches_gateway_utils_constant():
+    assert MODEL_ROUTE_INGRESS_PREFIX == model_route_ingress_prefix
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_name",
+    [
+        "ai-route-route-42.internal",
+        "gpustack-system/ai-route-route-42.internal",
+        "gpustack-system/ai-route-route-42.fallback.internal",
+    ],
+)
+async def test_route_name_path_authorizes_by_id_without_name_lookup(
+    monkeypatch, route_name
+):
+    by_name_mock = AsyncMock(
+        side_effect=AssertionError("get_model_auth_info_by_name must not be called")
+    )
+    by_id_mock = AsyncMock(return_value=(AccessPolicyEnum.AUTHED, MODEL))
+    allowed_calls = []
+
+    class _ModelRouteService:
+        def __init__(self, session):
+            pass
+
+        async def get_model_auth_info_by_name(self, name):
+            return await by_name_mock(name)
+
+        async def get_model_auth_info_by_id(self, route_id):
+            return await by_id_mock(route_id)
+
+    class _UserService:
+        def __init__(self, session):
+            pass
+
+        async def model_allowed_for_user(self, model_name, user_id, api_key):
+            allowed_calls.append((model_name, user_id, api_key.id))
+            return True
+
+    monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
+    monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
+
+    api_key = _api_key(id=58)
+    user = _principal(id=7)
+    _install_asserted_lookups(monkeypatch, api_key, user)
+    _forbid_credential_auth(monkeypatch)
+
+    # Works even without x-higress-llm-model because the route id resolves the
+    # route record and its effective model name.
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                GATEWAY_ROUTE_NAME_HEADER: route_name,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+    assert response.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+    by_id_mock.assert_awaited_once_with(42)
+    by_name_mock.assert_not_awaited()
+    assert allowed_calls == [(MODEL, 7, 58)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy, caller_kind",
+    [
+        (AccessPolicyEnum.AUTHED, "form_a_ref"),
+        (AccessPolicyEnum.AUTHED, "form_b"),
+        (AccessPolicyEnum.PUBLIC, "anonymous"),
+    ],
+)
+async def test_route_name_and_legacy_paths_emit_identical_headers(
+    monkeypatch, policy, caller_kind
+):
+    """Both paths share the single response builder so every non-cache header
+    is byte-identical for the same route and caller."""
+    monkeypatch.setattr(envs, "GATEWAY_AUTH_ALLOW_CUSTOM_KEYS", False)
+
+    class _ModelRouteService:
+        def __init__(self, session):
+            pass
+
+        async def get_model_auth_info_by_name(self, name):
+            return policy, "registration-token"
+
+        async def get_model_auth_info_by_id(self, route_id):
+            return policy, MODEL
+
+    class _UserService:
+        def __init__(self, session):
+            pass
+
+        async def model_allowed_for_user(self, model_name, user_id, api_key):
+            return True
+
+    monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
+    monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
+
+    user = _principal(id=7, request_priority_class_id=1)
+    api_key = _api_key(id=58, is_custom=(caller_kind == "form_a_ref"))
+    base_headers = {
+        GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+        GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+    }
+    if caller_kind == "form_b":
+        _install_asserted_lookups(monkeypatch, api_key, user)
+        _forbid_credential_auth(monkeypatch)
+        base_headers[GATEWAY_ASSERTED_ACCESS_KEY_HEADER] = ACCESS_KEY
+    elif caller_kind == "form_a_ref":
+
+        async def _authenticate(request, **kwargs):
+            request.state.api_key = api_key
+            request.state.user = user
+            return user
+
+        monkeypatch.setattr("gpustack.routes.token.authenticate_request", _authenticate)
+        base_headers["authorization"] = f"Bearer gpustack_{ACCESS_KEY}_secret"
+    else:
+
+        async def _unauthed(request, **kwargs):
+            raise UnauthorizedException(message="Invalid authentication credentials")
+
+        monkeypatch.setattr("gpustack.routes.token.authenticate_request", _unauthed)
+
+    legacy_resp = await server_auth(
+        _request({**base_headers, "x-higress-llm-model": MODEL}),
+        session=object(),
+    )
+    route_resp = await server_auth(
+        _request(
+            {
+                **base_headers,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/ai-route-route-42.internal",
+            }
+        ),
+        session=object(),
+    )
+
+    assert route_resp.status_code == legacy_resp.status_code == 200
+    assert set(route_resp.headers.keys()) == set(legacy_resp.headers.keys())
+    assert AUTH_CACHE_HEADER in route_resp.headers
+    for header in route_resp.headers:
+        if header.lower() == AUTH_CACHE_HEADER.lower():
+            continue
+        assert route_resp.headers[header] == legacy_resp.headers[header]
+
+
+@pytest.mark.asyncio
+async def test_route_name_path_enforces_scope_not_found_and_forbidden(monkeypatch):
+    state = {"by_id": (AccessPolicyEnum.AUTHED, MODEL), "allowed": True}
+
+    class _ModelRouteService:
+        def __init__(self, session):
+            pass
+
+        async def get_model_auth_info_by_id(self, route_id):
+            return state["by_id"]
+
+    class _UserService:
+        def __init__(self, session):
+            pass
+
+        async def model_allowed_for_user(self, model_name, user_id, api_key):
+            return state["allowed"]
+
+    monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
+    monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
+
+    user = _principal(id=7)
+    bad_scope_key = _api_key(id=58, scope=[PermissionScope.MANAGEMENT])
+    _install_asserted_lookups(monkeypatch, bad_scope_key, user)
+    _forbid_credential_auth(monkeypatch)
+
+    headers = {
+        GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+        GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+        GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/ai-route-route-42.internal",
+    }
+
+    # Missing inference scope -> 403.
+    with pytest.raises(ForbiddenException):
+        await server_auth(_request(headers), session=object())
+
+    # Valid scope, denied by UserService -> 403.
+    _install_asserted_lookups(
+        monkeypatch, _api_key(id=58, scope=[PermissionScope.INFERENCE]), user
+    )
+    state["allowed"] = False
+    with pytest.raises(ForbiddenException):
+        await server_auth(_request(headers), session=object())
+
+    # Missing route by id -> 404 for authenticated caller.
+    state["by_id"] = None
+    with pytest.raises(NotFoundException):
+        await server_auth(_request(headers), session=object())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_name",
+    [
+        None,
+        "gpustack-system/unknown-prefix-42.internal",
+        "gpustack-system/ai-route-route-notanint.internal",
+    ],
+    ids=["header-absent", "unknown-prefix", "unparsable-id"],
+)
+async def test_fallbacks_to_legacy_model_name_path(monkeypatch, route_name):
+    by_name_mock = AsyncMock(return_value=(AccessPolicyEnum.AUTHED, "reg-token"))
+    by_id_mock = AsyncMock(
+        side_effect=AssertionError("by-id lookup must not run on fallback")
+    )
+
+    class _ModelRouteService:
+        def __init__(self, session):
+            pass
+
+        async def get_model_auth_info_by_name(self, name):
+            return await by_name_mock(name)
+
+        async def get_model_auth_info_by_id(self, route_id):
+            return await by_id_mock(route_id)
+
+    class _UserService:
+        def __init__(self, session):
+            pass
+
+        async def model_allowed_for_user(self, model_name, user_id, api_key):
+            return True
+
+    monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
+    monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
+
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    headers = {
+        GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+        GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+        "x-higress-llm-model": MODEL,
+    }
+    if route_name is not None:
+        headers[GATEWAY_ROUTE_NAME_HEADER] = route_name
+
+    response = await server_auth(_request(headers), session=object())
+
+    assert response.status_code == 200
+    by_name_mock.assert_awaited_once_with(MODEL)
+    by_id_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unparsable_route_name_logs_once_per_route_name_at_debug(
+    monkeypatch, route_policy, caplog
+):
+    token_module._logged_unparsable_route_names.clear()
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    bad_a = "gpustack-system/ai-route-route-badA.internal"
+    bad_b = "gpustack-system/ai-route-route-badB.internal"
+
+    with caplog.at_level(logging.DEBUG, logger="gpustack.routes.token"):
+        for route_name in (bad_a, bad_a, bad_b):
+            response = await server_auth(
+                _request(
+                    {
+                        GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                        GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                        GATEWAY_ROUTE_NAME_HEADER: route_name,
+                        "x-higress-llm-model": MODEL,
+                    }
+                ),
+                session=object(),
+            )
+            assert response.status_code == 200
+
+    debug_msgs = [
+        r.message
+        for r in caplog.records
+        if r.levelno == logging.DEBUG and "Unparsable route name" in r.message
+    ]
+    assert len(debug_msgs) == 2
+    assert sum(bad_a in m for m in debug_msgs) == 1
+    assert sum(bad_b in m for m in debug_msgs) == 1
+
+
+@pytest.mark.asyncio
+async def test_resource_cache_hit_miss_and_legacy_marker(monkeypatch):
+    class _ModelRouteService:
+        def __init__(self, session):
+            pass
+
+        async def get_model_auth_info_by_id(self, route_id):
+            return AccessPolicyEnum.AUTHED, f"model-{route_id}"
+
+    class _UserService:
+        def __init__(self, session):
+            pass
+
+        async def model_allowed_for_user(self, model_name, user_id, api_key):
+            return True
+
+    monkeypatch.setattr("gpustack.routes.token.ModelRouteService", _ModelRouteService)
+    monkeypatch.setattr("gpustack.routes.token.UserService", _UserService)
+
+    user = _principal(id=7, request_priority_class_id=1)
+    api_key = _api_key(id=58, access_key=ACCESS_KEY, user_id=7)
+    _live["users"][user.id] = user
+    _live["keys"][api_key.access_key] = api_key
+    _live["keys_by_id"][api_key.id] = api_key
+
+    _install_asserted_lookups(monkeypatch, api_key, user)
+    _forbid_credential_auth(monkeypatch)
+
+    mint_resp = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/ai-route-route-42.internal",
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+    marker = mint_resp.headers[AUTH_CACHE_HEADER]
+    claims = JWTManager(secret_key="jwt-secret").decode_jwt_data(marker)
+    assert claims["family"] == "model_route"
+    assert claims["resource"] == {"kind": "model_route", "id": 42}
+    assert "model" not in claims
+
+    # Same key and same route (including fallback twin) -> cache hit before auth.
+    hit_resp = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                GATEWAY_ROUTE_NAME_HEADER: (
+                    "gpustack-system/ai-route-route-42.fallback.internal"
+                ),
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+    assert hit_resp.status_code == 200
+    assert hit_resp.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+    assert hit_resp.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "10"
+    assert hit_resp.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+
+    # Different route -> cache miss (falls through to auth; no credentials -> 401).
+    async def _unauthed(request, **kwargs):
+        raise UnauthorizedException(message="no credential")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _unauthed)
+    with pytest.raises(UnauthorizedException):
+        await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: marker,
+                    GATEWAY_ROUTE_NAME_HEADER: (
+                        "gpustack-system/ai-route-route-99.internal"
+                    ),
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
+
+    # Different asserted key on the same route & connection -> cache miss,
+    # authenticates the new key instead of returning the cached caller.
+    other_user = _principal(id=8)
+    other_key = _api_key(id=99, access_key="aaaaaaaaaaaaaaaa", user_id=8)
+    _install_asserted_lookups(monkeypatch, other_key, other_user)
+    diff_key_resp = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: other_key.access_key,
+                AUTH_CACHE_HEADER: marker,
+                GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/ai-route-route-42.internal",
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+    assert diff_key_resp.status_code == 200
+    assert diff_key_resp.headers["X-Mse-Consumer"] == "aaaaaaaaaaaaaaaa.gpustack-8"
+
+    # Legacy marker (no resource claim) on the route-name path -> clean miss,
+    # never an error.
+    legacy_marker = JWTManager(secret_key="jwt-secret").create_token(
+        {"consumer": f"{ACCESS_KEY}.gpustack-7", "model": MODEL, "conn": CONN},
+        expires_delta=timedelta(minutes=5),
+    )
+    with pytest.raises(UnauthorizedException):
+        await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: legacy_marker,
+                    GATEWAY_ROUTE_NAME_HEADER: (
+                        "gpustack-system/ai-route-route-42.internal"
+                    ),
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_plugin_family_dispatch_and_decision_controls_response(
+    monkeypatch, caplog
+):
+    captured = []
+    decision_box = {"value": Decision(allowed=True, priority=25, cacheable=True)}
+
+    def _parse_mcp(route_name: str):
+        leaf = route_name.rsplit("/", 1)[-1]
+        if not leaf.startswith("mcp-route-") or not leaf.endswith(".internal"):
+            return None
+        raw = leaf[len("mcp-route-") : -len(".internal")]
+        return ResourceRef(kind="mcp_server", id=int(raw)) if raw.isdigit() else None
+
+    async def _authorize_mcp(ctx):
+        captured.append(ctx)
+        decision = decision_box["value"]
+        # Even if a plugin attaches an extra attribute, core ignores it.
+        decision.headers = {"X-Injected-By-Plugin": "should-never-appear"}
+        return decision
+
+    mcp_family = EdgeAuthFamily(
+        name="mcp_server",
+        route_match=RouteMatch(regexes=(r"^mcp-route-",), prefixes=("mcp-route-",)),
+        path_match=PathMatch(),
+        parse_resource=_parse_mcp,
+        authorize=_authorize_mcp,
+    )
+
+    class McpTestPlugin(Plugin):
+        @classmethod
+        def edge_auth_families(cls, ctx):
+            return [mcp_family]
+
+    user = _principal(id=7)
+    api_key = _api_key(id=58)
+    _install_asserted_lookups(monkeypatch, api_key, user)
+    _forbid_credential_auth(monkeypatch)
+
+    req = _with_plugin_contexts(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/mcp-route-11.internal",
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                "x-envoy-original-path": "/mcp/server-11/sse",
+            }
+        ),
+        McpTestPlugin,
+    )
+    resp = await server_auth(req, session=object())
+
+    assert resp.status_code == 200
+    assert len(captured) == 1
+    ctx = captured[0]
+    assert ctx.resource == ResourceRef(kind="mcp_server", id=11)
+    assert ctx.user is user
+    assert ctx.api_key is api_key
+    assert ctx.auth_method == "gateway_asserted"
+    assert ctx.raw_path == "/mcp/server-11/sse"
+    assert resp.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+    assert resp.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "25"
+    assert resp.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+    assert AUTH_CACHE_HEADER in resp.headers
+    assert "x-injected-by-plugin" not in {k.lower() for k in resp.headers}
+
+    claims = JWTManager(secret_key="jwt-secret").decode_jwt_data(
+        resp.headers[AUTH_CACHE_HEADER]
+    )
+    assert claims["family"] == "mcp_server"
+    assert claims["resource"] == {"kind": "mcp_server", "id": 11}
+
+    # cacheable=False omits the cache marker header.
+    decision_box["value"] = Decision(allowed=True, cacheable=False)
+    no_cache_resp = await server_auth(req, session=object())
+    assert no_cache_resp.status_code == 200
+    assert AUTH_CACHE_HEADER not in no_cache_resp.headers
+
+    # allowed=False logs reason and raises 403.
+    decision_box["value"] = Decision(allowed=False, reason="mcp policy denied")
+    with caplog.at_level(logging.INFO, logger="gpustack.routes.token"):
+        with pytest.raises(ForbiddenException) as exc_info:
+            await server_auth(req, session=object())
+    assert exc_info.value.message == "mcp policy denied"
+    assert any("mcp policy denied" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_plugin_family_anonymous_requires_explicit_anonymous_decision(
+    monkeypatch,
+):
+    decision_box = {"value": Decision(allowed=True, anonymous=False)}
+
+    async def _authorize(ctx):
+        return decision_box["value"]
+
+    family = EdgeAuthFamily(
+        name="custom",
+        route_match=RouteMatch(prefixes=("custom-",)),
+        path_match=PathMatch(),
+        parse_resource=lambda r: ResourceRef(kind="custom", id=r.rsplit("/", 1)[-1]),
+        authorize=_authorize,
+    )
+
+    class CustomPlugin(Plugin):
+        @classmethod
+        def edge_auth_families(cls, ctx):
+            return [family]
+
+    async def _unauthed(request, **kwargs):
+        raise UnauthorizedException(message="Invalid authentication credentials")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _unauthed)
+
+    req = _with_plugin_contexts(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ROUTE_NAME_HEADER: "gpustack-system/custom-1.internal",
+            }
+        ),
+        CustomPlugin,
+    )
+
+    # Even with allowed=True, anonymous=False rejects an anonymous caller with 401.
+    with pytest.raises(UnauthorizedException):
+        await server_auth(req, session=object())
+
+    # Explicitly setting anonymous=True admits the anonymous caller.
+    decision_box["value"] = Decision(allowed=True, anonymous=True)
+    resp = await server_auth(req, session=object())
+    assert resp.status_code == 200
+    assert resp.headers["X-Mse-Consumer"] == "none"
