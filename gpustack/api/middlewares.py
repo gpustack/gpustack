@@ -67,6 +67,7 @@ from gpustack.api.auth import (
 
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
+    ReportsClosedError,
     accumulate_gateway_metrics,
 )
 from gpustack.server.services import RevokedSessionService, UserService
@@ -824,7 +825,11 @@ async def record_model_usage(
         )
     elif operation == OperationEnum.AUDIO_TRANSCRIPTION:
         metric.input_duration_ms = compute_audio_transcription_usage(audio_duration_ms)
-    await accumulate_gateway_metrics([metric])
+    try:
+        await accumulate_gateway_metrics([metric])
+    except ReportsClosedError:
+        # The client gets its answer all the same.
+        logger.warning("A request that ended during the shutdown is not recorded.")
 
 
 # Final image frames without ``finish_reason``; see terminal_image_count.

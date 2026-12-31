@@ -97,6 +97,10 @@ _has_superseded_details = False
 gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
 _writing_by_id: Dict[str, "ModelUsageMetrics"] = {}
 gateway_buffers_lock = asyncio.Lock()
+# One write at a time, so that the last one of a process can wait for the one that
+# is running instead of cutting it off.
+_flush_lock = asyncio.Lock()
+_reports_closed = False
 
 # Throttle state for the "missing model_route_id" warning. A regressed
 # gateway can emit many such rows per second; collapse to one warning per
@@ -761,7 +765,16 @@ def _buffer_reports_locked(
     return duplicates
 
 
+class ReportsClosedError(Exception):
+    """This process is about to end and would not write the report any more."""
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
+    """Keep reports until the next flush.
+
+    Raises:
+        ReportsClosedError: None of them was taken.
+    """
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
     # double-counting on caller retry.
@@ -826,6 +839,8 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         prepared.append((detail, request_id))
 
     async with gateway_buffers_lock:
+        if _reports_closed:
+            raise ReportsClosedError("the server is shutting down")
         buffer_duplicate_count = _buffer_reports_locked(prepared)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
@@ -1022,6 +1037,43 @@ def _maybe_warn_missing_route_id(
 
 
 async def flush_gateway_metrics():
+    async with _flush_lock:
+        await _flush_buffered_reports()
+
+
+async def close_gateway_metrics(budget_seconds: Optional[float] = None) -> None:
+    """Take no more reports, and write those that were taken.
+
+    A sender is told that a report was taken, and does not send it again. A write
+    that is running is waited for: nobody knows what became of one that was cut
+    off, and writing its reports again could count them twice.
+
+    The reports of a write that is cut off at the end of the time are not written
+    again, as no other write follows.
+
+    Args:
+        budget_seconds: How long the write may take, None for no limit. Nothing is
+            written if no time is left.
+    """
+    global _reports_closed
+    # Whoever adds reports looks at this and adds them without a pause in between.
+    _reports_closed = True
+    try:
+        if budget_seconds is None or budget_seconds > 0:
+            await asyncio.wait_for(flush_gateway_metrics(), budget_seconds)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        left = len(gateway_details_buffer) + len(_writing_by_id)
+        if left:
+            logger.error(
+                "The server ends with %d usage report(s) that may not have been "
+                "written to the database.",
+                left,
+            )
+
+
+async def _flush_buffered_reports() -> None:
     async with gateway_buffers_lock:
         _compact_details_buffer_locked()
         pending_details = gateway_details_buffer.copy()
@@ -1171,6 +1223,31 @@ async def drain_gateway_metrics_flusher(
             "written to the database.",
             unflushed,
         )
+
+
+_USAGE_ROW_FIELDS = (
+    "model_id",
+    "user_id",
+    "provider_id",
+    "provider_name",
+    "provider_type",
+    "model_name",
+    "model_route_id",
+    "access_key",
+    "api_key_id",
+    "operation",
+    "consumer_principal_id",
+    "cluster_id",
+    "date",
+)
+
+
+def _usage_row_order(metric: ModelUsage) -> Tuple[Tuple[bool, str], ...]:
+    """A total order over the daily rows, the same in every Server."""
+    values = (getattr(metric, field) for field in _USAGE_ROW_FIELDS)
+    return tuple(
+        (value is not None, "" if value is None else str(value)) for value in values
+    )
 
 
 # Named lock that serializes rollup writes across processes for the duration
@@ -1940,22 +2017,8 @@ async def create_or_update_model_usage(
     # without an id matches the rows without one, as with ``access_key``.
     current_usage = await ModelUsage.one_by_fields(
         session=session,
+        fields={field: getattr(metric, field) for field in _USAGE_ROW_FIELDS},
         for_update=True,
-        fields={
-            "model_id": metric.model_id,
-            "user_id": metric.user_id,
-            "provider_id": metric.provider_id,
-            "provider_name": metric.provider_name,
-            "provider_type": metric.provider_type,
-            "model_name": metric.model_name,
-            "model_route_id": metric.model_route_id,
-            "access_key": metric.access_key,
-            "api_key_id": metric.api_key_id,
-            "operation": metric.operation,
-            "consumer_principal_id": metric.consumer_principal_id,
-            "cluster_id": metric.cluster_id,
-            "date": metric.date,
-        },
     )
     if current_usage is None:
         await metric.save(session=session, auto_commit=auto_commit)
