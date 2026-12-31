@@ -857,12 +857,18 @@ async def test_cycle_timeout_bounds_slow_blackhole_targets_and_loops_are_indepen
         )
 
         provider_calls = 0
+        provider_cancelled = 0
+        provider_started = asyncio.Event()
 
         async def slow_provider(url, headers, proxy_url=None, timeout=5.0):
-            nonlocal provider_calls
+            nonlocal provider_calls, provider_cancelled
             provider_calls += 1
-            await asyncio.Event().wait()
-            return (200, b"{}", None)
+            provider_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                provider_cancelled += 1
+                raise
 
         async def fast_worker(**kwargs):
             return (
@@ -886,16 +892,29 @@ async def test_cycle_timeout_bounds_slow_blackhole_targets_and_loops_are_indepen
         assert inst_done == 1
         assert provider_calls == 0
 
-        # Provider cycle hits cycle_timeout_seconds instead of hanging indefinitely.
+        # Provider cycle cancels in-flight blackhole polls on timeout instead of
+        # hanging, isolated from pre-poll SQLite query latency.
+        async def controlled_provider_wait(fs, *, timeout=None, **kwargs):
+            assert timeout is not None and timeout > 0
+            await asyncio.wait_for(provider_started.wait(), timeout=10.0)
+            return await asyncio.wait(fs, timeout=0, **kwargs)
+
+        monkeypatch.setattr(
+            video_usage_reconciler,
+            "asyncio",
+            _AsyncioWaitProxy(controlled_provider_wait),
+        )
         provider_reconciler = VideoUsageReconciler(
             grace_period_seconds=15.0,
-            cycle_timeout_seconds=0.25,
+            cycle_timeout_seconds=30.0,
         )
         prov_done = await asyncio.wait_for(
             provider_reconciler.reconcile_providers_once(),
             timeout=5.0,
         )
         assert prov_done == 0
+        assert provider_calls > 0
+        assert provider_cancelled == provider_calls
         # Cancelled/timed-out tasks must NOT be recorded as polled.
         assert not provider_reconciler._provider_polled_keys
         assert not provider_reconciler._provider_last_polled_at
@@ -1145,6 +1164,7 @@ async def test_cycle_timeout_during_commit_does_not_lose_metered_usage_or_audit_
         both_committed = asyncio.Event()
         release_settlements = asyncio.Event()
         committed_count = 0
+        completed_polls = 0
         cancelled_polls = 0
 
         async def _pause_after_commit():
@@ -1168,15 +1188,17 @@ async def test_cycle_timeout_during_commit_does_not_lose_metered_usage_or_audit_
             return resolved
 
         async def controlled_wait(fs, *, timeout=None, **kwargs):
+            assert timeout is not None and timeout > 0
             await asyncio.wait_for(both_committed.wait(), timeout=10.0)
             poll_tasks = list(fs)
 
             def _on_poll_done(task):
-                nonlocal cancelled_polls
+                nonlocal completed_polls, cancelled_polls
+                completed_polls += 1
                 if task.cancelled():
                     cancelled_polls += 1
-                    if cancelled_polls == len(poll_tasks):
-                        release_settlements.set()
+                if completed_polls == len(poll_tasks):
+                    release_settlements.set()
 
             for task in poll_tasks:
                 task.add_done_callback(_on_poll_done)
@@ -1217,7 +1239,10 @@ async def test_cycle_timeout_during_commit_does_not_lose_metered_usage_or_audit_
             instance_concurrency=2,
         )
         try:
-            transitioned = await reconciler.reconcile_instances_once()
+            transitioned = await asyncio.wait_for(
+                reconciler.reconcile_instances_once(),
+                timeout=5.0,
+            )
         finally:
             release_settlements.set()
         assert cancelled_polls == 2
