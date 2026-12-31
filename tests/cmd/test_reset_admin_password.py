@@ -1,8 +1,8 @@
 import argparse
-
-import pytest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
+
+import pytest
 
 from gpustack.cmd import reset_admin_password
 from gpustack.schemas.users import AuthProviderEnum, UserPublic, UserUpdate
