@@ -95,6 +95,15 @@ def test_repeated_restarts_become_an_error(tmp_path):
     assert "Restarted 3 times without serving" in kwargs["state_message"]
 
 
+def test_a_loop_while_loading_with_fastsafetensors_is_not_repeated(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.injected_backend_parameters = ["--load-format=fastsafetensors"]
+
+    for count in (0, 1, 2, 3):
+        manager._mark_crash_loop(mi, _workload(count), True)
+
+
 def test_a_member_that_served_is_left_alone(tmp_path):
     """It ran, so its configuration is not the problem — a later loop is a
     different failure and the existing restart-on-error path owns it."""
