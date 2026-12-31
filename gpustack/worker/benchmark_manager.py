@@ -12,6 +12,8 @@ from collections import Counter, OrderedDict, deque
 from gpustack_runtime.deployer import (
     delete_workload,
     get_workload,
+    logs_workload,
+    WorkloadStatus,
     WorkloadStatusStateEnum,
 )
 from gpustack.api.exceptions import raise_if_response_error
@@ -44,7 +46,6 @@ from gpustack.worker.schemas.benchmark_runner import (
     GenerativeBenchmarksReport,
     GenerativeRequestStats,
 )
-from gpustack_runtime.deployer import logs_workload
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,35 @@ _TEARDOWN_MEMO_LIMIT = 1024
 def _execution_token(benchmark):
     run_id = getattr(benchmark, 'run_id', None)
     return {'run_id': run_id} if run_id is not None else {}
+
+
+def _benchmark_workload_diagnostic(workload: Optional[WorkloadStatus]) -> Optional[str]:
+    """Use the runtime's failure message and any per-container exit codes."""
+    if workload is None:
+        return None
+
+    message = (getattr(workload, "state_message", None) or "").strip()
+    exits = getattr(workload, "exits", None) or []
+    if not message:
+        reasons = (
+            (exit_.reason or "").strip()
+            or (getattr(exit_, "message", None) or "").strip()
+            for exit_ in exits
+        )
+        message = ", ".join(dict.fromkeys(filter(None, reasons)))
+
+    terminated = [exit_ for exit_ in exits if exit_.exit_code is not None]
+    codes = ", ".join(
+        (
+            f"{exit_.name} exit code {exit_.exit_code}"
+            if len(terminated) > 1
+            else f"exit code {exit_.exit_code}"
+        )
+        for exit_ in terminated
+    )
+    if codes and message:
+        return f"{message} ({codes})"
+    return message or codes or None
 
 
 class BenchmarkManager:
@@ -1164,7 +1194,7 @@ class BenchmarkManager:
                 )
                 self._handle_benchmark_completion(benchmark)
                 return
-            self._handle_benchmark_failure(benchmark)
+            self._handle_benchmark_failure(benchmark, workload)
             return
 
     def _should_skip_workload(self, benchmark: Benchmark, workload) -> bool:
@@ -1406,7 +1436,9 @@ class BenchmarkManager:
                 )
             self._stop_benchmark(benchmark)
 
-    def _handle_benchmark_failure(self, benchmark: Benchmark):
+    def _handle_benchmark_failure(
+        self, benchmark: Benchmark, workload: Optional[WorkloadStatus] = None
+    ):
         """Handle benchmark failure.
 
         State FIRST here, then the analysis — the opposite of
@@ -1422,15 +1454,18 @@ class BenchmarkManager:
         workload already being torn down. Both orderings also self-heal if the patch
         fails: the row stays RUNNING and the poll retries.
         """
+        failure_message = _benchmark_workload_diagnostic(workload)
         patch_dict = {
             "state": BenchmarkStateEnum.ERROR,
-            "state_message": "Benchmark exited or unhealthy.",
+            "state_message": self._truncate_state_message(
+                failure_message or "Benchmark exited or unhealthy."
+            ),
         }
         self._update_benchmark_state_sync(
             benchmark.id, **_execution_token(benchmark), **patch_dict
         )
         self._finalize_partial_analysis(benchmark)
-        self._dump_benchmark_logs_to_file(benchmark)
+        self._dump_benchmark_logs_to_file(benchmark, failure_message=failure_message)
         self._stop_benchmark(benchmark)
 
     def _finalize_partial_analysis(self, benchmark: Benchmark):
@@ -2359,14 +2394,14 @@ class BenchmarkManager:
     def _dump_benchmark_logs_to_file(
         self,
         benchmark: Benchmark,
+        failure_message: Optional[str] = None,
     ):
-        """Write the container's (full) logs to the benchmark log file.
+        """Write the container's full logs, or append its failure diagnosis.
 
         The provisioning subprocess already wrote its own logs to the same file;
         the container logs are (re)written after that boundary. `logs_workload`
         returns the full log each call, so we truncate back to the recorded
-        boundary and rewrite — making repeated snapshots idempotent while
-        preserving the provisioning logs.
+        boundary and rewrite. Without container logs, leave the file intact.
         """
         try:
             logs = logs_workload(name=benchmark.name)
@@ -2374,14 +2409,18 @@ class BenchmarkManager:
             logger.error(
                 f"Failed to fetch workload logs for benchmark {benchmark.name}(id={benchmark.id}): {e}"
             )
-            return
-        if logs is None:
-            return
+            logs = None
 
-        log_str = logs
-        if isinstance(log_str, (bytes, bytearray)):
-            log_str = log_str.decode("utf-8", errors="replace")
-        log_str = str(log_str)
+        if isinstance(logs, (bytes, bytearray)):
+            logs = logs.decode("utf-8", errors="replace")
+        log_str = str(logs) if logs is not None else ""
+        if not log_str.strip():
+            if failure_message:
+                self._append_benchmark_log(
+                    benchmark,
+                    f"\n---- Benchmark workload failure ----\n{failure_message}",
+                )
+            return
 
         log_file_path = f"{self._benchmark_log_dir}/{benchmark.id}.log"
         try:
