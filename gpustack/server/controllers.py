@@ -666,20 +666,30 @@ class ModelController:
     async def _sync_model_gateway(self, session, model, event):
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
         await sync_categories_and_meta(session, model, event)
-        # Upstreams and credentials first, then the routes that may start to
-        # name a new replica: a route applied ahead of its upstream answers
-        # 503 (cluster_not_found), ahead of its credential 401. A failed
-        # write still lets the routes move, so a replica that went away is
-        # withdrawn from them whatever happened to the rest.
+        # Additive credentials and upstreams first, then the routes that may
+        # start to name a new replica: a route applied ahead of its upstream
+        # answers 503 (cluster_not_found), ahead of its credential 401.
+        # Preserving existing services before notifying routes prevents a
+        # scale-down or .static <-> .dns switch from stripping credentials
+        # while routes still reference the old service; the exact pass
+        # afterwards prunes retired services. A failed write still lets the
+        # routes move, so a replica that went away is withdrawn from them
+        # whatever happened to the rest.
         try:
+            if event_type != EventType.DELETED:
+                await self._sync_model_ai_proxy(
+                    session,
+                    model.id,
+                    preserve_existing_services=True,
+                )
             await self._ensure_model_mcp_bridge(
                 session,
                 event_type,
                 model,
             )
-            await self._sync_model_ai_proxy(session, model.id)
         finally:
             await notify_model_route_target(session=session, model=model, event=event)
+        await self._sync_model_ai_proxy(session, model.id)
         await self._sync_decision_catalogue(session, model, event)
 
     async def _reconcile(self, event: Event):
@@ -875,7 +885,13 @@ class ModelController:
                 delays.append(due)
         return min(delays) if delays else None
 
-    async def _sync_model_ai_proxy(self, session: AsyncSession, model_id: int):
+    async def _sync_model_ai_proxy(
+        self,
+        session: AsyncSession,
+        model_id: int,
+        *,
+        preserve_existing_services: bool = False,
+    ):
         """The Model controller owns the ai-proxy CR: the entry's content
         is a pure function of the deployment, and instance changes arrive
         here as model events (ready-replica sync). Route CRUD enqueues the
@@ -889,6 +905,7 @@ class ModelController:
             extensions_api=self._higress_extension_api,
             model_id=model_id,
             synced_cache=self._ai_proxy_cache,
+            preserve_existing_services=preserve_existing_services,
         )
 
     def _affects_decision_catalogue(self, model: Model, event: Event) -> bool:
@@ -1075,10 +1092,35 @@ def _replica_address_changed(event: Event) -> bool:
     )
 
 
+def _instance_identity_changed(event: Event) -> bool:
+    """Whether an initializing instance gained or changed gateway identity."""
+    if event.type == EventType.CREATED:
+        instance = event.data
+        return (
+            get_model_instance_workloads(instance) is not None
+            or getattr(instance, "worker_id", None) is not None
+            or bool(getattr(instance, "worker_ip", None))
+            or bool(getattr(instance, "worker_advertise_address", None))
+        )
+    if event.type != EventType.UPDATED:
+        return False
+    identity_fields = {
+        "worker_id",
+        "worker_ip",
+        "worker_advertise_address",
+        "port",
+        "ports",
+        "distributed_servers",
+    }
+    return not event.changed_fields or bool(
+        identity_fields.intersection(event.changed_fields)
+    )
+
+
 async def _notify_model_instance_endpoints(
     session: AsyncSession, model: Model, event: Event
 ) -> None:
-    """Wake the ai-proxy rule and the route on instance identity changes.
+    """Wake ModelController on instance identity or readiness changes.
 
     Covers the swaps ``ready_replicas`` cannot see: a rolling replacement
     keeps the count constant while the member address changes. Applies to
@@ -1086,10 +1128,9 @@ async def _notify_model_instance_endpoints(
     here left ordinary scale-outs dependent on the replica-count edge
     alone.
 
-    The ai-proxy rebuild is published first: the Model controller owns that
-    CR, and a replica can enter STARTING with its ports allocated while the
-    model's aggregate status is unchanged, so nothing else would wake the
-    rule before the route exposes the new service.
+    Routing the notification through ``MODEL_RECONCILE_TOPIC`` keeps
+    ``ModelController`` as the single writer that updates additive ai-proxy
+    credentials and McpBridge upstreams before notifying route targets.
 
     UPDATED only: the subscription replays a CREATED event per existing
     instance at startup, and that burst needs no per-target fan-out --
@@ -1097,15 +1138,10 @@ async def _notify_model_instance_endpoints(
     """
     if event.type != EventType.UPDATED or not _model_instance_runtime_changed(event):
         return
-    await notify_model_ai_proxy_change(session, {model.id})
-    await notify_model_route_target(
-        session=session,
-        model=model,
-        event=Event(
-            type=EventType.UPDATED,
-            data=model,
-            changed_fields={"instance_endpoints": (None, resolve_event_id(event))},
-        ),
+    await notify_model_ai_proxy_change(
+        session,
+        {model.id},
+        changed_fields={"instance_endpoints": (None, resolve_event_id(event))},
     )
 
 
@@ -1175,11 +1211,19 @@ class ModelInstanceController:
                     return
                 model_deleting = model.deleted_at is not None
 
+                initializing_early_return = (
+                    event.type != EventType.DELETED
+                    and model_instance.state == ModelInstanceStateEnum.INITIALIZING
+                    and model_instance_legacy_stop(model_instance) is None
+                )
                 if event.type == EventType.DELETED or (
                     _model_instance_runtime_changed(event)
                     and (
                         _replica_drain_changed(event)
-                        or _replica_address_changed(event)
+                        or (
+                            not initializing_early_return
+                            and _replica_address_changed(event)
+                        )
                         or _replacement_router_failed(event, model)
                         or has_model_instance_stop_barrier(model_instance)
                         or await requires_group_recovery_for_model(
@@ -1198,11 +1242,9 @@ class ModelInstanceController:
                                 Event(type=EventType.UPDATED, data=copied_model),
                             )
                         )
-                if (
-                    event.type != EventType.DELETED
-                    and model_instance.state == ModelInstanceStateEnum.INITIALIZING
-                    and model_instance_legacy_stop(model_instance) is None
-                ):
+                if initializing_early_return:
+                    if not model_deleting and _instance_identity_changed(event):
+                        await notify_model_ai_proxy_change(session, {model.id})
                     await ensure_instance_model_file(session, model_instance)
                     return
 
@@ -6583,6 +6625,7 @@ async def sync_model_ai_proxy(
     extensions_api: ExtensionsHigressIoV1Api,
     model_id: int,
     synced_cache: Optional[Dict[int, str]] = None,
+    preserve_existing_services: bool = False,
 ) -> None:
     """Reconcile ONE deployment's ai-proxy entry.
 
@@ -6694,11 +6737,14 @@ async def sync_model_ai_proxy(
             expected_match_rules=expected_match_rules,
             owned_provider_ids=owned_provider_ids,
             cfg=cfg,
+            preserve_existing_services=preserve_existing_services,
         ),
     )
     # Nothing is remembered of a deployment that is gone: its id could come back
-    # with a restored database, and the entries would pile up.
-    if digest is not None and not is_gone:
+    # with a restored database, and the entries would pile up. Additive passes
+    # also leave the cache unset because they may preserve retired services that
+    # the exact pass afterwards still needs to prune.
+    if digest is not None and not is_gone and not preserve_existing_services:
         synced_cache[model_id] = digest
 
 
@@ -7011,18 +7057,27 @@ async def _load_model_destination_inputs(
         and (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
         and (
             get_model_instance_workloads(instance) is not None
-            or (instance.worker_ip and instance.port is not None)
+            or (
+                instance.worker_ip and instance.port is not None
+                if running_only
+                else (
+                    instance.worker_id is not None
+                    or bool(instance.worker_ip)
+                    or bool(instance.worker_advertise_address)
+                )
+            )
         )
     ]
-    # Same narrowing as the registry side in `_ensure_model_mcp_bridge`. The
-    # registry decides which addresses *exist* as upstreams; this annotation
-    # decides how traffic is *split* across them, and a weight naming a member
-    # the registry never registered is what Envoy hangs on. Measured: a 1P1D
-    # group got `34% router / 33% prefill / 33% decode`, the router answered
-    # correctly and the other two thirds of requests never returned.
-    instances = _gateway_registrable_instances(
-        model, instances, include_draining=include_draining
-    )
+    # Same narrowing as the registry side in `_ensure_model_mcp_bridge` for
+    # live routing. For ai-proxy (`running_only=False`), keep all servable
+    # instances — including draining ones — until deleted so upstream
+    # credentials outlive every in-flight or transitioning route reference.
+    if running_only:
+        instances = _gateway_registrable_instances(
+            model, instances, include_draining=include_draining
+        )
+    else:
+        instances = servable_instances(model, instances)
     worker_ids = [
         worker_id for instance in instances for worker_id in member_worker_ids(instance)
     ]
@@ -7047,33 +7102,25 @@ async def calculate_model_ai_proxy_services(
     model: Model,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
-    deployment's upstream credentials, including RUNNING instances on TUNNEL
-    workers whose tunnel address is not yet populated, and draining ones that
-    requests may still be on their way to.
+    deployment's upstream credentials, including instances on maintenance or
+    disconnected TUNNEL workers, draining instances until deleted, and
+    starting or initializing instances as soon as their worker identity is set.
 
-    A replica that is starting, asleep or unreachable gets its credential too.
     The gateway applies this rule, the replica's upstream and the route that
     picks it as separate pieces of configuration, in no fixed order. Were the
     credential added only when the replica turns RUNNING -- the moment the
-    route starts to name it -- a request could reach the replica before it,
-    carrying the caller's own key, and the Worker would answer 401. Added
-    while the replica comes up, it is in place long before that.
+    route starts to name it -- or stripped during transient outages, a request
+    could reach the replica carrying the caller's own key, and the Worker or
+    tunnel proxy would answer 401/403.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
         session, model, include_draining=True, running_only=False
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}
-    destinations = mcp_handler.model_instances_registry_list(
+    service_names = mcp_handler.model_instances_ai_proxy_service_names(
         instances,
         workers,
-        downstream_model_name=model.name,
-        include_draining=True,
-    )
-    service_names = {registry.get_service_name() for _, _, registry in destinations}
-    service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
-    service_names.update(
-        mcp_handler.prospective_model_instance_service_names(instances, workers)
     )
     if cold_start.prepares(model):
         service_names.add(cold_start.entry_registry(model.id).get_service_name())
@@ -7867,18 +7914,13 @@ class WorkerController:
                     if model_ids
                     else []
                 )
-                # The worker's proxy change is not a column on Model, so it
-                # is carried to ``notify_model_route_target`` as a synthetic
-                # ``worker_*`` field. The notification is made directly here
-                # rather than riding the fanned-out model event: the
-                # coordinator drops ``changed_fields`` on the wire, so a
-                # consumer that received the model event cross-instance
-                # would re-diff an unchanged Model row, find nothing, and
-                # never rebuild the route -- which matters because the
-                # model's destinations are computed from the tunnel
-                # address, and a tunnel that recovers after
-                # ``ready_replicas`` has already settled has no other
-                # trigger left.
+                # The worker's proxy or availability change is not a column on
+                # Model, so it is carried on ``MODEL_RECONCILE_TOPIC`` as a
+                # synthetic ``worker_*`` field. Routing through ModelController
+                # ensures additive ai-proxy credentials and McpBridge upstreams
+                # are reconciled before route targets learn of the change; on
+                # cross-instance stateless delivery the event arrives bare,
+                # which ``notify_model_route_target`` also treats as eligible.
                 worker_changed_fields = {}
                 if maintenance_path:
                     worker_changed_fields["worker_inference_path"] = (
@@ -7900,24 +7942,9 @@ class WorkerController:
                         Event(
                             type=EventType.UPDATED,
                             data=copied_model,
+                            changed_fields=worker_changed_fields,
                         ),
                     )
-                    # The direct notification carries the synthetic
-                    # ``worker_*`` fields, which the bare model event
-                    # above cannot; without them (a plain state or
-                    # unreachable flip) the bare event already reaches
-                    # the route through the Model controller, so a
-                    # direct call here would only double the reconciles.
-                    if worker_changed_fields:
-                        await notify_model_route_target(
-                            session=session,
-                            model=copied_model,
-                            event=Event(
-                                type=EventType.UPDATED,
-                                data=copied_model,
-                                changed_fields=worker_changed_fields,
-                            ),
-                        )
 
 
 class InferenceBackendController:
@@ -9663,16 +9690,20 @@ class ClusterController:
 
 
 async def notify_model_ai_proxy_change(
-    session: AsyncSession, model_ids: "Set[int]"
+    session: AsyncSession,
+    model_ids: "Set[int]",
+    *,
+    changed_fields: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> None:
-    """Enqueue the models whose ai-proxy reference set may have changed.
+    """Enqueue the models whose ai-proxy reference set or runtime endpoints
+    may have changed.
 
     Route CRUD does not write the ai-proxy CR — the Model controller owns
     it — so when a target appears or disappears (route create/update/
-    delete, target add/remove, a state flip through the ACTIVE gate), the
-    affected models are enqueued here and rebuilt from their full
-    reference set. Deleted models need no event: their own delete event
-    strips the entry.
+    delete, target add/remove, a state flip through the ACTIVE gate), or
+    when an instance's runtime identity changes, the affected models are
+    enqueued here and reconciled in gateway order. Deleted models need no
+    event: their own delete event strips the entry.
     """
     for model_id in model_ids:
         if model_id is None:
@@ -9683,7 +9714,11 @@ async def notify_model_ai_proxy_change(
         copied = Model.model_validate(model.model_dump())
         await event_bus.publish(
             MODEL_RECONCILE_TOPIC,
-            Event(type=EventType.UPDATED, data=copied),
+            Event(
+                type=EventType.UPDATED,
+                data=copied,
+                changed_fields=dict(changed_fields) if changed_fields else {},
+            ),
         )
 
 

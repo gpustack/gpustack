@@ -1729,7 +1729,8 @@ async def test_managed_instance_endpoint_change_refreshes_route_targets(
     monkeypatch.setattr(controllers.Model, 'one_by_id', AsyncMock(return_value=model))
     monkeypatch.setattr(controllers.Model, 'refresh', AsyncMock())
     monkeypatch.setattr(controllers, 'sync_model_status', AsyncMock(return_value=False))
-    monkeypatch.setattr(controllers.event_bus, 'publish', AsyncMock())
+    publish = AsyncMock()
+    monkeypatch.setattr(controllers.event_bus, 'publish', publish)
     notify = AsyncMock()
     monkeypatch.setattr(controllers, 'notify_model_route_target', notify)
     await controllers.ModelInstanceController(MagicMock())._reconcile(
@@ -1740,11 +1741,18 @@ async def test_managed_instance_endpoint_change_refreshes_route_targets(
         )
     )
     await asyncio.sleep(0)
+    notify.assert_not_awaited()
+    endpoint_events = [
+        call.args[1]
+        for call in publish.await_args_list
+        if call.args[0] == 'model_reconcile'
+        and 'instance_endpoints' in (call.args[1].changed_fields or {})
+    ]
     if field == 'state_message':
-        notify.assert_not_awaited()
+        assert endpoint_events == []
     else:
-        notify.assert_awaited_once()
-        assert 'instance_endpoints' in notify.call_args.kwargs['event'].changed_fields
+        assert len(endpoint_events) == 1
+        assert endpoint_events[0].data.id == model.id
 
 
 @pytest.mark.asyncio
@@ -1770,7 +1778,8 @@ async def test_rank_owner_proxy_change_notifies_primary_model(
     )
     model_lookup = AsyncMock(return_value=[model])
     monkeypatch.setattr(controllers.Model, 'all_by_fields', model_lookup)
-    monkeypatch.setattr(controllers.event_bus, 'publish', AsyncMock())
+    publish = AsyncMock()
+    monkeypatch.setattr(controllers.event_bus, 'publish', publish)
     notify = AsyncMock()
     monkeypatch.setattr(controllers, 'notify_model_route_target', notify)
     await controllers.WorkerController.__new__(
@@ -1782,15 +1791,18 @@ async def test_rank_owner_proxy_change_notifies_primary_model(
             changed_fields={field: (None, 'changed')},
         )
     )
-    notify.assert_awaited_once()
+    notify.assert_not_awaited()
     model_lookup.assert_awaited_once()
     condition = model_lookup.await_args.kwargs['extra_conditions'][0]
     assert list(condition.compile().params.values()) == [[model.id]]
-    assert notify.await_args.kwargs['model'].id == model.id
+    publish.assert_awaited_once()
+    topic, event = publish.await_args.args
+    assert topic == 'model_reconcile'
+    assert event.data.id == model.id
     expected_field = (
         'worker_proxy_address' if field == 'proxy_address' else 'worker_address'
     )
-    assert expected_field in notify.await_args.kwargs['event'].changed_fields
+    assert expected_field in event.changed_fields
 
 
 @pytest.mark.parametrize(
