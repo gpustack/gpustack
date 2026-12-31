@@ -71,7 +71,7 @@ from gpustack.utils.process import (
     terminate_process,
     add_signal_handlers,
 )
-from gpustack.worker import eviction
+from gpustack.worker import eviction, gpu_memory
 from gpustack.worker.backends.base import PD_CONFIGURATION_CHANGED_MESSAGE
 from gpustack.worker.backends.ascend_mindie import AscendMindIEServer
 from gpustack.worker.backends.sglang import (
@@ -104,7 +104,7 @@ from gpustack.worker.log_sources import (
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance, takes_media
-from gpustack.worker.sleep_manager import SleepManager
+from gpustack.worker.sleep_manager import _GPU_MEMORY_WAIT_SECONDS, SleepManager
 from gpustack.utils.model_meta import (
     has_heterogeneous_serving_backends,
     merge_observed_model_meta,
@@ -140,6 +140,9 @@ from gpustack.worker.port_reservations import (
 
 from gpustack.schemas.models import (
     EVICTION_REFUSED,
+    GPU_MEMORY_NOT_RELEASED,
+    ComputedResourceClaim,
+    POOL_GPU_IN_USE,
     BackendEnum,
     SGLANG_NATIVE_ROUTER_VERSION,
     Model,
@@ -176,6 +179,7 @@ from gpustack.utils.model_instance_workers import (
     SMG_SERVER_UPGRADE_MESSAGE,
     WORKLOAD_RESTART_COUNT_LABEL,
     bound_sglang_pd_launch,
+    residual_claim,
     get_model_instance_workloads,
     model_instance_legacy_stop,
     has_model_instance_stop_barrier,
@@ -191,18 +195,26 @@ from gpustack.utils.model_instance_workers import (
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
+from gpustack.utils.device_pools import refuses_own_gpu
+from gpustack.utils.engine_endpoints import (
+    local_engine_host,
+    restricts_engine_paths,
+    sleep_loopback_host,
+)
 from gpustack.utils.engine_sleep import (
     TAKES_MEDIA,
     may_not_know_sleep,
     sleep_enabled,
     sleeps_in_pool,
 )
+from gpustack.utils.uuid import get_legacy_uuid
 from gpustack.utils.vllm_topology import vllm_lb_mode
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.utils.model_ports import model_port_requests, port_accelerator_counts
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
+from gpustack.worker.workload_cleaner import WorkloadCleaner, pool_replica_labels
 from gpustack.utils.inference_backend import backend_family_for_launch
 
 logger = logging.getLogger(__name__)
@@ -210,6 +222,11 @@ logger = logging.getLogger(__name__)
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
 _SGLANG_ROUTING_ERROR = 'SGLang routing: '
 _BACKEND_NOT_LOADED = object()
+
+# An engine gets half a minute to end by itself. After that it is killed.
+_DEPARTED_ENGINE_WAIT_SECONDS = 45.0
+# How long the stop of a replica without a container waits for memory that is in use.
+_NO_CONTAINER_MEMORY_WAIT_SECONDS = 30.0
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -462,7 +479,9 @@ def _workload_exit_codes(
     return []
 
 
-def _describe_workload_failure(workload) -> str:
+def _describe_workload_failure(
+    workload, instance: Optional[ModelInstance] = None
+) -> str:
     """
     Explain why a workload stopped serving, for the instance's state message.
 
@@ -484,6 +503,9 @@ def _describe_workload_failure(workload) -> str:
         return _WORKLOAD_FAILED_MESSAGE
 
     message = getattr(workload, "state_message", "") or ""
+    claim = getattr(instance, "computed_resource_claim", None)
+    if getattr(claim, "device_pool", None) is not None and refuses_own_gpu(message):
+        return POOL_GPU_IN_USE
     # A container blocked from starting reports no exit code, and its reason is
     # already what the state message is built from, so it adds nothing here.
     exits = [
@@ -689,6 +711,9 @@ class ServeManager(SleepManager, ContainerLogPersister):
         self._provisioning_processes = {}
         # The generation each launch process above was started for.
         self._launched_generations: Dict[int, Tuple[str, int]] = {}
+        # Since when a replica that is stopping waits for the memory of its GPUs,
+        # None for one that had a container.
+        self._memory_waits: Dict[int, Optional[float]] = {}
         self._log_persistence = {}
         # None records local cleanup completed before an automatic stop ACK.
         self._legacy_stop_names: Dict[Tuple[int, str], Optional[Set[str]]] = {}
@@ -732,6 +757,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
         # Inference health check failure tracking
         # {model_instance_id: failure_count}
         self._inference_health_check_failures: Dict[int, int] = {}
+        self._sleeping_locally: Dict[int, Tuple[str, int]] = {}
 
         # Track last successful inference per model instance (set by worker proxy)
         self._last_successful_inference: Dict[int, float] = {}
@@ -786,6 +812,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             **self._managed_workload_labels(mi),
             **self._component_workload_labels(item),
             **pod_log_labels(self._config, mi, self._worker_id, role=role),
+            **pool_replica_labels(mi, self._config),
         }
 
     @staticmethod
@@ -2086,11 +2113,18 @@ class ServeManager(SleepManager, ContainerLogPersister):
         Raises:
             EvictionRefused: The cluster keeps the workload for now.
         """
+        self._memory_waits[mi.id] = None
         if eviction.applies():
             try:
                 current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
             except NotFoundException:
                 current = None
+            except (HTTPException, httpx.TransportError) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code < 500:
+                    raise
+                raise eviction.EvictionRefused(
+                    "the Server cannot confirm how the workload should stop"
+                ) from exc
             servers = current.distributed_servers if current is not None else None
             if (
                 servers is not None
@@ -2172,7 +2206,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
         # still reserve their identity until runtime reads confirm absence.
         return not any(
             self._managed_runtime_workloads(mi, allow_older_generation=True).values()
-        )
+        ) and self._gpu_memory_returned(mi)
 
     def _wait_for_managed_engine_logs(self, mi: ModelInstance, observed) -> None:
         """Give existing collectors a bounded flush window before runtime deletion."""
@@ -2487,7 +2521,59 @@ class ServeManager(SleepManager, ContainerLogPersister):
         observed = list_workloads()
         if observed is None or any(item.name in names for item in observed):
             return False
-        return self._legacy_stop_other_workloads_known(mi, observed)
+        return self._legacy_stop_other_workloads_known(
+            mi, observed
+        ) and self._gpu_memory_returned(mi)
+
+    def _gpu_memory_returned(self, mi: ModelInstance) -> bool:
+        """Whether the GPUs a stopped replica was bound to have room again.
+
+        Until then the stop is not confirmed, so nobody else is given them. It
+        is asked again as the stop is retried.
+        """
+        if mi.worker_id != self._worker_id or residual_claim(mi) is not None:
+            # One that slept for the others of its pool gave the GPU to them long
+            # ago. What it claimed is theirs, and whoever loads next looks.
+            return True
+        obstacle = gpu_memory.wait_until_clear(
+            gpu_memory.release_obstacle,
+            mi.computed_resource_claim,
+            _GPU_MEMORY_WAIT_SECONDS,
+        )
+        if obstacle:
+            logger.warning("Model instance %s has left, but %s", mi.name, obstacle)
+            if self._held_no_memory(mi):
+                logger.warning(
+                    "Model instance %s had no container; not waiting for the memory "
+                    "of others any longer",
+                    mi.name,
+                )
+                return True
+            self._report_memory_in_use(mi, obstacle)
+        return obstacle is None
+
+    def _held_no_memory(self, mi: ModelInstance) -> bool:
+        """Whether the memory in use was not that of a replica, given some time.
+
+        One that ends without a container never loaded anything, or its container
+        went earlier: the driver then had time enough. What is in use belongs to
+        somebody else, for as long as they like. Whoever loads next looks again.
+        """
+        since = self._memory_waits.setdefault(mi.id, time.monotonic())
+        return (
+            since is not None
+            and time.monotonic() - since >= _NO_CONTAINER_MEMORY_WAIT_SECONDS
+        )
+
+    def _report_memory_in_use(self, mi: ModelInstance, obstacle: str) -> None:
+        try:
+            current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+        except Exception as exc:
+            logger.warning("Cannot report why instance %s stays: %s", mi.id, exc)
+            return
+        if current.draining_since is not None:
+            # One that is only restarted keeps the message of what went wrong.
+            self._report_stop_obstacle(current, GPU_MEMORY_NOT_RELEASED, obstacle)
 
     def _legacy_stop_other_workloads_known(self, mi, observed):
         if any(
@@ -2880,6 +2966,8 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 if model_instance.state == ModelInstanceStateEnum.SLEEPING:
                     self._sync_sleeping_instance(model_instance)
                     continue
+                if self._is_sleeping_locally(model_instance):
+                    continue
                 if get_model_instance_workloads(model_instance) is not None:
                     # A stop intent can outlive its local snapshot. Reconcile from
                     # Server authority so that cleanup can recover that ownership.
@@ -2996,6 +3084,10 @@ class ServeManager(SleepManager, ContainerLogPersister):
                     WorkloadStatusStateEnum.INACTIVE,
                     WorkloadStatusStateEnum.FAILED,
                 ]:
+                    if is_main_worker and self._waits_for_pool_gpu(
+                        model_instance, workload
+                    ):
+                        continue
                     # Only if not in ERROR state yet.
                     if model_instance.state != ModelInstanceStateEnum.ERROR:
                         if self._start_without_sleep(model_instance):
@@ -3003,7 +3095,9 @@ class ServeManager(SleepManager, ContainerLogPersister):
                         # Surface the workload's own diagnosis (e.g. a device-plugin
                         # admission rejection, an image-pull failure, an exit code)
                         # when available.
-                        failure_message = _describe_workload_failure(workload)
+                        failure_message = _describe_workload_failure(
+                            workload, model_instance
+                        )
                         # And then the log's, because the workload's is often just
                         # a number. A container that exits once and permanently —
                         # `exit code 127`, a command the image does not contain —
@@ -4121,6 +4215,8 @@ class ServeManager(SleepManager, ContainerLogPersister):
         a suitable inference request use the same health path as readiness.
         """
         current = self._model_instance_by_instance_id.get(mi.id)
+        if self._is_sleeping_locally(current or mi):
+            return None
         if current is not None and (
             current.state != ModelInstanceStateEnum.RUNNING
             or current.draining_since is not None
@@ -4178,6 +4274,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             if (
                 get_model_instance_workloads(mi) is not None
                 and mi.state == ModelInstanceStateEnum.RUNNING
+                and not self._is_sleeping_locally(mi)
             ):
                 self._sync_managed_rank_health(mi)
 
@@ -4187,6 +4284,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             for mi in local_instances
             if mi.worker_id == self._worker_id
             and mi.state == ModelInstanceStateEnum.RUNNING
+            and not self._is_sleeping_locally(mi)
             and get_model_instance_workloads(mi) is None
         ]
         if not model_instances:
@@ -4292,6 +4390,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 or not _same_readiness_assignment(observed, current)
                 or current.name != observed.name
                 or self._is_provisioning(current)
+                or self._is_sleeping_locally(current)
             ):
                 return 0
             if healthy:
@@ -4542,8 +4641,13 @@ class ServeManager(SleepManager, ContainerLogPersister):
             self._update_model_instance(
                 mi.id,
                 state=ModelInstanceStateEnum.ERROR,
-                state_message=_describe_workload_failure(workload),
+                state_message=_describe_workload_failure(workload, current),
             )
+
+    def is_tracked(self, instance_id: int) -> bool:
+        """Whether this Worker looks after a replica, or is still stopping it."""
+        with self._model_instance_start_lock:
+            return instance_id in self._model_instance_by_instance_id
 
     def local_model_instance(self, instance_id: int) -> Optional[ModelInstance]:
         """The instance as the Server has it, None unless it runs here."""
@@ -4565,7 +4669,27 @@ class ServeManager(SleepManager, ContainerLogPersister):
         Returns:
             How it ended, None when the Server wants something else by now.
         """
-        return self._change_sleep(mi, request)
+        markers = self.__dict__.setdefault("_sleeping_locally", {})
+        previous = markers.get(mi.id)
+        generation = (mi.name, mi.restart_count or 0)
+        markers[mi.id] = generation
+        result = self._change_sleep(mi, request)
+        if result is not None and result.outcome == "awake":
+            markers.pop(mi.id, None)
+        elif result is None or result.outcome == "refused":
+            # The request changed nothing. Restore the fence it found, if any.
+            if previous is None:
+                markers.pop(mi.id, None)
+            else:
+                markers[mi.id] = previous
+        return result
+
+    def _is_sleeping_locally(self, instance: ModelInstance) -> bool:
+        """The current runtime is unavailable independently of watch delivery."""
+        return getattr(self, "_sleeping_locally", {}).get(instance.id) == (
+            instance.name,
+            instance.restart_count or 0,
+        )
 
     def _engine_is_ready(self, mi: ModelInstance, model: Model, family: str) -> bool:
         return is_ready(
@@ -4714,7 +4838,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             if subordinate.state != ModelInstanceStateEnum.ERROR:
                 position = mi.distributed_servers.subordinate_workers.index(subordinate)
                 failure_message = self._append_log_diagnosis(
-                    mi, _describe_workload_failure(workload)
+                    mi, _describe_workload_failure(workload, mi)
                 )
                 self._report_model_instance(
                     mi,
@@ -5313,10 +5437,110 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 return
             self._starting_model_instances.add(mi.id)
         try:
+            try:
+                # Not under the lock of this instance: it takes those of others.
+                self._end_departed_engines(mi)
+            except Exception as e:
+                self._handle_model_instance_launch_failure(mi, e)
+                return
             self._start_assigned_model_instance(mi)
         finally:
             with self._model_instance_start_lock:
                 self._starting_model_instances.discard(mi.id)
+
+    def _end_departed_engines(self, mi: ModelInstance) -> None:
+        """End what still runs on the GPUs of a pool replica that is to start here.
+
+        The Server gives a GPU to the next replica as soon as the one before has no
+        record any more, and it drops the records of a Worker it cannot reach
+        without waiting for it. An engine that has only just started holds no memory
+        yet, so the memory in use does not tell that it is there. A replica that the
+        Server still has is left alone: that includes the sleepers of the pool.
+
+        Raises:
+            RuntimeError: One of them has not ended.
+        """
+        claim = mi.computed_resource_claim
+        if (
+            mi.worker_id != self._worker_id
+            or claim is None
+            or not claim.gpu_uuids
+            or model_instance_legacy_stop(mi) is not None
+        ):
+            return
+        with self._model_instance_start_lock:
+            others = [
+                other
+                for other in self._model_instance_by_instance_id.values()
+                if other.id != mi.id and self._shares_gpu(other, claim)
+            ]
+        if others:
+            assigned = self._clientset.model_instances.list(
+                params={"assigned_worker_id": self._worker_id, "page": -1},
+                use_cache=False,
+            )
+            present = {
+                item.id
+                for item in assigned.items or []
+                if self._is_local_model_instance(item)
+            }
+            for other in others:
+                if other.id not in present:
+                    self._end_departed_engine(other)
+        # Those of an earlier run of this Worker are known by their label only.
+        departed = WorkloadCleaner(
+            self._worker_id_getter,
+            self._clientset_getter,
+            lambda: get_legacy_uuid(self._config.data_dir) or "",
+            self.is_tracked,
+        ).cleanup_departed_pool_replicas()
+        if departed.left:
+            raise RuntimeError(
+                f"{GPU_MEMORY_NOT_RELEASED}: {', '.join(departed.left)} could not be "
+                "removed."
+            )
+        self._wait_until_ended(departed.told)
+
+    def _shares_gpu(self, other: ModelInstance, claim: ComputedResourceClaim) -> bool:
+        used = other.computed_resource_claim
+        if used is not None and used.gpu_uuids:
+            return not set(used.gpu_uuids.values()).isdisjoint(claim.gpu_uuids.values())
+        return other.worker_id == self._worker_id and not set(
+            other.gpu_indexes or []
+        ).isdisjoint(claim.gpu_uuids)
+
+    @_model_lifecycle
+    def _end_departed_engine(self, mi: ModelInstance) -> None:
+        """Stop an engine whose record is gone, and wait until it has ended."""
+        if self.is_tracked(mi.id):
+            logger.info(
+                "Stopping model instance %s: the Server has it no more, and its GPU "
+                "goes to another one",
+                mi.name,
+            )
+            self._stop_model_instance(mi, delete_logs=True)
+        managed = get_model_instance_workloads(mi, self._worker_id)
+        metadata = mi.get_deployment_metadata(self._worker_id)
+        names = [item.name for item in managed or []]
+        if not names and metadata is not None:
+            names = [metadata.name]
+        self._wait_until_ended(names)
+
+    @staticmethod
+    def _wait_until_ended(names: List[str]) -> None:
+        """Wait for engines that were told to stop; the runtime may not have done so.
+
+        Raises:
+            RuntimeError: One of them has not ended in time.
+        """
+        until = time.monotonic() + _DEPARTED_ENGINE_WAIT_SECONDS
+        while running := [name for name in names if get_workload(name) is not None]:
+            if time.monotonic() >= until:
+                raise RuntimeError(
+                    f"{GPU_MEMORY_NOT_RELEASED}: {', '.join(running)} had the GPU "
+                    "before and has not ended."
+                )
+            time.sleep(0.2)
 
     @_model_lifecycle
     def _start_assigned_model_instance(self, mi: ModelInstance) -> None:
@@ -5438,6 +5662,15 @@ class ServeManager(SleepManager, ContainerLogPersister):
             if model_instance_legacy_stop(mi) is not None:
                 self._stop_model_instance(mi)
                 return
+            if is_main_worker:
+                with self._gpu_turn(mi):
+                    obstacle = gpu_memory.wait_until_clear(
+                        gpu_memory.loading_obstacle,
+                        mi.computed_resource_claim,
+                        _GPU_MEMORY_WAIT_SECONDS,
+                    )
+                if obstacle:
+                    raise RuntimeError(obstacle)
             model, inference_backend = self._get_launch_model(mi)
             backend = get_backend(model)
             launcher = backend_family_for_launch(model, inference_backend, role=mi.role)
@@ -6585,7 +6818,9 @@ class ServeManager(SleepManager, ContainerLogPersister):
             )
         self._provisioning_processes.pop(mi.id, None)
         self._launched_generations.pop(mi.id, None)
+        self._memory_waits.pop(mi.id, None)
         self._first_with_sleep.pop(mi.id, None)
+        getattr(self, "_sleeping_locally", {}).pop(mi.id, None)
         self._port_reservations.release_model(mi.id, forget_generation=delete_logs)
         self._error_model_instances.pop(mi.id, None)
         self._pending_model_instance_errors.pop(mi.id, None)
@@ -6598,6 +6833,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
             if not retain_instance:
                 self._model_instance_by_instance_id.pop(mi.id, None)
         if clear_restart_backoff:
+            self._refused_by_pool.pop(mi.id, None)
             self._restart_backoff_counts.pop(mi.id, None)
             # Same condition as the backoff on purpose. The crash-loop verdict
             # and the restart backoff answer the same question — "is this one
@@ -6915,7 +7151,9 @@ class ServeManager(SleepManager, ContainerLogPersister):
             instance is not None
             and instance.model_id == model_id
             and instance.worker_id == self._worker_id
-            and instance.sleep_status is not None
+            and (
+                instance.sleep_status is not None or self._is_sleeping_locally(instance)
+            )
         )
 
     def get_instance_endpoint_by_model_instance_id(
@@ -6947,7 +7185,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 if local is None or get_model_instance_workloads(local) is not None:
                     raise
                 instance = local
-        if instance is None:
+        if instance is None or self._is_sleeping_locally(instance):
             return None
         if get_model_instance_workloads(instance) is None and not instance.ports:
             return None
@@ -6987,7 +7225,13 @@ class ServeManager(SleepManager, ContainerLogPersister):
                     return None
                 if observed != endpoint:
                     return None
-        return replace(endpoint, instance_name=instance.name)
+        restricted = restricts_engine_paths(instance)
+        return replace(
+            endpoint,
+            instance_name=instance.name,
+            local_host=sleep_loopback_host(instance),
+            restrict_paths=restricted,
+        )
 
 
 def _motor_process_ready(instance: ModelInstance, *, timeout: int) -> bool:
@@ -7142,11 +7386,8 @@ def is_ready(
         )
 
     try:
-        # Use the worker IP instead of localhost for health check.
-        # Reasons:
-        # 1. Connectivity to the loopback address does not work with Ascend MindIE.
-        # 2. More adaptable to container networks.
-        health_check_url = f"http://{mi.worker_ip}:{mi.port}{health_check_path}"
+        host = network.format_url_host(local_engine_host(mi))
+        health_check_url = f"http://{host}:{mi.port}{health_check_path}"
         response = requests.get(health_check_url, timeout=timeout)
         if response.status_code == 200:
             return True
@@ -7308,7 +7549,11 @@ def is_inference_ready(
         return True
 
     endpoint_path, payload = result
-    inference_url = f"http://{mi.worker_ip}:{mi.port}{endpoint_path}"
+    engine_host = local_engine_host(mi)
+    if not engine_host:
+        return False
+    host = network.format_url_host(engine_host)
+    inference_url = f"http://{host}:{mi.port}{endpoint_path}"
 
     try:
         options = {} if allow_redirects else {"allow_redirects": False}
@@ -7344,7 +7589,7 @@ def _probe_rank_health(
                 backend_family=backend_family,
             )
             return healthy, 'inference request failed' if not healthy else ''
-        url = f"http://{mi.worker_ip}:{mi.port}{path}"
+        url = f"http://{network.format_url_host(local_engine_host(mi))}:{mi.port}{path}"
         response = requests.get(url, timeout=timeout, allow_redirects=False)
         try:
             reason = f'HTTP {response.status_code}'

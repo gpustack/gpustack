@@ -9,7 +9,7 @@ What cannot be read counts as in use.
 
 import logging
 import time
-from typing import Callable, Dict, NamedTuple, Optional
+from typing import Callable, Dict, NamedTuple, Optional, Sequence
 
 from gpustack.schemas.models import GPU_MEMORY_NOT_RELEASED, ComputedResourceClaim
 from gpustack.utils.gpu_driver_memory import (
@@ -79,6 +79,34 @@ def read_gpu_memory() -> Optional[Dict[int, GPUMemory]]:
         return None
 
 
+def _identity_obstacle(
+    index: int, expected: Optional[str], device: Optional[GPUMemory]
+) -> Optional[str]:
+    observed = device.uuid if device else None
+    if not expected or not observed or observed != expected:
+        return (
+            f"GPU {index} is not the one the replica was placed on: expected "
+            f"{expected or 'unknown'}, found {observed or 'none'}."
+        )
+    return None
+
+
+def placement_obstacle(
+    claim: Optional[ComputedResourceClaim], indexes: Sequence[int]
+) -> Optional[str]:
+    """Verify exact devices before launching an engine without an operator pin."""
+    if not indexes:
+        return "The replica has no selected pool GPUs."
+    devices = read_gpu_memory()
+    if devices is None:
+        return "The GPUs of the Worker cannot be read."
+    uuids = (claim.gpu_uuids if claim else None) or {}
+    for index in indexes:
+        if obstacle := _identity_obstacle(index, uuids.get(index), devices.get(index)):
+            return obstacle
+    return None
+
+
 def loading_obstacle(claim: Optional[ComputedResourceClaim]) -> Optional[str]:
     """Why a model must not be loaded onto the GPUs of its claim, None if it may.
 
@@ -92,11 +120,8 @@ def loading_obstacle(claim: Optional[ComputedResourceClaim]) -> Optional[str]:
         return "The GPUs of the Worker cannot be read."
     for index, uuid in claim.gpu_uuids.items():
         device = devices.get(index)
-        if device is None or device.uuid != uuid:
-            return (
-                f"GPU {index} is not the one the replica was placed on: expected "
-                f"{uuid}, found {device.uuid if device else 'none'}."
-            )
+        if obstacle := _identity_obstacle(index, uuid, device):
+            return obstacle
         if obstacle := _shortage(index, device, claim):
             return f"{GPU_MEMORY_NOT_RELEASED}: {obstacle}"
     return None

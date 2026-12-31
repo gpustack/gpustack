@@ -259,6 +259,10 @@ from gpustack.routes.model_common import (
     model_state_condition,
     model_state_stream_filter,
     RunModeFilterEnum,
+    run_mode_condition,
+    run_mode_stream_filter,
+    scaling_mode_condition,
+    scaling_mode_stream_filter,
 )
 from gpustack.config.config import get_global_config
 from gpustack.utils.grafana import (
@@ -285,9 +289,13 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def _make_model_watch_filter(categories, state=None):
-    """Match the watch stream against category and state business filters."""
+def _make_model_watch_filter(categories, state=None, scaling_mode=None, run_mode=None):
+    """Match the watch stream against the list's business filters."""
     predicates = []
+    if scaling_mode is not None:
+        predicates.append(lambda data: scaling_mode_stream_filter(data, scaling_mode))
+    if run_mode is not None:
+        predicates.append(lambda data: run_mode_stream_filter(data, run_mode))
     if state is not None:
         predicates.append(lambda data: model_state_stream_filter(data, state))
     if categories:
@@ -300,6 +308,15 @@ def _make_model_watch_filter(categories, state=None):
         return True
 
     return _visible
+
+
+def _mode_conditions(
+    scaling_mode: Optional[ScalingModeFilterEnum],
+    run_mode: Optional[RunModeFilterEnum],
+) -> List[Any]:
+    """Both filters apply together; combinations no row can have match nothing."""
+    conditions = (scaling_mode_condition(scaling_mode), run_mode_condition(run_mode))
+    return [condition for condition in conditions if condition is not None]
 
 
 async def _attach_pd_revision_summaries(
@@ -373,8 +390,10 @@ async def get_models(
                 ctx,
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
-                filter_func=_make_model_watch_filter(categories, state),
-                event_transform=_add_watch_fingerprint,
+                filter_func=_make_model_watch_filter(
+                    categories, state, scaling_mode, run_mode
+                ),
+                event_transform=_watch_event_transform(request),
                 **stream_kwargs,
             ),
             media_type="text/event-stream",
@@ -389,6 +408,8 @@ async def get_models(
         state_condition = model_state_condition(state)
         if state_condition is not None:
             extra_conditions.append(state_condition)
+
+        extra_conditions += _mode_conditions(scaling_mode, run_mode)
 
         order_by = params.order_by
         if order_by:
@@ -3442,6 +3463,11 @@ async def _plan_import(
         )
         _default_distributed_inference(
             model_in, model_in, get_backend_family(model_in, backend_families)
+        )
+        plan.errors.extend(
+            await _entry_write_refusals(
+                request, session, model_in, existing, import_in.dry_run
+            )
         )
         # Snapshot before the checks below normalize LoRA names and the
         # replica count in place: the diff is against what the user wrote.

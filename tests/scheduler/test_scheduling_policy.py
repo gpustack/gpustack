@@ -21,6 +21,7 @@ from gpustack.policies.scorers import (
     status_scorer,
 )
 from gpustack.policies.worker_filters import backend_framework_filter
+from gpustack.scheduler import policy as policy_module
 from gpustack.scheduler import scheduler as module
 from gpustack.scheduler.policy import (
     DispatchPriority,
@@ -29,16 +30,24 @@ from gpustack.scheduler.policy import (
     SchedulingPolicy,
 )
 from gpustack.scheduler.queue import AsyncUniqueQueue
-from gpustack.scheduler.scheduler import Scheduler
+from gpustack.scheduler.scheduler import Scheduler, _pinned_claim
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DevicePoolClaim,
     GPUSelector,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
     SourceEnum,
 )
-from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.workers import (
+    GPUDeviceStatus,
+    Worker,
+    WorkerStateEnum,
+    WorkerStatus,
+)
 from gpustack.server.server import Server
+from gpustack.utils.engine_sleep import POOL_SLEEP_ADAPTER
 from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
 
 State = ModelInstanceStateEnum
@@ -108,6 +117,92 @@ async def test_a_failing_ranking_falls_back_to_arrival_order():
     for id in (3, 1, 2):
         await queue.put(item(id))
     assert await take(queue, 3) == [3, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_ranking_falls_back_to_arrival_order(monkeypatch):
+    ended = False
+
+    async def stalled(instances):
+        nonlocal ended
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended = True
+
+    monkeypatch.setattr(policy_module, "PRIORITIZE_TIMEOUT_SECONDS", 0.01)
+    queue = RankedQueue(stalled)
+    await queue.put(item(3))
+    await queue.put(item(1))
+    assert await take(queue, 2) == [3, 1]
+    assert ended
+
+
+@pytest.mark.asyncio
+async def test_repeated_admission_refusals_back_off_without_delaying_other_items(
+    monkeypatch,
+):
+    now = 0
+    waits = []
+
+    async def advance(waiting, timeout):
+        nonlocal now
+        waiting.close()
+        waits.append(timeout)
+        now += timeout
+        raise TimeoutError
+
+    queue = ranked({1: DispatchPriority(900, 900_000)})
+    monkeypatch.setattr(
+        policy_module,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            wait_for=advance,
+            TimeoutError=TimeoutError,
+        ),
+    )
+    await queue.put(item(1))
+    first = await queue.get()
+    await queue.retry_admission(first)
+    queue.task_done()
+    assert await queue.get() is first
+    assert waits == []
+
+    for _ in range(7):
+        await queue.retry_admission(first)
+        queue.task_done()
+        await queue.put(item(2))
+        assert (await queue.get()).id == 2
+        queue.task_done()
+        assert await queue.get() is first
+    assert waits == [1, 2, 4, 8, 16, 30, 30]
+
+    queue.task_done()
+    await queue.put(item(1))
+    fresh = await queue.get()
+    await queue.retry_admission(fresh)
+    queue.task_done()
+    assert await queue.get() is fresh
+    assert len(waits) == 7
+
+
+@pytest.mark.asyncio
+async def test_policy_wake_clears_admission_delay_but_periodic_scan_preserves_it():
+    queue = ranked({})
+    replica = item(1)
+    await queue.put(replica)
+    assert await queue.get() is replica
+    await queue.retry_admission(replica)
+    queue.task_done()
+    assert await queue.get() is replica
+    await queue.retry_admission(replica)
+    queue.task_done()
+
+    assert queue.announce([replica], reset_retry=False) == []
+    assert queue._retries[replica.id].delay > 0
+    assert queue.announce([replica]) == []
+    assert await asyncio.wait_for(queue.get(), 0.25) is replica
 
 
 @pytest.mark.asyncio
@@ -289,6 +384,161 @@ async def test_a_policy_that_does_nothing_places_like_no_policy(session):
     (first, claim), (second, _) = placed
     assert len(first) == len(second) == 1 and first != second
     assert list(claim.values()) == [int(CARD * 0.8)]
+
+
+@pytest.mark.asyncio
+async def test_withheld_cards_are_not_handed_out(session):
+    policy = Policy(Holds({1: Allocated(ram=0, vram={0: CARD})}))
+    await build(policy)._schedule_one(await deploy(session, 1))
+    assert (await reload(session, 1)).gpu_indexes == [1]
+    await build(policy)._schedule_one(await deploy(session, 2))
+    blocked = await reload(session, 2)
+    assert blocked.worker_id is None and blocked.state == State.PENDING
+    # Once nothing is withheld any more, it fits.
+    await build(Policy())._schedule_one(blocked)
+    assert (await reload(session, 2)).gpu_indexes == [0]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_candidate_leaves_the_instance_pending(session):
+    policy = Policy(Holds({}, refused="These GPUs are being freed."))
+    instance = await deploy(session, 1)
+    instance.state = State.ANALYZING
+    session.add(instance)
+    await session.commit()
+    await build(policy)._schedule_one(instance)
+    instance = await reload(session, 1)
+    assert instance.state == State.PENDING and instance.worker_id is None
+    assert "These GPUs are being freed." in instance.state_message
+    assert policy.holds.seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [{1: "It is set aside."}, {2: "Another one."}])
+async def test_a_closed_worker_takes_nothing_and_says_why(session, closed):
+    class Closed(Holds):
+        closed_workers = closed
+
+    instance = await deploy(session, 1)
+    instance.state = State.ANALYZING
+    session.add(instance)
+    await session.commit()
+    await build(Policy(Closed({})))._schedule_one(instance)
+    instance = await reload(session, 1)
+    if 1 in closed:
+        assert instance.worker_id is None and instance.state == State.PENDING
+        assert "It is set aside." in instance.state_message
+    else:
+        assert instance.worker_id == 1
+
+
+@pytest.mark.asyncio
+async def test_only_a_pool_deployment_is_bound_to_the_very_gpus(session):
+    await build()._schedule_one(await deploy(session, 1))
+    assert (await reload(session, 1)).computed_resource_claim.gpu_uuids is None
+    await build()._schedule_one(await deploy(session, 2, resource_pool_id="p"))
+    placed = await reload(session, 2)
+    worker = await Worker.one_by_id(session, 1)
+    uuids = {device.index: device.uuid for device in worker.status.gpu_devices}
+    (index,) = placed.gpu_indexes
+    assert placed.computed_resource_claim.gpu_uuids == {index: uuids[index]}
+    assert placed.computed_resource_claim.pool_sleep is None
+
+
+@pytest.mark.parametrize("status", [None, WorkerStatus(), "other"])
+def test_a_gpu_of_a_pool_deployment_without_a_uuid_is_named_so(status):
+    """The Worker refuses an empty uuid, but takes a claim without one."""
+    if status == "other":
+        status = WorkerStatus(gpu_devices=[GPUDeviceStatus(index=0, uuid="GPU-0")])
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(status=status),
+        gpu_indexes=[0, 1],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 1, 1: 1}),
+    )
+    claim = _pinned_claim(
+        SimpleNamespace(resource_pool_id="p"),
+        candidate,
+        SimpleNamespace(adapter_state=None),
+    )
+    known = {0: "GPU-0"} if status and status.gpu_devices else {0: ""}
+    assert claim.gpu_uuids == {**known, 1: ""}
+
+
+@pytest.mark.asyncio
+async def test_the_worker_learns_from_the_claim_that_a_pool_sleeps(session):
+    instance = await deploy(session, 1, resource_pool_id="p")
+    instance.adapter_state = {POOL_SLEEP_ADAPTER: {}}
+    session.add(instance)
+    await session.commit()
+    await build()._schedule_one(instance)
+    assert (await reload(session, 1)).computed_resource_claim.pool_sleep is True
+
+
+@pytest.mark.asyncio
+async def test_the_policy_completes_the_claim_that_is_stored(session):
+    class Bound(Holds):
+        def bind(self, candidate, claim):
+            own = DevicePoolClaim(shared=True)
+            return claim.model_copy(update={"device_pool": own})
+
+    await build(Policy(Bound({})))._schedule_one(await deploy(session, 1))
+    claim = (await reload(session, 1)).computed_resource_claim
+    assert claim.device_pool == DevicePoolClaim(shared=True)
+    assert list(claim.vram.values()) == [int(CARD * 0.8)]
+
+
+@pytest.mark.asyncio
+async def test_a_placement_the_policy_refuses_at_commit_is_decided_again(session):
+    policy = Policy(Holds({}, admitted=False))
+    scheduler = build(policy)
+    await scheduler._schedule_one(await deploy(session, 1))
+    assert (await reload(session, 1)).worker_id is None
+    assert policy.holds.seen == [([1], [1])]
+    assert scheduler._queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_name", ["hold", "admit"])
+async def test_a_stalled_scheduling_hook_rolls_back_and_leaves_the_replica_pending(
+    session, monkeypatch, hook_name
+):
+    ended = False
+
+    async def stalled(session, instance):
+        nonlocal ended
+        instance.state_message = "uncommitted change"
+        session.add(instance)
+        await session.flush()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended = True
+
+    class SlowHolds(ScheduleHolds):
+        async def admit(self, session, instances, workers):
+            await stalled(session, instances[1])
+
+    class SlowPolicy(Policy):
+        async def hold(self, session, instances, model_instances):
+            await stalled(session, instances[0])
+
+    policy = SlowPolicy() if hook_name == "hold" else Policy(SlowHolds())
+    monkeypatch.setattr(module, "SCHEDULING_POLICY_TIMEOUT_SECONDS", 0.15)
+    scheduler = build(policy)
+    first = await deploy(session, 1)
+    original_message = first.state_message
+    await scheduler._schedule_one(first)
+    row = await reload(session, first.id)
+    assert ended
+    assert (row.state, row.worker_id, row.state_message) == (
+        State.PENDING,
+        None,
+        original_message,
+    )
+    assert scheduler._queue.qsize() == (1 if hook_name == "admit" else 0)
+
+    await build(Policy())._schedule_one(await deploy(session, 2))
+    assert (await reload(session, 2)).state == State.SCHEDULED
 
 
 @pytest.mark.asyncio

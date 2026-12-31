@@ -186,8 +186,9 @@ def test_waiting_for_starting_outlasts_the_server_it_was_connected_to(
     server._stop_when_starting = lambda event: event.data["state"] == "starting"
     calls = []
 
-    def watch(callback=None, stop_condition=None, params=None):
+    def watch(callback=None, stop_condition=None, params=None, *, on_activity=None):
         calls.append(params)
+        on_activity()
         if len(calls) == 1:
             stop_condition(_event(ModelInstanceStateEnum.INITIALIZING))
             if lost == "dropped":
@@ -207,6 +208,14 @@ def test_waiting_for_starting_outlasts_the_server_it_was_connected_to(
     server._until_model_instance_starting()
 
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("data", [{"id": 1}, {"state": "starting"}])
+def test_a_deleted_replica_does_not_start(data):
+    with pytest.raises(ModelInstanceStateError):
+        _server(worker_id=1)._stop_when_starting(
+            Event(type=EventType.DELETED, data=data)
+        )
 
 
 class _Http:
@@ -318,3 +327,55 @@ def test_silence_ends_a_watch_later_than_two_heartbeats():
 
     assert timeouts[0]["read"] == module.WATCH_IDLE_TIMEOUT_SECONDS
     assert timeouts[0]["read"] > 2 * _HEARTBEAT_INTERVAL_SECONDS
+
+
+def test_heartbeats_keep_a_quiet_watch_reconnect_budget_fresh(clock):
+    calls = 0
+
+    class Heartbeats(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(5):
+                clock.now += 30
+                yield b"\n"
+            raise httpx.RemoteProtocolError("watch disconnected")
+
+    def transport(request):
+        nonlocal calls
+        if "watch" not in request.url.params:
+            return httpx.Response(200, json=_public("initializing"))
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(503, stream=httpx.ByteStream(b"unavailable"))
+        if calls == 3:
+            return httpx.Response(200, stream=Heartbeats())
+        event = Event(type=EventType.UPDATED, data=_public("starting"))
+        return httpx.Response(200, text=encode_watch_event(event) + "\n")
+
+    server = _waiting_server(transport)
+    server._until_model_instance_starting()
+
+    assert calls == 4
+    assert clock.now == 154  # Initial backoff 1 + 2, then 1 after the quiet watch.
+    assert server._model_path == "/models/a"
+
+
+def test_a_watch_connection_refreshes_the_deadline_before_its_first_frame(clock):
+    calls = 0
+
+    def transport(request):
+        nonlocal calls
+        if "watch" not in request.url.params:
+            return httpx.Response(200, json=_public("initializing"))
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, stream=httpx.ByteStream(b"unavailable"))
+        if calls == 2:
+            clock.now += 119
+            return httpx.Response(200, text="")
+        event = Event(type=EventType.UPDATED, data=_public("starting"))
+        return httpx.Response(200, text=encode_watch_event(event) + "\n")
+
+    _waiting_server(transport)._until_model_instance_starting()
+
+    assert calls == 3
+    assert clock.now == 121

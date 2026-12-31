@@ -24,7 +24,8 @@ from gpustack.schemas.models import (
     RoleSpec,
     SourceEnum,
 )
-from gpustack.scheduler.scheduler import apply_candidate_to_instance
+from gpustack.scheduler.policy import ScheduleHolds
+from gpustack.scheduler.scheduler import Scheduler, apply_candidate_to_instance
 from tests.utils.model import new_model_instance_workload
 
 
@@ -283,6 +284,64 @@ async def test_group_rechecks_every_member_before_assigning_any_candidate():
     assert first.worker_id is None
     assert second.worker_id is None
     service.return_value.batch_update.assert_not_awaited()
+
+
+class _Holds(ScheduleHolds):
+    """Refuses a candidate, or marks the claims of those it lets through."""
+
+    def __init__(self, reason=None):
+        self.reason = reason
+
+    def refusal(self, candidate):
+        return self.reason
+
+    def bind(self, candidate, claim):
+        return claim.model_copy(update={"pool_sleep": True})
+
+
+async def _schedule_group_with(holds, service):
+    members = [_instance(), _instance()]
+    members[1].id = 2
+    for member in members:
+        member.group_id = 'g1'
+    rows = {member.id: member for member in members}
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler._config = SimpleNamespace()
+    candidates = {id: _candidate() for id in rows}
+    lock = AsyncMock(return_value=rows)
+    module = 'gpustack.scheduler.scheduler.'
+    with (
+        patch(module + 'is_group_forming', return_value=True),
+        patch(module + 'schedule_group', AsyncMock(return_value=(candidates, []))),
+        patch(module + '_validate_placements', AsyncMock(return_value=None)),
+        patch(module + '_lock_scheduling_admission', lock),
+        patch(
+            module + '_lock_scheduling_instances',
+            AsyncMock(return_value=members),
+        ),
+        patch(module + 'ModelInstanceService', return_value=service),
+    ):
+        assert await scheduler._try_schedule_group(
+            AsyncMock(), _model(), members[0], [], members, holds=holds
+        )
+    return members
+
+
+@pytest.mark.asyncio
+async def test_a_group_is_not_placed_where_the_policy_refuses_a_member():
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    members = await _schedule_group_with(_Holds("kept for others"), service)
+    assert [member.worker_id for member in members] == [None, None]
+    assert "kept for others" in members[0].state_message
+    service.batch_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_claims_of_a_group_are_stored_as_the_policy_binds_them():
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    members = await _schedule_group_with(_Holds(), service)
+    service.batch_update.assert_awaited_once_with(members)
+    assert all(member.computed_resource_claim.pool_sleep for member in members)
 
 
 def _registered_worker(identity=7, supported=True):

@@ -13,10 +13,16 @@ import types
 
 import pytest
 
-from gpustack_runtime.deployer import WorkloadPlan
+from gpustack_runtime.deployer import Container, WorkloadPlan
 
 import gpustack.worker.backends.base as base_module
-from gpustack.schemas.models import GPUTypeSelector, ModelInstance, SourceEnum
+from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DevicePoolClaim,
+    GPUTypeSelector,
+    ModelInstance,
+    SourceEnum,
+)
 from gpustack.worker.backends.custom import CustomServer
 
 # An operator-style InstanceType name (see docs/user-guide/gpuservice-instance-types.md).
@@ -243,6 +249,8 @@ def passthrough_transform(monkeypatch):
     monkeypatch.setattr(
         base_module, "transform_workload_plan", lambda _c, w, _f=None: w
     )
+    # Whether the Server still wants the replica is asked in test_pool_replica_label.
+    monkeypatch.setattr(CustomServer, "_leave_unless_wanted", lambda self: None)
 
 
 def _plan_backend(gpu_type_selector):
@@ -828,3 +836,192 @@ def test_custom_create_workload_rdma_follows_accelerator_role(
     run_container = captured[0].containers[0]
     assert getattr(run_container, "rdma", False) is expected_rdma
     assert run_container.execution.privileged is expected_privileged
+
+
+# --- A GPU the operator hands out of a pool --- #
+
+UUID = "GPU-1"
+
+
+def _pooled_backend(**claim):
+    backend = _plan_backend(None)
+    backend._config.data_dir = "/nowhere"
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        **{
+            "vram": {0: 1},
+            "gpu_uuids": {0: UUID},
+            "device_pool": DevicePoolClaim(),
+            **claim,
+        }
+    )
+    return backend
+
+
+def test_pool_replica_asks_the_operator_for_its_very_gpu(passthrough_transform):
+    backend = _pooled_backend()
+    plan = WorkloadPlan(name="w1", annotations={"kept": "yes"})
+
+    backend._transform_workload_plan(plan)
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/gpu": "1"}
+    assert plan.instance_type is None
+    assert plan.annotations == {
+        "kept": "yes",
+        "device.gpustack.ai/accelerator.required-id": UUID,
+    }
+
+
+def test_pool_replica_lists_required_uuids_in_order(passthrough_transform):
+    backend = _pooled_backend(gpu_uuids={0: "GPU-z", 1: "GPU-a"})
+    plan = WorkloadPlan(name="w1")
+
+    backend._transform_workload_plan(plan)
+
+    assert plan.instance_type is None
+    assert plan.annotations == {
+        "device.gpustack.ai/accelerator.required-id": "GPU-a,GPU-z",
+    }
+
+
+@pytest.mark.parametrize(
+    "shared, pool_sleep", [(True, False), (True, None), (False, True)]
+)
+def test_replica_asks_for_a_share_of_a_gpu_others_may_sleep_on(shared, pool_sleep):
+    """One that stops instead of sleeping still needs the GPU beside them."""
+    backend = _pooled_backend(
+        device_pool=DevicePoolClaim(shared=shared), pool_sleep=pool_sleep
+    )
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/gpu.shared": "1"}
+
+
+@pytest.mark.parametrize("shared", [{}, {"shared": True}])
+def test_pool_replica_accepts_a_stored_claim_with_legacy_fields(
+    passthrough_transform, shared
+):
+    backend = _pooled_backend(
+        device_pool={"pool": "pool-1", "instance_type": TYPE_NAME, **shared}
+    )
+    plan = WorkloadPlan(name="w1")
+
+    backend._transform_workload_plan(plan)
+
+    resource = "nvidia.com/gpu.shared" if shared else "nvidia.com/gpu"
+    assert dict(backend._get_configured_resources()) == {resource: "1"}
+    assert plan.instance_type is None
+    assert plan.annotations == {"device.gpustack.ai/accelerator.required-id": UUID}
+
+
+@pytest.mark.parametrize("uuids", [None, {}, {0: ""}])
+def test_pool_replica_without_a_known_gpu_is_not_deployed(uuids):
+    with pytest.raises(RuntimeError, match="not known by its UUID"):
+        _pooled_backend(gpu_uuids=uuids)._get_configured_resources()
+
+
+def test_pool_replica_the_operator_does_not_serve_sees_its_gpu(passthrough_transform):
+    backend = _pooled_backend(device_pool=None)
+    plan = WorkloadPlan(name="w1")
+
+    backend._transform_workload_plan(plan)
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/devices": "0"}
+    assert (plan.instance_type, plan.annotations) == (None, None)
+
+
+@pytest.mark.parametrize("resource", ["nvidia.com/gpu", "nvidia.com/gpu.shared"])
+@pytest.mark.parametrize("pinned_uuid", [False, True])
+def test_an_unavailable_scheduled_gpu_does_not_fall_back_to_a_free_pool_gpu(
+    monkeypatch, passthrough_transform, resource, pinned_uuid
+):
+    monkeypatch.setattr(base_module, "_is_kubernetes_deployer", lambda: True)
+    backend = _plan_backend(None)
+    backend._config.data_dir = "/nowhere"
+    instance = backend._model_instance
+    instance.worker_id = backend._worker.id
+    instance.gpu_indexes = [1]
+    instance.computed_resource_claim = ComputedResourceClaim(
+        vram={1: 1},
+        gpu_uuids={1: "GPU-scheduled"} if pinned_uuid else None,
+    )
+    plan = WorkloadPlan(
+        name="ordinary",
+        containers=[
+            Container(name="engine", image="example", resources={resource: "1"})
+        ],
+    )
+    backend._transform_workload_plan(plan)
+
+    assignable = {0: "GPU-for-a-pool"}
+    if pinned_uuid:
+        assert (
+            plan.annotations[base_module.REQUIRED_ACCELERATOR_ANNOTATION]
+            == "GPU-scheduled"
+        )
+        assert not set(assignable.values()).intersection(
+            plan.annotations[base_module.REQUIRED_ACCELERATOR_ANNOTATION].split(",")
+        )
+    else:
+        assert plan.annotations[base_module.REQUIRED_ACCELERATOR_INDEX] == "1"
+        assert (
+            int(plan.annotations[base_module.REQUIRED_ACCELERATOR_INDEX])
+            not in assignable
+        )
+
+
+@pytest.mark.parametrize(
+    "recorded_uuid,listed_uuid,annotation,value",
+    [
+        (None, "GPU-1", base_module.REQUIRED_ACCELERATOR_ANNOTATION, "GPU-1"),
+        (
+            "GPU-recorded",
+            "GPU-1",
+            base_module.REQUIRED_ACCELERATOR_ANNOTATION,
+            "GPU-recorded",
+        ),
+        (None, "", base_module.REQUIRED_ACCELERATOR_INDEX, "1"),
+    ],
+)
+def test_operator_restart_pins_only_the_recorded_gpu(
+    monkeypatch, passthrough_transform, recorded_uuid, listed_uuid, annotation, value
+):
+    monkeypatch.setattr(base_module, "_is_kubernetes_deployer", lambda: True)
+    backend = _plan_backend(GPUTypeSelector(type=TYPE_NAME))
+    backend._config.data_dir = "/nowhere"
+    backend._model_instance.gpu_indexes = [1]
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        vram={1: 1},
+        gpu_uuids={1: recorded_uuid} if recorded_uuid else None,
+        operator_gpu_allowlist={1: listed_uuid, 2: "GPU-2"},
+    )
+    plan = WorkloadPlan(name="restart")
+
+    backend._transform_workload_plan(plan)
+
+    assert plan.annotations == {annotation: value}
+
+
+@pytest.mark.parametrize(
+    "expected, observed", [(UUID, ""), ("", ""), (UUID, "GPU-other")]
+)
+def test_non_operator_pool_identity_is_rechecked_after_the_launch_report(
+    monkeypatch, passthrough_transform, expected, observed
+):
+    backend = _pooled_backend(device_pool=None, gpu_uuids={0: expected})
+    backend._model.resource_pool_id = "pool"
+    backend._model_instance.worker_id = backend._worker.id
+    backend._model_instance.gpu_indexes = [0]
+    plan = WorkloadPlan(
+        name="pool", containers=[Container(name="engine", image="example")]
+    )
+    monkeypatch.setattr(
+        backend,
+        "_record_injected_env",
+        lambda _env: None,
+    )
+    monkeypatch.setattr(
+        base_module.gpu_memory,
+        "read_gpu_memory",
+        lambda: {0: base_module.gpu_memory.GPUMemory(observed, 100, 100)},
+    )
+    with pytest.raises(RuntimeError, match="the replica was placed on"):
+        backend._record_workload_env(plan)

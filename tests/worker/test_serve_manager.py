@@ -28,6 +28,7 @@ from gpustack.schemas.models import (
     DistributedServers,
     ModelInstanceSubordinateWorker,
     ModelInstanceStateEnum,
+    POOL_GPU_IN_USE,
     ModelInstanceWorkload,
     SourceEnum,
 )
@@ -3856,6 +3857,32 @@ def test_workload_failure_appends_the_exit_code():
     )
 
 
+@pytest.mark.parametrize(
+    "claim, tells_pool_wait",
+    [
+        ("required accelerators [GPU-1]", True),
+        ("required accelerators []", True),
+        (
+            'accelerators outside every resource pool: it belongs to resource pool "p"',
+            False,
+        ),
+    ],
+)
+def test_workload_failure_identifies_refused_required_ids(claim, tells_pool_wait):
+    message = (
+        "Pod was rejected: Allocate failed due to rpc error: code = "
+        f"FailedPrecondition desc = pod ns/a may take only {claim}, "
+        "cannot allocate card rtx:GPU-2, which is unexpected"
+    )
+    workload = SimpleNamespace(state_message=message, exits=[])
+    ordinary = SimpleNamespace(computed_resource_claim=None)
+    pooled = SimpleNamespace(computed_resource_claim=SimpleNamespace(device_pool=True))
+    assert _describe_workload_failure(workload, ordinary) == message
+    assert _describe_workload_failure(workload, pooled) == (
+        POOL_GPU_IN_USE if tells_pool_wait else message
+    )
+
+
 def test_workload_failure_keeps_the_image_pull_diagnosis():
     """gpustack/gpustack#5869: a container blocked on its image pull never
     terminated, so it has no exit code, and its state message already carries
@@ -6866,3 +6893,43 @@ def test_motor_process_ready_bypasses_proxy_env():
     assert len(created) == 1
     assert created[0].trust_env is False
     assert created[0].calls == [("http://10.0.0.9:8081/readiness", 3, False)]
+
+
+def test_sleep_fences_the_local_endpoint_and_probe_until_wake(monkeypatch):
+    import threading
+    from gpustack.schemas.autoscaling import (
+        ModelInstanceLifecycleRequest,
+        ModelInstanceLifecycleResult,
+    )
+    from tests.utils.model import new_model_instance
+
+    replica = new_model_instance(7, "model-7", 1, worker_id=1)
+    replica.state = ModelInstanceStateEnum.RUNNING
+    replica.port, replica.ports = 9900, [9900]
+    manager = object.__new__(ServeManager)
+    manager._worker_id_getter = lambda: 1
+    manager._model_instance_start_lock = threading.Lock()
+    manager._model_lifecycle_locks = {}
+    manager._provisioning_processes = {}
+    manager._model_instance_by_instance_id = {replica.id: replica}
+    client = SimpleNamespace(
+        model_instances=SimpleNamespace(get_cached=lambda _: replica)
+    )
+    manager._clientset_getter = lambda: client
+
+    assert manager.get_instance_endpoint_by_model_instance_id(replica.id) is not None
+
+    def change(observed, action):
+        assert observed is replica
+        assert manager.get_instance_endpoint_by_model_instance_id(replica.id) is None
+        assert manager.is_instance_asleep(replica.id, replica.model_id)
+        assert manager._record_running_probe_result(replica, False) == 0
+        return ModelInstanceLifecycleResult(
+            outcome="asleep" if action.action == "SLEEP" else "awake"
+        )
+
+    monkeypatch.setattr(manager, "_change_sleep", change)
+    manager.change_sleep(replica, ModelInstanceLifecycleRequest(action="SLEEP"))
+    assert manager.get_instance_endpoint_by_model_instance_id(replica.id) is None
+    manager.change_sleep(replica, ModelInstanceLifecycleRequest(action="WAKE"))
+    assert manager.get_instance_endpoint_by_model_instance_id(replica.id) is not None

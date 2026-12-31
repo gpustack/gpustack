@@ -58,6 +58,7 @@ from gpustack.schemas.models import (
     role_takes_no_accelerator,
     BackendEnum,
     instance_gpu_type_selector,
+    ComputedResourceClaim,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -72,7 +73,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
 from gpustack.schemas.workers import GPUDevicesStatus
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     flatten_to_argv,
@@ -131,10 +132,13 @@ from gpustack.utils.engine_sleep import (
     sleep_enabled,
     sleeps_in_pool,
 )
+from gpustack.worker import gpu_memory
 from gpustack.worker.compile_cache import writable_by
-from gpustack.worker.instance_watch import follow_model_instance
+from gpustack.worker.instance_watch import follow_model_instance, read_model_instance
 from gpustack.worker.log_export import pod_log_labels
+from gpustack.worker.workload_cleaner import pool_replica_labels
 from gpustack.worker.pd_execution import read_model_for_instance
+from gpustack.worker.port_reservations import _is_kubernetes_deployer
 from gpustack.worker.pd_injection import (
     PDInjection,
     PDInjectionError,
@@ -142,6 +146,10 @@ from gpustack.worker.pd_injection import (
 )
 
 logger = logging.getLogger(__name__)
+
+# On a Pod: the only accelerators the operator may hand it.
+REQUIRED_ACCELERATOR_ANNOTATION = "device.gpustack.ai/accelerator.required-id"
+REQUIRED_ACCELERATOR_INDEX = "device.gpustack.ai/accelerator.required-index"
 
 PD_CONFIGURATION_CHANGED_MESSAGE = (
     "Configuration changed; stop the deployment, wait for all instances to be "
@@ -461,6 +469,13 @@ class InferenceServer(ABC):
             sys.exit(1)
 
     def _stop_when_starting(self, event: Event) -> bool:
+        if event.type == EventType.DELETED:
+            # Its data may be no more than the id.
+            logger.info(
+                "Model instance %s was deleted. Skipping provisioning.",
+                self._model_instance.name,
+            )
+            raise ModelInstanceStateError()
         data = event.data
         launch = self._model_instance
         router = getattr(launch, 'role', None) == RoleNameEnum.ROUTER.value
@@ -1714,6 +1729,14 @@ class InferenceServer(ABC):
             return self._get_accelerator_free_resources(resources)
         if instance_gpu_type_selector(self._model_instance, self._model) is not None:
             return self._get_vgpu_configured_resources(resources)
+        if (claim := self._device_pool_claim()) is not None:
+            # The operator hands out the GPU named in the required-ID annotation. A sleeping
+            # replica keeps its Pod, so the next one needs a share of its own, also
+            # if that one cannot sleep.
+            base = self._get_vgpu_resource_base()
+            shared = claim.device_pool.shared or claim.pool_sleep
+            resources[f"{base}.shared" if shared else base] = "1"
+            return resources
         gpu_devices = self._get_selected_gpu_devices()
         if gpu_devices:
             gpu_type = gpu_devices[0].type
@@ -2589,6 +2612,7 @@ exec "$@"
         if env is None:
             env = {item.name: item.value for item in workload.containers[0].envs or []}
         self._record_injected_env(env)
+        self._verify_local_pool_devices()
 
     def _record_injected_env(self, env: Dict[str, str]) -> None:
         """
@@ -3071,6 +3095,37 @@ exec "$@"
 
         return _normalize_param_format(tokens, parameter_format)
 
+    def _leave_unless_wanted(self) -> None:
+        """End this launch if the Server gave the replica up while it was prepared.
+
+        That may take minutes, and with the network down nobody tells this process.
+        Its GPU may be somebody else's by now, so this is asked right before the
+        container is created. There is nothing to report: whoever gave the replica
+        up knows.
+        """
+        launch = self._model_instance
+        claim = getattr(launch, "computed_resource_claim", None)
+        current = read_model_instance(
+            self._clientset,
+            launch.id,
+            launch.name,
+            # The GPUs of a pool go to somebody else as soon as they are given up.
+            take_late=claim is None or not claim.gpu_uuids,
+        )
+        if (
+            current is not None
+            and (current.restart_count or 0) == (launch.restart_count or 0)
+            and current.draining_since is None
+            and model_instance_legacy_stop(current) is None
+            and self._worker.id in member_worker_ids(current)
+        ):
+            return
+        logger.info(
+            "Model instance %s is not wanted here any more. Skipping its container.",
+            launch.name,
+        )
+        sys.exit(1)
+
     def _transform_workload_plan(
         self, workload: WorkloadPlan, *, accelerator_free: bool = False
     ) -> Union[DockerWorkloadPlan, WorkloadPlan]:
@@ -3093,6 +3148,11 @@ exec "$@"
                 != self._model_instance.distributed_servers.group_recovery
             ):
                 raise ModelInstanceStateError()
+        elif (
+            not accelerator_free
+            and get_model_instance_workloads(self._model_instance) is None
+        ):
+            self._leave_unless_wanted()
         selector = instance_gpu_type_selector(self._model_instance, self._model)
         if selector is not None and not accelerator_free:
             # Hand the operator InstanceType name to the runtime; the
@@ -3106,11 +3166,98 @@ exec "$@"
                         str(index) for index in preferred
                     ),
                 }
+        if not accelerator_free:
+            self._set_required_accelerators(workload)
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
+            labels.update(pool_replica_labels(self._model_instance, self._config))
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _local_gpu_assignment(self):
+        instance = self._model_instance
+        if getattr(instance, "worker_id", None) == self._worker.id:
+            return instance
+        servers = getattr(instance, "distributed_servers", None)
+        return next(
+            (
+                member
+                for member in getattr(servers, "subordinate_workers", None) or []
+                if member.worker_id == self._worker.id
+            ),
+            None,
+        )
+
+    def _set_required_accelerators(self, plan: WorkloadPlan) -> None:
+        """Kubernetes may allocate only the GPUs this Worker was assigned."""
+        instance = self._model_instance
+        claim = getattr(instance, "computed_resource_claim", None)
+        if getattr(instance, "role", None) is None and getattr(
+            claim, "non_model_workload", None
+        ):
+            # The recorded CPU-only placement wins even if an old binding
+            # still lists GPU indexes.
+            return
+        pool_claim = self._device_pool_claim()
+        if pool_claim is None and not _is_kubernetes_deployer():
+            return
+        assignment = self._local_gpu_assignment()
+        claim = pool_claim or getattr(assignment, "computed_resource_claim", None)
+        indexes = getattr(assignment, "gpu_indexes", None) or []
+        uuids = (claim.gpu_uuids if claim else None) or {}
+        annotations = dict(plan.annotations or {})
+        allowed = getattr(claim, "operator_gpu_allowlist", None)
+        if pool_claim is None and allowed is not None:
+            if indexes:
+                uuids = {
+                    index: uuids.get(index) or allowed.get(index) for index in indexes
+                }
+            else:
+                if len(allowed) < max(1, len(claim.vram or {})):
+                    raise RuntimeError(
+                        "Not enough GPUs in the operator allocation allowlist."
+                    )
+                indexes = list(allowed)
+                uuids = allowed
+            annotations.pop("device.gpustack.ai/accelerator.preferred-index", None)
+        if pool_claim or (indexes and all(uuids.get(index) for index in indexes)):
+            selected = uuids.values() if pool_claim else (uuids[i] for i in indexes)
+            annotations.pop(REQUIRED_ACCELERATOR_INDEX, None)
+            annotations[REQUIRED_ACCELERATOR_ANNOTATION] = ",".join(sorted(selected))
+        elif indexes:
+            annotations.pop(REQUIRED_ACCELERATOR_ANNOTATION, None)
+            annotations[REQUIRED_ACCELERATOR_INDEX] = ",".join(
+                map(str, sorted(indexes))
+            )
+        else:
+            return
+        plan.annotations = annotations
+
+    def _verify_local_pool_devices(self) -> None:
+        if not getattr(getattr(self, "_model", None), "resource_pool_id", None):
+            return
+        assignment = self._local_gpu_assignment()
+        claim = getattr(assignment, "computed_resource_claim", None)
+        if getattr(claim, "device_pool", None) is not None:
+            return
+        if obstacle := gpu_memory.placement_obstacle(
+            claim, getattr(assignment, "gpu_indexes", None) or []
+        ):
+            raise RuntimeError(obstacle)
+
+    def _device_pool_claim(self) -> Optional[ComputedResourceClaim]:
+        """The claim of a replica whose GPU the operator hands out of a pool."""
+        instance = getattr(self, "_model_instance", None)
+        claim = getattr(instance, "computed_resource_claim", None)
+        if getattr(claim, "device_pool", None) is None:
+            return None
+        if not claim.gpu_uuids or not all(claim.gpu_uuids.values()):
+            raise RuntimeError(
+                "The GPU of a resource pool is not known by its UUID: refusing to "
+                "deploy without naming it."
+            )
+        return claim
 
     def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
         """Return healthy GPU indexes of the instance's GPU type when any matching
