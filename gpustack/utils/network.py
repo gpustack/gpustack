@@ -645,7 +645,11 @@ def check_registry_reachable(address: str) -> bool:
     """Accept a successful registry ping or a Registry V2 auth challenge."""
     try:
         resp = requests.get(f"{address}/v2/", timeout=3)
-    except requests.RequestException:
+    except Exception:
+        # Registry discovery is optional at startup, even with an invalid CA bundle.
+        return False
+    media_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if media_type == "text/html":
         return False
     return resp.status_code == 200 or (
         resp.status_code == 401 and bool(resp.headers.get("WWW-Authenticate"))

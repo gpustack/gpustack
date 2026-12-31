@@ -93,7 +93,7 @@ def registry_get(monkeypatch):
 
 
 def _registry_response(status):
-    if isinstance(status, requests.RequestException):
+    if isinstance(status, Exception):
         return status
     response = requests.Response()
     response.status_code = status
@@ -110,6 +110,7 @@ def _registry_response(status):
         (None, [200], None),
         (None, [401], None),
         (None, [requests.Timeout(), 200], "quay.nju.edu.cn"),
+        (None, [OSError("Invalid CA bundle path")] * 3, None),
         ("", [403, 200], "quay.nju.edu.cn"),
         (None, [429, 403, 401], "quay.io"),
         (None, [503, 429, 200], "quay.io"),
@@ -132,7 +133,21 @@ def test_registry_without_auth_challenge_is_skipped(registry_get):
     registry_get.side_effect = [
         requests.Timeout(),
         Mock(status_code=401, headers={}),
-        Mock(status_code=200),
+        _registry_response(200),
     ]
 
     assert registration.determine_default_registry() == "quay.io"
+
+
+def test_registry_skips_html_maintenance_page(registry_get):
+    maintenance = _registry_response(200)
+    maintenance.headers["Content-Type"] = "Text/HTML; charset=UTF-8"
+    registry_get.side_effect = [
+        requests.Timeout(),
+        maintenance,
+        _registry_response(200),
+    ]
+
+    assert registration.determine_default_registry() == "quay.io"
+    assert registration.determine_default_registry() == "quay.io"
+    assert registry_get.call_count == 3
