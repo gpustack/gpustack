@@ -5,16 +5,18 @@ Checks:
 - PERF-001: Reject opening async_session() / get_async_session() directly inside
   a function that already receives an AsyncSession / SessionDep parameter (can
   exhaust the shared DB connection pool under concurrency).
-- PERF-002: Reject unbounded Worker.all(...) calls without explicit query
-  options in control-plane modules (routes, server, scheduler).
-- PERF-003: Reject synchronous blocking calls (time.sleep, blocking subprocess
+- PERF-002: Reject synchronous blocking calls (time.sleep, blocking subprocess
   invocations, requests.*, urllib.request.urlopen) directly inside async def
-  functions in control-plane modules.
-- PERF-004: Reject ad-hoc register_post_commit_hook("worker", ...) calls outside
-  the centralized WorkerDerivedCache and WorkerService modules.
+  functions in control-plane modules (routes, server, scheduler, api).
+- PERF-003: Reject ad-hoc register_post_commit_hook("worker", ...) calls in
+  gpustack/{routes,server,scheduler}/ outside the centralized
+  WorkerDerivedCache and WorkerService modules (gpustack/exporter/exporter.py
+  maintains its own field-filtered metrics version hook).
 
 Any intentional exception must carry an inline ``# noperf: <reason>`` comment
-on the flagged line.
+on the flagged line. Query-shape invariants (such as avoiding full Worker ORM
+hydration and Worker.status projections) are enforced at runtime in
+tests/server/test_scale_perf_invariants.py.
 """
 
 from __future__ import annotations
@@ -26,13 +28,14 @@ import re
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = ROOT / "gpustack"
 
 NOPERF_RE = re.compile(r"#\s*noperf:\s*\S", re.IGNORECASE)
 
 _CONTROL_PLANE_DIRS = ("routes", "server", "scheduler", "api")
-_WORKER_QUERY_DIRS = ("routes", "server", "scheduler")
+_WORKER_HOOK_DIRS = ("routes", "server", "scheduler")
 _ALLOWED_WORKER_HOOK_FILES = frozenset(
     {
         "gpustack/server/worker_derived_cache.py",
@@ -258,22 +261,7 @@ def _is_session_factory_call(node: ast.Call) -> Optional[str]:
     return None
 
 
-def _check_perf_002(node: ast.Call, rel_path: str) -> Optional[Tuple[int, str]]:
-    if _dotted_name(node.func) != "Worker.all":
-        return None
-    has_options = any(kw.arg == "options" for kw in node.keywords)
-    if has_options:
-        return None
-    return (
-        node.lineno,
-        f"{rel_path}:{node.lineno}: PERF-002: unbounded Worker.all() without "
-        "options= hydrates Worker.status for the entire fleet; pass explicit "
-        "column projection / defer(Worker.status) or use a raw-SQL / "
-        "WorkerDerivedCache loader",
-    )
-
-
-def _check_perf_004(node: ast.Call, rel_path: str) -> Optional[Tuple[int, str]]:
+def _check_perf_003(node: ast.Call, rel_path: str) -> Optional[Tuple[int, str]]:
     norm = _norm_rel_path(rel_path)
     if any(
         norm == allowed or norm.endswith(f"/{allowed}")
@@ -296,9 +284,9 @@ def _check_perf_004(node: ast.Call, rel_path: str) -> Optional[Tuple[int, str]]:
     ):
         return (
             node.lineno,
-            f"{rel_path}:{node.lineno}: PERF-004: register_post_commit_hook('worker', ...) "
-            "must not be added ad-hoc; use WorkerDerivedCache in "
-            "gpustack/server/worker_derived_cache.py",
+            f"{rel_path}:{node.lineno}: PERF-003: register_post_commit_hook('worker', ...) "
+            "must not be added ad-hoc in routes/server/scheduler; use "
+            "WorkerDerivedCache in gpustack/server/worker_derived_cache.py",
         )
     return None
 
@@ -308,7 +296,7 @@ def _check_call(
     *,
     rel_path: str,
     in_async_fn: bool,
-    in_worker_query_dir: bool,
+    in_worker_hook_dir: bool,
     held_session_params: Set[str],
     fn_name: str,
     aliases: Dict[str, Set[str]],
@@ -327,11 +315,6 @@ def _check_call(
                     "deadlock the shared connection pool under concurrency",
                 )
             )
-    if in_worker_query_dir:
-        for check_fn in (_check_perf_002, _check_perf_004):
-            err = check_fn(node, rel_path)
-            if err is not None:
-                errors.append((err[0], end_lineno, err[1]))
     if in_async_fn:
         blocked = _is_blocking_call(node, aliases)
         if blocked is not None:
@@ -339,11 +322,15 @@ def _check_call(
                 (
                     node.lineno,
                     end_lineno,
-                    f"{rel_path}:{node.lineno}: PERF-003: synchronous blocking "
+                    f"{rel_path}:{node.lineno}: PERF-002: synchronous blocking "
                     f"call {blocked} inside async def {fn_name}() stalls the "
                     "event loop; use async I/O or asyncio.to_thread()",
                 )
             )
+    if in_worker_hook_dir:
+        err = _check_perf_003(node, rel_path)
+        if err is not None:
+            errors.append((err[0], end_lineno, err[1]))
     return errors
 
 
@@ -357,7 +344,7 @@ def check_source(rel_path: str, source: str) -> List[str]:
     if not _in_subdir(rel_path, _CONTROL_PLANE_DIRS):
         return []
 
-    in_worker_query_dir = _in_subdir(rel_path, _WORKER_QUERY_DIRS)
+    in_worker_hook_dir = _in_subdir(rel_path, _WORKER_HOOK_DIRS)
     lines = source.splitlines()
     aliases = _collect_import_aliases(tree)
     raw_errors: List[Tuple[int, Optional[int], str]] = []
@@ -427,7 +414,7 @@ def check_source(rel_path: str, source: str) -> List[str]:
                     node,
                     rel_path=rel_path,
                     in_async_fn=in_async_fn,
-                    in_worker_query_dir=in_worker_query_dir,
+                    in_worker_hook_dir=in_worker_hook_dir,
                     held_session_params=held_session_params,
                     fn_name=fn_name,
                     aliases=aliases,

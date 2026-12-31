@@ -57,6 +57,7 @@ from gpustack.server import (
     cluster_accelerators,
     cluster_load,
     dashboard_overview,
+    recipes as recipe_service,
 )
 from gpustack.server.cache import cache
 from gpustack.server.worker_derived_cache import WorkerDerivedCache
@@ -242,18 +243,30 @@ def _assert_no_full_orm_worker_select(queries: List[str]) -> None:
         "cluster_vendors",
         "gpu_devices",
         "inference_backend",
+        "recipes_hardware_summary",
+        "cluster_topology",
         "scheduler_light_summaries",
     ],
 )
 async def test_hot_worker_loaders_are_o1_queries_and_zero_sql_when_warm(
     seeded_fleet_dbs: Tuple[Path, Path],
     loader_name: str,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Hot worker-derived loaders execute O(1) SQL queries independent of fleet
     size, avoid full Worker ORM hydration, and hit 0 worker SQL queries when
     warm at large-fleet scale (N > 100)."""
     small_db, large_db = seeded_fleet_dbs
     ctx = _admin_ctx()
+
+    if loader_name == "cluster_topology":
+
+        async def _fake_capacity(_workers):
+            return {}, True
+
+        monkeypatch.setattr(
+            cluster_topology, "_worker_capacity_with_status", _fake_capacity
+        )
 
     async def _invoke(session: AsyncSession) -> None:
         if loader_name == "cluster_load":
@@ -295,6 +308,13 @@ async def test_hot_worker_loaders_are_o1_queries_and_zero_sql_when_warm(
             )
             assert inv is not None
             assert inv.worker_count in (_SMALL_N, _LARGE_N)
+        elif loader_name == "recipes_hardware_summary":
+            summary = await recipe_service.load_cluster_hardware_summary(session, 1)
+            assert summary is not None
+            assert "nvidia" in summary.present_vendors
+        elif loader_name == "cluster_topology":
+            resp = await cluster_topology.get_cluster_topology(session, ctx, 1)
+            assert resp is not None
         elif loader_name == "scheduler_light_summaries":
             rows = await scheduler_mod._load_light_worker_summaries(
                 session,
@@ -305,7 +325,7 @@ async def test_hot_worker_loaders_are_o1_queries_and_zero_sql_when_warm(
     # Cold run on N=40.
     await cache.clear()
     async with _tracked_engine(small_db) as (small_engine, small_queries):
-        async with AsyncSession(small_engine) as session:
+        async with AsyncSession(small_engine, expire_on_commit=False) as session:
             await _invoke(session)
     small_selects = _select_queries(small_queries)
     _assert_no_full_orm_worker_select(small_queries)
@@ -313,12 +333,12 @@ async def test_hot_worker_loaders_are_o1_queries_and_zero_sql_when_warm(
     # Cold + warm runs on N=200 sharing the same engine (as in production).
     await cache.clear()
     async with _tracked_engine(large_db) as (large_engine, large_queries):
-        async with AsyncSession(large_engine) as session:
+        async with AsyncSession(large_engine, expire_on_commit=False) as session:
             await _invoke(session)
         large_cold_queries = list(large_queries)
         large_queries.clear()
 
-        async with AsyncSession(large_engine) as session:
+        async with AsyncSession(large_engine, expire_on_commit=False) as session:
             await _invoke(session)
         large_warm_queries = list(large_queries)
 
@@ -332,6 +352,63 @@ async def test_hot_worker_loaders_are_o1_queries_and_zero_sql_when_warm(
     # Warm run on N=200 must issue 0 worker SQL queries.
     assert _worker_select_queries(large_warm_queries) == [], (
         f"{loader_name}: warm large-fleet cache still queried workers table: "
+        f"{_worker_select_queries(large_warm_queries)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_evaluator_load_workers_is_o1_and_zero_sql_when_warm(
+    seeded_fleet_dbs: Tuple[Path, Path],
+):
+    """Evaluation worker loading must keep O(1) SQL count across fleet sizes
+    and hit 0 workers SQL queries once light summaries and WorkerService caches
+    are warm (catching regressions back to unbounded Worker.all_by_fields)."""
+    small_db, large_db = seeded_fleet_dbs
+
+    async def _run(session: AsyncSession) -> List[Worker]:
+        return await evaluator._load_evaluation_workers(
+            session,
+            fields={"deleted_at": None},
+            extra_conditions=[],
+            worker_conditions=None,
+            visible_clusters=None,
+        )
+
+    await cache.clear()
+    async with _tracked_engine(small_db) as (small_engine, small_queries):
+        async with AsyncSession(small_engine, expire_on_commit=False) as session:
+            small_workers = await _run(session)
+    assert len(small_workers) == _SMALL_N
+
+    await cache.clear()
+    async with _tracked_engine(large_db) as (large_engine, large_queries):
+        async with AsyncSession(large_engine, expire_on_commit=False) as session:
+            large_workers = await _run(session)
+        assert len(large_workers) == _LARGE_N
+        large_cold_queries = list(large_queries)
+        large_queries.clear()
+
+        # On SQLite/MySQL the first call's light-summary SELECT opens a
+        # transaction so hydration skips writing to WorkerService's cache;
+        # the second call hits the warm light-summary cache (no prior SELECT)
+        # and populates WorkerService's cache cleanly.
+        async with AsyncSession(large_engine, expire_on_commit=False) as session:
+            hydrated_workers = await _run(session)
+        assert len(hydrated_workers) == _LARGE_N
+        large_queries.clear()
+
+        # Once both light-summary and WorkerService caches are warm,
+        # _load_evaluation_workers must issue zero SQL queries on workers.
+        async with AsyncSession(large_engine, expire_on_commit=False) as session:
+            warm_workers = await _run(session)
+        assert len(warm_workers) == _LARGE_N
+        large_warm_queries = list(large_queries)
+
+    assert len(_select_queries(large_cold_queries)) == len(
+        _select_queries(small_queries)
+    )
+    assert _worker_select_queries(large_warm_queries) == [], (
+        "Warm _load_evaluation_workers still queried workers table: "
         f"{_worker_select_queries(large_warm_queries)}"
     )
 

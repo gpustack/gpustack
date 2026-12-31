@@ -32,48 +32,41 @@ from hack import check_perf_guardrails
             "PERF-001",
         ),
         (
-            "gpustack/routes/workers.py",
-            "async def list_all(session):\n" "    return await Worker.all(session)\n",
+            "gpustack/scheduler/scheduler.py",
+            "import time\nasync def schedule():\n    time.sleep(1)\n",
             "PERF-002",
         ),
         (
-            "gpustack/scheduler/scheduler.py",
-            "import time\n" "async def schedule():\n" "    time.sleep(1)\n",
-            "PERF-003",
-        ),
-        (
             "gpustack/server/controllers.py",
-            "from time import sleep as snooze\n"
-            "async def loop():\n"
-            "    snooze(0.5)\n",
-            "PERF-003",
+            "from time import sleep as snooze\nasync def loop():\n    snooze(0.5)\n",
+            "PERF-002",
         ),
         (
             "gpustack/routes/models.py",
             "import requests\n"
             "async def fetch():\n"
             "    return requests.get('http://example.com')\n",
-            "PERF-003",
+            "PERF-002",
         ),
         (
             "gpustack/server/probe.py",
             "import subprocess\n"
             "async def check():\n"
             "    return subprocess.run(['echo', 'ok'])\n",
-            "PERF-003",
+            "PERF-002",
         ),
         (
             "gpustack/server/probe.py",
             "import urllib.request\n"
             "async def check():\n"
             "    return urllib.request.urlopen('http://example.com')\n",
-            "PERF-003",
+            "PERF-002",
         ),
         (
             "gpustack/server/custom_cache.py",
             "from gpustack.mixins.active_record import register_post_commit_hook\n"
             "register_post_commit_hook('worker', lambda _e: None)\n",
-            "PERF-004",
+            "PERF-003",
         ),
     ],
 )
@@ -103,12 +96,6 @@ def test_check_perf_guardrails_allows_safe_patterns_and_noperf_opt_out():
             "            return bg\n"
             "    return background\n",
         ),
-        # Worker.all with explicit options= is allowed.
-        (
-            "gpustack/server/loader.py",
-            "async def list_light(session):\n"
-            "    return await Worker.all(session, options=[defer(Worker.status)])\n",
-        ),
         # Sync blocking calls inside a nested sync helper (e.g. for asyncio.to_thread)
         # or local variable named 'requests' are allowed.
         (
@@ -130,10 +117,14 @@ def test_check_perf_guardrails_allows_safe_patterns_and_noperf_opt_out():
             "gpustack/server/services.py",
             "register_post_commit_hook('worker', invalidate)\n",
         ),
-        # Non-control-plane modules (e.g. worker runtime) are outside scope.
+        # Non-control-plane modules (e.g. worker runtime, exporter) are outside scope.
         (
             "gpustack/worker/runner.py",
             "import time\nasync def run():\n    time.sleep(1)\n",
+        ),
+        (
+            "gpustack/exporter/exporter.py",
+            "register_post_commit_hook('worker', bump_metrics)\n",
         ),
         # Optional session helper opening async_session() only when session is None.
         (
