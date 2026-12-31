@@ -1178,12 +1178,34 @@ def _sglang_test_engine():
             "pd",
             "vLLM",
             "nvidia",
+            {
+                "image_name": "example/vllm-router:custom",
+                "run_command": "vllm-router --enable-igw",
+            },
+            "dynamic",
+        ),
+        (
+            "vllm-nixl",
+            "pd",
+            "vLLM",
+            "nvidia",
             {"backend_parameters": ["--enable-igw"]},
             "restart",
         ),
         ("vllm-nixl", "epd", "vLLM", "nvidia", {}, "restart"),
         ("vllm-mooncake", "pd", "vLLM", "nvidia", {}, "restart"),
         ("vllm-ascend-mooncake", "pd", "vLLM", "ascend", {}, "dynamic"),
+        (
+            "vllm-ascend-mooncake",
+            "pd",
+            "vLLM",
+            "ascend",
+            {
+                "image_name": "example/vllm-router:custom",
+                "run_command": "vllm-router --enable-igw",
+            },
+            "dynamic",
+        ),
         ("vllm-ascend-mooncake", "epd", "vLLM", "ascend", {}, "restart"),
         (
             "custom",
@@ -1280,7 +1302,7 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
 
     from gpustack.routes import models as model_routes
     from gpustack.schemas.common import PaginatedList, Pagination
-    from gpustack.schemas.model_revisions import ModelRevision
+    from gpustack.schemas.model_revisions import ModelRevision, PDExecutionConfig
     from gpustack.schemas.models import (
         DisaggregationSpec,
         Model,
@@ -1293,6 +1315,8 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
     from gpustack.server.model_revisions import list_pd_revision_summaries
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from gpustack.server.pd.router_membership import membership_policy
+    from gpustack.worker.pd_execution import project_pd_execution_model
 
     now = datetime.now(timezone.utc)
     sglang_roles = [
@@ -1473,7 +1497,72 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                 backend="vLLM",
                 replicas=1,
             )
-            all_models = [bound, starting, legacy, stopped, suppressed, corrupt, plain]
+            stale_rev1_roles = [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(
+                    name="router",
+                    default_suppressions=RoleDefaultSuppressions(
+                        backend_parameters=["--enable-igw"]
+                    ),
+                ),
+            ]
+            stale_rev2_roles = [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode"),
+                RoleSpec(name="router"),
+            ]
+            stale_rev1_draft = ModelPublic(
+                id=8,
+                name="vllm-stale-running",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="vLLM",
+                image_name="example/engine:release",
+                disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="pd"),
+                roles=stale_rev1_roles,
+                created_at=now,
+                updated_at=now,
+            )
+            stale_rev1_plan = resolve_pd_deployment(
+                stale_rev1_draft,
+                {"nvidia"},
+                {},
+                {},
+                router_platforms={"linux/amd64"},
+            ).plan
+            assert stale_rev1_plan is not None
+            stale_rev2_plan = resolve_pd_deployment(
+                stale_rev1_draft.model_copy(update={"roles": stale_rev2_roles}),
+                {"nvidia"},
+                {},
+                {},
+                router_platforms={"linux/amd64"},
+            ).plan
+            assert stale_rev2_plan is not None
+            stale_running = Model(
+                id=8,
+                name="vllm-stale-running",
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/model",
+                backend="vLLM",
+                image_name="example/engine:release",
+                replicas=1,
+                disaggregation=DisaggregationSpec(mode="vllm-nixl", topology="pd"),
+                roles=stale_rev2_roles,
+                pd_revision_state=PDRevisionState(running_revision_id=80),
+            )
+            stale_rev1_spec = stale_rev1_draft.model_dump(mode="json")
+            all_models = [
+                bound,
+                starting,
+                legacy,
+                stopped,
+                suppressed,
+                corrupt,
+                plain,
+                stale_running,
+            ]
             session.add_all(
                 [
                     *all_models,
@@ -1518,7 +1607,28 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                         model_id=6,
                         revision=1,
                         spec={},
-                        plan={"invalid": True},
+                        plan={
+                            "invalid": True,
+                            "roles": {"router": {"env": {"TOKEN": "super-secret-val"}}},
+                        },
+                    ),
+                    ModelRevision(
+                        id=80,
+                        model_id=8,
+                        revision=1,
+                        spec=stale_rev1_spec,
+                        plan=stale_rev1_plan.model_dump(mode="json"),
+                    ),
+                    ModelRevision(
+                        id=81,
+                        model_id=8,
+                        revision=2,
+                        spec={
+                            "roles": [
+                                r.model_dump(mode="json") for r in stale_rev2_roles
+                            ]
+                        },
+                        plan=stale_rev2_plan.model_dump(mode="json"),
                     ),
                 ]
             )
@@ -1530,8 +1640,8 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
             def count_queries(_, __, statement, *args):
                 queries.append(statement)
 
-            _, statuses, active_plans = await list_pd_revision_summaries(
-                session, all_models
+            _, statuses, active_plans, active_specs = await list_pd_revision_summaries(
+                session, [bound, starting, legacy, stopped, suppressed, corrupt, plain]
             )
             assert len(queries) == 2
             assert "model_revisions.spec" not in " ".join(queries)
@@ -1539,6 +1649,10 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
             assert active_plans[1] == sglang_plan.model_dump(mode="json")
             assert active_plans[2] == epd_plan.model_dump(mode="json")
             assert active_plans[4] == sglang_plan.model_dump(mode="json")
+            assert active_specs == {}
+
+            _, _, _, stale_specs = await list_pd_revision_summaries(session, all_models)
+            assert set(stale_specs) == {8}
 
             ctx = SimpleNamespace(
                 is_admin=True,
@@ -1599,9 +1713,11 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
             assert by_id[3].pd_membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
             assert by_id[4].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
             assert by_id[5].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
-            assert by_id[6].pd_membership_update == PDRouterMembershipUpdateEnum.DYNAMIC
+            assert by_id[6].pd_membership_update is None
             assert by_id[7].pd_membership_update is None
+            assert by_id[8].pd_membership_update == PDRouterMembershipUpdateEnum.RESTART
             assert "Invalid persisted PD plan for model 6" in caplog.text
+            assert "super-secret-val" not in caplog.text
 
             async def one_by_id(sess, model_id, **_kwargs):
                 return await sess.get(Model, model_id)
@@ -1621,6 +1737,17 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
             suppressed_detail = await model_routes.get_model(session, ctx, 5)
             corrupt_detail = await model_routes.get_model(session, ctx, 6)
             plain_detail = await model_routes.get_model(session, ctx, 7)
+            stale_detail = await model_routes.get_model(session, ctx, 8)
+            stale_runtime = membership_policy(
+                project_pd_execution_model(
+                    ModelPublic.model_validate(stale_running),
+                    PDExecutionConfig(
+                        revision=1,
+                        spec=stale_rev1_spec,
+                        plan=stale_rev1_plan,
+                    ),
+                )
+            )
 
             assert (
                 bound_detail.pd_membership_update
@@ -1653,10 +1780,11 @@ async def test_model_api_reports_bound_recipe_and_legacy_membership_policy(
                 suppressed_detail.pd_running_plan.membership_update
                 == PDRouterMembershipUpdateEnum.RESTART
             )
-            assert (
-                corrupt_detail.pd_membership_update
-                == PDRouterMembershipUpdateEnum.DYNAMIC
-            )
+            assert corrupt_detail.pd_membership_update is None
             assert plain_detail.pd_membership_update is None
+            assert stale_runtime == PDRouterMembershipUpdateEnum.RESTART
+            assert stale_detail.pd_membership_update == stale_runtime
+            assert stale_detail.pd_running_plan.membership_update == stale_runtime
+            assert by_id[8].pd_membership_update == stale_runtime
     finally:
         await engine.dispose()

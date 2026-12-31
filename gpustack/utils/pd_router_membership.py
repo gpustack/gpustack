@@ -193,6 +193,18 @@ def startup_router_tracks_encoder(
     return bool(peers and "encoder" in peers.required_roles)
 
 
+def _has_dynamic_override(mode: PDMode, overridden: set[str]) -> bool:
+    """Return True when overridden flags disable dynamic membership registration."""
+    return bool(
+        overridden.intersection(
+            [
+                *mode.router.platform_owned_flags,
+                *mode.router.membership_api.requires_args,
+            ]
+        )
+    )
+
+
 def membership_update_policy(
     model: "Model", mode: Optional[PDMode]
 ) -> PDRouterMembershipUpdateEnum:
@@ -214,12 +226,7 @@ def membership_update_policy(
     if mode.router.membership_update == PDRouterMembershipUpdateEnum.DYNAMIC:
         from gpustack.validation.pd.effective import overridden_parameters
 
-        if overridden_parameters(router).intersection(
-            [
-                *mode.router.platform_owned_flags,
-                *mode.router.membership_api.requires_args,
-            ]
-        ):
+        if _has_dynamic_override(mode, overridden_parameters(router)):
             return PDRouterMembershipUpdateEnum.RESTART
     return mode.router.membership_update
 
@@ -261,20 +268,6 @@ def plan_membership_update_policy(
             )
             if flag
         }
-        required_flags = {
-            flag
-            for flag, _ in argument_groups(
-                executable.required_args or [], tokenized=True
-            )
-            if flag
-        }
-        restricted = [
-            *mode.router.platform_owned_flags,
-            *mode.router.membership_api.requires_args,
-        ]
-        if overridden.intersection(restricted) or any(
-            flag not in required_flags
-            for flag in mode.router.membership_api.requires_args
-        ):
+        if _has_dynamic_override(mode, overridden):
             return PDRouterMembershipUpdateEnum.RESTART
     return mode.router.membership_update

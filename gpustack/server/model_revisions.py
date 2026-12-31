@@ -384,7 +384,19 @@ async def pd_revision_has_live_members(
     return (await session.exec(statement)).first() is not None
 
 
-def _router_role_from_spec(spec: Optional[Dict[str, Any]]) -> Optional[RoleSpec]:
+def _validation_error_summary(exc: ValidationError) -> list[tuple[tuple, str]]:
+    """Return error locations and types without raw input values or secrets."""
+    return [
+        (err["loc"], err["type"])
+        for err in exc.errors(
+            include_input=False, include_url=False, include_context=False
+        )
+    ]
+
+
+def _router_role_from_spec(
+    spec: Optional[Dict[str, Any]], *, model_id: Optional[int] = None
+) -> Optional[RoleSpec]:
     """Extract the router RoleSpec from a persisted revision spec when valid."""
     if not isinstance(spec, dict):
         return None
@@ -395,7 +407,12 @@ def _router_role_from_spec(spec: Optional[Dict[str, Any]]) -> Optional[RoleSpec]
         elif isinstance(entry, dict) and entry.get("name") == "router":
             try:
                 return RoleSpec.model_validate(entry)
-            except ValidationError:
+            except ValidationError as exc:
+                logger.warning(
+                    "Invalid persisted PD router role for model %s: %s",
+                    model_id,
+                    _validation_error_summary(exc),
+                )
                 return None
     return None
 
@@ -458,24 +475,23 @@ def model_pd_membership_update(
             plan = PDDeploymentPlan.model_validate(plan_data)
         except ValidationError as exc:
             logger.warning(
-                "Invalid persisted PD plan for model %s; falling back to mode-level "
-                "membership policy",
+                "Invalid persisted PD plan for model %s: %s",
                 getattr(model, "id", None),
-                exc_info=exc,
+                _validation_error_summary(exc),
             )
-        else:
-            from gpustack.utils.pd_router_membership import (
-                plan_membership_update_policy,
-            )
+            return None
+        from gpustack.utils.pd_router_membership import (
+            plan_membership_update_policy,
+        )
 
-            effective_router_role = router_role
-            if effective_router_role is None and spec is not None:
-                effective_router_role = _router_role_from_spec(spec)
-            if effective_router_role is None and use_model_router_role:
-                effective_router_role = find_role(model, "router")
-            return plan_membership_update_policy(
-                plan, router_role=effective_router_role
+        effective_router_role = router_role
+        if effective_router_role is None and spec is not None:
+            effective_router_role = _router_role_from_spec(
+                spec, model_id=getattr(model, "id", None)
             )
+        if effective_router_role is None and use_model_router_role:
+            effective_router_role = find_role(model, "router")
+        return plan_membership_update_policy(plan, router_role=effective_router_role)
     from gpustack.server.pd.router_membership import membership_policy
 
     return membership_policy(model)
@@ -536,13 +552,14 @@ async def _load_pd_revision_rows(
     Dict[int, ModelRevision],
     Dict[int, PDRevisionStatus],
     Dict[int, Optional[Dict[str, Any]]],
+    Dict[int, Optional[Dict[str, Any]]],
 ]:
-    """Load revision status (and optionally active plans) in two queries."""
+    """Load revision status (and optionally active plans/specs) for a model page."""
     by_model = {
         model.id: model for model in models if model.pd_revision_state is not None
     }
     if not by_model:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     model_ids = list(by_model)
     latest = (
         select(
@@ -601,27 +618,46 @@ async def _load_pd_revision_rows(
         for model_id, model in by_model.items()
     }
     active_plans: Dict[int, Optional[Dict[str, Any]]] = {}
+    active_specs: Dict[int, Optional[Dict[str, Any]]] = {}
     if include_protected_plans:
+        stale_active_by_model: Dict[int, int] = {}
         for model_id, model in by_model.items():
             state = model.pd_revision_state
+            head = heads.get(model_id)
             active_id = (
                 state.running_revision_id
                 or state.target_revision_id
-                or (heads[model_id].id if model_id in heads else None)
+                or (head.id if head is not None else None)
             )
             active_plans[model_id] = (
                 plans_by_revision.get((model_id, active_id))
                 if active_id is not None
                 else None
             )
-    return heads, statuses, active_plans
+            if active_id is not None and (head is None or active_id != head.id):
+                stale_active_by_model[model_id] = active_id
+        if stale_active_by_model:
+            stale_rows = await session.exec(
+                select(
+                    ModelRevision.model_id,
+                    ModelRevision.id,
+                    ModelRevision.spec,
+                ).where(
+                    ModelRevision.model_id.in_(list(stale_active_by_model)),
+                    ModelRevision.id.in_(set(stale_active_by_model.values())),
+                )
+            )
+            spec_by_revision = {(row[0], row[1]): row[2] for row in stale_rows.all()}
+            for model_id, revision_id in stale_active_by_model.items():
+                active_specs[model_id] = spec_by_revision.get((model_id, revision_id))
+    return heads, statuses, active_plans, active_specs
 
 
 async def list_pd_revision_status(
     session: AsyncSession, models: Sequence[Model]
 ) -> tuple[Dict[int, ModelRevision], Dict[int, PDRevisionStatus]]:
     """Load revision status for the already-authorized page in two queries."""
-    heads, statuses, _ = await _load_pd_revision_rows(session, models)
+    heads, statuses, _, _ = await _load_pd_revision_rows(session, models)
     return heads, statuses
 
 
@@ -631,8 +667,9 @@ async def list_pd_revision_summaries(
     Dict[int, ModelRevision],
     Dict[int, PDRevisionStatus],
     Dict[int, Optional[Dict[str, Any]]],
+    Dict[int, Optional[Dict[str, Any]]],
 ]:
-    """Load revision status and active bound plans for a model page in two queries."""
+    """Load revision status, active plans, and non-head active specs for a model page."""
     return await _load_pd_revision_rows(session, models, include_protected_plans=True)
 
 

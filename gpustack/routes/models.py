@@ -364,7 +364,7 @@ async def get_models(
         )
         if not include_pd_status:
             return result
-        heads, statuses, active_plans = await list_pd_revision_summaries(
+        heads, statuses, active_plans, active_specs = await list_pd_revision_summaries(
             session, result.items
         )
         rows = []
@@ -383,6 +383,7 @@ async def get_models(
             row.pd_membership_update = model_pd_membership_update(
                 row,
                 active_plans.get(model.id),
+                spec=active_specs.get(model.id),
                 use_model_router_role=use_model_router_role,
             )
             rows.append(row)
