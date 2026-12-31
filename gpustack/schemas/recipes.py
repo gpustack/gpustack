@@ -33,6 +33,7 @@ from gpustack.schemas.common import ListParams
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.model_sets import ModelSpec, SizeUnit
 from gpustack.schemas.models import (
+    BackendEnum,
     ModelSource,
     RoleDefaultSuppressions,
     RoleNameEnum,
@@ -209,6 +210,8 @@ class RecipeRole(RecipeEnvironment):
     replicas: int = Field(default=1, ge=1)
     backend: Optional[str] = None
     backend_version: Optional[str] = None
+    image_name: Optional[str] = None
+    run_command: Optional[str] = None
     backend_parameters: List[str] = Field(default_factory=list)
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     resources: Optional[RoleResources] = None
@@ -354,6 +357,17 @@ class RecipeVariant(RecipeEnvironment):
         return RecipeDeployment.model_validate(value).model_dump(
             mode="json", exclude_unset=True
         )
+
+    @model_validator(mode="after")
+    def _validate_custom_backend(self) -> "RecipeVariant":
+        if self.backend == BackendEnum.CUSTOM.value:
+            image_name = (self.deployment.get("image_name") or "").strip()
+            run_command = (self.deployment.get("run_command") or "").strip()
+            if not image_name:
+                raise ValueError("Custom backend requires image_name in deployment.")
+            if not run_command:
+                raise ValueError("Custom backend requires run_command in deployment.")
+        return self
 
     def model_source(self) -> ModelSource:
         if self.source == SourceEnum.MODEL_SCOPE:

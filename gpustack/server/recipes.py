@@ -2808,11 +2808,14 @@ def _speculative(
 
 
 def _role_settings(role: RecipeRole) -> Dict[str, Any]:
-    return role.model_dump(
+    rendered = role.model_dump(
         mode="json",
         exclude={"gpu_count", "worker_count", "env", "backend_parameters"},
         exclude_none=True,
     )
+    if rendered.get("image_name"):
+        rendered.pop("backend_version", None)
+    return rendered
 
 
 def _disaggregated_roles(
@@ -2929,7 +2932,7 @@ def render_variant(
         model_source=model,
         quantization=variant.quantization,
         backend=variant.backend,
-        backend_version=backend_version,
+        backend_version=None if fields.get("image_name") else backend_version,
         backend_parameters=params,
         env=env,
         categories=categories,

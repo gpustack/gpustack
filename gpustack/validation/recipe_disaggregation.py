@@ -47,6 +47,8 @@ def _check_role(role: RecipeRole, pd: RecipeDisaggregation, backend: str) -> Non
         and "kv_event_routing" in pd.features
         and not role.backend
         and not role.backend_version
+        and not role.image_name
+        and not role.run_command
     ):
         raise ValueError("KV Conductor requires managed MindIE-Motor KV Event Routing.")
 
