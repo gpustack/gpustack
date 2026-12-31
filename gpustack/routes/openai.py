@@ -29,6 +29,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.responses import StreamInterrupted, StreamingResponseWithStatusCode
 from gpustack import envs
+from gpustack.exporter.proxy_metrics import count_proxied_request
 from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.observability.tracing import current_inference_span, set_span_error
 from gpustack.routes.model_common import build_category_conditions
@@ -495,14 +496,18 @@ async def proxy_request_by_model(
         proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
         if stream:
             return StreamingResponseWithStatusCode(
-                _stream_response(
-                    worker,
-                    request.method,
-                    path,
-                    headers,
-                    data,
-                    proxy_client,
-                    no_proxy_client,
+                _counted_stream(
+                    model.id,
+                    instance.id,
+                    _stream_response(
+                        worker,
+                        request.method,
+                        path,
+                        headers,
+                        data,
+                        proxy_client,
+                        no_proxy_client,
+                    ),
                 ),
                 media_type="text/event-stream",
             )
@@ -512,20 +517,21 @@ async def proxy_request_by_model(
             # malformed body) carries the status and message the caller needs,
             # and raising would flatten every 4xx into the 503 below. The
             # streaming branch forwards the same statuses for the same reason.
-            result = await _request_until_disconnect(
-                request,
-                request_to_worker(
-                    worker=worker,
-                    method=request.method,
-                    path=path,
-                    proxy_client=proxy_client,
-                    no_proxy_client=no_proxy_client,
-                    data=data,
-                    headers=headers,
-                    timeout=_proxy_timeout(),
-                    raise_on_error=False,
-                ),
-            )
+            with count_proxied_request(model.id, instance.id):
+                result = await _request_until_disconnect(
+                    request,
+                    request_to_worker(
+                        worker=worker,
+                        method=request.method,
+                        path=path,
+                        proxy_client=proxy_client,
+                        no_proxy_client=no_proxy_client,
+                        data=data,
+                        headers=headers,
+                        timeout=_proxy_timeout(),
+                        raise_on_error=False,
+                    ),
+                )
             return _worker_response(result)
     except HTTPException as exc:
         raise OpenAIAPIException(
@@ -775,6 +781,18 @@ def _prepare_proxy_request(
         headers["Content-Type"] = "application/json"
 
     return headers, data
+
+
+async def _counted_stream(
+    model_id: int,
+    instance_id: int,
+    stream: AsyncGenerator[Tuple[Union[bytes, str], Dict[str, str], int], None],
+) -> AsyncGenerator[Tuple[Union[bytes, str], Dict[str, str], int], None]:
+    """Count a streamed request until its last chunk or the client's departure."""
+    with count_proxied_request(model_id, instance_id):
+        async with aclosing(stream) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
 
 async def _stream_response(

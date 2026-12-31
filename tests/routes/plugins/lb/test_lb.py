@@ -286,6 +286,13 @@ class TestBuildCandidate:
         assert candidate["targetId"] == "2"
         assert candidate["maxRunningRequests"] == 8
 
+    def test_the_deployment_is_named_only_for_model_targets(self):
+        cluster = "outbound|80||model-7-1.static"
+        named = _build_candidate(cluster, 2, "instance", "m", None, None, model_id=7)
+        assert named["modelId"] == "7"
+        provider = _build_candidate(cluster, 2, "provider", "m", None, None)
+        assert "modelId" not in provider
+
     def test_cluster_name_uses_the_registrys_real_port(self):
         from types import SimpleNamespace
 
@@ -660,6 +667,7 @@ class TestRenderRoute:
             "cluster": expected,
             "targetId": "2",
             "kind": "instance",
+            "modelId": "2",
             "modelName": "qwen3-0.6b",
             "maxRunningRequests": 1,
             "fallback": True,
@@ -2068,6 +2076,7 @@ class TestSyncModelRouteLb:
                 "cluster": "outbound|80||model-2-10.static",
                 "targetId": "2",
                 "kind": "instance",
+                "modelId": "2",
                 "modelName": "qwen3-0.6b",
                 "maxRunningRequests": 1,
                 "fallback": True,
