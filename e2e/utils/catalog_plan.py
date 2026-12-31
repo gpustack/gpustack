@@ -359,6 +359,25 @@ def build_plan(
         }
         for item in supported
     ]
+    # NO_HARDWARE and INCONCLUSIVE cannot become matrix legs, but a diff
+    # that covers only part of the planned coordinates must not report
+    # overall success; aggregate gates on this list. UNSUPPORTED entries
+    # are deliberately excluded by the release matrix and are not gaps.
+    gaps = [
+        {
+            "run_key": item.run_key,
+            "engine": item.engine,
+            "engine_version": item.engine_version,
+            "accelerator": item.accelerator,
+            "accelerator_version": item.accelerator_version,
+            "accelerator_variant": item.accelerator_variant,
+            "platform": item.platform,
+            "status": item.status,
+            "reason": item.reason,
+        }
+        for item in coordinates
+        if item.status in ("NO_HARDWARE", "INCONCLUSIVE")
+    ]
     return {
         "catalog_sha256": catalog_sha256(candidate),
         "runner_package_version": installed_runner_package_version(),
@@ -368,6 +387,7 @@ def build_plan(
         "coordinates": [vars(item) for item in coordinates],
         "matrix": {"include": includes},
         "verifiable": bool(includes),
+        "gaps": gaps,
     }
 
 

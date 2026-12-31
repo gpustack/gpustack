@@ -1,7 +1,9 @@
 name: E2E Runner Release Validation
 
-# Not enabled yet: this workflow is landed for review only. Enable and
-# wire the runner-repo pack notification separately.
+# Triggers: active on merge for both workflow_dispatch (manual dispatch
+# requires repository write access) and repository_dispatch (event type
+# runner-release, sent with a repository-scoped token). Neither runs on
+# fork pull requests. Wiring the runner-repo pack notification is separate.
 #
 # Prerequisites per self-hosted GPU machine (exactly one runner of this
 # workflow per physical box, label matching e2e/release_hardware.yaml):
@@ -73,6 +75,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       verifiable: ${{ steps.plan.outputs.verifiable }}
+      gaps: ${{ steps.plan.outputs.gaps }}
     steps:
       - name: Drop the inherited conda environment
         run: |
@@ -99,10 +102,11 @@ jobs:
         if: env.CATALOG_SHA256 != ''
         run: |
           uv run --no-sync python - <<'EOF'
+          import os
           import sys
           from e2e.utils.catalog_plan import catalog_sha256, packaged_catalog
           actual = catalog_sha256(packaged_catalog())
-          expected = "${{ env.CATALOG_SHA256 }}"
+          expected = os.environ["CATALOG_SHA256"]
           if actual != expected:
               print(f"catalog hash mismatch: expected {expected}, packaged {actual}")
               sys.exit(1)
@@ -123,6 +127,7 @@ jobs:
           uv run --no-sync python -m e2e.utils.catalog_plan plan "${ARGS[@]}"
           echo "matrix=$(jq -c '.matrix' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
           echo "verifiable=$(jq -r '.verifiable' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "gaps=$(jq -c '.gaps' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/plan.json"
         env:
           INPUT_ACCELERATOR_VARIANT: ${{ inputs.accelerator_variant || '' }}
@@ -159,6 +164,22 @@ jobs:
       # that the CI account cannot read; only-managed keeps uv on
       # interpreters it downloads itself.
       UV_PYTHON_PREFERENCE: only-managed
+      # Matrix and dispatch values are free-text inputs that originate
+      # the matrix; they reach the shell through the environment only.
+      # Direct interpolation into run: scripts would let a crafted
+      # dispatch value break out of the quoting on the GPU runner.
+      TARGET_ENGINE: ${{ matrix.engine }}
+      TARGET_ENGINE_VERSION: ${{ matrix.engine_version }}
+      TARGET_ACCELERATOR: ${{ matrix.accelerator }}
+      TARGET_ACCELERATOR_VERSION: ${{ matrix.accelerator_version }}
+      INPUT_ACCELERATOR_VARIANT: ${{ matrix.accelerator_variant || '' }}
+      INPUT_SELECTION: ${{ inputs.selection || '' }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      ROUTE_GPU_TYPE: ${{ matrix.route_gpu_type }}
+      ROUTE_DOCKER_RUNTIME: ${{ matrix.route_docker_runtime }}
+      ROUTE_CACHE_DIR: ${{ matrix.route_cache_dir }}
+      ROUTE_DATA_DIR: ${{ matrix.route_data_dir }}
+      ROUTE_COMPUTE_CAPABILITY: ${{ matrix.route_compute_capability }}
     steps:
       - name: Drop the inherited conda environment
         run: |
@@ -188,9 +209,10 @@ jobs:
         if: env.CATALOG_SHA256 != ''
         run: |
           uv run --no-sync python - <<'EOF'
+          import os
           import sys
           from e2e.utils.catalog_plan import catalog_sha256, packaged_catalog
-          if catalog_sha256(packaged_catalog()) != "${{ env.CATALOG_SHA256 }}":
+          if catalog_sha256(packaged_catalog()) != os.environ["CATALOG_SHA256"]:
               sys.exit(1)
           EOF
       - name: Export the candidate catalog for injection
@@ -202,23 +224,23 @@ jobs:
           ARTIFACTS_DIR: ${{ runner.temp }}/artifacts
         run: |
           echo "ARTIFACTS_DIR=$ARTIFACTS_DIR" >> "$GITHUB_ENV"
-          sed -e "s|__GPU_TYPE__|${{ matrix.route_gpu_type }}|" \
-              -e "s|__DOCKER_RUNTIME__|${{ matrix.route_docker_runtime }}|" \
-              -e "s|__CACHE_DIR__|${{ matrix.route_cache_dir }}|" \
-              -e "s|__DATA_DIR__|${{ matrix.route_data_dir }}|" \
+          sed -e "s|__GPU_TYPE__|${ROUTE_GPU_TYPE}|" \
+              -e "s|__DOCKER_RUNTIME__|${ROUTE_DOCKER_RUNTIME}|" \
+              -e "s|__CACHE_DIR__|${ROUTE_CACHE_DIR}|" \
+              -e "s|__DATA_DIR__|${ROUTE_DATA_DIR}|" \
               -e "s|__ARTIFACTS_DIR__|${ARTIFACTS_DIR}|" \
               e2e/config-release-ci.yaml.example > e2e/config-release-ci.yaml
           test -s e2e/config-release-ci.yaml
-          mkdir -p "${{ matrix.route_cache_dir }}" "${{ matrix.route_data_dir }}"
+          mkdir -p "${ROUTE_CACHE_DIR}" "${ROUTE_DATA_DIR}"
       - name: Preflight the machine
         run: |
           docker info
-          case "${{ matrix.accelerator }}" in
+          case "$TARGET_ACCELERATOR" in
             cuda) nvidia-smi -L ;;
             cann) npu-smi info ;;
             rocm) rocm-smi --showproductname ;;
           esac
-          df -h "${{ matrix.route_cache_dir }}"
+          df -h "$ROUTE_CACHE_DIR"
       - name: Run the release validation
         run: |
           CATALOG_ARGS=()
@@ -227,34 +249,28 @@ jobs:
                           --runner-catalog-sha256 "$CATALOG_SHA256")
           fi
           TARGET_CC=()
-          if [ -n "${{ matrix.route_compute_capability }}" ] && [ "${{ matrix.accelerator }}" = "cuda" ]; then
-            TARGET_CC=(--target-compute-capability "${{ matrix.route_compute_capability }}")
+          if [ -n "$ROUTE_COMPUTE_CAPABILITY" ] && [ "$TARGET_ACCELERATOR" = "cuda" ]; then
+            TARGET_CC=(--target-compute-capability "$ROUTE_COMPUTE_CAPABILITY")
           fi
           TARGET_VARIANT=()
           if [ -n "$INPUT_ACCELERATOR_VARIANT" ]; then
             TARGET_VARIANT=(--target-accelerator-variant "$INPUT_ACCELERATOR_VARIANT")
           fi
           SELECTION="$INPUT_SELECTION"
-          if [ -z "$SELECTION" ]; then SELECTION="runner_release and ${{ matrix.engine }}"; fi
+          if [ -z "$SELECTION" ]; then SELECTION="runner_release and $TARGET_ENGINE"; fi
           uv run --no-sync pytest -c e2e/pytest.ini e2e/tests \
             --release-validation --test-mode deploy \
             --run-id "$RUN_ID" \
             --e2e-config e2e/config-release-ci.yaml \
-            --target-engine ${{ matrix.engine }} \
-            --target-engine-version ${{ matrix.engine_version }} \
-            --target-accelerator ${{ matrix.accelerator }} \
-            --target-accelerator-version ${{ matrix.accelerator_version }} \
-            --target-platform ${{ matrix.platform }} \
+            --target-engine "$TARGET_ENGINE" \
+            --target-engine-version "$TARGET_ENGINE_VERSION" \
+            --target-accelerator "$TARGET_ACCELERATOR" \
+            --target-accelerator-version "$TARGET_ACCELERATOR_VERSION" \
+            --target-platform "$TARGET_PLATFORM" \
             --gpustack-image "$GPUSTACK_IMAGE" \
             "${TARGET_VARIANT[@]}" "${TARGET_CC[@]}" "${CATALOG_ARGS[@]}" \
             --alluredir "$RUNNER_TEMP/allure-results" \
             -m "$SELECTION"
-        env:
-          # Free-text dispatch inputs reach the shell through the
-          # environment only; direct interpolation would let a crafted
-          # value break out of the quoting.
-          INPUT_ACCELERATOR_VARIANT: ${{ matrix.accelerator_variant || '' }}
-          INPUT_SELECTION: ${{ inputs.selection || '' }}
       - name: Render the verdict summary
         if: always()
         run: |
@@ -286,7 +302,7 @@ jobs:
           # random suffix; only the workflow run number survives intact,
           # so filter on that prefix to catch the truncated variants.
           docker ps -aq --filter "name=e2e-release-${GITHUB_RUN_ID}" | xargs -r docker rm -f
-          rm -rf "${{ matrix.route_data_dir }}/${RUN_ID}" || true
+          rm -rf "${ROUTE_DATA_DIR}/${RUN_ID}" || true
 
   aggregate:
     needs: [plan, validate]
@@ -294,11 +310,19 @@ jobs:
     if: always()
     steps:
       - name: Require every planned coordinate to have passed
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          GAPS: ${{ needs.plan.outputs.gaps }}
         run: |
-          echo "plan verifiable: ${{ needs.plan.outputs.verifiable }}"
-          echo "validate result: ${{ needs.validate.result }}"
-          if [ "${{ needs.plan.result }}" != "success" ] \
-             || [ "${{ needs.validate.result }}" != "success" ]; then
-            echo "The release validation did not pass everywhere."
+          echo "validate result: $VALIDATE_RESULT"
+          if [ -n "$GAPS" ] && [ "$GAPS" != "[]" ]; then
+            echo "Planned coordinates without a validation leg (NO_HARDWARE or INCONCLUSIVE):"
+            echo "$GAPS"
+          fi
+          if [ "$PLAN_RESULT" != "success" ] \
+             || [ "$VALIDATE_RESULT" != "success" ] \
+             || { [ -n "$GAPS" ] && [ "$GAPS" != "[]" ]; }; then
+            echo "The release validation did not pass on every planned coordinate."
             exit 1
           fi

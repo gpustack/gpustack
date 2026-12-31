@@ -17,6 +17,7 @@ different chain and keeps working throughout.
 
 import json
 import logging
+import shlex
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -42,6 +43,36 @@ logger = logging.getLogger(__name__)
 # another pass after the watch reconnects before serving resumes.
 PARTITION_EFFECT_TIMEOUT = 420
 RECOVERY_TIMEOUT = 600
+PARTITION_COMMENT = "gpustack-e2e-partition"
+
+
+def _clear_partition_rules(docker_manager: DockerManager) -> None:
+    """Remove every tagged partition rule on the host, best-effort.
+
+    Matching by comment rather than by this run's (host, port) also finds
+    rules left behind by a run whose process was killed before its
+    ``finally`` could delete them.
+    """
+    listing = docker_manager.executor.run(
+        ["iptables", "-S", "OUTPUT"], sudo=True, timeout=30, check=False
+    )
+    if listing.returncode != 0:
+        logger.warning(f"Could not list iptables OUTPUT rules: {listing.stdout}")
+        return
+    for line in listing.stdout.splitlines():
+        tokens = shlex.split(line.strip())
+        if (
+            len(tokens) > 1
+            and tokens[0] == "-A"
+            and "--comment" in tokens
+            and PARTITION_COMMENT in tokens
+        ):
+            docker_manager.executor.run(
+                ["iptables", "-D", *tokens[1:]],
+                sudo=True,
+                timeout=30,
+                check=False,
+            )
 
 
 def _attach_json(data, name: str) -> None:
@@ -80,6 +111,8 @@ class TestNetworkPartitionRecovery:
         port = e2e_config.docker.port or 80
 
         docker_manager.cleanup_all(include_shared=True)
+        _clear_partition_rules(docker_manager)
+        request.addfinalizer(lambda: _clear_partition_rules(docker_manager))
 
         with allure.step("Deploy the split stack"):
             docker_manager.run_server_only(
@@ -156,6 +189,10 @@ class TestNetworkPartitionRecovery:
                 "tcp",
                 "--dport",
                 str(server_port),
+                "-m",
+                "comment",
+                "--comment",
+                PARTITION_COMMENT,
                 "-j",
                 "DROP",
             ],
@@ -179,7 +216,6 @@ class TestNetworkPartitionRecovery:
         server_port = split_stack["server_port"]
         model = split_stack["model"]
 
-        rule_active = False
         try:
             with allure.step("Baseline: the model serves through the gateway"):
                 response = wait_for_model_serving(client, model["name"])
@@ -187,7 +223,6 @@ class TestNetworkPartitionRecovery:
 
             with allure.step("Cut the worker off from the server"):
                 self._iptables(docker_manager, "-I", server_host, server_port)
-                rule_active = True
                 # Heartbeat loss flips the worker to not_ready (sticky
                 # "Heartbeat lost" state); unreachable is reserved for the
                 # server failing the worker's own healthz port. Either
@@ -209,7 +244,6 @@ class TestNetworkPartitionRecovery:
 
             with allure.step("Restore connectivity"):
                 self._iptables(docker_manager, "-D", server_host, server_port)
-                rule_active = False
 
             with allure.step("Worker, instance and serving self-heal"):
                 wait_for_condition(
@@ -226,8 +260,4 @@ class TestNetworkPartitionRecovery:
                 assert response["choices"][0]["message"]["content"]
 
         finally:
-            if rule_active:
-                try:
-                    self._iptables(docker_manager, "-D", server_host, server_port)
-                except Exception as e:
-                    logger.warning(f"Failed to remove the partition rule: {e}")
+            _clear_partition_rules(docker_manager)

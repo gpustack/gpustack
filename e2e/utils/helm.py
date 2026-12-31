@@ -303,6 +303,17 @@ class HelmCluster:
             f"version {chart_version}"
         )
         self.helm(args, timeout=self.config.install_timeout + 300)
+        self.kubectl(
+            [
+                "label",
+                "namespace",
+                self.config.namespace,
+                f"{self.OWNERSHIP_LABEL}=true",
+                "--overwrite",
+            ],
+            timeout=60,
+            check=False,
+        )
 
     def upgrade_release(
         self,
@@ -323,6 +334,8 @@ class HelmCluster:
             chart_version,
             "-n",
             self.config.namespace,
+            "--labels",
+            f"{self.OWNERSHIP_LABEL}=true",
             "--timeout",
             f"{self.config.install_timeout}s",
         ]
@@ -351,11 +364,12 @@ class HelmCluster:
     def cleanup_release(self) -> None:
         """Remove the chart release and every cluster object it left behind.
 
-        A release the suite did not install is refused instead of removed:
-        the default release and namespace match the documented product
-        install, so an unconditional cleanup would delete a real
-        deployment. Suite installs carry the ownership label; leftovers
-        of an aborted suite run keep it, a product install does not.
+        A release or namespace the suite cannot be attributed to is refused
+        instead of removed: the default release and namespace match the
+        documented product install, so an unconditional cleanup would
+        delete a real deployment. Suite installs label both the release and
+        the namespace; leftovers of an aborted suite run keep those labels,
+        and foreign labels or failed listings refuse cleanup.
 
         Best-effort on every object, and non-blocking wherever Kubernetes
         would wait out a finalizer. Survivors of a plain ``helm uninstall``
@@ -454,56 +468,100 @@ class HelmCluster:
         self._wait_namespace_gone(namespace)
 
     def _release_is_ours(self, namespace: str) -> bool:
-        """Whether the release in ``namespace`` belongs to this suite.
+        """Whether the releases and namespace here belong to this suite.
 
-        No release at all — clean cluster, or leftovers already gone —
-        counts as ours: there is nothing to refuse. When the cluster
-        cannot answer at all, cleanup stays best-effort as it always was.
-        But when a release is known to exist and its ownership cannot be
-        determined (the selector listing or its parsing fails), the
-        answer is deliberately No: refusing to remove a possibly-foreign
-        deployment is the safe direction, at the price of a transient
-        helm failure stranding this suite's own leftovers until the next
-        successful run.
+        Cleanup touches namespace-wide and cluster-wide operator objects,
+        so both the configured release and the fixed-name Register Cluster
+        bootstrap release (``gpustack``) are attributed with ``--all``
+        (which includes pending releases). Every ``helm list`` must
+        succeed and parse: a failed or unreadable listing refuses cleanup
+        rather than risking a foreign deployment.
+
+        A release without our ownership label is attributable only when it
+        is the bootstrap release inside a namespace the suite already owns
+        (our server created it via Register Cluster). The namespace itself
+        must either be absent, carry our ownership label, or contain a
+        suite-owned release.
         """
-        release_filter = f"^{self.config.release}$"
-        listing = self.helm(
-            ["list", "-n", namespace, "-f", release_filter, "-o", "json"],
-            timeout=60,
-            check=False,
+        release_filter = (
+            f"^({re.escape(self.config.release)}|" f"{re.escape(BOOTSTRAP_RELEASE)})$"
         )
-        if listing.returncode != 0:
-            logger.warning(
-                f"Could not list release {self.config.release} in {namespace} "
-                f"(exit {listing.returncode}); proceeding best-effort"
-            )
-            return True
-        try:
-            names = json.loads(listing.stdout) or []
-        except ValueError:
-            logger.warning("Unreadable helm list output; proceeding best-effort")
-            return True
-        if not names:
-            return True
+        base_args = ["list", "-n", namespace, "--all", "-f", release_filter]
+        listing = self.helm(base_args + ["-o", "json"], timeout=60, check=False)
         owned = self.helm(
-            [
-                "list",
-                "-n",
-                namespace,
-                "-f",
-                release_filter,
-                "--selector",
-                f"{self.OWNERSHIP_LABEL}=true",
-                "-o",
-                "json",
-            ],
+            base_args + ["--selector", f"{self.OWNERSHIP_LABEL}=true", "-o", "json"],
             timeout=60,
             check=False,
         )
-        try:
-            return bool(json.loads(owned.stdout)) if owned.returncode == 0 else False
-        except ValueError:
+        all_names = self._listed_release_names(listing)
+        owned_names = self._listed_release_names(owned)
+        if all_names is None or owned_names is None:
+            logger.warning(
+                f"Could not attribute helm releases in {namespace} from "
+                "list output; refusing cleanup"
+            )
             return False
+
+        ns_result = self.kubectl(
+            ["get", "namespace", namespace, "-o", "json"],
+            timeout=60,
+            check=False,
+        )
+        namespace_labeled = False
+        namespace_exists = ns_result.returncode == 0
+        if namespace_exists:
+            try:
+                labels = (json.loads(ns_result.stdout) or {}).get("metadata", {}).get(
+                    "labels"
+                ) or {}
+            except ValueError:
+                logger.warning(f"Unreadable namespace {namespace} metadata")
+                return False
+            namespace_labeled = labels.get(self.OWNERSHIP_LABEL) == "true"
+
+        namespace_owned = namespace_labeled or bool(owned_names)
+        if namespace_exists and not namespace_owned:
+            logger.warning(
+                f"Namespace {namespace} exists without suite ownership; "
+                "refusing cleanup"
+            )
+            return False
+        owned_set = set(owned_names)
+        for name in all_names:
+            if name in owned_set:
+                continue
+            if name == BOOTSTRAP_RELEASE and namespace_owned:
+                continue
+            logger.warning(f"Release {name} in {namespace} is not suite-owned")
+            return False
+        return True
+
+    @staticmethod
+    def _listed_release_names(result) -> Optional[List[str]]:
+        if result.returncode != 0:
+            return None
+        try:
+            entries = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if entries is None:
+            return []
+        if not isinstance(entries, list):
+            return None
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                return None
+            names.append(entry["name"])
+        return names
+
+    def _is_our_release_annotation(self, annotations: dict) -> bool:
+        ours = {self.config.release, BOOTSTRAP_RELEASE}
+        return (
+            annotations.get("meta.helm.sh/release-name") in ours
+            and annotations.get("meta.helm.sh/release-namespace")
+            == self.config.namespace
+        )
 
     def _release_annotated_names(self, kind: str) -> List[str]:
         """Names of ``kind`` objects carrying this suite's helm ownership."""
@@ -514,12 +572,12 @@ class HelmCluster:
             items = json.loads(result.stdout).get("items") or []
         except ValueError:
             return []
-        ours = {self.config.release, BOOTSTRAP_RELEASE}
         names = []
         for item in items:
-            annotations = item.get("metadata", {}).get("annotations") or {}
-            if annotations.get("meta.helm.sh/release-name") in ours:
-                name = item.get("metadata", {}).get("name", "")
+            metadata = item.get("metadata", {})
+            annotations = metadata.get("annotations") or {}
+            if self._is_our_release_annotation(annotations):
+                name = metadata.get("name", "")
                 if name:
                     names.append(name)
         return names
@@ -535,12 +593,11 @@ class HelmCluster:
             items = json.loads(result.stdout).get("items") or []
         except ValueError:
             return []
-        ours = {self.config.release, BOOTSTRAP_RELEASE}
         pairs = []
         for item in items:
-            annotations = item.get("metadata", {}).get("annotations") or {}
-            if annotations.get("meta.helm.sh/release-name") in ours:
-                metadata = item.get("metadata", {})
+            metadata = item.get("metadata", {})
+            annotations = metadata.get("annotations") or {}
+            if self._is_our_release_annotation(annotations):
                 name, namespace = metadata.get("name", ""), metadata.get(
                     "namespace", ""
                 )

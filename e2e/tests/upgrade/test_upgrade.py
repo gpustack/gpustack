@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from typing import Callable, Generator, List, Optional
-from datetime import date
+from datetime import date, datetime
 import json
 
 import allure
@@ -1462,6 +1462,21 @@ class TestKubernetesClusterUpgrade:
             with allure.step(
                 "Verify the registered Kubernetes worker survives the upgrade"
             ):
+
+                def _heartbeat(worker):
+                    value = (worker or {}).get("heartbeat_time")
+                    return (
+                        datetime.fromisoformat(value.replace("Z", "+00:00"))
+                        if value
+                        else None
+                    )
+
+                workers = client.list_workers().get("items", [])
+                persisted_worker = next(
+                    (w for w in workers if w.get("id") == env["k8s_worker_id"]),
+                    None,
+                )
+                baseline_hb = _heartbeat(persisted_worker)
                 deadline = time.time() + 600
                 worker = None
                 while time.time() < deadline:
@@ -1470,7 +1485,11 @@ class TestKubernetesClusterUpgrade:
                         (w for w in workers if w.get("id") == env["k8s_worker_id"]),
                         None,
                     )
-                    if worker and worker.get("state") == "ready":
+                    current_hb = _heartbeat(worker)
+                    fresh_heartbeat = current_hb is not None and (
+                        baseline_hb is None or current_hb > baseline_hb
+                    )
+                    if worker and worker.get("state") == "ready" and fresh_heartbeat:
                         break
                     time.sleep(15)
                 assert worker, (
@@ -1480,6 +1499,13 @@ class TestKubernetesClusterUpgrade:
                 assert worker.get("state") == "ready", (
                     f"Kubernetes worker did not return to ready after the "
                     f"upgrade: state={worker.get('state')}"
+                )
+                assert baseline_hb is None or (
+                    _heartbeat(worker) and _heartbeat(worker) > baseline_hb
+                ), (
+                    f"Kubernetes worker has no heartbeat newer than the "
+                    f"upgrade: last={worker.get('heartbeat_time')}, "
+                    f"baseline={persisted_worker and persisted_worker.get('heartbeat_time')}"
                 )
                 assert worker.get("provider") == "Kubernetes", (
                     f"Worker provider changed across the upgrade: "

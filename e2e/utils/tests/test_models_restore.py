@@ -66,3 +66,20 @@ def test_a_model_already_back_at_its_count_is_left_alone():
     assert helper.restore_stopped_models() == []
     # The stop itself, then the manual scale-up; restore added nothing.
     assert client.updates == [(1, {"replicas": 0}), (1, {"replicas": 2})]
+
+
+def test_a_model_stuck_at_zero_after_a_stop_timeout_is_restored(monkeypatch):
+    def raise_timeout(*args, **kwargs):
+        raise TimeoutError("scale-down wait timed out")
+
+    monkeypatch.setattr("e2e.utils.models.wait_for_model_stopped", raise_timeout)
+    client = _StubClient([_running_model(1, 2)])
+    helper = ModelHelper(client)
+
+    assert helper.stop_running_models() == []
+    assert client.models[1]["replicas"] == 0
+
+    restored = helper.restore_stopped_models()
+
+    assert len(restored) == 1
+    assert client.models[1]["replicas"] == 2

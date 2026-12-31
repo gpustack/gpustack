@@ -1602,3 +1602,48 @@ def test_a_fast_answer_inside_the_short_timeout_window_conforms():
         for f in summary["soft_findings"]
         if f["name"].startswith("anomaly") and not f["passed"]
     ]
+
+
+def test_all_invalid_bpoints_make_slo_and_degradation_inconclusive():
+    points = [
+        _bpoint("B0", valid=False),
+        _bpoint("B1", valid=False),
+    ]
+    summary, criteria = _judged(points, hard_gate=True, slo={"slo_p95_ttft_ms": 60.0})
+
+    assert summary["bpoints"]["valid_points"] == 0
+    assert criteria["slo_held"]["passed"] is None
+    assert criteria["no_degradation"]["passed"] is None
+    assert summary["verdict"] == "INCONCLUSIVE"
+
+
+def test_shed_cap_429s_do_not_dilute_the_overload_failure_rate():
+    requests = _segment_requests(overload=900, overload_failures=900) + [
+        _request(
+            SEG_OVERLOAD_AT + (SEG_RECOVERY_AT - SEG_OVERLOAD_AT) * i / 100000,
+            error="capped_429",
+            status=429,
+        )
+        for i in range(100000)
+    ]
+    summary = _segment_summary(requests=requests)
+    criteria = _criteria_of(summary)
+
+    assert criteria["overload_protection"]["value"]["requests"] == 100900
+    assert criteria["overload_protection"]["value"]["admitted"] == 900
+    assert criteria["overload_protection"]["passed"] is False
+    assert summary["verdict"] == "FAIL"
+
+
+def test_missing_recovery_segment_fails_recovery_clean():
+    segments = [s for s in _or_segments() if s["kind"] != "recovery"]
+    requests = [
+        r
+        for r in _segment_requests()
+        if not (SEG_RECOVERY_AT <= r["started_at"] < SEG_END)
+    ]
+    summary = _segment_summary(segments=segments, requests=requests)
+    criteria = _criteria_of(summary)
+
+    assert criteria["recovery_clean"]["passed"] is False
+    assert summary["verdict"] == "FAIL"

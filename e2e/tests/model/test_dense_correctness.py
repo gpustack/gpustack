@@ -23,7 +23,6 @@ The two backend classes are separate release matrix nodeids on purpose
 and each requests only its own session fixture.
 """
 
-import ast
 import json
 import logging
 import re
@@ -35,7 +34,6 @@ from e2e.utils.attach import attach_json
 from e2e.utils.client import GPUStackClient
 from e2e.utils.openai_verify import (
     assert_code_completion,
-    extract_completion_code,
     verify_multi_turn_memory,
 )
 
@@ -46,10 +44,7 @@ MAX_TOKENS = 512  # Qwen3 thinking output precedes every answer.
 SYSTEM_SUFFIX_RULE = "End every reply with the token ZULU-9."
 ISOLATION_SECRET = "MANGO-SECRET-77"
 CODE_FUNCTION = "add_two"
-# The thinking path's deliberation length varies with batching, and 512
-# can be consumed before the answer starts — the truncation is
-# intermittent and engine-independent, so the gated parse case gets its
-# own generous budget instead of relying on luck.
+# Generous budget so the function answer never truncates mid-body.
 CODE_MAX_TOKENS = 2048
 CODE_PROMPT = (
     "Complete this Python function. Reply with only the code, "
@@ -59,9 +54,9 @@ CODE_PROMPT = (
 )
 # Qwen3's template-level soft switch: the chat template injects an empty
 # think block, so the whole token budget goes to the answer instead of
-# deliberation — in thinking mode the model drafts the function in <think>
-# and then echoes only the given skeleton. Observation-only; the gated
-# parse case keeps the default thinking path.
+# deliberation — under greedy decoding the thinking path drafts the
+# function in <think> and then echoes only the given skeleton, which
+# fails the behavioral cases. Both code completion checks use /no_think.
 CODE_PROMPT_NO_THINK = CODE_PROMPT + "\n/no_think"
 
 # Observation verdicts: a failure at this tier is 0.6B model-capability
@@ -272,11 +267,22 @@ def _check_long_output(gpustack_client: GPUStackClient, model: str) -> None:
 
 
 def _check_code_completion(gpustack_client: GPUStackClient, model: str) -> None:
-    with allure.step("Completed function parses and defines the signature"):
+    # Under greedy decoding the thinking prompt deterministically echoes
+    # only the docstring skeleton on the 0.6B model; /no_think completes it.
+    with allure.step("Completed function defines add_two and computes a + 2"):
         answer = _content(
-            _chat(gpustack_client, model, CODE_PROMPT, max_tokens=CODE_MAX_TOKENS)
+            _chat(
+                gpustack_client,
+                model,
+                CODE_PROMPT_NO_THINK,
+                max_tokens=CODE_MAX_TOKENS,
+            )
         )
-        assert_code_completion(answer, CODE_FUNCTION)
+        assert_code_completion(
+            answer,
+            CODE_FUNCTION,
+            cases=[((3,), 5), ((-1,), 1), ((0,), 2), ((100,), 102)],
+        )
 
 
 def _check_session_isolation(gpustack_client: GPUStackClient, model: str) -> None:
@@ -320,18 +326,7 @@ def _check_needle_middle(gpustack_client: GPUStackClient, model: str) -> None:
 def _check_codegen_execution(gpustack_client: GPUStackClient, model: str) -> None:
     """Observation: run the completed function on predefined I/O."""
     answer = _content(_chat(gpustack_client, model, CODE_PROMPT_NO_THINK))
-    code = extract_completion_code(answer, CODE_FUNCTION)
-    assert_code_completion(answer, CODE_FUNCTION)
-
-    tree = ast.parse(code)
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
-    target = next((f for f in functions if f.name == CODE_FUNCTION), None)
-    assert target is not None, f"No {CODE_FUNCTION} definition in {code!r}"
-    module = ast.Module(body=[target], type_ignores=[])
-    namespace: dict = {}
-    exec(compile(module, "<generated>", "exec"), namespace)
-    assert namespace[CODE_FUNCTION](3) == 5
-    assert namespace[CODE_FUNCTION](-1) == 1
+    assert_code_completion(answer, CODE_FUNCTION, cases=[((3,), 5), ((-1,), 1)])
 
 
 def _run_gated_correctness(gpustack_client: GPUStackClient, model: str) -> None:

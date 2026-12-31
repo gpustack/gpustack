@@ -667,3 +667,80 @@ def test_overlong_answered_by_truncation_is_an_observation(tmp_path):
     assert len(content.split()) >= 512
     assert record.error == ""
     assert outcome == "overlong_truncated"
+
+
+class _FakeStreamResponse:
+    status_code = 200
+
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+
+class _StreamClient:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def stream(self, *args, **kwargs):
+        return _FakeStreamResponse(self._lines)
+
+
+@pytest.mark.parametrize(
+    "lines,expected_error",
+    [
+        pytest.param(
+            [
+                'data: {"choices":[{"delta":{"content":"hi"}}]}',
+                'data: {"error":{"message":"engine boom"}}',
+                "data: [DONE]",
+            ],
+            "stream_error",
+            id="content-then-error-then-done",
+        ),
+        pytest.param(
+            [
+                'data: {"choices":[{"delta":{"content":"hi"}}]}',
+                "data: [DONE]",
+            ],
+            "stream_no_finish",
+            id="done-without-finish-reason",
+        ),
+        pytest.param(
+            [
+                'data: {"choices":[{"delta":{"content":"hi"}}]}',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                "data: [DONE]",
+            ],
+            "",
+            id="clean-stream",
+        ),
+    ],
+)
+def test_stream_error_chunk_and_missing_finish_reason_fail(
+    tmp_path, lines, expected_error
+):
+    from e2e.utils.load import EXPECTED_OUTCOMES, request_outcome
+
+    driver, _ = _configured_driver(tmp_path)
+    record = RequestRecord(
+        started_at=time.time(),
+        worker=0,
+        kind="short",
+        stream=True,
+        aborted=False,
+        expected_client_error=False,
+    )
+
+    driver._send_stream(_StreamClient(lines), {}, record)
+
+    assert record.error == expected_error
+    outcome = request_outcome(record.error, "", False, record.finish_reason or "")
+    assert (outcome in EXPECTED_OUTCOMES) == (expected_error == "")

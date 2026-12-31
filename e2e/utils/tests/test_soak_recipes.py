@@ -571,3 +571,19 @@ def test_legacy_spec_marks_itself_managed_by_the_scenario():
 
     assert spec.legacy is True
     assert spec.soak is not None
+
+
+def test_write_resolved_redacts_deployment_env_values(tmp_path):
+    raw = _raw_soak()
+    raw["deployment"] = {"env": {"HF_TOKEN": "hf_supersecretvalue", "FOO": "bar"}}
+    spec = resolve_soak_targets(raw)[0]
+    deployment = describe_deployment(_model(), _instances(), route=None)
+
+    path = write_resolved(tmp_path, spec, deployment, [])
+
+    text = path.read_text(encoding="utf-8")
+    payload = json.loads(text)
+    assert "hf_supersecretvalue" not in text
+    assert '"bar"' not in text
+    env = payload["config"]["deployment"]["env"]
+    assert env == {"HF_TOKEN": "***redacted***", "FOO": "***redacted***"}

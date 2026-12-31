@@ -210,9 +210,17 @@ def _segments_context(
         if kind == DRAIN:
             continue
         entry = by_kind.setdefault(
-            kind, {"requests": 0, "failures": Counter(), "latencies": []}
+            kind,
+            {
+                "requests": 0,
+                "admitted": 0,
+                "failures": Counter(),
+                "latencies": [],
+            },
         )
         entry["requests"] += 1
+        if record.get("error") != "capped_429":
+            entry["admitted"] += 1
         failure = failure_kind(record)
         if failure:
             entry["failures"][failure] += 1
@@ -794,12 +802,17 @@ def _bpoint_criteria(judged: dict, benchmark) -> List[dict]:
             "errored requests inside completed benchmark points",
         )
     ]
+    has_valid = judged["valid_points"] > 0
     if benchmark is not None and benchmark.slo:
         criteria.append(
             _criterion(
                 "slo_held",
-                not judged["slo_violations"],
-                judged["slo_violations"] or {"checked": sorted(SLO_METRIC_KEYS)},
+                (not judged["slo_violations"]) if has_valid else None,
+                judged["slo_violations"]
+                or {
+                    "checked": sorted(SLO_METRIC_KEYS),
+                    "valid_points": judged["valid_points"],
+                },
                 "fixed-point metrics against the recipe's slo_* thresholds",
             )
         )
@@ -807,8 +820,12 @@ def _bpoint_criteria(judged: dict, benchmark) -> List[dict]:
         criteria.append(
             _criterion(
                 "no_degradation",
-                not judged["hard_confirmed"],
-                judged["hard_confirmed"] or {"status": judged["status"]},
+                (not judged["hard_confirmed"]) if has_valid else None,
+                judged["hard_confirmed"]
+                or {
+                    "status": judged["status"],
+                    "valid_points": judged["valid_points"],
+                },
                 "confirmed hard degradation over the benchmark point series",
             )
         )
@@ -929,25 +946,34 @@ def _segment_failure_criteria(
         )
     ]
 
-    overload = by_kind.get(OVERLOAD) or {"requests": 0, "failures": Counter()}
+    # Shed requests answered with the documented cap 429 never reached
+    # the model; counting them in the denominator would let a flood of
+    # shed traffic dilute a 100% failure rate among admitted requests.
+    overload = by_kind.get(OVERLOAD) or {
+        "requests": 0,
+        "admitted": 0,
+        "failures": Counter(),
+    }
+    admitted = overload.get("admitted", 0)
     in_failures = sum(overload["failures"].values())
-    rate = in_failures / overload["requests"] if overload["requests"] else None
+    rate = in_failures / admitted if admitted else None
     criteria.append(
         _criterion(
             "overload_protection",
-            overload["requests"] > 0 and rate <= budget,
+            admitted > 0 and rate <= budget,
             {
                 "requests": overload["requests"],
+                "admitted": admitted,
                 "failures": dict(overload["failures"]),
                 "rate_pct": _rounded(100 * rate, 3) if rate is not None else None,
                 "budget_pct": _rounded(100 * budget, 3),
             },
-            "overload-segment unexpected failure rate against the budget",
+            "overload-segment unexpected failure rate among admitted "
+            "(non-cap-429) requests against the budget",
         )
     )
 
-    if RECOVERY in by_kind:
-        criteria.append(_recovery_criterion(segmented, samples, steady_start))
+    criteria.append(_recovery_criterion(segmented, samples, steady_start))
     return criteria
 
 
@@ -965,7 +991,11 @@ def _recovery_criterion(
     ``restart_count_unchanged`` already.
     """
     by_kind = segmented["by_kind"]
-    recovery = by_kind[RECOVERY]
+    recovery = by_kind.get(RECOVERY) or {
+        "latencies": [],
+        "requests": 0,
+        "failures": Counter(),
+    }
     baseline = by_kind.get(BASELINE) or {"latencies": [], "requests": 0}
 
     failed = recovery["requests"] == 0 or bool(recovery["failures"])

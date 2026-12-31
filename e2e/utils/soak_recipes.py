@@ -665,12 +665,19 @@ def write_resolved(
     fingerprint, same effective config and same mix version, or the runs
     are not comparable.
     """
+    soak_config = asdict(spec.soak)
+    if isinstance(soak_config.get("deployment"), dict):
+        env = soak_config["deployment"].get("env")
+        if isinstance(env, dict):
+            # This file is uploaded as an Allure artifact; env values can
+            # hold tokens or passwords. Keep the keys for comparability.
+            soak_config["deployment"]["env"] = {key: "***redacted***" for key in env}
     payload = {
         "target": spec.name,
         "recipe": spec.recipe,
         "route_name": spec.route_name,
         "mix_version": MIX_VERSION,
-        "config": asdict(spec.soak),
+        "config": soak_config,
         "deployment_fingerprint": deployment_fingerprint(deployment),
         "deployment": deployment,
         "colocated_non_targets": list(colocated),

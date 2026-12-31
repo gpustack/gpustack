@@ -12,7 +12,12 @@ every check is a hard verdict on a protocol obligation or a fixed fact.
 """
 
 import ast
+import copy
+import json
 import re
+import subprocess
+import sys
+from typing import List, Optional, Tuple
 
 import allure
 
@@ -289,18 +294,126 @@ def extract_completion_code(content: str, function_name: str) -> str:
     return content
 
 
-def assert_code_completion(content: str, function_name: str) -> None:
-    """A code answer that defines the asked-for, syntactically valid function."""
-    code = extract_completion_code(content, function_name)
-    assert (
-        f"def {function_name}" in code
-    ), f"Answer defines no function {function_name!r}: {code!r}"
+_SANDBOX_RUNNER = (
+    "import json, sys\n"
+    "payload = json.loads(sys.stdin.read())\n"
+    "namespace = {}\n"
+    "exec(compile(payload['code'], '<generated>', 'exec'), namespace)\n"
+    "fn = namespace[payload['function_name']]\n"
+    "for args, expected in payload['cases']:\n"
+    "    got = fn(*args)\n"
+    "    if got != expected:\n"
+    "        print(f'{args} -> {got!r}, expected {expected!r}', file=sys.stderr)\n"
+    "        sys.exit(1)\n"
+)
+
+
+def _extract_target_module(code: str, function_name: str) -> str:
     try:
-        ast.parse(code)
+        tree = ast.parse(code)
     except SyntaxError as exc:
         raise AssertionError(
             f"Extracted code does not parse ({exc}): {code!r}"
         ) from exc
+    target = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == function_name
+        ),
+        None,
+    )
+    assert target is not None, f"Answer defines no function {function_name!r}: {code!r}"
+
+    body = target.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    assert body and not all(
+        isinstance(node, ast.Pass)
+        or (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is Ellipsis
+        )
+        for node in body
+    ), f"Function {function_name!r} has only an empty or stub body: {code!r}"
+
+    clean = copy.deepcopy(target)
+    clean.decorator_list = []
+    clean.returns = None
+    for arg in list(clean.args.args) + list(clean.args.kwonlyargs):
+        arg.annotation = None
+    if clean.args.vararg is not None:
+        clean.args.vararg.annotation = None
+    if clean.args.kwarg is not None:
+        clean.args.kwarg.annotation = None
+    clean.args.defaults = [
+        d if isinstance(d, ast.Constant) else ast.Constant(value=None)
+        for d in clean.args.defaults
+    ]
+    clean.args.kw_defaults = [
+        d if (d is None or isinstance(d, ast.Constant)) else ast.Constant(value=None)
+        for d in clean.args.kw_defaults
+    ]
+    module = ast.Module(body=[clean], type_ignores=[])
+    return ast.unparse(ast.fix_missing_locations(module))
+
+
+def run_function_cases(
+    module_code: str,
+    function_name: str,
+    cases: List[Tuple[tuple, object]],
+    timeout: float = 10.0,
+) -> None:
+    """Evaluate ``function_name(*args) == expected`` in a timed subprocess.
+
+    Runs under ``python -I`` in a fresh child process with a hard timeout,
+    so model-generated loops or module-level surprises cannot hang or
+    persist on the test runner.
+    """
+    payload = json.dumps(
+        {"code": module_code, "function_name": function_name, "cases": cases}
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _SANDBOX_RUNNER],
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"Function {function_name!r} timed out after {timeout}s on {cases}"
+        ) from exc
+    assert result.returncode == 0, (
+        f"Function {function_name!r} failed cases {cases}: "
+        f"{result.stderr.strip() or result.stdout.strip()}"
+    )
+
+
+def assert_code_completion(
+    content: str,
+    function_name: str,
+    cases: Optional[List[Tuple[tuple, object]]] = None,
+    timeout: float = 10.0,
+) -> None:
+    """A code answer defining a non-stub function, optionally I/O checked.
+
+    Without ``cases`` the judge is purely structural (parseable AST plus a
+    non-empty, non-stub body, which rejects echoing the prompt's docstring
+    skeleton). With ``cases`` the extracted function is also run in a timed
+    subprocess against ``(args, expected)`` pairs, rejecting wrong bodies.
+    """
+    code = extract_completion_code(content, function_name)
+    module_code = _extract_target_module(code, function_name)
+    if cases is not None:
+        run_function_cases(module_code, function_name, cases, timeout=timeout)
 
 
 def verify_completion_answer(

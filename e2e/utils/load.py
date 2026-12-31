@@ -1101,6 +1101,7 @@ class LoadDriver:
         done = False
         first_chunk_at = None
         content = []
+        stream_error = ""
         with client.stream("POST", CHAT_PATH, json=body) as response:
             record.status = response.status_code
             if response.status_code >= 400:
@@ -1118,17 +1119,11 @@ class LoadDriver:
                 if first_chunk_at is None:
                     first_chunk_at = time.time()
                 record.chunks += 1
-                chunk = json.loads(payload)
-                usage = chunk.get("usage")
-                if usage:
-                    record.prompt_tokens = usage.get("prompt_tokens")
-                    record.completion_tokens = usage.get("completion_tokens")
-                for choice in chunk.get("choices", []):
-                    text = (choice.get("delta") or {}).get("content") or ""
-                    if text:
-                        content.append(text)
-                    if choice.get("finish_reason"):
-                        record.finish_reason = choice["finish_reason"]
+                stream_error = self._process_stream_chunk(
+                    json.loads(payload), record, content
+                )
+                if stream_error:
+                    break
                 # Leaving the response block closes the connection, which
                 # is the client abort this request was drawn to perform.
                 if record.aborted and content:
@@ -1138,12 +1133,34 @@ class LoadDriver:
         record.content_chars = sum(len(part) for part in content)
         if record.aborted:
             record.error = "aborted"
+        elif stream_error:
+            record.error = "stream_error"
+            record.error_detail = stream_error
         elif not done:
             record.error = (
                 "stream_broken" if not record.finish_reason else "stream_no_done"
             )
+        elif not record.finish_reason:
+            record.error = "stream_no_finish"
         elif not content and not record.completion_tokens:
             record.error = "empty_response"
+
+    @staticmethod
+    def _process_stream_chunk(chunk: dict, record: RequestRecord, content: list) -> str:
+        """Fold one SSE chunk into the record; return any error detail."""
+        if chunk.get("error"):
+            return json.dumps(chunk["error"], ensure_ascii=False)[:300]
+        usage = chunk.get("usage")
+        if usage:
+            record.prompt_tokens = usage.get("prompt_tokens")
+            record.completion_tokens = usage.get("completion_tokens")
+        for choice in chunk.get("choices") or []:
+            text = (choice.get("delta") or {}).get("content") or ""
+            if text:
+                content.append(text)
+            if choice.get("finish_reason"):
+                record.finish_reason = choice["finish_reason"]
+        return ""
 
     def _record(self, record: RequestRecord) -> str:
         """Count one request's outcome and write it; returns the outcome.

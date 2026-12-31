@@ -941,6 +941,10 @@ def _ensure_shared_server(docker_manager: DockerManager, e2e_config: E2EConfig) 
             f"Deploying shared GPUStack server container: {container_name} "
             f"(data dir: {e2e_config.docker.data_dir})"
         )
+        if e2e_config.release_validation:
+            # A persistent runner keeps a local gpustack/gpustack:dev tag;
+            # release validation must not silently run that cached tag.
+            docker_manager.pull_image()
         docker_manager.run_allinone(
             container_name=container_name,
             bootstrap_password=e2e_config.docker.bootstrap_password,
@@ -1537,45 +1541,50 @@ def cleanup_routes(gpustack_client: GPUStackClient, e2e_config: E2EConfig):
                 logger.warning(f"Failed to cleanup route {route_id}: {e}")
 
 
-@pytest.fixture
-def save_logs_on_failure(
-    request,
-    gpustack_client: GPUStackClient,
-    e2e_config: E2EConfig,
-):
-    """Attach model instance logs to Allure on test failure."""
-    yield
-
-    # A test skipped at collection or setup never enters the call phase,
-    # so rep_call is absent; without the default the teardown would raise
-    # and mask the skip itself.
-    rep_call = getattr(request.node, "rep_call", None)
-    if (
-        e2e_config.test.save_logs_on_failure
-        and rep_call is not None
-        and rep_call.failed
-    ):
+def _attach_model_instance_logs(gpustack_client: GPUStackClient) -> None:
+    """Attach every current model instance's logs to the active test."""
+    instances = gpustack_client.list_model_instances()
+    content = []
+    for instance in instances.get("items", []):
+        instance_name = instance.get("name", "unknown")
+        content.append(f"\n=== Instance {instance['id']} ({instance_name}) ===\n")
         try:
-            instances = gpustack_client.list_model_instances()
-            content = []
-            for instance in instances.get("items", []):
-                instance_name = instance.get('name', 'unknown')
-                content.append(
-                    f"\n=== Instance {instance['id']} ({instance_name}) ===\n"
-                )
-                try:
-                    logs = gpustack_client.get_model_instance_logs(instance["id"])
-                    content.append(logs)
-                except Exception as e:
-                    content.append(f"Failed to get logs: {e}\n")
-
-            allure.attach(
-                "".join(content),
-                name="Model instance logs",
-                attachment_type=allure.attachment_type.TEXT,
-            )
+            logs = gpustack_client.get_model_instance_logs(instance["id"])
+            content.append(logs)
         except Exception as e:
-            logger.warning(f"Failed to attach failure logs: {e}")
+            content.append(f"Failed to get logs: {e}\n")
+
+    allure.attach(
+        "".join(content) or "No model instances were present on the server.",
+        name="Model instance logs",
+        attachment_type=allure.attachment_type.TEXT,
+    )
+
+
+def _maybe_attach_failure_logs(item, rep, e2e_config: E2EConfig) -> None:
+    """Capture instance logs on failure before fixture teardown deletes them.
+
+    Runs from pytest_runtest_makereport: by fixture teardown time the
+    model cleanup fixtures have already removed the instances, and the
+    attachment lands on a fixture container instead of the test result.
+    Only tests using gpustack_client own instances on that server.
+    """
+    try:
+        if (
+            not e2e_config.test.save_logs_on_failure
+            or not rep.failed
+            or rep.when not in ("setup", "call")
+            or getattr(item, "_failure_logs_attached", False)
+            or "gpustack_client" not in (getattr(item, "fixturenames", None) or [])
+        ):
+            return
+        client = (getattr(item, "funcargs", None) or {}).get("gpustack_client")
+        if client is None:
+            return
+        item._failure_logs_attached = True
+        _attach_model_instance_logs(client)
+    except Exception as e:
+        logger.warning(f"Failed to attach failure logs: {e}")
 
 
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
@@ -1584,6 +1593,7 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
     setattr(item, f"rep_{rep.when}", rep)
+    _maybe_attach_failure_logs(item, rep, _effective_e2e_config(item.config))
     reporter = getattr(item.config, "_release_reporter", None)
     if reporter is None:
         return

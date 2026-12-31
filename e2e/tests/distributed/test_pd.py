@@ -99,11 +99,11 @@ def _wait_group_ready(
     which counts members without regard for roles.
 
     Args:
-        role_ready: Minimum ready members per role, e.g. {"prefill": 2}
-            after scaling the prefill role up. A role not listed needs one
-            ready member. When given, the wait also holds until no role
-            has a member left in its scale-down drain window, so a
-            scale-down has fully converged before the caller asserts.
+        role_ready: Required ready (and desired) members per role, e.g.
+            {"prefill": 1} after scaling prefill down to 1. A role not
+            listed needs one ready member. When given, the wait also holds
+            until no role has a member left in its scale-down drain window,
+            so a scale-down has fully converged before the caller asserts.
     """
     expected = role_ready or {}
     start_time = time.time()
@@ -137,7 +137,14 @@ def _wait_group_ready(
 
         if model.get("state") == "running" and role_status:
             counts_met = all(
-                r.get("ready", 0) >= expected.get(name, 1)
+                (
+                    (
+                        r.get("ready") == expected[name]
+                        and r.get("desired") == expected[name]
+                    )
+                    if name in expected
+                    else r.get("ready", 0) >= 1
+                )
                 for name, r in role_status.items()
             )
             settled = not expected or all(
@@ -450,8 +457,23 @@ class TestPDDisaggregationVLLM:
             )
             prefill = role_status.get("prefill", {})
             assert (
-                prefill.get("ready", 0) >= 1
-            ), f"Expected 1 ready prefill member, got {prefill.get('ready')}"
+                prefill.get("desired") == 1
+            ), f"Expected desired prefill replicas 1, got {prefill.get('desired')}"
+            assert (
+                prefill.get("ready") == 1
+            ), f"Expected exactly 1 ready prefill member, got {prefill.get('ready')}"
+            assert (
+                prefill.get("draining", 0) == 0
+            ), f"Expected no draining prefill members, got {prefill.get('draining')}"
+            prefill_instances = [
+                i
+                for i in model_helper.get_model_instances(model["id"])
+                if i.get("role") == "prefill"
+            ]
+            assert len(prefill_instances) == 1, (
+                "Expected exactly one remaining prefill instance, got "
+                f"{len(prefill_instances)}"
+            )
 
     @allure.title("Reject invalid disaggregated deployment specifications")
     @allure.severity(allure.severity_level.NORMAL)
@@ -668,8 +690,23 @@ class TestPDDisaggregationSGLang:
             )
             prefill = role_status.get("prefill", {})
             assert (
-                prefill.get("ready", 0) >= 1
-            ), f"Expected 1 ready prefill member, got {prefill.get('ready')}"
+                prefill.get("desired") == 1
+            ), f"Expected desired prefill replicas 1, got {prefill.get('desired')}"
+            assert (
+                prefill.get("ready") == 1
+            ), f"Expected exactly 1 ready prefill member, got {prefill.get('ready')}"
+            assert (
+                prefill.get("draining", 0) == 0
+            ), f"Expected no draining prefill members, got {prefill.get('draining')}"
+            prefill_instances = [
+                i
+                for i in model_helper.get_model_instances(model["id"])
+                if i.get("role") == "prefill"
+            ]
+            assert len(prefill_instances) == 1, (
+                "Expected exactly one remaining prefill instance, got "
+                f"{len(prefill_instances)}"
+            )
 
     @allure.title("Reject invalid disaggregated deployment specifications")
     @allure.severity(allure.severity_level.NORMAL)

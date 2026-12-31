@@ -856,15 +856,17 @@ class ModelHelper:
                 f"Stopping model {model.get('name')} (id={model['id']}, "
                 f"replicas={model['replicas']}) to free GPU resources"
             )
+            # stop_model sets replicas=0 before waiting for the scale-down;
+            # a wait timeout must still be restored at session teardown.
+            self._stopped_for_restore.append(
+                {
+                    "id": model["id"],
+                    "name": model.get("name"),
+                    "replicas": model.get("replicas"),
+                }
+            )
             try:
                 self.stop_model(model["id"], wait=True)
-                self._stopped_for_restore.append(
-                    {
-                        "id": model["id"],
-                        "name": model.get("name"),
-                        "replicas": model.get("replicas"),
-                    }
-                )
                 stopped.append(
                     f"{model.get('name')} (id={model['id']}, "
                     f"replicas={model['replicas']})"

@@ -623,14 +623,20 @@ test on both success and failure. When `test.save_logs_on_failure` is enabled,
 model instance logs are attached directly to Allure instead of being written as
 separate files under `artifacts_dir`.
 
-### CI workflow (landed, not enabled)
+### CI workflow
 
 `.github/workflows/e2e-runner-release.yml` runs the same validation as three
-jobs: `plan` (diff the baseline catalog — the lockfile's gpustack-runner —
-against a candidate package and plan one validate job per added or changed
-coordinate), `validate` (the pytest release run on the self-hosted GPU machine
-matched by `e2e/release_hardware.yaml`, with `run_id` derived from the workflow
-run) and `aggregate` (green only when every planned coordinate passed). A
+jobs. It is active on merge through `workflow_dispatch` (manual dispatch
+requires repository write access) and `repository_dispatch` (event type
+`runner-release`, authenticated by a repository-scoped token); it has no
+`pull_request` or `pull_request_target` trigger, so fork pull requests cannot
+reach the self-hosted GPU runners. Jobs: `plan` (diff the baseline catalog —
+the lockfile's gpustack-runner — against a candidate package and plan one
+validate job per added or changed coordinate), `validate` (the pytest release
+run on the self-hosted GPU machine matched by `e2e/release_hardware.yaml`, with
+`run_id` derived from the workflow run) and `aggregate` (green only when every
+planned coordinate passed: all `SUPPORTED` legs succeeded and the plan produced
+no `NO_HARDWARE` or `INCONCLUSIVE` gaps). A
 candidate run passes `--runner-catalog-file`/`--runner-catalog-sha256`; pytest
 then injects the catalog as the server's custom `built-in-backend` OTA source
 (`PUT /v2/ota-sources/built-in-backend`) and stops as `INCONCLUSIVE` unless the

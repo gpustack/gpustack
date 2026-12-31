@@ -415,3 +415,53 @@ class TestAssertCodeCompletion:
         other = "```python\ndef something_else(a):\n    return a\n```"
         with pytest.raises(AssertionError, match="defines no function"):
             assert_code_completion(other, "add_two")
+
+
+class TestCodeCompletionBehaviorAndSandbox:
+    SKELETON_ECHO = 'def add_two(a):\n    """Return a plus two."""\n'
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            SKELETON_ECHO,
+            "def add_two(a):\n    pass\n",
+            "def add_two(a):\n    ...\n",
+        ],
+    )
+    def test_rejects_prompt_skeleton_and_stub_bodies(self, code):
+        with pytest.raises(AssertionError, match="empty or stub body"):
+            assert_code_completion(code, "add_two")
+
+    def test_rejects_wrong_function_body_with_cases(self):
+        cases = [((3,), 5), ((-1,), 1)]
+        assert_code_completion(
+            "def add_two(a):\n    return a + 2\n", "add_two", cases=cases
+        )
+        with pytest.raises(AssertionError, match="failed cases"):
+            assert_code_completion(
+                "def add_two(a):\n    return a + 1\n", "add_two", cases=cases
+            )
+        with pytest.raises(AssertionError, match="failed cases"):
+            assert_code_completion(
+                "def add_two(a):\n    return None\n",
+                "add_two",
+                cases=cases,
+            )
+
+    def test_strips_decorators_defaults_and_annotations_before_exec(self):
+        code = (
+            "def bad_default():\n    raise RuntimeError('default evaluated')\n"
+            "@undefined_decorator\n"
+            "def add_two(a: undefined_annotation = bad_default()):\n"
+            "    return a + 2\n"
+        )
+        assert_code_completion(code, "add_two", cases=[((3,), 5)], timeout=5.0)
+
+    def test_infinite_loop_is_killed_by_timeout(self):
+        with pytest.raises(AssertionError, match="timed out"):
+            assert_code_completion(
+                "def add_two(a):\n    while True:\n        pass\n",
+                "add_two",
+                cases=[((3,), 5)],
+                timeout=1.5,
+            )

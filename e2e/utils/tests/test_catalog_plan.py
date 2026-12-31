@@ -222,3 +222,59 @@ def test_parse_target_requires_the_complete_coordinate():
         _parse_target("engine=vllm")
     with pytest.raises(PlanError):
         _parse_target("engine")
+
+
+def test_partial_auto_coverage_records_gaps_for_aggregate(tmp_path):
+    # One supported leg plus a NO_HARDWARE and an INCONCLUSIVE coordinate:
+    # matrix runs the supported leg, but gaps must be non-empty so the
+    # workflow's aggregate job refuses to report success.
+    hardware = _write(tmp_path / "hw.yaml", HARDWARE)
+    candidate = [
+        _entry(),
+        _entry(backend="rocm", backend_version="6.3"),
+        _entry(service="llamacpp", service_version="1.0"),
+    ]
+
+    plan = build_plan(
+        baseline=[],
+        candidate=candidate,
+        hardware_path=hardware,
+    )
+
+    assert plan["verifiable"] is True
+    assert len(plan["matrix"]["include"]) == 1
+    assert {gap["status"] for gap in plan["gaps"]} == {
+        "NO_HARDWARE",
+        "INCONCLUSIVE",
+    }
+
+
+def test_unsupported_coordinate_is_not_a_gap(tmp_path):
+    matrix_path = _write(
+        tmp_path / "matrix.yaml",
+        """schema_version: 1
+cases:
+  - id: vllm-basic
+    nodeid: e2e/tests/model/test_dense.py::test_basic
+    engine: vllm
+    rules:
+      - match: {accelerator: [rocm]}
+        status: unsupported
+        reason: rocm excluded by test rule
+""",
+    )
+    hardware = _write(tmp_path / "hw.yaml", HARDWARE)
+    candidate = [
+        _entry(backend="rocm", backend_version="6.3", backend_variant=""),
+    ]
+    # rocm has no route in HARDWARE and is unsupported by the rule above,
+    # so it classifies UNSUPPORTED (matrix exclusion), not NO_HARDWARE.
+    plan = build_plan(
+        baseline=[],
+        candidate=candidate,
+        hardware_path=hardware,
+        matrix_path=matrix_path,
+    )
+
+    assert plan["coordinates"][0]["status"] == "UNSUPPORTED"
+    assert plan["gaps"] == []

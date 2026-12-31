@@ -318,12 +318,24 @@ def _require_fp8_capable_gpu(
     excluded earlier by the matrix's compute-capability rules.
     """
     best = 0.0
+    cuda_devices = 0
     for worker in gpustack_client.list_workers().get("items", []):
         for device in (worker.get("status") or {}).get("gpu_devices") or []:
+            dtype = (device.get("type") or "").lower()
+            vendor = (device.get("vendor") or "").lower()
+            if dtype in ("rocm", "cann") or vendor in ("amd", "ascend"):
+                # Non-CUDA devices do not use NVIDIA's compute capability
+                # scale (AMD reports gfx... here); ROCm FP8 is gated by
+                # the matrix rules and the multi-GPU selector above.
+                continue
             try:
-                best = max(best, float(device.get("compute_capability") or 0))
+                value = float(device.get("compute_capability") or 0)
             except (TypeError, ValueError):
                 continue
+            cuda_devices += 1
+            best = max(best, value)
+    if cuda_devices == 0:
+        return
     if best < min_capability:
         pytest.skip(
             f"FP8 requires compute capability >= {min_capability}, "
