@@ -21,7 +21,7 @@ from sqlmodel import (
     Integer,
     ForeignKey,
 )
-from sqlalchemy import String
+from sqlalchemy import Boolean, String
 from gpustack import envs
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import (
@@ -410,13 +410,6 @@ class WorkerStatus(SystemInfo):
             "configuration. Null when unset."
         ),
     )
-    proxy_ready: Optional[bool] = Field(
-        default=None,
-        description=(
-            "Whether the Worker Proxy HTTP listener is bound and accepting "
-            "connections. Null for legacy workers that do not report it."
-        ),
-    )
     """
     What this worker was TOLD its KV-transfer NIC is -- `--kv-transfer-ifname`, verbatim,
     and `None` when the operator set nothing.
@@ -485,6 +478,9 @@ class WorkerStatusStored(BaseModel):
 
     proxy_mode: Optional[ModelInstanceProxyModeEnum] = Field(
         default=ModelInstanceProxyModeEnum.WORKER,
+    )
+    proxy_ready: Optional[bool] = Field(
+        default=None, sa_column=Column(Boolean, nullable=True)
     )
 
 
@@ -672,17 +668,19 @@ class WorkerBase(WorkerCreate):
             return None
         return self.proxy_address
 
-    def is_worker_proxy_ready(self) -> bool:
+    def is_worker_proxy_ready(self, *, via_worker_proxy: bool = False) -> bool:
         """Whether the worker's HTTP proxy listener is ready to accept traffic.
 
-        Returns ``True`` for non-``WORKER`` proxy modes and for legacy workers
-        that do not report ``status.proxy_ready`` (``None``).
+        Returns ``True`` when the configured serving path does not use the
+        worker HTTP proxy (unless ``via_worker_proxy=True``) or for legacy
+        workers that do not report ``proxy_ready`` (``None``).
         """
-        if self.proxy_mode != ModelInstanceProxyModeEnum.WORKER:
+        if (
+            not via_worker_proxy
+            and self.proxy_mode != ModelInstanceProxyModeEnum.WORKER
+        ):
             return True
-        if self.status is None or self.status.proxy_ready is None:
-            return True
-        return self.status.proxy_ready
+        return self.proxy_ready is not False
 
     def get_dial_address(self) -> Optional[str]:
         """The host the SERVER dials to reach this worker directly.

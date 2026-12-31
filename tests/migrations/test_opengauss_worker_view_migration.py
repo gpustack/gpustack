@@ -44,6 +44,11 @@ def _run_migration(connection, fn):
             "v2_4_0_worker_view_migration",
             "gpu_device_configs",
         ),
+        (
+            "*_add_worker_proxy_ready.py",
+            "worker_proxy_ready_migration",
+            "proxy_ready",
+        ),
     ],
 )
 @pytest.mark.parametrize("opengauss", [True, False])

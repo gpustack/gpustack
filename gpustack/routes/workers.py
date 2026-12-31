@@ -71,7 +71,7 @@ from gpustack.schemas.workers import (
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
 from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_field
-from gpustack.server.cache import is_distributed_cache_enabled
+from gpustack.server.cache import get_cache_by_key_sync, is_distributed_cache_enabled
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
@@ -1287,10 +1287,10 @@ async def create_worker(
                 )
                 # Discard any buffered status from before this registration so
                 # a delayed flush cannot overwrite fresh startup fields (such as
-                # status.proxy_ready=False).
+                # proxy_ready=False).
                 async with worker_status_flush_buffer_lock:
                     worker_status_flush_buffer.pop(worker.id, None)
-                    if worker.status is not None and worker.status.proxy_ready is False:
+                    if worker.proxy_ready is False:
                         pending_proxy_ready_workers.add(worker.id)
                     else:
                         pending_proxy_ready_workers.discard(worker.id)
@@ -1385,6 +1385,10 @@ async def delete_worker(
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
 
+    async with worker_status_flush_buffer_lock:
+        worker_status_flush_buffer.pop(id, None)
+        pending_proxy_ready_workers.discard(id)
+
     # The deleted worker's tunnel keeps its CIDR claims reserved until its
     # socket reports a disconnect, which a half-open tunnel may never do.
     # Free them now, or a re-registered worker on the same address is rejected
@@ -1451,23 +1455,31 @@ async def create_worker_status(
     }
     input_dict["heartbeat_time"] = heartbeat_time
 
-    existing_status = getattr(user.worker, "status", None)
+    cached_worker = get_cache_by_key_sync(WorkerService.get_by_id, user.worker.id)
     old_proxy_ready = (
-        existing_status.proxy_ready if existing_status is not None else None
+        cached_worker.proxy_ready
+        if isinstance(cached_worker, Worker)
+        else getattr(user.worker, "proxy_ready", None)
     )
-    new_proxy_ready = input.status.proxy_ready if input.status is not None else None
     proxy_ready_changed = False
 
     # Add worker status to buffer for batch update
     async with worker_status_flush_buffer_lock:
         worker_status_flush_buffer[user.worker.id] = input_dict
         was_pending = user.worker.id in pending_proxy_ready_workers
-        if new_proxy_ready is False:
-            pending_proxy_ready_workers.add(user.worker.id)
-            proxy_ready_changed = (not was_pending) and (old_proxy_ready is not False)
-        else:
+        if "proxy_ready" in input.model_fields_set:
+            new_proxy_ready = input.proxy_ready
+            if new_proxy_ready is False:
+                pending_proxy_ready_workers.add(user.worker.id)
+                proxy_ready_changed = (not was_pending) and (
+                    old_proxy_ready is not False
+                )
+            else:
+                pending_proxy_ready_workers.discard(user.worker.id)
+                proxy_ready_changed = was_pending or (old_proxy_ready is False)
+        elif was_pending:
             pending_proxy_ready_workers.discard(user.worker.id)
-            proxy_ready_changed = was_pending or (old_proxy_ready is False)
+            proxy_ready_changed = True
 
     if proxy_ready_changed:
         request_worker_status_flush()

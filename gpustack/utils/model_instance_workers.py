@@ -92,7 +92,7 @@ def inference_proxy_unavailable(worker: Worker) -> bool:
     proxy_ready = (
         is_worker_proxy_ready()
         if callable(is_worker_proxy_ready)
-        else getattr(getattr(worker, "status", None), "proxy_ready", None) is not False
+        else getattr(worker, "proxy_ready", None) is not False
     )
     return (
         worker.unreachable

@@ -7136,28 +7136,24 @@ async def _worker_still_unreachable(session, worker: Worker) -> bool:
     )
 
 
-def _extract_status_proxy_ready(status_value: Any) -> Optional[bool]:
-    if isinstance(status_value, (list, tuple)):
-        status_value = status_value[0] if status_value else None
-    if status_value is None:
-        return None
-    if isinstance(status_value, dict):
-        return status_value.get("proxy_ready")
-    return getattr(status_value, "proxy_ready", None)
+def _unwrap_changed_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else None
+    return value
 
 
 def _worker_proxy_ready_change(
     changed_fields: Dict[str, Any],
 ) -> Optional[Tuple[Optional[bool], Optional[bool]]]:
-    status_changed = changed_fields.get("status")
+    proxy_ready_changed = changed_fields.get("proxy_ready")
     if (
-        not status_changed
-        or not isinstance(status_changed, (list, tuple))
-        or len(status_changed) != 2
+        not proxy_ready_changed
+        or not isinstance(proxy_ready_changed, (list, tuple))
+        or len(proxy_ready_changed) != 2
     ):
         return None
-    old_ready = _extract_status_proxy_ready(status_changed[0])
-    new_ready = _extract_status_proxy_ready(status_changed[1])
+    old_ready = _unwrap_changed_bool(proxy_ready_changed[0])
+    new_ready = _unwrap_changed_bool(proxy_ready_changed[1])
     if (old_ready is not False) == (new_ready is not False):
         return None
     return (old_ready, new_ready)

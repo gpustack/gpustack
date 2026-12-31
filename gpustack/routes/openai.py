@@ -723,10 +723,9 @@ def _proxy_endpoints(instance, workers):
             )
         ):
             return []
-        if (
-            maintenance_inference_path_unavailable(worker, via_worker_proxy=True)
-            or not worker.is_worker_proxy_ready()
-        ):
+        if maintenance_inference_path_unavailable(
+            worker, via_worker_proxy=True
+        ) or not worker.is_worker_proxy_ready(via_worker_proxy=True):
             continue
         available.append(endpoint)
     return available
