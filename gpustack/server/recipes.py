@@ -128,7 +128,7 @@ def recipe_id(name: str) -> str:
         re.fullmatch(r"[a-z0-9._-]+(?:/[a-z0-9._-]+)?", key)
         and "--" not in key
         and not re.search(r"-/|/-", key)
-        and key not in (GENERIC_RECIPE_ID, "variants", "new", ".", "..")
+        and key not in (GENERIC_RECIPE_ID, "variants", "hardware", "new", ".", "..")
     ):
         return key.replace("/", "--")
     return "r~" + hashlib.sha256(key.encode()).hexdigest()
@@ -2849,6 +2849,12 @@ def _disaggregated_roles(
                 recipe, variant.backend, role_params, role_env
             )
         rendered = _role_settings(role)
+        # Explicit role backend blocks inheriting a conflicting model-level
+        # backend_version or image_name through role_backend_field().
+        if rendered.get("image_name") or (
+            rendered.get("backend_version") and variant.deployment.get("image_name")
+        ):
+            rendered.setdefault("backend", variant.backend)
         rendered.update(backend_parameters=role_params, env=role_env)
         if encoder:
             # Explicitly opt out of model-level settings that an encoder cannot run.
