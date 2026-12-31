@@ -249,14 +249,20 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode, expected_probes, expected_state",
+    "mode, maintenance, expected_probes, expected_state",
     [
-        ("auto", ["marked-unreachable"], WorkerStateEnum.READY),
-        ("disabled", [], WorkerStateEnum.UNREACHABLE),
+        ("auto", None, ["marked-unreachable"], WorkerStateEnum.READY),
+        (
+            "auto",
+            Maintenance(enabled=True, message="Planned maintenance"),
+            ["marked-unreachable"],
+            WorkerStateEnum.MAINTENANCE,
+        ),
+        ("disabled", None, [], WorkerStateEnum.UNREACHABLE),
     ],
 )
 async def test_only_unreachable_workers_are_probed_above_the_auto_threshold(
-    monkeypatch, mode, expected_probes, expected_state
+    monkeypatch, mode, maintenance, expected_probes, expected_state
 ):
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(envs, "WORKER_UNREACHABLE_CHECK_MODE", mode)
@@ -274,6 +280,7 @@ async def test_only_unreachable_workers_are_probed_above_the_auto_threshold(
     marked = fleet[0]
     marked.name = "marked-unreachable"
     marked.unreachable = True
+    marked.maintenance = maintenance
     marked.compute_state()
     fresh = marked.model_copy(deep=True)
 
@@ -293,3 +300,4 @@ async def test_only_unreachable_workers_are_probed_above_the_auto_threshold(
     probed = [call.kwargs["worker"].name for call in probe.await_args_list]
     assert probed == expected_probes
     assert fresh.state == expected_state
+    assert fresh.unreachable is not bool(expected_probes)

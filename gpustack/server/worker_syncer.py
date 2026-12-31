@@ -255,12 +255,15 @@ class WorkerSyncer:
         elif envs.WORKER_UNREACHABLE_CHECK_MODE != "disabled":
             # Only a probe clears the flag, so keep probing workers marked before
             # the fleet outgrew the auto threshold. No worker is newly marked
-            # above it, which bounds this set.
+            # above it, which bounds this set. Select by the flag rather than the
+            # state: maintenance mode hides it from the state, but the flag still
+            # blocks the inference path.
             to_probe = [
                 worker
                 for worker in all_workers
-                if worker.state == WorkerStateEnum.UNREACHABLE
+                if worker.unreachable
                 and worker.deleted_at is None
+                and not worker.state.is_provisioning
             ]
         probed_ids = {worker.id for worker in to_probe}
         await asyncio.gather(

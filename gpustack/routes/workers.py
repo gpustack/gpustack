@@ -4,7 +4,7 @@ import base64
 import uuid
 import logging
 import asyncio
-from typing import Annotated, Optional, List, Dict, Any, Set
+from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
 from sqlalchemy import and_, or_
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -90,6 +90,7 @@ from gpustack.schemas.config import (
     PredefinedConfigNoDefaults,
 )
 from gpustack.security import (
+    GENERATED_ACCESS_KEY_BYTES,
     generate_access_key,
     generate_secret_key,
     get_secret_hash,
@@ -119,6 +120,7 @@ logger = logging.getLogger(__name__)
 create_worker_semaphore = asyncio.Semaphore(10)
 
 _REGISTRATION_UUID_NAMESPACE = uuid.UUID("5d0f6c1e-0f0b-4a86-9f0c-7a1c3b1d4792")
+_REGISTRATION_ACCESS_KEY_NAMESPACE = uuid.UUID("b1f4a7f2-63c5-4a0e-8d5b-2e9d0c7a4792")
 
 
 def _strip_topology_from_status_dict(status: Optional[dict]) -> None:
@@ -705,21 +707,24 @@ def filter_workers_by_fields(
     return to_return
 
 
-def _registration_worker_uuid(
+def _registration_identity(
     cluster_id: int, idempotency_key: Optional[str]
-) -> Optional[str]:
-    """Derive the worker_uuid a keyed registration creates or resolves to.
+) -> Tuple[Optional[str], Optional[str]]:
+    """Derive the worker_uuid and API access key of a keyed registration.
 
     Every attempt with the same key maps to the same worker on any server
-    replica. The value stays server-assigned: the client picks the key but
-    cannot steer the hash to another worker's uuid, and the cluster scope keeps
-    a key from resolving to a worker in another cluster.
+    replica. Lookups use worker_uuid; the unique index on api_keys.access_key
+    lets only one of several overlapping attempts commit. The values stay
+    server-assigned: the client picks the key but cannot steer the hash to
+    another worker's uuid, and the cluster scope keeps a key from resolving to a
+    worker in another cluster.
     """
     if idempotency_key is None:
-        return None
-    return str(
-        uuid.uuid5(_REGISTRATION_UUID_NAMESPACE, f"{cluster_id}:{idempotency_key}")
-    )
+        return None, None
+    scoped_key = f"{cluster_id}:{idempotency_key}"
+    worker_uuid = uuid.uuid5(_REGISTRATION_UUID_NAMESPACE, scoped_key)
+    access_key = uuid.uuid5(_REGISTRATION_ACCESS_KEY_NAMESPACE, scoped_key)
+    return str(worker_uuid), access_key.hex[: GENERATED_ACCESS_KEY_BYTES * 2]
 
 
 def get_existing_worker(
@@ -854,14 +859,6 @@ async def retry_create_worker(
             new_worker = await Worker.create(session, to_create, auto_commit=False)
             return new_worker
         except IntegrityError:
-            if await Worker.one_by_fields(
-                session, {"worker_uuid": to_create.worker_uuid, "deleted_at": None}
-            ):
-                # Another attempt of this same registration committed first.
-                # Renaming would create a duplicate; the next retry finds it.
-                raise ConflictException(
-                    message="Worker registration is already in progress, retry later"
-                )
             logger.warning(
                 f"Worker name collision detected for worker name {to_create.name}, retrying... (attempt {i + 1}/5)"
             )
@@ -1166,7 +1163,9 @@ async def create_worker(
     ] = None,
 ):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
-    registration_uuid = _registration_worker_uuid(cluster_id, idempotency_key)
+    registration_uuid, registration_access_key = _registration_identity(
+        cluster_id, idempotency_key
+    )
     _validate_worker_network_fields(worker_in)
     _validate_worker_status(worker_in)
     async with create_worker_semaphore:
@@ -1220,7 +1219,9 @@ async def create_worker(
             worker_config = _build_worker_config_dict(cluster)
 
             hashed_suffix = secrets.token_hex(6)
-            access_key = generate_access_key()
+            access_key = (
+                registration_access_key if existing_worker is None else None
+            ) or generate_access_key()
             secret_key = generate_secret_key()
             new_token = f"{API_KEY_PREFIX}_{access_key}_{secret_key}"
 
@@ -1288,11 +1289,21 @@ async def create_worker(
                     global_config and global_config.get_trace_ingest_url()
                 )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
-            except ConflictException:
-                await session.rollback()
-                raise
             except Exception as e:
                 await session.rollback()
+                if (
+                    isinstance(e, IntegrityError)
+                    and registration_uuid is not None
+                    and await Worker.one_by_fields(
+                        session,
+                        {"worker_uuid": registration_uuid, "deleted_at": None},
+                    )
+                ):
+                    # An overlapping attempt with the same key committed first.
+                    # The next retry resolves to the worker it created.
+                    raise ConflictException(
+                        message="Worker registration is already in progress, retry later"
+                    )
                 raise InternalServerErrorException(
                     message=f"Failed to create worker: {e}"
                 )

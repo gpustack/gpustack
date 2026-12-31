@@ -141,11 +141,14 @@ async def test_register_warns_once_when_worker_api_key_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_uuid", [None, "deleted-worker-uuid"])
 async def test_registration_key_is_reused_until_registration_succeeds(
-    monkeypatch, caplog, config, tmp_path
+    monkeypatch, caplog, config, tmp_path, stored_uuid
 ):
-    """Attempts share one key across worker restarts; a registered worker is
-    identified by its worker_uuid and sends none."""
+    """Attempts share one key across worker restarts, also when the data dir holds
+    the uuid of an earlier worker. The next registration uses a new key."""
+    if stored_uuid:
+        (tmp_path / "worker_uuid").write_text(stored_uuid)
     client = Mock(spec=worker_manager.WorkerRegistrationClient)
     client.create_async = AsyncMock(
         side_effect=[
@@ -191,6 +194,7 @@ async def test_registration_key_is_reused_until_registration_succeeds(
         call.kwargs["idempotency_key"] for call in client.create_async.await_args_list
     ]
     assert keys[0]
-    assert keys == [keys[0]] * 3 + [None]
+    assert keys[:3] == [keys[0]] * 3
+    assert keys[3] and keys[3] != keys[0]
     assert not (tmp_path / "registration_key").exists()
     assert "Failed to register worker: ReadTimeout" in caplog.text

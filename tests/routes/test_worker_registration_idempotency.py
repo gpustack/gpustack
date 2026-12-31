@@ -139,26 +139,60 @@ async def test_key_does_not_resolve_to_a_worker_in_another_cluster(registration)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["worker-1", ""], ids=["explicit-name", "auto-name"])
+@pytest.mark.parametrize(
+    "name, hostname",
+    [("worker-1", "node-1"), ("", "node-1"), ("", "node-2")],
+    ids=["explicit-name", "auto-name", "auto-name-hostname-changed"],
+)
 async def test_overlapping_attempts_do_not_create_a_renamed_duplicate(
-    registration, monkeypatch, name
+    registration, monkeypatch, name, hostname
 ):
     """An attempt that looked up workers before the first one committed is told to
-    retry, and the retry returns the committed worker."""
+    retry, and the retry returns the committed worker. This holds without a name
+    collision, as when the container was recreated with another hostname."""
     first = await registration.register(_payload(name), "key-1")
     load_candidates = workers._load_registration_candidate_workers
     monkeypatch.setattr(
         workers, "_load_registration_candidate_workers", AsyncMock(return_value=[])
     )
-    overlapping = await registration.register(_payload(name), "key-1")
+    overlapping = await registration.register(
+        _payload(name, hostname=hostname), "key-1"
+    )
     monkeypatch.setattr(
         workers, "_load_registration_candidate_workers", load_candidates
     )
-    retried = await registration.register(_payload(name), "key-1")
+    retried = await registration.register(_payload(name, hostname=hostname), "key-1")
 
     assert overlapping.status_code == 409, overlapping.text
     assert retried.json()["id"] == first.json()["id"]
     assert await registration.worker_names() == [first.json()["name"]]
+
+
+@pytest.mark.asyncio
+async def test_retry_with_the_uuid_of_a_deleted_worker_returns_the_new_worker(
+    registration,
+):
+    """A worker deleted on the server keeps reporting its old uuid until a
+    registration response reaches it."""
+    payload = {**_payload("worker-1"), "worker_uuid": "deleted-worker-uuid"}
+    first = await registration.register(payload, "key-1")
+    retried = await registration.register(payload, "key-1")
+
+    assert first.status_code == 200, first.text
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["id"] == first.json()["id"]
+    assert await registration.worker_names() == ["worker-1"]
+
+
+@pytest.mark.asyncio
+async def test_registered_worker_keeps_its_uuid_with_a_new_key(registration):
+    first = (await registration.register(_payload("worker-1"), "key-1")).json()
+    payload = {**_payload("worker-1"), "worker_uuid": first["worker_uuid"]}
+    restarted = await registration.register(payload, "key-2")
+
+    assert restarted.status_code == 200, restarted.text
+    for field in ("id", "worker_uuid", "token"):
+        assert restarted.json()[field] == first[field]
 
 
 @pytest.mark.asyncio

@@ -51,16 +51,15 @@ def write_registration_token(data_dir: str, token: str):
     write_token(data_dir, registration_token_filename, token)
 
 
-def get_or_create_registration_key(data_dir: str) -> Optional[str]:
-    """Return the idempotency key for a worker that has no identity yet.
+def get_or_create_registration_key(data_dir: str) -> str:
+    """Return the idempotency key of the registration in progress.
 
     The key is written to ``data_dir`` before it is first sent, so a retry after
     a lost response, including one from a restarted worker, resolves to the
-    worker the server already created. Returns None once the server-assigned
-    worker_uuid is stored, which identifies the worker from then on.
+    worker the server already created. A stored worker_uuid does not replace the
+    key: when that worker was deleted on the server, registration creates a new
+    one. Clear the key once the identity the server returned is stored.
     """
-    if get_legacy_uuid(data_dir):
-        return None
     key = read_token(data_dir, registration_key_filename)
     if not key:
         key = str(uuid.uuid4())
