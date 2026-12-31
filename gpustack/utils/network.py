@@ -616,7 +616,7 @@ def is_offline(
         last_update_ts = max(last_update_ts, int(since.timestamp()))
     now_ts = int(now.timestamp())
 
-    is_offline_flag = (now_ts - last_update_ts) > timeout_seconds
+    is_offline_flag = (now_ts - last_update_ts) >= timeout_seconds
     last_update_str = last_update.strftime("%Y-%m-%d %H:%M:%S UTC")
     return is_offline_flag, last_update_str
 
@@ -627,7 +627,7 @@ def is_heartbeat_offline(
     now: Optional[datetime] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Check whether a worker's last heartbeat is older than ``timeout_seconds``.
+    Check whether a worker's last heartbeat is at least ``timeout_seconds`` old.
 
     Time before this process started observing the cluster does not count as
     silence, so a server restart, upgrade or maintenance window does not make

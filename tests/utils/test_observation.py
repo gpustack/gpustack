@@ -16,6 +16,23 @@ def test_offline_without_an_observation_window_ages_from_the_record():
     )
 
 
+def test_offline_treats_exact_grace_boundary_as_offline():
+    now = datetime(2026, 12, 31, 12, 0, 35, tzinfo=timezone.utc)
+    grace = 35
+
+    assert is_offline(now - timedelta(seconds=grace - 1), grace, now)[0] is False
+    assert is_offline(now - timedelta(seconds=grace), grace, now)[0] is True
+    assert is_offline(now - timedelta(seconds=grace + 1), grace, now)[0] is True
+
+    # Observation floor uses the same inclusive boundary.
+    old = now - timedelta(seconds=3600)
+    assert (
+        is_offline(old, grace, now, since=now - timedelta(seconds=grace - 1))[0]
+        is False
+    )
+    assert is_offline(old, grace, now, since=now - timedelta(seconds=grace))[0] is True
+
+
 def test_observation_window_does_not_count_its_own_downtime():
     now = datetime.now(timezone.utc)
     heartbeat = now - timedelta(seconds=3600)
