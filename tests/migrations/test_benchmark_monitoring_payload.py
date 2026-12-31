@@ -9,6 +9,7 @@ from alembic.operations import Operations
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.schema import CreateTable
 
+from gpustack.migrations import utils
 from gpustack.schemas.artifact_storage import ArtifactStorageCapacity as Capacity
 from gpustack.schemas.benchmark_monitoring_payload import (
     BenchmarkMonitoringPayload as Payload,
@@ -38,9 +39,9 @@ def test_archive_upgrade_retries_without_overwriting_quota(monkeypatch, operatio
         connection.execute(
             sa.text('INSERT INTO benchmark_monitoring_chunks VALUES (1)')
         )
-        monkeypatch.setattr(
-            revision, 'op', Operations(MigrationContext.configure(connection))
-        )
+        operations = Operations(MigrationContext.configure(connection))
+        monkeypatch.setattr(revision, 'op', operations)
+        monkeypatch.setattr(utils, 'op', operations)
         monkeypatch.setattr(
             revision,
             'table_exists',
