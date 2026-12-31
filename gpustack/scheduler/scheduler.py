@@ -172,6 +172,8 @@ from gpustack.schemas.models import (
 from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.utils.unit import cores_to_millicores
+from gpustack.utils.model_resources import non_model_workload_enabled
+from gpustack.validation.non_model_workload import validate_non_model_workload
 from gpustack.utils.model_instance_workers import (
     bound_sglang_pd_launch,
     bound_sglang_routing_plan,
@@ -182,6 +184,7 @@ from gpustack.utils.model_instance_workers import (
     sglang_routing_plan,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
+    worker_supports_non_model_workload,
 )
 
 from gpustack.server.bus import Event, EventType
@@ -451,6 +454,13 @@ class Scheduler:
                     # Evaluation already resolved the deployable plan before saving.
                     if await _claim_forming_group_siblings(session, model, instance):
                         await self._queue.put(instance)
+                    return
+
+                validate_non_model_workload(model)
+                if non_model_workload_enabled(model):
+                    # Services still need their source files, but have no model
+                    # architecture or weights to evaluate before placement.
+                    await self._queue.put(instance)
                     return
 
                 # Only query cluster workers when metadata may need remote worker reads.
@@ -2560,8 +2570,15 @@ def _describe_candidate_platform_failure(
         role = role_by_id.get(identity)
         expected_platform = role_artifact_platform(model, role)
         engine = getattr(model, "_frozen_pd_engine_roles", {}).get(role)
+        claim = getattr(candidate, "computed_resource_claim", None)
+        non_model_workload = getattr(claim, "non_model_workload", None) is True
         for wid in _candidate_worker_ids((candidate,)):
             w = indexed[wid]
+            if non_model_workload and not worker_supports_non_model_workload(w):
+                return (
+                    f"worker {getattr(w, 'name', wid)} lacks non-model workload "
+                    f"support for instance {identity}"
+                )
             if not worker_matches_artifact_platform(w, expected_platform):
                 return (
                     f"worker {getattr(w, 'name', wid)} artifact platform mismatch "
@@ -3811,6 +3828,29 @@ def _instance_scheduling_model(
     )
 
 
+def _snapshot_container_resources(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    candidate: Optional[ModelInstanceScheduleCandidate],
+) -> None:
+    """Keep standalone container requirements with their scheduled allocation."""
+    if candidate is None or role is not None or model.roles:
+        return
+    non_model = role_takes_no_accelerator(model, role)
+    declared = role_container_resources(model, role) if non_model else None
+    candidate.computed_resource_claim = candidate.computed_resource_claim.model_copy(
+        update={
+            "non_model_workload": non_model,
+            "cpu": declared.cpu if declared else None,
+            "gpu_type_selector": (
+                model.gpu_type_selector.model_copy(deep=True)
+                if model.gpu_type_selector is not None
+                else None
+            ),
+        }
+    )
+
+
 def _prefer_cpu_retry_candidates(
     candidates: List[ModelInstanceScheduleCandidate], instance: Optional[ModelInstance]
 ) -> List[ModelInstanceScheduleCandidate]:
@@ -3889,7 +3929,11 @@ def placement_worker_filters(
     )
     common = [
         LabelMatchingFilter(model, backend_family=family),
-        StatusFilter(model, require_managed_worker),
+        StatusFilter(
+            model,
+            require_managed_worker,
+            require_non_model_workload_support=role is None and cpu_only,
+        ),
         ReportedStatusFilter(),
     ]
     if role == RoleNameEnum.KV_CONDUCTOR:
@@ -4497,16 +4541,9 @@ async def find_candidate(
         )
     )
 
-    # Read before projecting: the answer is a property of the ROLE — the router
-    # is a proxy and loads no weights — and the projection flattens the role's
-    # overrides onto the model, after which there is no role left to ask.
+    # Resolve service resources and topology before projecting role overrides.
     cpu_only = role_takes_no_accelerator(model, role)
-    # Same reason, same moment: `resources` is role-OWN too, and only the
-    # accelerator-free branch consumes it.
     role_resources = role_container_resources(model, role) if cpu_only else None
-    # Read here too, and for the third time for the same reason: both of these
-    # are properties of the MODEL and its ROLES, and the projection below
-    # flattens the roles away.
     all_workers = workers
     topology = await _group_topology(
         session,
@@ -4565,9 +4602,13 @@ async def find_candidate(
         filters.append(floor)
 
     if metadata_workers is not None:
+        # Only hydrated Workers report non-model workload support.
+        defer_status = role is None and cpu_only
         split_at = 0
-        while split_at < len(filters) and isinstance(
-            filters[split_at], _METADATA_FILTER_TYPES
+        while (
+            split_at < len(filters)
+            and isinstance(filters[split_at], _METADATA_FILTER_TYPES)
+            and not (defer_status and isinstance(filters[split_at], StatusFilter))
         ):
             split_at += 1
         meta_kept, meta_messages = await WorkerFilterChain(filters[:split_at]).filter(
@@ -4611,9 +4652,10 @@ async def find_candidate(
             whole_card_width=whole_card_width,
             cpu_only=cpu_only,
             ram_claim=role_resources.memory if role_resources is not None else None,
+            # Standalone services declare CPU only on the container.
             cpu_millicores=(
                 cores_to_millicores(role_resources.cpu)
-                if role_resources is not None
+                if role is not None and role_resources is not None
                 else None
             ),
             resource_view=resource_view,
@@ -4711,6 +4753,7 @@ async def find_candidate(
     else:
         # Pick the highest score candidate.
         candidate = pick_highest_score_candidate(candidates)
+    _snapshot_container_resources(model, role, candidate)
 
     messages.extend(_placement_messages(candidate, candidates_selector, cpu_only))
     return candidate, messages
