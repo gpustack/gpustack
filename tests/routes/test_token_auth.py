@@ -1809,3 +1809,102 @@ async def test_plugin_family_anonymous_requires_explicit_anonymous_decision(
     resp = await server_auth(req, session=object())
     assert resp.status_code == 200
     assert resp.headers["X-Mse-Consumer"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path_header",
+    [
+        "x-envoy-original-path",
+        "x-original-uri",
+        "x-forwarded-uri",
+        "x-gpustack-original-path",
+    ],
+)
+async def test_path_fallback_strips_query_string_before_matching(
+    monkeypatch, path_header
+):
+    """Forwarded URI headers can include a query string; path-fallback matching
+    and ``parse_resource`` must see only the path component."""
+    seen_paths = []
+
+    def _parse_path(raw: str):
+        seen_paths.append(raw)
+        if raw == "/custom/exact":
+            return ResourceRef(kind="custom", id="exact")
+        return None
+
+    async def _authorize(ctx):
+        assert ctx.raw_path == "/custom/exact"
+        assert ctx.resource == ResourceRef(kind="custom", id="exact")
+        return Decision(allowed=True, cacheable=False)
+
+    family = EdgeAuthFamily(
+        name="custom_path",
+        route_match=RouteMatch(),
+        path_match=PathMatch(exact=("/custom/exact",)),
+        parse_resource=_parse_path,
+        authorize=_authorize,
+    )
+
+    class PathFallbackPlugin(Plugin):
+        @classmethod
+        def edge_auth_families(cls, ctx):
+            return [family]
+
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    req = _with_plugin_contexts(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                path_header: "/custom/exact?foo=bar&baz=1",
+            }
+        ),
+        PathFallbackPlugin,
+    )
+    resp = await server_auth(req, session=object())
+
+    assert resp.status_code == 200
+    assert seen_paths == ["/custom/exact"]
+
+
+@pytest.mark.asyncio
+async def test_family_marker_with_unparsable_route_and_no_model_header_misses(
+    monkeypatch,
+):
+    """A family-scoped marker without a ``model`` claim must never satisfy the
+    legacy cache branch when route-name parsing fails and ``x-higress-llm-model``
+    is absent."""
+    token_module._logged_unparsable_route_names.clear()
+    family_marker = JWTManager(secret_key="jwt-secret").create_token(
+        {
+            "consumer": f"{ACCESS_KEY}.gpustack-7",
+            "family": "model_route",
+            "resource": {"kind": "model_route", "id": 42},
+            "conn": CONN,
+            "key": 58,
+        },
+        expires_delta=timedelta(minutes=5),
+    )
+
+    async def _unauthed(request, **kwargs):
+        raise UnauthorizedException(message="no credential")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _unauthed)
+
+    with pytest.raises(UnauthorizedException):
+        await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: family_marker,
+                    GATEWAY_ROUTE_NAME_HEADER: (
+                        "gpustack-system/ai-route-route-unparsable.internal"
+                    ),
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
