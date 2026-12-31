@@ -185,6 +185,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    首次连接到空 OceanBase 数据库安装时，初始数据库迁移耗时可能超过默认的 300 秒 Server 启动探针时限（`server.startupProbe.failureThreshold=30`、`periodSeconds=10`）。建议在首次安装时调高 `server.startupProbe.failureThreshold`（例如设为 `90`，提供 15 分钟启动窗口）：
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### 使用自定义证书启用 HTTPS { #enabling-https-with-a-custom-certificate }
 
 通过 `server.ingress.tls` 提供 PEM 格式的证书和密钥内容。两者均设置后，Ingress 协议将变为 HTTPS：

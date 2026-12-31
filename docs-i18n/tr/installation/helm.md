@@ -189,6 +189,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    Boş bir OceanBase veritabanına ilk kez kurulum yaparken, başlangıç şema geçişleri varsayılan 300 saniyelik sunucu başlangıç yoklaması sınırını (`server.startupProbe.failureThreshold=30`, `periodSeconds=10`) aşabilir. İlk kurulumda `server.startupProbe.failureThreshold` değerini artırın (örneğin 15 dakika için `90`):
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### HTTPS'yi Özel Sertifikayla Etkinleştirme { #enabling-https-with-a-custom-certificate }
 
 Sertifikayı ve anahtar içeriklerini (PEM) `server.ingress.tls` aracılığıyla sağlayın. Her ikisi de ayarlandığında giriş şeması HTTPS olur:

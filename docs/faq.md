@@ -123,6 +123,14 @@ To run the server and a standalone worker on the same machine, start the server 
 
     For testing purposes only, you can set a large `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` (for example, `99999`) on each worker to delay automatic orphan cleanup, along with separate data directories, ports, and `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME`. Workloads older than the grace period are still removed, and this setup is not supported for production use.
 
+### Why should the GPUStack server container use `--restart unless-stopped` instead of `on-failure`?
+
+Use `--restart unless-stopped` or `--restart always` when running the GPUStack server in Docker. If the built-in gateway exits abnormally (for example, due to OOM or `SIGKILL`), the container supervisor terminates the remaining services and may exit with status code `0`. Docker's `on-failure` restart policy does not restart containers that exit with code `0`.
+
+### Can I restrict a Docker worker to a subset of host GPUs without `--privileged`?
+
+No. Docker workers must run with `--privileged` and expose all host GPUs (`NVIDIA_VISIBLE_DEVICES=all`). Hiding a subset of GPUs inside an unprivileged worker container causes device-index mismatches when privileged inference engine containers start on the host. To run a model only on specific GPUs, keep all host GPUs visible to the worker and use manual GPU selection (`gpu_selector`) in the deployment configuration.
+
 ---
 
 ## Managing Models
