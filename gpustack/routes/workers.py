@@ -11,7 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
-from fastapi import APIRouter, Depends, Query, Response, Request
+from fastapi import APIRouter, Depends, Header, Query, Response, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
 from pydantic import StringConstraints, ValidationError
@@ -28,6 +28,7 @@ from gpustack.api.exceptions import (
     InvalidException,
 )
 from gpustack.api.auth import is_server_token_principal
+from gpustack.client.worker_manager_clients import REGISTRATION_IDEMPOTENCY_HEADER
 from gpustack.config.config import get_global_config
 from gpustack.api.tenant import (
     assert_resource_visible,
@@ -116,6 +117,8 @@ logger = logging.getLogger(__name__)
 # Semaphore for creating workers to prevent db contention
 # FIXME: replace with an optimized implementation
 create_worker_semaphore = asyncio.Semaphore(10)
+
+_REGISTRATION_UUID_NAMESPACE = uuid.UUID("5d0f6c1e-0f0b-4a86-9f0c-7a1c3b1d4792")
 
 
 def _strip_topology_from_status_dict(status: Optional[dict]) -> None:
@@ -702,13 +705,40 @@ def filter_workers_by_fields(
     return to_return
 
 
+def _registration_worker_uuid(
+    cluster_id: int, idempotency_key: Optional[str]
+) -> Optional[str]:
+    """Derive the worker_uuid a keyed registration creates or resolves to.
+
+    Every attempt with the same key maps to the same worker on any server
+    replica. The value stays server-assigned: the client picks the key but
+    cannot steer the hash to another worker's uuid, and the cluster scope keeps
+    a key from resolving to a worker in another cluster.
+    """
+    if idempotency_key is None:
+        return None
+    return str(
+        uuid.uuid5(_REGISTRATION_UUID_NAMESPACE, f"{cluster_id}:{idempotency_key}")
+    )
+
+
 def get_existing_worker(
-    cluster_id: int, worker_in: WorkerCreate, workers: List[Worker]
+    cluster_id: int,
+    worker_in: WorkerCreate,
+    workers: List[Worker],
+    registration_uuid: Optional[str] = None,
 ) -> Optional[Worker]:
     static_fields = {
         "deleted_at": None,
         "cluster_id": cluster_id,
     }
+
+    # A retried registration matches even when the worker has no name yet.
+    if registration_uuid is not None:
+        fields = {**static_fields, "worker_uuid": registration_uuid}
+        existing_worker = next(iter(filter_workers_by_fields(workers, fields)), None)
+        if existing_worker is not None:
+            return existing_worker
 
     if worker_in.name == "":
         return None
@@ -824,6 +854,14 @@ async def retry_create_worker(
             new_worker = await Worker.create(session, to_create, auto_commit=False)
             return new_worker
         except IntegrityError:
+            if await Worker.one_by_fields(
+                session, {"worker_uuid": to_create.worker_uuid, "deleted_at": None}
+            ):
+                # Another attempt of this same registration committed first.
+                # Renaming would create a duplicate; the next retry finds it.
+                raise ConflictException(
+                    message="Worker registration is already in progress, retry later"
+                )
             logger.warning(
                 f"Worker name collision detected for worker name {to_create.name}, retrying... (attempt {i + 1}/5)"
             )
@@ -1013,7 +1051,10 @@ async def _registration_instances(session, worker):
 
 
 async def _load_registration_candidate_workers(
-    session: AsyncSession, cluster_id: int, worker_in: WorkerCreate
+    session: AsyncSession,
+    cluster_id: int,
+    worker_in: WorkerCreate,
+    registration_uuid: Optional[str] = None,
 ) -> List[Worker]:
     """Fetch only workers that can match identity, name conflict, or suffix
     allocation for this registration, avoiding a full-table scan with GPU
@@ -1042,6 +1083,13 @@ async def _load_registration_candidate_workers(
             and_(
                 Worker.cluster_id == cluster_id,
                 Worker.worker_uuid == worker_in.worker_uuid,
+            )
+        )
+    if registration_uuid is not None:
+        candidate_conditions.append(
+            and_(
+                Worker.cluster_id == cluster_id,
+                Worker.worker_uuid == registration_uuid,
             )
         )
     extra_conditions = [or_(*candidate_conditions)] if candidate_conditions else None
@@ -1109,8 +1157,16 @@ def _validate_worker_status(worker_in: WorkerStatusStored) -> None:
 
 
 @router.post("", response_model=WorkerRegistrationPublic)
-async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
+async def create_worker(
+    user: CurrentUserDep,
+    worker_in: WorkerCreate,
+    idempotency_key: Annotated[
+        Optional[str],
+        Header(alias=REGISTRATION_IDEMPOTENCY_HEADER, min_length=1, max_length=128),
+    ] = None,
+):
     cluster_id = _resolve_create_worker_cluster_id(user, worker_in)
+    registration_uuid = _registration_worker_uuid(cluster_id, idempotency_key)
     _validate_worker_network_fields(worker_in)
     _validate_worker_status(worker_in)
     async with create_worker_semaphore:
@@ -1118,11 +1174,16 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
         # include assignments committed before that lock was acquired.
         async with async_session() as session:
             all_workers = await _load_registration_candidate_workers(
-                session, cluster_id, worker_in
+                session, cluster_id, worker_in, registration_uuid
             )
         async with async_session() as session:
-            existing_worker = get_existing_worker(cluster_id, worker_in, all_workers)
+            existing_worker = get_existing_worker(
+                cluster_id, worker_in, all_workers, registration_uuid
+            )
             check_existing_worker_ownership(user, existing_worker)
+            if existing_worker is not None and worker_in.name == "":
+                # Keep the name generated by the attempt that created the worker.
+                worker_in.name = existing_worker.name
             check_worker_name_conflict(
                 worker_in.name,
                 all_workers,
@@ -1173,7 +1234,9 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 token=new_token,
             )
             if new_worker.worker_uuid == "":
-                new_worker.worker_uuid = retry_create_unique_worker_uuid(all_workers)
+                new_worker.worker_uuid = (
+                    registration_uuid or retry_create_unique_worker_uuid(all_workers)
+                )
 
             to_create_principal = (
                 Principal(
@@ -1225,6 +1288,9 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     global_config and global_config.get_trace_ingest_url()
                 )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
+            except ConflictException:
+                await session.rollback()
+                raise
             except Exception as e:
                 await session.rollback()
                 raise InternalServerErrorException(

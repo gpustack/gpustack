@@ -245,3 +245,51 @@ async def test_sync_recomputes_state_on_the_fresh_row_before_writing(
 
     assert f"Marked worker {fresh_row.name} as {expected_state}" in caplog.text
     assert f"Marked worker {stale_snapshot.name} as" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, expected_probes, expected_state",
+    [
+        ("auto", ["marked-unreachable"], WorkerStateEnum.READY),
+        ("disabled", [], WorkerStateEnum.UNREACHABLE),
+    ],
+)
+async def test_only_unreachable_workers_are_probed_above_the_auto_threshold(
+    monkeypatch, mode, expected_probes, expected_state
+):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(envs, "WORKER_UNREACHABLE_CHECK_MODE", mode)
+    fleet = []
+    for i in range(51):
+        worker = linux_nvidia_1_4090_24gx1()
+        worker.id = i + 1
+        worker.name = f"worker-{i}"
+        worker.state = WorkerStateEnum.READY
+        worker.state_message = None
+        worker.maintenance = None
+        worker.unreachable = False
+        worker.heartbeat_time = now
+        fleet.append(worker)
+    marked = fleet[0]
+    marked.name = "marked-unreachable"
+    marked.unreachable = True
+    marked.compute_state()
+    fresh = marked.model_copy(deep=True)
+
+    with (
+        patch("gpustack.server.worker_syncer.async_session") as session_factory,
+        patch.object(Worker, "all", AsyncMock(return_value=fleet)),
+        patch.object(Worker, "all_by_ids", AsyncMock(return_value=[fresh])),
+        patch.object(Worker, "batch_update", AsyncMock(return_value=1)),
+        patch(
+            "gpustack.server.worker_syncer.is_worker_reachable",
+            AsyncMock(return_value=True),
+        ) as probe,
+    ):
+        session_factory.return_value = mock_async_session()
+        await WorkerSyncer(lambda: None, lambda: None)._sync_workers_states()
+
+    probed = [call.kwargs["worker"].name for call in probe.await_args_list]
+    assert probed == expected_probes
+    assert fresh.state == expected_state

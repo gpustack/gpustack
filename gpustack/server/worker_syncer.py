@@ -247,13 +247,25 @@ class WorkerSyncer:
 
         if check_unreachable is None:
             check_unreachable = self._should_check_unreachable(len(all_workers))
+        to_probe = []
         if check_unreachable:
-            tasks = [
-                self._set_worker_unreachable(worker)
-                for worker in all_workers
-                if not worker.state.is_provisioning
+            to_probe = [
+                worker for worker in all_workers if not worker.state.is_provisioning
             ]
-            await asyncio.gather(*tasks)
+        elif envs.WORKER_UNREACHABLE_CHECK_MODE != "disabled":
+            # Only a probe clears the flag, so keep probing workers marked before
+            # the fleet outgrew the auto threshold. No worker is newly marked
+            # above it, which bounds this set.
+            to_probe = [
+                worker
+                for worker in all_workers
+                if worker.state == WorkerStateEnum.UNREACHABLE
+                and worker.deleted_at is None
+            ]
+        probed_ids = {worker.id for worker in to_probe}
+        await asyncio.gather(
+            *(self._set_worker_unreachable(worker) for worker in to_probe)
+        )
 
         maintenance_changed_ids = {
             worker.id
@@ -304,7 +316,7 @@ class WorkerSyncer:
                 ):
                     continue
                 prior = (worker.unreachable, worker.state, worker.state_message)
-                if check_unreachable:
+                if worker.id in probed_ids:
                     worker.unreachable = observed[worker.id].unreachable
                 heartbeat_changed = _set_maintenance_proxy_heartbeat(
                     worker, check_unreachable

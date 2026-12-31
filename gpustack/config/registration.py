@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 from cachetools import TTLCache, cached
 from typing import Optional
 from gpustack.client import ClientSet
@@ -13,6 +14,7 @@ from gpustack.utils.network import check_registry_reachable
 
 registration_token_filename = "token"
 worker_token_filename = "worker_token"
+registration_key_filename = "registration_key"
 
 
 def read_token(data_dir: str, filename) -> Optional[str]:
@@ -47,6 +49,30 @@ def read_registration_token(data_dir: str) -> Optional[str]:
 
 def write_registration_token(data_dir: str, token: str):
     write_token(data_dir, registration_token_filename, token)
+
+
+def get_or_create_registration_key(data_dir: str) -> Optional[str]:
+    """Return the idempotency key for a worker that has no identity yet.
+
+    The key is written to ``data_dir`` before it is first sent, so a retry after
+    a lost response, including one from a restarted worker, resolves to the
+    worker the server already created. Returns None once the server-assigned
+    worker_uuid is stored, which identifies the worker from then on.
+    """
+    if get_legacy_uuid(data_dir):
+        return None
+    key = read_token(data_dir, registration_key_filename)
+    if not key:
+        key = str(uuid.uuid4())
+        write_token(data_dir, registration_key_filename, key)
+    return key
+
+
+def clear_registration_key(data_dir: str):
+    try:
+        os.remove(os.path.join(data_dir, registration_key_filename))
+    except FileNotFoundError:
+        pass
 
 
 def registration_client(
