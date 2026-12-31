@@ -45,7 +45,9 @@ _CLUSTER_PATTERN = (
     r"(-dp[0-9]+|-w[0-9]+)?[.](static|dns)$"
 )
 _GATEWAY_CLUSTER = re.compile(
-    _CLUSTER_PATTERN.format(model=f"({_CLUSTER_ID})", instance=f"({_CLUSTER_ID})")
+    _CLUSTER_PATTERN.format(
+        model=f"({_CLUSTER_ID})", instance=rf"(0(?=[.])|{_CLUSTER_ID})"
+    )
 )
 _GATEWAY_HTTP_CODE = r"^(0+|0*[1-5][0-9][0-9])$"
 _PLATFORM = {_GATEWAY, _SERVER, "gpustack.worker"}
@@ -182,7 +184,7 @@ class _Span:
                     None,
                 )
             if match := _GATEWAY_ROUTE.fullmatch(self.name):
-                return int(match[1]), int(match[2])
+                return int(match[1]), int(match[2]) or None
         if self.service in _PLATFORM:
             return (
                 _positive_int(self.attrs.get("gpustack.model_id")),
@@ -274,10 +276,10 @@ class _Span:
         )
 
 
-def gateway_cluster_target(value: object) -> Optional[Tuple[int, int]]:
-    """Read the deployed model and instance IDs from a managed cluster name."""
+def gateway_cluster_target(value: object) -> Optional[Tuple[int, Optional[int]]]:
+    """Read the model and optional instance IDs from a managed cluster name."""
     if isinstance(value, str) and (match := _GATEWAY_CLUSTER.fullmatch(value)):
-        return int(match[1]), int(match[2])
+        return int(match[1]), int(match[2]) or None
     return None
 
 
