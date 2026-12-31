@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 import uuid
@@ -11,6 +12,8 @@ from gpustack.security import API_KEY_PREFIX
 from gpustack.utils.file import write_credential_file
 from gpustack.utils.uuid import get_legacy_uuid
 from gpustack.utils.network import check_registry_reachable
+
+logger = logging.getLogger(__name__)
 
 registration_token_filename = "token"
 worker_token_filename = "worker_token"
@@ -68,10 +71,13 @@ def get_or_create_registration_key(data_dir: str) -> str:
 
 
 def clear_registration_key(data_dir: str):
+    """Remove the key, best effort: a leftover key resolves to the same worker."""
     try:
         os.remove(os.path.join(data_dir, registration_key_filename))
     except FileNotFoundError:
         pass
+    except OSError as e:
+        logger.warning(f"Failed to remove the registration key: {e}")
 
 
 def registration_client(

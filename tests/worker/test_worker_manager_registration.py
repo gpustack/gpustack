@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from gpustack.config import registration
 from gpustack.schemas.workers import WorkerRegistrationPublic, WorkerStatus
 from gpustack.worker import worker_manager
 
@@ -198,3 +199,41 @@ async def test_registration_key_is_reused_until_registration_succeeds(
     assert keys[3] and keys[3] != keys[0]
     assert not (tmp_path / "registration_key").exists()
     assert "Failed to register worker: ReadTimeout" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_registration_succeeds_when_the_key_cannot_be_removed(
+    monkeypatch, caplog, config, tmp_path
+):
+    client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    client.create_async = AsyncMock(return_value=_registration_public())
+    client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=client)
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    monkeypatch.setattr(
+        registration.os, "remove", Mock(side_effect=PermissionError("denied"))
+    )
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+    manager._is_embedded = False
+    manager._prepare_clients = Mock()
+    manager._clientset = object()
+    manager._collector = Mock()
+    manager._collector.timed_collect.return_value = SimpleNamespace(
+        model_dump=lambda: {
+            "hostname": "worker-host",
+            "ip": "192.0.2.10",
+            "ifname": "eth0",
+            "port": 10100,
+            "worker_uuid": "",
+            "status": WorkerStatus.get_default_status().model_dump(),
+        }
+    )
+
+    await manager.register_with_server()
+
+    assert registration.read_worker_token(str(tmp_path)) == "worker-token"
+    manager._prepare_clients.assert_called_once_with("worker-token")
+    assert "Failed to remove the registration key: denied" in caplog.text
