@@ -107,3 +107,135 @@ async def test_alias_entry_is_written_for_generic_proxy_or_video_routes(
     assert kwargs["alias_enabled"] is expected
     assert kwargs["effective_name"] == "org/r"
     assert kwargs["model_route"].id == 7
+
+
+@pytest.mark.asyncio
+async def test_the_ingress_names_a_new_replica_before_the_lb_rule_does():
+    """The gateway builds a replica's cluster only for an ingress that names
+    it, so the ingress learns of it before the LB rule that picks it, and
+    lets go of a leaving one only after."""
+    from gpustack.gateway.utils import McpBridgeRegistry
+
+    cfg = SimpleNamespace(
+        gateway_namespace="higress-system",
+        gateway_ingress_class="higress",
+        gateway_mode=GatewayModeEnum.external,
+        get_namespace=lambda: "gpustack",
+    )
+    route = _route()
+    registry = McpBridgeRegistry(
+        name="model-1-2", domain="10.0.0.1:40002", port=80, type="static"
+    )
+    order = []
+
+    def step(name):
+        return AsyncMock(side_effect=lambda *a, **k: order.append(name))
+
+    with (
+        patch(
+            "gpustack.server.controllers.ModelRoute.one_by_id",
+            AsyncMock(return_value=route),
+        ),
+        patch(
+            "gpustack.server.controllers.calculate_destinations",
+            AsyncMock(return_value=([(100, "m", registry)], [])),
+        ),
+        patch(
+            "gpustack.server.controllers.Principal.one_by_id",
+            AsyncMock(return_value=None),
+        ),
+        patch("gpustack.server.controllers.effective_route_name", return_value="r"),
+        patch("gpustack.server.controllers.refresh_decision_image_input", AsyncMock()),
+        patch(
+            "gpustack.server.controllers.mcp_handler.add_model_ingress_destinations",
+            step("ingress names it"),
+        ) as added,
+        patch(
+            "gpustack.server.controllers.dispatch_route_reconcile",
+            step("lb rule"),
+        ),
+        patch(
+            "gpustack.server.controllers.mcp_handler.ensure_model_ingress",
+            step("ingress settles"),
+        ),
+        patch(
+            "gpustack.server.controllers.ensure_route_generic_proxy_router_config",
+            AsyncMock(),
+        ),
+    ):
+        await sync_gateway(
+            session=None,
+            event=Event(type=EventType.UPDATED, data=route),
+            cfg=cfg,
+            model_route=route,
+            networking_api=None,
+            extensions_api=None,
+            istio_networking_api=None,
+        )
+
+    assert order == ["ingress names it", "lb rule", "ingress settles"]
+    assert added.await_args.kwargs["destinations"] == [(100, "m", registry)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "main, backup, expected",
+    [
+        (["model-1-0"], [], True),
+        (["model-1-2"], [], False),
+        (["provider-9"], [], False),
+        (["model-1-0", "provider-9"], [], False),
+        # A backup without a weight is left out of the main destinations.
+        (["model-1-0"], ["provider-9"], False),
+        (["model-1-0"], ["model-2-0"], True),
+        ([], ["provider-9"], False),
+    ],
+)
+async def test_only_a_route_that_leads_to_servers_may_ask_another(
+    main, backup, expected
+):
+    from gpustack.gateway.utils import McpBridgeRegistry
+
+    def destinations(names):
+        return [
+            (1, "m", McpBridgeRegistry(name=n, domain="h:1", port=80, type="static"))
+            for n in names
+        ]
+
+    cfg = SimpleNamespace(
+        gateway_namespace="higress-system",
+        gateway_ingress_class="higress",
+        gateway_mode=GatewayModeEnum.external,
+        get_namespace=lambda: "gpustack",
+    )
+    route = _route()
+    prefix = "gpustack.server.controllers."
+    with (
+        patch(prefix + "ModelRoute.one_by_id", AsyncMock(return_value=route)),
+        patch(
+            prefix + "calculate_destinations",
+            AsyncMock(return_value=(destinations(main), destinations(backup))),
+        ),
+        patch(prefix + "Principal.one_by_id", AsyncMock(return_value=None)),
+        patch(prefix + "effective_route_name", return_value="r"),
+        patch(prefix + "refresh_decision_image_input", AsyncMock()),
+        patch(prefix + "dispatch_route_reconcile", AsyncMock()),
+        patch(prefix + "ensure_route_generic_proxy_router_config", AsyncMock()),
+        patch(
+            prefix + "mcp_handler.add_model_ingress_destinations", AsyncMock()
+        ) as added,
+        patch(prefix + "mcp_handler.ensure_model_ingress", AsyncMock()) as settled,
+    ):
+        await sync_gateway(
+            session=None,
+            event=Event(type=EventType.UPDATED, data=route),
+            cfg=cfg,
+            model_route=route,
+            networking_api=None,
+            extensions_api=None,
+            istio_networking_api=None,
+        )
+    calls = [settled] + ([added] if main else [])
+    assert [c.await_args.kwargs["retry_elsewhere"] for c in calls] == (
+        [expected] * len(calls)
+    )

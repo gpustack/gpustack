@@ -113,6 +113,10 @@ async def test_ingress_write_order_by_direction(
             AsyncMock(side_effect=_record("ingress")),
         ) as ensure_ingress,
         patch(
+            "gpustack.server.controllers.mcp_handler.add_model_ingress_destinations",
+            AsyncMock(),
+        ),
+        patch(
             "gpustack.server.controllers.ensure_route_generic_proxy_router_config",
             AsyncMock(),
         ),

@@ -86,11 +86,16 @@ spec:
           name: envoy.filters.network.http_connection_manager
           typed_config:
             '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
-            # Treat this public listener as an edge even for private client IPs so
-            # Envoy assigns a fresh X-Request-Id per request and strips internal-only
-            # headers before extracting trace context.
+            # No client is internal, not even one with a private IP, so Envoy
+            # assigns a fresh X-Request-Id per request and strips internal-only
+            # headers before extracting trace context. An empty list would trust all
+            # private addresses, so it names one nobody has, reserved for
+            # documentation. The EnvoyFilter gpustack-internal-headers sets the same
+            # value, so the order of the two does not matter.
             internal_address_config:
-              cidr_ranges: []
+              cidr_ranges:
+                - address_prefix: 192.0.2.1
+                  prefix_len: 32
             {{- if $endpoint }}
             tracing:
               random_sampling:

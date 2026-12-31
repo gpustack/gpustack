@@ -5,14 +5,13 @@ there. Requests the Server forwards (no gateway, the assistant, benchmarks)
 pass no gateway filter, so they are counted here, under the same two notions:
 how many are unfinished, and how many were ever started.
 
-A plugin may forward requests in a process of its own that nobody scrapes. The
-Server that runs such a process publishes its counts together with its own.
+The Activator reports its own forwarded requests separately.
 """
 
 import threading
 from collections import Counter
 from contextlib import contextmanager
-from typing import Dict, Iterator, Mapping, Tuple
+from typing import Iterator, Tuple
 
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector
@@ -29,31 +28,12 @@ _lock = threading.Lock()
 
 _inflight: "Counter[Replica]" = Counter()
 _started: "Counter[Replica]" = Counter()
-# By the name of another process, what it said last.
-_others: Dict[str, Tuple["Counter[Replica]", "Counter[Replica]"]] = {}
-# What processes that are gone had started. A counter must never go back.
-_retired: "Counter[Replica]" = Counter()
 
 
 def proxied_requests() -> "Tuple[Counter[Replica], Counter[Replica]]":
     """How many requests this process has unfinished, and ever started."""
     with _lock:
         return Counter(_inflight), Counter(_started)
-
-
-def publish_for(
-    process: str, inflight: Mapping[Replica, int], started: Mapping[Replica, int]
-) -> None:
-    """Publish what another process counted since it began, until :func:`retire`."""
-    with _lock:
-        _others[process] = (Counter(inflight), Counter(started))
-
-
-def retire(process: str) -> None:
-    """Stop counting the unfinished requests of a process that is gone."""
-    with _lock:
-        _, started = _others.pop(process, (None, Counter()))
-        _retired.update(started)
 
 
 @contextmanager
@@ -88,14 +68,8 @@ class ProxyMetricsCollector(Collector):
             "Inference requests forwarded by the Server itself",
             labels=_LABELS,
         )
-        with _lock:
-            ever, unfinished = _started + _retired, Counter(_inflight)
-            for process_inflight, process_started in _others.values():
-                ever.update(process_started)
-                unfinished.update(process_inflight)
-        # Another process may say that it has a request before it says that it
-        # started one.
-        for key in ever.keys() | unfinished.keys():
+        unfinished, ever = proxied_requests()
+        for key in ever:
             labels = [str(value) for value in key]
             started.add_metric(labels, ever[key])
             inflight.add_metric(labels, unfinished[key])

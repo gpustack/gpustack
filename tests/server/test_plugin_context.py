@@ -594,3 +594,32 @@ def test_duplicate_entry_point_names_refuse_startup(monkeypatch):
     # hooks, or even its coordinator).
     with pytest.raises(RuntimeError, match="Duplicate plugin entry-point name 'dup'"):
         _load_extension_plugins(FastAPI(), SimpleNamespace())
+
+
+def test_two_plugins_cannot_supply_a_cold_start_gate(monkeypatch):
+    installed = []
+
+    class Gate(Plugin):
+        @classmethod
+        def cold_start_gate(cls, ctx):
+            return ctx.name
+
+    monkeypatch.setattr(cold_start, "install_gate", installed.append)
+    monkeypatch.setattr(
+        "gpustack.server.app.iter_plugin_classes",
+        lambda: iter([("first", Gate), ("second", Gate)]),
+    )
+    app = FastAPI()
+
+    with pytest.raises(
+        RuntimeError,
+        match="Failed to load extension plugin 'second'.*provided.*'first'",
+    ):
+        _load_extension_plugins(app, SimpleNamespace())
+
+    assert installed == [None, "first"]
+    assert [
+        middleware.cls
+        for middleware in app.user_middleware
+        if middleware.cls is cold_start.ColdStartMiddleware
+    ] == [cold_start.ColdStartMiddleware]

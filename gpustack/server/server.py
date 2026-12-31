@@ -119,7 +119,9 @@ from gpustack.server.sources.probe import SourceRefresher
 from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
 from gpustack.server.metrics_collector import (
+    close_gateway_metrics,
     drain_gateway_metrics_flusher,
+    flush_gateway_metrics,
     flush_gateway_metrics_to_db,
 )
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
@@ -298,7 +300,8 @@ class _ExternalSubprocess:
 
 # Bounded graceful shutdown timings for the API Server process. Together with
 # the 2.0s DB flush budget inside lifespan, the drain fits inside gpustack-stop's
-# bounded wait before bundled PostgreSQL stops.
+# bounded wait before bundled PostgreSQL stops. Handing back the requests that wait
+# for a replica takes its time from what requests in flight have.
 _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2
 _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS = 2.5
 _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.0
@@ -490,6 +493,8 @@ class Server:
         try:
             server = create_managed_uvicorn_server(config)
             self._uvicorn_server = server
+            # Tells whoever holds requests that the Server is about to stop.
+            app.state.http_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
             self._create_async_task(self._check_gateway_startup(server))
             # Kept outside ``_async_tasks`` so cancelling it at the start of
@@ -787,16 +792,22 @@ class Server:
         self._pid_file = None
 
     async def _graceful_shutdown(self) -> None:
-        """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
+        """Hand back waiting requests, end the others, then flush usage."""
+        loop = asyncio.get_running_loop()
+        requests_end = loop.time() + _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        # Written now, so that only the reports of this step are left for its end,
+        # and a slow database has more time for the others.
+        self._create_async_task(flush_gateway_metrics())
         try:
+            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
                 and not self._uvicorn_serve_task.done()
             ):
-                self._uvicorn_server.should_exit = True
+                self._stop_accepting_requests(requests_end)
                 wait_timeout = (
-                    _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+                    max(requests_end - loop.time(), 0)
                     + _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS
                 )
                 try:
@@ -813,8 +824,22 @@ class Server:
                 except Exception:
                     logger.exception("API server exited with error during shutdown")
             await self._drain_gateway_metrics()
+            # A request that was cancelled at the end of its time may have reported
+            # its usage after the drain. Without time left nothing is written: what
+            # the drain had to give up may have reached the database.
+            await close_gateway_metrics(self._gateway_metrics_deadline - loop.time())
         finally:
             self._remove_server_pid_file()
+
+    def _stop_accepting_requests(self, until: float) -> None:
+        """Close the port, and leave the requests in flight the rest of the time."""
+        server = self._uvicorn_server
+        if server.should_exit:
+            return
+        server.config.timeout_graceful_shutdown = max(
+            until - asyncio.get_running_loop().time(), 0
+        )
+        server.should_exit = True
 
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""

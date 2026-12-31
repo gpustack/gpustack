@@ -27,6 +27,10 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_tracing_envoyfilter,
 )
 
+# An empty list would make every private address internal to Envoy.
+NO_INTERNAL_ADDRESSES = {
+    "cidr_ranges": [{"address_prefix": "192.0.2.1", "prefix_len": 32}]
+}
 HELM = shutil.which("helm")
 SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -258,7 +262,7 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
             "ROUTE_CONFIGURATION",
         ]
         hcm = patches[0]["patch"]["value"]["typed_config"]
-        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert hcm["internal_address_config"] == NO_INTERNAL_ADDRESSES
         assert "tracing" not in hcm
 
 
