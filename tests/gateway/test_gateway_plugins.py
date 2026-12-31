@@ -6,10 +6,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 from unittest.mock import MagicMock, patch
+from packaging.version import Version
 from gpustack.gateway.plugins import (
     HigressPlugin,
+    ext_auth_forwards_route_name,
     get_plugin_url_prefix,
     get_plugin_url_with_name_and_version,
+    plugin_release,
     supported_plugins,
     http_path_prefix,
     plugin_spec_overrides,
@@ -1006,3 +1009,27 @@ class TestDeprecatedGatewayEnvs:
                 ext_auth_override(cfg)
 
         assert caplog.text.count("is deprecated") == 1
+
+
+class TestPluginReleaseGates:
+    def test_bundled_plugin_release_forwards_route_name(self):
+        assert plugin_release() >= Version("0.7.7")
+        assert ext_auth_forwards_route_name() is True
+
+    @pytest.mark.parametrize(
+        "release, expected",
+        [
+            ("0.7.6", False),
+            ("0.7.7", True),
+            ("0.7.8", True),
+            ("0.8.0", True),
+        ],
+    )
+    def test_ext_auth_forwards_route_name_release_gate(
+        self, monkeypatch, release, expected
+    ):
+        monkeypatch.setattr(
+            "gpustack.gateway.plugins.plugin_release",
+            lambda: Version(release),
+        )
+        assert ext_auth_forwards_route_name() is expected

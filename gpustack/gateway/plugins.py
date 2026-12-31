@@ -13,6 +13,7 @@ from importlib.resources import files
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import aiohttp
+from packaging.version import Version
 
 from gpustack.config.config import Config, GatewayPluginEntry
 from gpustack.gateway.client import WasmPluginSpec
@@ -75,13 +76,27 @@ class HigressPlugin:
         return hasher.hexdigest()
 
 
-def _load_plugins_from_manifest() -> List[HigressPlugin]:
+def _load_manifest() -> Dict[str, Any]:
     manifest_text = (
         files("gpustack_higress_plugins")
         .joinpath("manifest.json")
         .read_text(encoding="utf-8")
     )
-    manifest = json.loads(manifest_text)
+    return json.loads(manifest_text)
+
+
+def plugin_release() -> Version:
+    """Return the bundled ``gpustack-higress-plugins`` manifest release version."""
+    return Version(_load_manifest()["version"])
+
+
+def ext_auth_forwards_route_name() -> bool:
+    """Return whether the bundled ext-auth release forwards ``X-GPUStack-Route-Name``."""
+    return plugin_release() >= Version("0.7.7")
+
+
+def _load_plugins_from_manifest() -> List[HigressPlugin]:
+    manifest = _load_manifest()
     return [
         HigressPlugin(name=name, version=info["latest"])
         for name, info in manifest["plugins"].items()
