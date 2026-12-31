@@ -6814,25 +6814,28 @@ def is_ready(
 
 def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None:
     """Return a minimal inference request, or None for health endpoint fallback."""
+    categories = model.categories or []
     skip_categories = {
         CategoryEnum.IMAGE,
         CategoryEnum.VIDEO,
         CategoryEnum.SPEECH_TO_TEXT,
         CategoryEnum.TEXT_TO_SPEECH,
         CategoryEnum.UNKNOWN,
-        # A decision deployment answers the Jev /v1/systemone contract,
-        # not the generation/embedding/rerank endpoints this probe imitates;
-        # probing /v1/chat/completions would mark it unavailable.
-        CategoryEnum.DECISION,
     }
-    if not skip_categories.isdisjoint(model.categories):
+    if not skip_categories.isdisjoint(categories):
+        return None
+
+    # A decision-only deployment serves /v1/systemone rather than the OpenAI
+    # chat/embedding/rerank endpoints this probe targets, so skip it unless
+    # the model also carries the llm category (dual-capability LLM+decision).
+    if CategoryEnum.DECISION in categories and CategoryEnum.LLM not in categories:
         return None
 
     # Return endpoint and payload based on model type (priority order)
-    if CategoryEnum.EMBEDDING in model.categories:
+    if CategoryEnum.EMBEDDING in categories:
         return "/v1/embeddings", {"model": model.name, "input": "test"}
 
-    if CategoryEnum.RERANKER in model.categories:
+    if CategoryEnum.RERANKER in categories:
         return "/v1/rerank", {
             "model": model.name,
             "query": "test",
