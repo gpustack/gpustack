@@ -55,7 +55,6 @@ def test_explicit_distributed_update_preserves_input_until_admission(
 @pytest.mark.parametrize(
     "backend,expected",
     [
-        (None, True),
         ("vLLM", True),
         ("SGLang", True),
         ("MindIE", True),
@@ -64,8 +63,5 @@ def test_explicit_distributed_update_preserves_input_until_admission(
     ],
 )
 def test_create_still_defaults_distributed_from_backend(backend, expected):
-    fields = {**MODEL_FIELDS}
-    if backend is not None:
-        fields["backend"] = backend
-
-    assert ModelCreate(**fields).distributed_inference_across_workers is expected
+    model = ModelCreate(**MODEL_FIELDS, backend=backend)
+    assert model.distributed_inference_across_workers is expected

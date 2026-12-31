@@ -3391,7 +3391,7 @@ async def _prepare_snapshot_update(
         and get_model_instance_workloads(model_instance) is None
         and model_instance_legacy_stop(model_instance) is None
     )
-    if unmanaged:
+    if not legacy:
         _preserve_resource_snapshot(model_instance, model_instance_in)
     if health_snapshot and unmanaged:
         _legacy_snapshot_readiness(model_instance, model_instance_in, current_worker)

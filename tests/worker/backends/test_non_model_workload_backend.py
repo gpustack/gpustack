@@ -47,7 +47,7 @@ def frontend(config, monkeypatch):
         non_model_workload=True,
     )
     backend._config = config
-    backend._worker = SimpleNamespace(id=1)
+    backend._worker = SimpleNamespace(id=1, status=SimpleNamespace(gpu_devices=[]))
     backend._get_configured_image = lambda: "test:frontend"
     backend._get_configured_mounts = lambda: []
     backend._get_configured_ports = lambda: []

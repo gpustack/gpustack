@@ -4602,9 +4602,13 @@ async def find_candidate(
         filters.append(floor)
 
     if metadata_workers is not None:
+        # Only hydrated Workers report non-model workload support.
+        defer_status = role is None and cpu_only
         split_at = 0
-        while split_at < len(filters) and isinstance(
-            filters[split_at], _METADATA_FILTER_TYPES
+        while (
+            split_at < len(filters)
+            and isinstance(filters[split_at], _METADATA_FILTER_TYPES)
+            and not (defer_status and isinstance(filters[split_at], StatusFilter))
         ):
             split_at += 1
         meta_kept, meta_messages = await WorkerFilterChain(filters[:split_at]).filter(

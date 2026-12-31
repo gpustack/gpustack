@@ -4789,7 +4789,7 @@ async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_inst
     ],
 )
 async def test_status_put_preserves_resource_snapshot(
-    report_api, kind, snapshot, reported
+    report_api, monkeypatch, kind, snapshot, reported
 ):
     from gpustack.schemas.models import ComputedResourceClaim
 
@@ -4797,6 +4797,16 @@ async def test_status_put_preserves_resource_snapshot(
     api.ctx.user.kind = kind
     api.instance.distributed_servers = None
     api.instance.computed_resource_claim = ComputedResourceClaim(ram=2048, **snapshot)
+    worker = SimpleNamespace(
+        id=api.instance.worker_id,
+        name="worker-1",
+        ip="10.0.0.1",
+        advertise_address=None,
+        ifname="eth0",
+    )
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
     payload = api.instance.model_dump(mode="json")
     payload.update(state="starting", computed_resource_claim=reported)
     async with httpx.AsyncClient(
@@ -4809,6 +4819,31 @@ async def test_status_put_preserves_resource_snapshot(
     assert api.instance.computed_resource_claim == ComputedResourceClaim(
         ram=2048, **snapshot
     )
+
+
+@pytest.mark.asyncio
+async def test_managed_snapshot_preserves_placement_fields_from_older_worker(
+    report_api,
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    stored = ComputedResourceClaim(
+        ram=2048,
+        vram={0: 8192},
+        non_model_workload=False,
+        gpu_type_selector={"type": "a100-slice"},
+    )
+    api.instance.computed_resource_claim = stored
+    payload = api.instance.model_dump(mode="json")
+    payload["computed_resource_claim"] = {"ram": 2048, "vram": {"0": 8192}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.computed_resource_claim == stored
 
 
 @pytest.mark.asyncio

@@ -2870,6 +2870,38 @@ def _catalog_candidate_gpus(
     return unique
 
 
+def _apply_catalog_defaults(
+    model: ModelSpec, model_spec_in_catalog: Optional[ModelSpec]
+) -> bool:
+    modified = False
+    if model_spec_in_catalog:
+        if model.backend is None and model_spec_in_catalog.backend is not None:
+            model.backend = model_spec_in_catalog.backend
+            modified = True
+
+        if model_spec_in_catalog.meta:
+            merged_meta = {**model_spec_in_catalog.meta, **(model.meta or {})}
+            if merged_meta != model.meta:
+                model.meta = merged_meta
+                modified = True
+
+        if (
+            model_spec_in_catalog.backend_parameters
+            and model.backend_parameters is None
+        ):
+            model.backend_parameters = model_spec_in_catalog.backend_parameters.copy()
+            modified = True
+
+        if model_spec_in_catalog.env and model.env is None:
+            model.env = model_spec_in_catalog.env.copy()
+            modified = True
+
+        if model_spec_in_catalog.categories and not model.categories:
+            model.categories = model_spec_in_catalog.categories
+            modified = True
+    return modified
+
+
 async def set_default_spec(
     session: AsyncSession,
     model: ModelSpec,
@@ -2897,33 +2929,7 @@ async def set_default_spec(
         backend=model.backend,
     )
 
-    modified = False
-    if model_spec_in_catalog:
-        if model.backend is None and model_spec_in_catalog.backend is not None:
-            model.backend = model_spec_in_catalog.backend
-            modified = True
-
-        if model_spec_in_catalog.meta:
-            merged_meta = {**model_spec_in_catalog.meta, **(model.meta or {})}
-            if merged_meta != model.meta:
-                model.meta = merged_meta
-                modified = True
-
-        if (
-            model_spec_in_catalog.backend_parameters
-            and model.backend_parameters is None
-        ):
-            model.backend_parameters = model_spec_in_catalog.backend_parameters.copy()
-            modified = True
-
-        if model_spec_in_catalog.env and model.env is None:
-            model.env = model_spec_in_catalog.env.copy()
-            modified = True
-
-        if model_spec_in_catalog.categories and not model.categories:
-            model.categories = model_spec_in_catalog.categories
-            modified = True
-
+    modified = _apply_catalog_defaults(model, model_spec_in_catalog)
     if get_backend(model) != original_backend:
         backend_families.update(await load_model_backend_families(session, model))
         family = get_backend_family(model, backend_families)

@@ -158,15 +158,30 @@ async def test_non_model_placement_uses_only_ram(
 
 
 @pytest.mark.asyncio
-async def test_non_model_placement_skips_unsupported_workers(config, scheduling):
+@pytest.mark.parametrize("with_metadata", [False, True])
+async def test_non_model_placement_skips_unsupported_workers(
+    config, scheduling, with_metadata
+):
     worker, _ = scheduling
     legacy = linux_nvidia_1_4090_24gx1()
     legacy.id = worker.id + 1
     legacy.cluster_id = worker.cluster_id
     legacy.status.supports_non_model_workload = False
 
+    workers = [legacy, worker]
+    metadata = (
+        [w.model_copy(update={"status": None}) for w in workers]
+        if with_metadata
+        else None
+    )
     candidate, messages = await scheduler.find_candidate(
-        None, config, deployment(), [legacy, worker], [], resource_view=ResourceView([])
+        None,
+        config,
+        deployment(),
+        workers,
+        [],
+        resource_view=ResourceView([]),
+        metadata_workers=metadata,
     )
 
     assert candidate is not None, messages
