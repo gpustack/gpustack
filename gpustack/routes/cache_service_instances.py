@@ -16,7 +16,10 @@ from gpustack.api.tenant import (
     bypass_tenant_filter,
     cluster_scoped_system,
 )
-from gpustack.routes.worker_identity import fetch_worker_identities
+from gpustack.routes.worker_identity import (
+    fetch_worker_identities,
+    resolve_worker_identity,
+)
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
@@ -76,9 +79,7 @@ async def _hydrate_instance_event(event: Event) -> None:
     worker_ip: Optional[str] = None
     if worker_id is not None:
         try:
-            async with async_session() as session:
-                identities = await fetch_worker_identities(session, [worker_id])
-            worker_name, worker_ip = identities.get(worker_id, (None, None))
+            worker_name, worker_ip = await resolve_worker_identity(worker_id)
         except Exception as e:
             logger.warning(
                 f"Failed to resolve worker identity for cache service instance "
@@ -94,17 +95,9 @@ async def _hydrate_instance_event(event: Event) -> None:
         event.data = _to_instance_public(data, worker_name, worker_ip)
 
 
-_hydrate_instance_event._cacheable = True  # caller-independent hydration
-
-
 async def _project_and_hydrate_instance_event(event: Event) -> None:
     await _project_instance_history(event)
     await _hydrate_instance_event(event)
-
-
-_project_and_hydrate_instance_event._cacheable = (
-    True  # caller-independent projection + hydration
-)
 
 
 def _system_instance_stream_filter(

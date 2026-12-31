@@ -12,9 +12,14 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.tenant import TenantContext
+from gpustack.mixins import active_record as active_record_module
 from gpustack.routes import cache_service_instances as instances_route
 from gpustack.routes import cache_services as cache_services_route
 from gpustack.routes import model_files as model_files_route
+from gpustack.server import services as services_module
+from gpustack.server.bus import Event, EventBus, EventType
+from gpustack.server.cache import cache as server_cache
+from gpustack.server.services import WorkerService
 from gpustack.schemas.cache_providers import (
     CacheProvider,
     CacheProviderField,
@@ -50,7 +55,6 @@ from gpustack.schemas.model_files import (
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.workers import Worker, WorkerStateEnum
-from gpustack.server.bus import Event, EventType
 
 ORG_ID = 42
 NOW = datetime(2026, 7, 1, tzinfo=timezone.utc)
@@ -252,6 +256,12 @@ async def hydration_db(monkeypatch):
     monkeypatch.setattr(model_files_route, "async_session", session_factory)
     monkeypatch.setattr(cache_services_route, "async_session", session_factory)
     monkeypatch.setattr(instances_route, "async_session", session_factory)
+    monkeypatch.setattr(services_module, "async_session", session_factory)
+    monkeypatch.setattr(active_record_module, "async_session", session_factory)
+
+    await server_cache.clear()
+    active_record_module._REPLAY_EVENTS_CACHE.clear()
+    active_record_module._REPLAY_INDEX_CACHE.clear()
 
     provider = _provider_with_secret()
     monkeypatch.setattr(
@@ -266,6 +276,9 @@ async def hydration_db(monkeypatch):
     )
 
     yield engine
+    await server_cache.clear()
+    active_record_module._REPLAY_EVENTS_CACHE.clear()
+    active_record_module._REPLAY_INDEX_CACHE.clear()
     await engine.dispose()
 
 
@@ -359,7 +372,7 @@ async def test_model_files_watch_hydrates_worker_name_and_handles_deleted_and_er
 
     monkeypatch.setattr(
         model_files_route,
-        "fetch_worker_names",
+        "resolve_worker_name",
         AsyncMock(side_effect=RuntimeError("db down")),
     )
     updated_event = Event(
@@ -450,7 +463,7 @@ async def test_cache_services_watch_worker_lookup_error_keeps_redaction(
 
     monkeypatch.setattr(
         cache_services_route,
-        "fetch_worker_names",
+        "resolve_worker_name",
         AsyncMock(side_effect=RuntimeError("db error")),
     )
     event = Event(
@@ -572,7 +585,7 @@ async def test_cache_service_instances_watch_handles_db_error_gracefully(
 
     monkeypatch.setattr(
         instances_route,
-        "fetch_worker_identities",
+        "resolve_worker_identity",
         AsyncMock(side_effect=RuntimeError("db down")),
     )
     event = Event(
@@ -589,6 +602,8 @@ async def test_fetch_worker_identity_helpers_exclude_soft_deleted_workers(hydrat
     from gpustack.routes.worker_identity import (
         fetch_worker_identities,
         fetch_worker_names,
+        resolve_worker_identity,
+        resolve_worker_name,
     )
 
     soft_deleted = _worker_row(3, "worker-deleted", "10.0.0.3", cluster_id=10)
@@ -604,15 +619,22 @@ async def test_fetch_worker_identity_helpers_exclude_soft_deleted_workers(hydrat
     assert names == {1: "worker-alpha"}
     assert identities == {1: ("worker-alpha", "10.0.0.1")}
 
+    assert await resolve_worker_name(1) == "worker-alpha"
+    assert await resolve_worker_name(3) is None
+    assert await resolve_worker_name(999) is None
+    assert await resolve_worker_identity(1) == ("worker-alpha", "10.0.0.1")
+    assert await resolve_worker_identity(3) == (None, None)
+    assert await resolve_worker_identity(999) == (None, None)
 
-def test_model_file_watch_hydration_is_marked_cacheable():
+
+def test_watch_hydration_transforms_are_not_marked_cacheable():
     assert (
         getattr(model_files_route._hydrate_model_file_event, "_cacheable", False)
-        is True
+        is False
     )
     assert (
         getattr(cache_services_route._hydrate_cache_service_event, "_cacheable", False)
-        is True
+        is False
     )
     assert (
         getattr(
@@ -622,13 +644,174 @@ def test_model_file_watch_hydration_is_marked_cacheable():
         )
         is False
     )
-    assert getattr(instances_route._hydrate_instance_event, "_cacheable", False) is True
+    assert (
+        getattr(instances_route._hydrate_instance_event, "_cacheable", False) is False
+    )
     assert (
         getattr(
             instances_route._project_and_hydrate_instance_event, "_cacheable", False
         )
-        is True
+        is False
     )
+
+
+async def _collect_replay_frames(response, count: int):
+    frames = []
+    iterator = response.body_iterator
+    try:
+        async for frame in iterator:
+            frames.append(json.loads(frame))
+            if len(frames) >= count:
+                break
+    finally:
+        await iterator.aclose()
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_watch_replay_reflects_worker_rename_between_watches(
+    hydration_db, monkeypatch
+):
+    """Real replay path: renaming a worker between two watches must not replay
+    stale worker_name/worker_ip from an event frame cache."""
+    monkeypatch.setattr(active_record_module, "event_bus", EventBus())
+
+    # Watch #1 populates ModelFile / CacheService / CacheServiceInstance cached_all
+    # and shared replay Event objects.
+    mf_resp_1 = await model_files_route.get_model_files(
+        _user_ctx(), ModelFileListParams(watch=True)
+    )
+    mf_frames_1 = await _collect_replay_frames(mf_resp_1, 2)
+    mf_by_id_1 = {f["data"]["id"]: f["data"] for f in mf_frames_1}
+    assert mf_by_id_1[101]["worker_name"] == "worker-alpha"
+    assert mf_by_id_1[102]["worker_name"] is None
+
+    cs_resp_1 = await cache_services_route.get_cache_services(
+        ctx=_system_ctx(), params=ListParams(watch=True)
+    )
+    cs_frames_1 = await _collect_replay_frames(cs_resp_1, 3)
+    cs_by_id_1 = {f["data"]["id"]: f["data"] for f in cs_frames_1}
+    assert cs_by_id_1[201]["worker_name"] == "worker-alpha"
+
+    inst_resp_1 = await instances_route.get_cache_service_instances(
+        ctx=_user_ctx(), params=ListParams(watch=True)
+    )
+    inst_frames_1 = await _collect_replay_frames(inst_resp_1, 3)
+    inst_by_id_1 = {f["data"]["id"]: f["data"] for f in inst_frames_1}
+    assert (inst_by_id_1[301]["worker_name"], inst_by_id_1[301]["worker_ip"]) == (
+        "worker-alpha",
+        "10.0.0.1",
+    )
+
+    # Rename worker 1 and update its IP via WorkerService (invalidating
+    # WorkerService.get_by_id cache) without touching any streamed resource row.
+    async with AsyncSession(hydration_db, expire_on_commit=False) as session:
+        worker = await Worker.one_by_id(session, 1)
+        await WorkerService(session).update(
+            worker, {"name": "worker-alpha-renamed", "ip": "10.0.0.99"}
+        )
+
+    # Watch #2 reuses the same cached_all replay snapshot and must see the new identity.
+    mf_resp_2 = await model_files_route.get_model_files(
+        _user_ctx(), ModelFileListParams(watch=True)
+    )
+    mf_frames_2 = await _collect_replay_frames(mf_resp_2, 2)
+    mf_by_id_2 = {f["data"]["id"]: f["data"] for f in mf_frames_2}
+    assert mf_by_id_2[101]["worker_name"] == "worker-alpha-renamed"
+    assert mf_by_id_2[102]["worker_name"] is None
+
+    cs_resp_2 = await cache_services_route.get_cache_services(
+        ctx=_system_ctx(), params=ListParams(watch=True)
+    )
+    cs_frames_2 = await _collect_replay_frames(cs_resp_2, 3)
+    cs_by_id_2 = {f["data"]["id"]: f["data"] for f in cs_frames_2}
+    assert cs_by_id_2[201]["worker_name"] == "worker-alpha-renamed"
+
+    inst_resp_2 = await instances_route.get_cache_service_instances(
+        ctx=_user_ctx(), params=ListParams(watch=True)
+    )
+    inst_frames_2 = await _collect_replay_frames(inst_resp_2, 3)
+    inst_by_id_2 = {f["data"]["id"]: f["data"] for f in inst_frames_2}
+    assert (inst_by_id_2[301]["worker_name"], inst_by_id_2[301]["worker_ip"]) == (
+        "worker-alpha-renamed",
+        "10.0.0.99",
+    )
+
+
+@pytest.mark.asyncio
+async def test_watch_replay_recovers_after_failed_lookup_and_caches_per_worker(
+    hydration_db, monkeypatch
+):
+    """Real replay path: a transient DB failure during one watch must not poison
+    subsequent watches with worker_name=null, and healthy lookups must reuse the
+    per-worker WorkerService.get_by_id cache across replays."""
+    monkeypatch.setattr(active_record_module, "event_bus", EventBus())
+
+    # Add a second model file pointing to worker 1 so replay exercises caching
+    # across multiple rows for the same worker.
+    async with AsyncSession(hydration_db) as session:
+        session.add(
+            ModelFile(
+                id=103,
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="org/model-c",
+                worker_id=1,
+                cluster_id=10,
+                owner_principal_id=ORG_ID,
+                state=ModelFileStateEnum.READY,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        await session.commit()
+
+    orig_one_by_id = Worker.one_by_id.__func__
+    lookup_calls = []
+    fail_worker_1 = True
+
+    async def flaky_one_by_id(cls, session, id, *args, **kwargs):
+        lookup_calls.append(id)
+        if fail_worker_1 and id == 1:
+            raise RuntimeError("transient db error")
+        return await orig_one_by_id(cls, session, id, *args, **kwargs)
+
+    monkeypatch.setattr(Worker, "one_by_id", classmethod(flaky_one_by_id))
+
+    # Watch #1 sees DB failure for worker 1 -> degrades to worker_name=None.
+    mf_resp_1 = await model_files_route.get_model_files(
+        _user_ctx(), ModelFileListParams(watch=True)
+    )
+    mf_frames_1 = await _collect_replay_frames(mf_resp_1, 3)
+    mf_by_id_1 = {f["data"]["id"]: f["data"] for f in mf_frames_1}
+    assert mf_by_id_1[101]["worker_name"] is None
+    assert mf_by_id_1[103]["worker_name"] is None
+    assert mf_by_id_1[102]["worker_name"] is None
+
+    # DB recovers; watch #2 reuses the same cached_all replay snapshot and must
+    # hydrate worker 1 via a single Worker.one_by_id lookup shared by rows 101 & 103.
+    fail_worker_1 = False
+    lookup_calls.clear()
+
+    mf_resp_2 = await model_files_route.get_model_files(
+        _user_ctx(), ModelFileListParams(watch=True)
+    )
+    mf_frames_2 = await _collect_replay_frames(mf_resp_2, 3)
+    mf_by_id_2 = {f["data"]["id"]: f["data"] for f in mf_frames_2}
+    assert mf_by_id_2[101]["worker_name"] == "worker-alpha"
+    assert mf_by_id_2[103]["worker_name"] == "worker-alpha"
+    assert mf_by_id_2[102]["worker_name"] is None
+    assert lookup_calls.count(1) == 1
+
+    # Watch #3 hits the warm WorkerService.get_by_id cache with zero new lookups for worker 1.
+    lookup_calls.clear()
+    mf_resp_3 = await model_files_route.get_model_files(
+        _user_ctx(), ModelFileListParams(watch=True)
+    )
+    mf_frames_3 = await _collect_replay_frames(mf_resp_3, 3)
+    mf_by_id_3 = {f["data"]["id"]: f["data"] for f in mf_frames_3}
+    assert mf_by_id_3[101]["worker_name"] == "worker-alpha"
+    assert mf_by_id_3[103]["worker_name"] == "worker-alpha"
+    assert lookup_calls.count(1) == 0
 
 
 @pytest.mark.asyncio

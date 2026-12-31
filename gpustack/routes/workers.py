@@ -239,7 +239,7 @@ def _normalize_worker_order_by(order_by):
 
 
 def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
-    """Track membership so label edits remove or add workers in a watched list."""
+    """Track membership so label or state edits remove or add workers in a watched list."""
     matched_ids = set()
 
     def matches(worker):
@@ -323,7 +323,7 @@ async def get_workers(
     if params.watch:
         watch_filter = None
         event_transform = _inject_allocated_into_event
-        if label_filter_groups:
+        if label_filter_groups or state:
             watch_filter, event_transform = _worker_label_watch(
                 label_filter_groups, fields, fuzzy_fields
             )

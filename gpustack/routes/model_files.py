@@ -23,7 +23,7 @@ from gpustack.api.tenant import (
     assert_resource_visible,
     tenant_list_conditions,
 )
-from gpustack.routes.worker_identity import fetch_worker_names
+from gpustack.routes.worker_identity import fetch_worker_names, resolve_worker_name
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.models import ModelSource, SourceEnum
@@ -97,9 +97,7 @@ async def _hydrate_model_file_event(event: Event) -> None:
     worker_name: Optional[str] = None
     if worker_id is not None:
         try:
-            async with async_session() as session:
-                worker_names = await fetch_worker_names(session, [worker_id])
-            worker_name = worker_names.get(worker_id)
+            worker_name = await resolve_worker_name(worker_id)
         except Exception as e:
             logger.warning(
                 f"Failed to resolve worker name for model file watch event "
@@ -111,9 +109,6 @@ async def _hydrate_model_file_event(event: Event) -> None:
         event.data = {**data, "worker_name": worker_name}
     else:
         event.data = _to_model_file_public(data, worker_name)
-
-
-_hydrate_model_file_event._cacheable = True  # caller-independent hydration
 
 
 async def _authorize_model_file_worker(

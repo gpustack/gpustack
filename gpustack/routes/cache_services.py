@@ -24,6 +24,7 @@ from gpustack.routes.models import assert_cluster_belongs_to_org
 from gpustack.routes.worker_identity import (
     fetch_worker_identities,
     fetch_worker_names,
+    resolve_worker_name,
 )
 from gpustack.schemas.cache_providers import (
     ASCEND_DEFAULT_VARIANT,
@@ -455,12 +456,7 @@ async def _resolve_event_worker_name(
     if worker_id is None:
         return None
     try:
-        if session is not None:
-            worker_names = await fetch_worker_names(session, [worker_id])
-        else:
-            async with async_session() as lookup_session:
-                worker_names = await fetch_worker_names(lookup_session, [worker_id])
-        return worker_names.get(worker_id)
+        return await resolve_worker_name(worker_id, session=session)
     except Exception as e:
         logger.warning(
             f"Could not resolve worker name for streamed cache service "
@@ -482,9 +478,6 @@ async def _hydrate_cache_service_event(event) -> None:
         event.data = {**row, "worker_name": worker_name}
     else:
         event.data = _detached_public(row, worker_name=worker_name)
-
-
-_hydrate_cache_service_event._cacheable = True  # caller-independent hydration
 
 
 async def _redact_and_hydrate_cache_service_event(event) -> None:

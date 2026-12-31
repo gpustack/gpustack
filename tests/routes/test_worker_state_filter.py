@@ -131,17 +131,29 @@ async def test_worker_state_filter_combines_with_label_filter(worker_state_db):
 
 
 @pytest.mark.asyncio
-async def test_worker_state_filter_watch_streams_only_matching_state(monkeypatch):
+async def test_worker_state_filter_watch_tracks_state_transitions_without_label(
+    monkeypatch,
+):
     ready = _worker(1, state=WorkerStateEnum.READY)
+    ready_updated = ready.model_copy(update={"hostname": "host-1-updated"})
+    went_not_ready = ready.model_copy(update={"state": WorkerStateEnum.NOT_READY})
     not_ready = _worker(2, state=WorkerStateEnum.NOT_READY)
-    other_org = _worker(3, state=WorkerStateEnum.READY, owner=202)
     became_ready = not_ready.model_copy(update={"state": WorkerStateEnum.READY})
+    other_org = _worker(3, state=WorkerStateEnum.READY, owner=202)
 
     async def subscribe(**kwargs):
         yield Event(type=EventType.CREATED, data=ready)
         yield Event(type=EventType.CREATED, data=not_ready)
         yield Event(type=EventType.CREATED, data=other_org)
+        # Worker 1 updates while still matching -> UPDATED.
+        yield Event(type=EventType.UPDATED, data=ready_updated)
+        # Worker 2 transitions into READY -> CREATED.
         yield Event(type=EventType.UPDATED, data=became_ready)
+        # Worker 1 leaves READY -> DELETED tombstone; subsequent delete is ignored.
+        yield Event(type=EventType.UPDATED, data=went_not_ready)
+        yield Event(type=EventType.DELETED, data=went_not_ready)
+        # Worker 2 deleted while still READY -> DELETED.
+        yield Event(type=EventType.DELETED, data=became_ready)
 
     monkeypatch.setattr(Worker, "subscribe", subscribe)
     monkeypatch.setattr(workers_route, "_inject_allocated_into_event", AsyncMock())
@@ -155,8 +167,12 @@ async def test_worker_state_filter_watch_streams_only_matching_state(monkeypatch
     payloads = [json.loads(frame) async for frame in response.body_iterator]
     assert [(p["type"], p["data"]["id"]) for p in payloads] == [
         (EventType.CREATED.value, 1),
-        (EventType.UPDATED.value, 2),
+        (EventType.UPDATED.value, 1),
+        (EventType.CREATED.value, 2),
+        (EventType.DELETED.value, 1),
+        (EventType.DELETED.value, 2),
     ]
+    assert payloads[3]["data"] == {"id": 1}
 
 
 @pytest.mark.asyncio
