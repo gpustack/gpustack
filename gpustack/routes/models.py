@@ -208,6 +208,15 @@ from gpustack.server.model_revisions import (
     public_pd_plan,
     record_update,
 )
+from gpustack.server.model_write_hooks import (
+    enrich_models,
+    enrich_watched_model,
+    has_model_enrichment,
+    keep_autoscaled_replicas,
+    prepare_model_update,
+    require_autoscaling_available,
+    validate_model_write,
+)
 from gpustack.server.replicas.scaling_intent import status_after_user_write
 from gpustack.server.replicas.replica_writer import ReplicaSource, write_replicas
 from gpustack.server.scaling_scheduler import compute_desired_replicas
@@ -291,6 +300,33 @@ def _make_model_watch_filter(categories, state=None):
         return True
 
     return _visible
+
+
+async def _attach_pd_revision_summaries(
+    session: AsyncSession,
+    models: Sequence[Model],
+    rows: List[ModelPublic],
+) -> None:
+    heads, statuses, active_plans, active_specs = await list_pd_revision_summaries(
+        session, models
+    )
+    for model, row in zip(models, rows):
+        use_model_router_role = True
+        if model.pd_revision_state is not None:
+            row.pd_revision_status = statuses.get(model.id)
+            head = heads.get(model.id)
+            active_id = (
+                model.pd_revision_state.running_revision_id
+                or model.pd_revision_state.target_revision_id
+                or (head.id if head is not None else None)
+            )
+            use_model_router_role = head is not None and active_id == head.id
+        row.pd_membership_update = model_pd_membership_update(
+            row,
+            active_plans.get(model.id),
+            spec=active_specs.get(model.id),
+            use_model_router_role=use_model_router_role,
+        )
 
 
 @router.get("", response_model=ModelsPublic)
@@ -377,31 +413,14 @@ async def get_models(
             fields=fields,
             order_by=order_by,
         )
-        if not include_pd_status:
+        enriched = has_model_enrichment(request)
+        if not include_pd_status and not enriched:
             return result
-        heads, statuses, active_plans, active_specs = await list_pd_revision_summaries(
-            session, result.items
-        )
-        rows = []
-        for model in result.items:
-            row = ModelPublic.model_validate(model)
-            use_model_router_role = True
-            if model.pd_revision_state is not None:
-                row.pd_revision_status = statuses.get(model.id)
-                head = heads.get(model.id)
-                active_id = (
-                    model.pd_revision_state.running_revision_id
-                    or model.pd_revision_state.target_revision_id
-                    or (head.id if head is not None else None)
-                )
-                use_model_router_role = head is not None and active_id == head.id
-            row.pd_membership_update = model_pd_membership_update(
-                row,
-                active_plans.get(model.id),
-                spec=active_specs.get(model.id),
-                use_model_router_role=use_model_router_role,
-            )
-            rows.append(row)
+        rows = [ModelPublic.model_validate(model) for model in result.items]
+        if include_pd_status:
+            await _attach_pd_revision_summaries(session, result.items, rows)
+        if enriched:
+            await enrich_models(request, session, rows)
         return ModelsPublic(items=rows, pagination=result.pagination)
 
 
@@ -495,6 +514,19 @@ async def _add_watch_fingerprint(event: Event) -> None:
 _add_watch_fingerprint._cacheable = True
 
 
+def _watch_event_transform(request: Optional[Request]):
+    """Give a watch event what the list response of the same row carries."""
+    if not has_model_enrichment(request):
+        return _add_watch_fingerprint
+
+    async def transform(event: Event) -> None:
+        await _add_watch_fingerprint(event)
+        if isinstance(event.data, ModelPublic) and event.type != EventType.DELETED:
+            await enrich_watched_model(request, event.data)
+
+    return transform
+
+
 def _check_configuration(request: Optional[Request], model: Model) -> None:
     """Check the caller's precondition on the authorized, locked row."""
     if request is None:
@@ -548,6 +580,7 @@ async def get_model(
         spec=active_revision.spec if active_revision is not None else None,
         use_model_router_role=active_revision is None,
     )
+    await enrich_models(request, session, [public], include_evaluations=True)
     return public
 
 
@@ -2767,6 +2800,7 @@ async def create_model(
     response: Response = None,
 ):
     with ManagementAudit(ctx, "model.create", request) as audit:
+        require_autoscaling_available(request, model_in)
         if model_in.cluster_id is None:
             # The column is NOT NULL, so an omitted cluster_id would only surface
             # after the insert fails, as a bare 500. The requirement lives on this
@@ -2780,6 +2814,11 @@ async def create_model(
             ctx, session, model_in.cluster_id
         )
         audit.bind_tenant(target_org_id)
+        # Before anything looks at the cluster: the plan and the hook answer
+        # with what they find there.
+        await assert_cluster_belongs_to_org(
+            ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
+        )
         plan = None
         if model_in.pd_plan_commit is not None:
             if (
@@ -2787,9 +2826,6 @@ async def create_model(
                 == PrincipalType.SYSTEM
             ):
                 raise ForbiddenException(message="Workers cannot commit a PD preview")
-            await assert_cluster_belongs_to_org(
-                ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
-            )
             pd_probe = await prepare_pd_plan_probe(
                 session,
                 model_in,
@@ -2805,6 +2841,9 @@ async def create_model(
                 probe=pd_probe,
             )
         plan_options = {"plan": plan} if plan is not None else {}
+        # After the plan confirmation, which compares the submitted settings:
+        # a hook may complete them with defaults.
+        await validate_model_write(request, session, model_in, None)
         warnings = await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
@@ -3285,6 +3324,29 @@ async def _prepare_import_pd_plan(
     return deployment.model_copy(deep=True, update={"pd_plan_commit": commit})
 
 
+async def _entry_write_refusals(
+    request: Optional[Request],
+    session: AsyncSession,
+    model_in: ModelCreate,
+    existing: Optional[Model],
+    dry_run: bool,
+) -> List[str]:
+    """A plugin's refusal of one entry, reported beside its other problems."""
+    if existing is not None:
+        # The document does not carry it and the overwrite keeps it, so the
+        # entry has to go with the pool the deployment is in.
+        model_in.resource_pool_id = existing.resource_pool_id
+    try:
+        await validate_model_write(
+            request, session, model_in, existing, dry_run=dry_run
+        )
+    except HTTPException as e:
+        if e.status_code >= 500:
+            raise
+        return [e.message]
+    return []
+
+
 def _prepare_pd_overwrite(
     request: DeploymentImportRequest,
     plan: DeploymentPlanEntry,
@@ -3482,6 +3544,12 @@ async def import_models(
         loaded = await asyncio.to_thread(load_deployments, import_in.content)
     except ValueError as e:
         raise BadRequestException(message=str(e))
+
+    # Refused as a whole rather than noted per entry: no edit of the document
+    # short of removing the feature makes it importable here.
+    for item in loaded:
+        if item.entry is not None:
+            require_autoscaling_available(request, item.entry)
 
     # A misspelled name would otherwise just not take effect, and the caller
     # would be told a count they never asked for is what will be written.
@@ -3812,6 +3880,7 @@ async def update_model(
     response: Response = None,
 ):
     with ManagementAudit(ctx, "model.update", request, id) as audit:
+        await prepare_model_update(request, ctx, id, model_in)
         pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
         if (
             model_in.pd_plan_commit is not None
@@ -3952,10 +4021,26 @@ async def save_model_update(
             if audit is not None:
                 audit.record("committed", resource=result)
             return result
+        require_autoscaling_available(
+            request, model_in, None if rollback_revision is not None else model
+        )
         confirm_options = {"pd_probe": pd_probe} if pd_probe is not None else {}
         plan = await _confirm_pd_model_update(
             session, ctx, model, model_in, **confirm_options
         )
+        # After the plan confirmation, which compares the submitted settings:
+        # these replace counts and may complete settings with defaults.
+        keep_autoscaled_replicas(request, model_in, model)
+        # A new cluster is checked before the hook, which answers with what it
+        # finds there.
+        same_cluster = model_in.cluster_id == model.cluster_id
+        await assert_cluster_belongs_to_org(
+            ctx,
+            session,
+            None if same_cluster else model_in.cluster_id,
+            model.owner_principal_id,
+        )
+        await validate_model_write(request, session, model_in, model)
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
         # A rollback replays the saved spelling. Worker dispatch uses that

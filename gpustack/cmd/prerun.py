@@ -4,11 +4,12 @@ import argparse
 import logging
 from pathlib import Path
 from shutil import move
-from typing import List, Dict
+from typing import List, Dict, Optional, Sequence
 
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.envs import MIGRATION_DATA_DIR, DATA_MIGRATION
+from gpustack.extension import Plugin, iter_plugin_classes
 from gpustack.logging import check_log_redact_patterns, setup_logging
 from gpustack.gateway.embedded_config import prepare_gateway_config
 from gpustack.observability.alloy import docker_managed_exports, prepare_log_collection
@@ -25,6 +26,8 @@ from gpustack.utils.network import (
     parse_port_range,
 )
 from gpustack.utils.s6_services import (
+    S6Service,
+    S6Services,
     gateway_services,
     postgres_services,
     migration_services,
@@ -41,6 +44,7 @@ from gpustack.utils.s6_services import (
 )
 
 logger = logging.getLogger(__name__)
+S6_BASE_PATH = Path("/etc/s6-overlay/s6-rc.d")
 
 
 def setup_prerun_cmd(subparsers: argparse._SubParsersAction):
@@ -67,7 +71,7 @@ def run(args: argparse.Namespace):
         logger.info(
             "Starting pre-run checks and setup s6-overlay configuration for GPUStack..."
         )
-        s6_base_path = args.s6_base_path or "/etc/s6-overlay/s6-rc.d"
+        s6_base_path = Path(args.s6_base_path) if args.s6_base_path else S6_BASE_PATH
         managed = docker_managed_exports(cfg)
         if (
             cfg.log_otlp_endpoint or (managed and cfg.managed_log_export)
@@ -89,15 +93,26 @@ def run(args: argparse.Namespace):
         # migrate hardcode postgres data dir if needed for determining dependency services
         migrate_hardcode_postgres_data_and_password(cfg, enabled_services)
         dependency_services = determine_dependency_services(cfg)
+        plugin_services = prepare_plugin_services(cfg, s6_base_path, enabled_services)
+        plugin_names = [service.name for service in plugin_services]
+        enabled_services.extend(plugin_names)
         if len(dependency_services) == 0 and len(enabled_services) == 0:
             logger.info("No extra s6 services for gpustack to enable.")
         else:
             logger.info(
-                f"Enabled s6 services: {enabled_services}, dependencies for gpustack: {dependency_services}"
+                "Enabled s6 services: %s, dependencies for gpustack: %s",
+                enabled_services,
+                dependency_services,
             )
-        prepare_s6_overlay(enabled_services, dependency_services, Path(s6_base_path))
+        check_ports_availability(cfg, *enabled_services, extra_services=plugin_services)
+        prepare_s6_overlay(
+            enabled_services,
+            dependency_services,
+            s6_base_path,
+            plugin_names=plugin_names,
+            plugin_state_path=Path(cfg.data_dir) / "s6-plugin-services",
+        )
 
-        check_ports_availability(cfg, *enabled_services)
         reserve_ports_against_ephemeral(cfg)
         if "postgres" in enabled_services:
             prepare_postgres_config(cfg)
@@ -171,9 +186,39 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
     return ports
 
 
-def check_ports_availability(cfg: Config, *services: str):
+def prepare_plugin_services(
+    cfg: Config, s6_base_path: Path, enabled_services: List[str]
+) -> List[S6Service]:
+    services = []
+    reserved = set(all_services()) | {gpustack_service_name}
+    for name, plugin_class in iter_plugin_classes():
+        if not (isinstance(plugin_class, type) and issubclass(plugin_class, Plugin)):
+            continue
+        try:
+            configured = list(
+                plugin_class.prepare_container_services(
+                    cfg, s6_base_path, enabled_services
+                )
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to prepare container services for {name}: {e}"
+            ) from e
+        for service in configured:
+            if service.name in reserved:
+                raise ValueError(
+                    f"Plugin {name!r} returned reserved s6 service {service.name!r}"
+                )
+            services.append(service)
+    return services
+
+
+def check_ports_availability(
+    cfg: Config, *services: str, extra_services: Sequence[S6Service] = ()
+):
     active_services = [*services, gpustack_service_name]
     ports = ports_for_services(cfg)
+    S6Services(*extra_services).set_ports(cfg, ports)
     ports_to_check = {
         port: service for port, service in ports.items() if service in active_services
     }
@@ -281,7 +326,10 @@ def migrate_hardcode_postgres_data_and_password(
             continue
         if target_path.exists():
             logger.warning(
-                f"Both hardcoded postgres file/dir {hardcode_path} and postgres file/dir with data_dir {target_path} exist. Only {target_path} will be used."
+                "Both PostgreSQL paths %s and %s exist. Using %s.",
+                hardcode_path,
+                target_path,
+                target_path,
             )
             continue
         logger.info(
@@ -387,6 +435,9 @@ scrape_configs:
       - source_labels: [__meta_kubernetes_pod_name]
         action: keep
         regex: .*higress-gateway.*
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: keep
+        regex: Running
       - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
         action: replace
         regex: ([^:]+)(?::\\d+)?;(\\d+)
@@ -504,7 +555,8 @@ def determine_dependency_services(cfg: Config) -> List[str]:
         ) and old_db_file.exists()
         if should_migrate and MIGRATION_DATA_DIR is not None:
             logger.warning(
-                f"The environment variable GPUSTACK_MIGRATION_DATA_DIR is deprecated. The migration target dir will be set to {cfg.data_dir} instead."
+                "GPUSTACK_MIGRATION_DATA_DIR is deprecated. Migrating to %s.",
+                cfg.data_dir,
             )
         # This is the hardcooded migration done file path
         migration_done = get_migration_done_file(cfg).exists()
@@ -524,15 +576,42 @@ def determine_dependency_services(cfg: Config) -> List[str]:
     return dependencies
 
 
+def _valid_s6_service_name(name: str) -> bool:
+    return bool(
+        name and name not in (".", "..") and not set(name).intersection("/\\\r\n\0")
+    )
+
+
+def _record_plugin_services(
+    contents: Path, state_file: Path, plugin_names: Sequence[str]
+) -> None:
+    if not all(map(_valid_s6_service_name, plugin_names)):
+        raise ValueError("Plugin returned an invalid s6 service name")
+    try:
+        previous = state_file.read_text().splitlines()
+    except FileNotFoundError:
+        previous = []
+    cleanup_s6_services(contents, *filter(_valid_s6_service_name, previous))
+    if plugin_names or previous:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            "".join(f"{name}\n" for name in sorted(set(plugin_names)))
+        )
+
+
 def prepare_s6_overlay(
     enabled_services: List[str],
     dependency_services: List[str],
-    s6_base_path: Path = Path("/etc/s6-overlay/s6-rc.d"),
+    s6_base_path: Path = S6_BASE_PATH,
+    *,
+    plugin_names: Sequence[str] = (),
+    plugin_state_path: Optional[Path] = None,
 ):
-
     s6_overlay_path = s6_base_path / "user/contents.d"
     s6_overlay_path.mkdir(parents=True, exist_ok=True)
     cleanup_s6_services(s6_overlay_path, *all_services())
+    if plugin_state_path is not None:
+        _record_plugin_services(s6_overlay_path, plugin_state_path, plugin_names)
 
     create_s6_services(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))

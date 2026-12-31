@@ -15,6 +15,7 @@ from gpustack.cmd.prerun import check_ports_availability, prepare_s6_overlay
 from gpustack.config.config import Config
 from gpustack.gateway import embedded_config
 from gpustack.observability import alloy, tempo
+from gpustack.utils.s6_services import S6Service
 
 HIGRESS_CONFIGMAP_PATH = Path("configmaps/higress-config.yaml")
 HIGRESS_FILTER_PATH = Path("envoyfilters/gpustack-otel-tracing.yaml")
@@ -55,6 +56,66 @@ def test_prepare_s6_overlay_cleans_dependency_only_services(tmp_path):
 
     assert (user_contents / "postgres").exists()
     assert not (user_contents / "gpustack-migration").exists()
+
+
+def test_disabled_plugin_service_marker_is_removed_on_the_next_start(tmp_path):
+    base = tmp_path / "s6-rc.d"
+    state = tmp_path / "data" / "s6-plugin-services"
+    contents = base / "user" / "contents.d"
+    contents.mkdir(parents=True)
+    (contents / "manual-service").touch()
+    assert not state.exists()
+    prepare_s6_overlay([], [], base, plugin_state_path=state)
+    assert not state.exists()
+
+    prepare_s6_overlay(
+        ["plugin-a", "plugin-b"],
+        [],
+        base,
+        plugin_names=["plugin-a", "plugin-b"],
+        plugin_state_path=state,
+    )
+    assert (contents / "plugin-a").is_file()
+    assert (contents / "plugin-b").is_file()
+
+    prepare_s6_overlay(
+        ["plugin-b"],
+        [],
+        base,
+        plugin_names=["plugin-b"],
+        plugin_state_path=state,
+    )
+    assert not (contents / "plugin-a").exists()
+    assert (contents / "plugin-b").is_file()
+    assert (contents / "manual-service").is_file()
+
+
+@pytest.mark.parametrize(
+    "service_name, enabled",
+    [
+        ("gateway", []),
+        ("gateway", ["gateway"]),
+        ("pipeline-apiserver", []),
+        ("gpustack-migration", []),
+        ("gpustack", []),
+    ],
+)
+def test_plugins_cannot_claim_core_s6_service_names(
+    tmp_path, monkeypatch, service_name, enabled
+):
+    class ContainerPlugin(prerun.Plugin):
+        @classmethod
+        def prepare_container_services(cls, cfg, s6_base_path, enabled_services):
+            return [S6Service(service_name)]
+
+    monkeypatch.setattr(
+        prerun, "iter_plugin_classes", lambda: [("example", ContainerPlugin)]
+    )
+    with pytest.raises(
+        ValueError,
+        match=f"Plugin 'example' returned reserved s6 service '{service_name}'",
+    ):
+        prerun.prepare_plugin_services(Mock(spec=Config), tmp_path, enabled)
 
 
 def test_builtin_tempo_config_and_service(tmp_path, monkeypatch):
