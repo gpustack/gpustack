@@ -248,6 +248,7 @@ precedence over the URL derived from the hostname.
 | higress-core.enabled                     | true                              | Deploy Higress gateway as a sub-chart; disable if already installed       |
 | higress-core.global.ingressClass         | higress                           | Must match `gateway.ingressClassname`                                     |
 | higress-core.global.enablePluginServer   | false                             | GPUStack manages its own plugin server; keep disabled                     |
+| higress-core.global.defaultUpstreamConcurrencyThreshold | 100000             | Upstream circuit-breaker connection/request limit for Higress Pilot       |
 | higress-core.global.hub                  | (inherits global.hub)             | Override hub for higress-core images only                                 |
 | higress-core.downstream.idleTimeout      | 1800                              | Downstream idle timeout in seconds                                        |
 | higress-core.upstream.idleTimeout        | 3                                 | Upstream idle timeout in seconds                                          |

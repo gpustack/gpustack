@@ -40,6 +40,7 @@ from gpustack.gateway.client import (
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     EnvoyFilter,
     NetworkingIstioIoV1Alpha3Api,
+    get_api_cluster_buffer_envoyfilter,
     get_route_wasm_disable_envoyfilter,
 )
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
@@ -48,9 +49,11 @@ from gpustack.gateway.utils import (
     HIGRESS_VERSION_LABEL,
     MINIMUM_HIGRESS_VERSION,
     async_video_regexes,
+    api_cluster_buffer_envoyfilter_name,
     api_envoyfilter_name,
     api_ingress_name,
     api_route_name,
+    api_upstream_cluster_names,
     default_mcp_bridge_name,
     disableable_watch_isolation_plugins,
     MCP_BRIDGE_KIND,
@@ -740,6 +743,108 @@ async def ensure_api_route_envoyfilter(
             len(plugin_names),
             namespace,
         )
+
+
+async def ensure_api_cluster_buffer_envoyfilter(
+    cfg: Config,
+    api_client: k8s_client.ApiClient,
+):
+    """Create, update or delete the EnvoyFilter that bounds
+    ``per_connection_buffer_limit_bytes`` on the GPUStack API upstream
+    cluster(s). Setting ``GPUSTACK_GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES=0``
+    removes any GPUStack-managed filter.
+    """
+    if cfg.server_role() == Config.ServerRole.WORKER:
+        return
+    istio_api = NetworkingIstioIoV1Alpha3Api(api_client)
+    name = api_cluster_buffer_envoyfilter_name()
+    namespace = cfg.gateway_namespace
+    buffer_limit_bytes = envs.GATEWAY_API_CONNECTION_BUFFER_LIMIT_BYTES
+    existing: Optional[EnvoyFilter] = None
+    try:
+        existing = EnvoyFilter.model_validate(
+            await istio_api.get_envoyfilter(namespace=namespace, name=name)
+        )
+    except ApiException as e:
+        if e.status == 403:
+            logger.warning(
+                "Skipping API cluster buffer EnvoyFilter %s in namespace %s: "
+                "insufficient permissions (%s).",
+                name,
+                namespace,
+                e.reason,
+            )
+            return
+        if e.status != 404:
+            raise
+    managed = existing is not None and match_labels(
+        (existing.metadata or {}).get("labels"), managed_labels
+    )
+    try:
+        if buffer_limit_bytes <= 0:
+            if managed:
+                await istio_api.delete_envoyfilter(namespace=namespace, name=name)
+                logger.info(
+                    "Deleted API cluster buffer EnvoyFilter %s in namespace %s.",
+                    name,
+                    namespace,
+                )
+            return
+        cluster_names = api_upstream_cluster_names(
+            cfg, get_gpustack_higress_registry(cfg=cfg)
+        )
+        expected_filter = get_api_cluster_buffer_envoyfilter(
+            name=name,
+            namespace=namespace,
+            cluster_names=cluster_names,
+            buffer_limit_bytes=buffer_limit_bytes,
+            labels={**managed_labels},
+        )
+        if existing is None:
+            await istio_api.create_envoyfilter(
+                namespace=namespace, body=expected_filter
+            )
+            logger.info(
+                "Created EnvoyFilter %s setting per_connection_buffer_limit_bytes=%d "
+                "on %s in namespace %s.",
+                name,
+                buffer_limit_bytes,
+                ", ".join(cluster_names),
+                namespace,
+            )
+        elif not managed:
+            logger.warning(
+                "EnvoyFilter %s in namespace %s exists but is not managed by "
+                "GPUStack; leaving it alone.",
+                name,
+                namespace,
+            )
+        elif (
+            existing.spec.model_dump(exclude_none=True) if existing.spec else {}
+        ) != expected_filter.spec.model_dump(exclude_none=True):
+            existing.spec = expected_filter.spec
+            await istio_api.edit_envoyfilter(
+                name=name, namespace=namespace, body=existing
+            )
+            logger.info(
+                "Updated EnvoyFilter %s setting per_connection_buffer_limit_bytes=%d "
+                "on %s in namespace %s.",
+                name,
+                buffer_limit_bytes,
+                ", ".join(cluster_names),
+                namespace,
+            )
+    except ApiException as e:
+        if e.status in (403, 404):
+            logger.warning(
+                "Skipping API cluster buffer EnvoyFilter %s in namespace %s: "
+                "%s (Istio EnvoyFilter CRD or permissions unavailable).",
+                name,
+                namespace,
+                e.reason,
+            )
+            return
+        raise
 
 
 def ext_auth_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
@@ -1638,6 +1743,10 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
                 cfg=cfg,
                 api_client=api_client,
                 plugin_names=[name for name, _ in plugin_list],
+            )
+            await ensure_api_cluster_buffer_envoyfilter(
+                cfg=cfg,
+                api_client=api_client,
             )
 
         try:

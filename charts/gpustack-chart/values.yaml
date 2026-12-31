@@ -358,6 +358,10 @@ higress-core:
     enablePluginServer: false
     # GPUStack configures routes through Ingress resources.
     enableGatewayAPI: false
+    # Each worker holds 5 long-lived HTTP/1.1 watch streams through the gateway,
+    # so the sub-chart default of 10,000 exhausts the upstream pool at 2,000
+    # workers and rejects heartbeats and API requests with 503.
+    defaultUpstreamConcurrencyThreshold: 100000
     o11y:
       promtail:
         image:

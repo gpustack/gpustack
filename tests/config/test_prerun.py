@@ -1560,6 +1560,32 @@ def test_prepare_gateway_config_exports_local_usage_ingest_settings(
     assert values["GPUSTACK_USAGE_INGEST_PORT"] == str(usage_ingest_port)
 
 
+def test_prepare_gateway_config_exports_upstream_concurrency_threshold(
+    embedded_gateway,
+    tmp_path,
+    monkeypatch,
+):
+    from gpustack import envs
+
+    cfg, _, _, prepare = embedded_gateway
+    env_file = tmp_path / "gateway.env"
+
+    prepare(cfg)
+    values = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert values["DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD"] == str(
+        envs.GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD
+    )
+
+    monkeypatch.setattr(envs, "GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD", 250000)
+    prepare(cfg)
+    values = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert values["DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD"] == "250000"
+
+
 @pytest.mark.parametrize(
     ("services", "expect_postgres_dep", "expect_gateway_dep"),
     [
