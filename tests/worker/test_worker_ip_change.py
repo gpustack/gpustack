@@ -267,3 +267,142 @@ async def test_checks_without_a_new_ip_change_nothing():
     worker._clientset.model_instances.list.assert_not_called()
     worker._clientset.model_instances.delete_if_placed.assert_not_called()
     worker._message_client.update_cidrs.assert_not_called()
+
+
+async def _restarted_worker(
+    monkeypatch, instances, static_ip=None, static_ifname=None, stored_ip=NEW_IP
+):
+    """Start a worker process whose current address is ``(NEW_IP, "eth0")``
+    from the outset, and return it with the address check it scheduled."""
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    worker._config = MagicMock(
+        worker_ip=static_ip, worker_ifname=static_ifname, proxy_mode=None
+    )
+    # As in Worker.__init__, only the parts that are not configured are detected.
+    detected = (None if static_ip else NEW_IP, None if static_ifname else "eth0")
+    worker._detect_worker_ip_and_ifname = lambda: detected
+    worker._worker_ip, worker._worker_ifname = detected
+    worker._message_client = None
+    worker._clientset.workers.list.side_effect = None
+    worker._clientset.workers.list.return_value = _server_worker(stored_ip)
+    worker._clientset.model_instances.list.return_value = _instances(*instances)
+    worker._worker_manager.check_server_version = AsyncMock()
+    worker._default_config = None
+    worker._register = AsyncMock()
+    worker._exporter_enabled = False
+    worker._async_tasks = []
+    for manager in (
+        "_serve_manager",
+        "_benchmark_manager",
+        "_cache_service_manager",
+        "_workload_cleaner",
+        "_cache_provider_manager",
+    ):
+        setattr(worker, manager, MagicMock())
+    for method in (
+        "log_worker_config",
+        "_start_trace_proxy_if_needed",
+        "_stop_trace_proxy",
+        "_create_async_task",
+        "_serve_apis",
+    ):
+        setattr(worker, method, MagicMock())
+    schedule = MagicMock()
+    monkeypatch.setattr(worker_module, "run_periodically_in_thread", schedule)
+    for name in (
+        "InferenceBackendManager",
+        "ModelFileManager",
+        "add_signal_handlers_in_loop",
+    ):
+        monkeypatch.setattr(worker_module, name, MagicMock())
+    monkeypatch.setattr(
+        worker_module.registration, "determine_default_registry", MagicMock()
+    )
+
+    await worker.start_async()
+
+    checks = [
+        call.args[0]
+        for call in schedule.call_args_list
+        if call.args[0] == worker._check_worker_ip_change
+    ]
+    assert len(checks) == 1
+    return worker, checks[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "static_ip, static_ifname",
+    [(None, None), (None, "eth0"), (NEW_IP, None), (NEW_IP, "eth0")],
+)
+async def test_restart_with_a_new_address_deletes_outdated_instances(
+    monkeypatch, static_ip, static_ifname
+):
+    worker, check = await _restarted_worker(
+        monkeypatch,
+        [
+            _instance(11),
+            _instance(12, NEW_IP, "eth1"),
+            _instance(13, NEW_IP, "eth0"),
+        ],
+        static_ip=static_ip,
+        static_ifname=static_ifname,
+    )
+
+    await asyncio.to_thread(check)
+
+    assert _deleted_ids(worker) == [11, 12]
+    worker._clientset.model_instances.delete_if_placed.assert_any_call(
+        11, worker_id=1, worker_ip=OLD_IP, worker_ifname="eth0"
+    )
+    worker._clientset.reset_mock()
+    await asyncio.to_thread(check)
+    worker._clientset.workers.list.assert_not_called()
+    worker._clientset.model_instances.list.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ifname", ["eth0", "", None])
+async def test_restart_with_the_same_address_keeps_instances(monkeypatch, ifname):
+    # Model containers outlive the worker container. An instance that has no
+    # recorded interface gives no evidence that its address is outdated.
+    worker, check = await _restarted_worker(
+        monkeypatch, [_instance(11, NEW_IP, ifname)]
+    )
+
+    await asyncio.to_thread(check)
+
+    worker._clientset.model_instances.list.assert_called_once()
+    worker._clientset.model_instances.delete_if_placed.assert_not_called()
+    worker._worker_manager.sync_worker_status.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restart_cleanup_waits_until_the_server_stores_the_address(monkeypatch):
+    # Replacements are placed with the address in the server's database.
+    worker, check = await _restarted_worker(
+        monkeypatch, [_instance(11)], stored_ip=OLD_IP
+    )
+
+    await asyncio.to_thread(check)
+    worker._worker_manager.sync_worker_status.assert_called_once()
+    worker._clientset.model_instances.list.assert_not_called()
+
+    worker._clientset.workers.list.return_value = _server_worker(NEW_IP)
+    await asyncio.to_thread(check)
+    assert _deleted_ids(worker) == [11]
+
+
+@pytest.mark.asyncio
+async def test_failed_restart_cleanup_is_retried(monkeypatch):
+    worker, check = await _restarted_worker(monkeypatch, [_instance(11)])
+    worker._clientset.model_instances.delete_if_placed.side_effect = [
+        ConnectionError("server is starting"),
+        None,
+    ]
+
+    with pytest.raises(ConnectionError):
+        await asyncio.to_thread(check)
+    await asyncio.to_thread(check)
+
+    assert _deleted_ids(worker) == [11, 11]
