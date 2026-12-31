@@ -34,6 +34,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     member_worker_ids,
 )
+from gpustack.schemas.workers import WorkerStatus
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_19_4090_24gx2,
     linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1,
@@ -2697,6 +2698,102 @@ async def test_hybrid_global_group_does_not_fit_one_local_allocation(config):
         ),
     ):
         assert await selector.select_candidates([worker]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lb_flag",
+    [
+        None,
+        "--data-parallel-external-lb",
+        "--data-parallel-hybrid-lb",
+        "--data-parallel-multi-port-external-lb",
+    ],
+    ids=["internal", "external", "hybrid", "multi-port-external"],
+)
+async def test_vllm_gpu_count_shortfall_across_lb_modes(distributed_selector, lb_flag):
+    worker = linux_nvidia_22_H100_80gx8()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    parameters = ["--data-parallel-size", "2"]
+    if lb_flag:
+        parameters.append(lb_flag)
+    model = make_model(
+        backend=BackendEnum.VLLM,
+        run_command="vllm serve {{model_path}} --tensor-parallel-size=2",
+        backend_parameters=parameters,
+        distributed_inference_across_workers=False,
+    )
+    selector = distributed_selector(model, [])
+
+    assert await selector.select_candidates([worker]) == []
+    messages = "\n".join(selector.get_messages())
+    assert "requires 4 GPUs per replica (TP=2, DP=2) on a single worker" in messages
+    assert "no matching worker provides more than 2 eligible GPUs" in messages
+    assert "The model requires approximately" in messages
+    assert "--gpu-memory-utilization=0.9" in messages
+    assert "GPUSTACK_MANUAL_DP" not in messages
+    assert "requires 4 GPUs" not in "\n".join(selector.get_notes())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "distributed,inventory",
+    [
+        (False, "no matching worker provides more than 2 eligible GPUs"),
+        (True, "the matching workers provide only 4 eligible GPUs"),
+    ],
+)
+async def test_vllm_gpu_count_includes_context_parallelism(
+    distributed_selector, distributed, inventory
+):
+    workers = [linux_nvidia_22_H100_80gx8(), linux_nvidia_23_H100_80gx8()]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    model = make_model(
+        backend=BackendEnum.VLLM,
+        backend_parameters=["--tp=2", "--pp=1", "--dp=2", "--pcp=2"],
+        distributed_inference_across_workers=distributed,
+    )
+    selector = distributed_selector(model, [])
+
+    assert await selector.select_candidates(workers) == []
+    messages = "\n".join(selector.get_messages())
+    assert "requires 8 GPUs per replica (TP=2, PP=1, DP=2, PCP=2)" in messages
+    assert inventory in messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inventory,parameters,primary_index",
+    [("0 eligible GPUs", [], 99), ("1 eligible GPU", ["--tp=2"], 0)],
+)
+@pytest.mark.parametrize(
+    "empty_status", [None, WorkerStatus(), WorkerStatus(gpu_devices=[])]
+)
+async def test_vllm_gpu_count_uses_reported_manual_pins(
+    distributed_selector, inventory, parameters, primary_index, empty_status
+):
+    primary = linux_nvidia_22_H100_80gx8()
+    follower = linux_nvidia_23_H100_80gx8()
+    follower.status = empty_status
+    model = make_model(
+        2,
+        [f"{primary.name}:cuda:{primary_index}", f"{follower.name}:cuda:0"],
+        backend=BackendEnum.VLLM,
+        backend_parameters=parameters,
+    )
+    selector = distributed_selector(model, [])
+
+    assert await selector.select_candidates([primary, follower]) == []
+    messages = "\n".join(selector.get_messages())
+    assert "requires 2 GPUs per replica" in messages
+    assert (
+        f"the matching workers provide only {inventory} in the selected pool"
+        in messages
+    )
+    assert ("TP=2" if parameters else "gpus_per_replica=2") in messages
+    assert f"Selected workers reporting no GPUs: {follower.name}" in messages
+    assert "--gpu-memory-utilization=0.9" in messages
 
 
 @pytest.mark.asyncio

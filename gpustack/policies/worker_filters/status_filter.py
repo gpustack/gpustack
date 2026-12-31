@@ -1,9 +1,10 @@
 import logging
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from gpustack.policies.base import WorkerFilter
 from gpustack.schemas.models import Model
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.utils.gpu import group_gpu_ids_by_worker
 from gpustack.utils.model_instance_workers import (
     worker_supports_model_instance_workloads,
     worker_supports_non_model_workload,
@@ -13,13 +14,29 @@ logger = logging.getLogger(__name__)
 
 
 class ReportedStatusFilter(WorkerFilter):
+    def __init__(self, gpu_ids: Optional[List[str]] = None):
+        self._gpu_ids = gpu_ids
+
     async def filter(self, workers: List[Worker]) -> Tuple[List[Worker], List[str]]:
         candidates = [worker for worker in workers if worker.status is not None]
         if len(candidates) == len(workers):
             return candidates, []
-        return candidates, [
+        messages = [
             f"Matched {len(candidates)}/{len(workers)} workers with reported status."
         ]
+        if self._gpu_ids:
+            selected = group_gpu_ids_by_worker(self._gpu_ids)
+            unreported = sorted(
+                worker.name
+                for worker in workers
+                if worker.status is None and worker.name in selected
+            )
+            if unreported:
+                messages.append(
+                    "Selected workers without reported status or GPU inventory: "
+                    f"{', '.join(unreported)}."
+                )
+        return candidates, messages
 
 
 class StatusFilter:

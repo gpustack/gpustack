@@ -9,14 +9,14 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
     CustomBackendResourceFitSelector,
 )
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
+from gpustack.schemas.models import BackendEnum, GPUSelector
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_0_4090_24gx1,
+    linux_nvidia_1_4090_24gx1,
     linux_nvidia_4_4080_16gx4,
     linux_cpu_1,
 )
-from tests.policies.candidate_selectors.vllm.test_vllm_resource_fit_selector import (
-    make_model,
-)
+from tests.utils.model import make_model, new_model
 
 
 @pytest.mark.parametrize(
@@ -329,3 +329,105 @@ def test_without_a_fraction_a_member_too_wide_for_its_cards_is_refused(config):
     worker = linux_nvidia_4_4080_16gx4()
 
     assert _distribute(selector, worker, [_16G, _16G, _16G, 4 * 1024**3]) is None
+
+
+@pytest.mark.parametrize(
+    "parameters", [[], ["--gpu-memory-utilization=0.9"]], ids=["weights", "fraction"]
+)
+@pytest.mark.parametrize("reported", [0, 1])
+@pytest.mark.asyncio
+async def test_custom_backend_manual_gpu_shortfall(config, parameters, reported):
+    worker = linux_nvidia_4_4080_16gx4()
+    if reported == 0:
+        worker.status.gpu_devices = []
+    model = make_model(
+        2,
+        [f"{worker.name}:cuda:0", f"{worker.name}:cuda:7"],
+        backend=BackendEnum.CUSTOM,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 << 30)},
+    )
+    selector = CustomBackendResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    assert await selector.select_candidates([worker]) == []
+
+    messages = "\n".join(selector.get_messages())
+    assert "requires 2 GPUs" in messages
+    assert "(gpus_per_replica=2)" in messages
+    assert f"provides more than {reported} eligible GPU" in messages
+    assert "4.0 GiB of VRAM" in messages
+    assert "requires 2 GPUs" not in "\n".join(selector.get_notes())
+    if reported == 0:
+        assert f"Selected workers reporting no GPUs: {worker.name}." in messages
+
+
+@pytest.mark.parametrize("reported", [0, 1])
+@pytest.mark.asyncio
+async def test_custom_backend_automatic_gpu_shortfall(config, reported):
+    workers = [linux_nvidia_0_4090_24gx1(), linux_nvidia_1_4090_24gx1()]
+    if reported == 0:
+        for worker in workers:
+            worker.status.gpu_devices = []
+    model = new_model(
+        1,
+        "custom-automatic-gpu-count",
+        huggingface_repo_id="test/custom",
+        backend=BackendEnum.CUSTOM,
+        cpu_offloading=False,
+        gpu_selector=GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=2),
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 << 30)},
+    )
+    selector = CustomBackendResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+
+    assert await selector.select_candidates(workers) == []
+
+    messages = "\n".join(selector.get_messages())
+    assert "requires 2 GPUs" in messages
+    assert "(gpus_per_replica=2)" in messages
+    assert f"provides more than {reported} eligible GPU" in messages
+    assert "4.0 GiB of VRAM" in messages
+
+
+@pytest.mark.parametrize(
+    "cpu_only, cpu_offloading, ram_claim, fits",
+    [
+        (True, False, 512 << 20, True),
+        (True, False, 1024 << 40, False),
+        (False, True, None, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_custom_backend_cpu_placement_omits_gpu_shortfall(
+    config, cpu_only, cpu_offloading, ram_claim, fits
+):
+    model = new_model(
+        1,
+        "custom-cpu-placement",
+        huggingface_repo_id="test/custom",
+        backend=BackendEnum.CUSTOM,
+        cpu_offloading=cpu_offloading,
+        gpu_selector=(
+            GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=2)
+            if cpu_only
+            else None
+        ),
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 << 30)},
+    )
+    selector = CustomBackendResourceFitSelector(
+        config,
+        model,
+        [],
+        cpu_only=cpu_only,
+        ram_claim=ram_claim,
+        resource_view=ResourceView([]),
+    )
+
+    candidates = await selector.select_candidates([linux_cpu_1()])
+
+    assert bool(candidates) is fits
+    assert all(not candidate.gpu_indexes for candidate in candidates)
+    assert "requires 2 GPUs" not in "\n".join(selector.get_messages())
