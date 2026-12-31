@@ -151,3 +151,18 @@ def test_registry_skips_html_maintenance_page(registry_get):
     assert registration.determine_default_registry() == "quay.io"
     assert registration.determine_default_registry() == "quay.io"
     assert registry_get.call_count == 3
+
+
+def test_quay_fallback_accepts_html_auth_challenge(registry_get):
+    challenge = requests.Response()
+    challenge.status_code = 401
+    challenge.headers.update(
+        {
+            "Content-Type": "text/html; charset=utf-8",
+            "WWW-Authenticate": 'Bearer realm="https://quay.io/v2/auth",service="quay.io"',
+            "Docker-Distribution-Api-Version": "registry/2.0",
+        }
+    )
+    registry_get.side_effect = [requests.Timeout(), requests.Timeout(), challenge]
+
+    assert registration.determine_default_registry() == "quay.io"

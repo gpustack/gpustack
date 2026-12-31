@@ -648,12 +648,13 @@ def check_registry_reachable(address: str) -> bool:
     except Exception:
         # Registry discovery is optional at startup, even with an invalid CA bundle.
         return False
-    media_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-    if media_type == "text/html":
+    if resp.status_code == 401:
+        # Quay serves a valid Registry V2 challenge with an HTML response body.
+        return bool(resp.headers.get("WWW-Authenticate"))
+    if resp.status_code != 200:
         return False
-    return resp.status_code == 200 or (
-        resp.status_code == 401 and bool(resp.headers.get("WWW-Authenticate"))
-    )
+    media_type = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    return media_type != "text/html"
 
 
 @lru_cache(maxsize=1)
