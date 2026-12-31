@@ -240,6 +240,7 @@ from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
 from gpustack.schemas.models import RequestPriorityModeEnum
 from gpustack.utils.inference_backend import (
+    load_model_backend_definitions,
     load_model_backend_families,
     load_model_backend_seeds,
 )
@@ -2396,13 +2397,24 @@ async def preview_spanning_roles(
     assert_cluster_visible(
         ctx, cluster or await Cluster.one_by_id(session, model_in.cluster_id)
     )
-    backend_families = await load_model_backend_families(
+    definitions = await load_model_backend_definitions(
         session, model_in, target_org_id, cached=False
     )
+    backend_definitions = {
+        definition.backend_name: definition
+        for definition in definitions
+        if definition is not None
+    }
+    backend_families = {
+        name: definition.backend_family
+        for name, definition in backend_definitions.items()
+        if definition.backend_family is not None
+    }
     spanning, widest = await roles_that_must_span(
         session,
         model_in,
         backend_families=backend_families,
+        backend_definitions=backend_definitions,
         owner_principal_id=target_org_id,
     )
     return SpanningPreview(

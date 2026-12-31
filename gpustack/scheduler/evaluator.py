@@ -3385,6 +3385,7 @@ async def vllm_version_placement_model(
     *,
     cached_catalog: bool = False,
     owner_principal_id: Any = _UNSET,
+    definition: Any = _UNSET,
 ) -> ModelSpecBase:
     """Project the launch inputs used to size a vLLM instance or PD member."""
     from gpustack.utils.vllm_topology import (
@@ -3409,6 +3410,7 @@ async def vllm_version_placement_model(
         role_name=role,
         cached_catalog=cached_catalog,
         owner_principal_id=owner_principal_id,
+        definition=definition,
     )
     if not template.resolvable:
         raise VLLMBackendUnavailable(
@@ -3448,6 +3450,7 @@ async def vllm_launch_template(
     *,
     owner_principal_id: Any = _UNSET,
     cached_catalog: bool = False,
+    definition: Any = _UNSET,
 ) -> _ResolvedLaunchTemplate:
     """Resolve launch inputs with the Worker's vLLM entrypoint rules."""
     return await _engine_launch_template(
@@ -3457,6 +3460,7 @@ async def vllm_launch_template(
         owner_principal_id=owner_principal_id,
         cached_catalog=cached_catalog,
         use_worker_entrypoint=True,
+        definition=definition,
     )
 
 
@@ -3481,6 +3485,7 @@ async def _engine_launch_template(
     owner_principal_id: Any,
     cached_catalog: bool = False,
     use_worker_entrypoint: bool = False,
+    definition: Any = _UNSET,
 ) -> _ResolvedLaunchTemplate:
     if is_frozen_pd_role(spec, role_name):
         env = dict(spec.env or {})
@@ -3505,6 +3510,7 @@ async def _engine_launch_template(
         owner_principal_id=owner_principal_id,
         cached_catalog=cached_catalog,
         use_worker_entrypoint=use_worker_entrypoint,
+        definition=definition,
     )
 
 

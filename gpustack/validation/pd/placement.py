@@ -17,6 +17,7 @@ from gpustack.schemas.models import (
     ModelCreate,
     ModelSpecBase,
     ModelUpdate,
+    get_backend,
     get_backend_family,
     role_takes_no_accelerator,
     find_role,
@@ -178,6 +179,7 @@ async def roles_that_must_span(
     cluster_id: Optional[int] = None,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    backend_definitions: Optional[Mapping[str, Any]] = None,
     owner_principal_id: Any = OWNER_SCOPE_UNSET,
     pd_plan=None,
 ) -> Tuple[List[Tuple[str, int]], int]:
@@ -210,6 +212,7 @@ async def roles_that_must_span(
             model_in,
             spec.name,
             backend_families=backend_families,
+            backend_definitions=backend_definitions,
             owner_principal_id=owner_principal_id,
             pd_plan=pd_plan,
         )
@@ -319,11 +322,13 @@ async def _role_gpu_width(
     role_name: str,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    backend_definitions: Optional[Mapping[str, Any]] = None,
     owner_principal_id: Optional[int] = None,
     pd_plan=None,
 ) -> Optional[int]:
     """Ask the engine selector how many GPUs fit the role's launch inputs."""
     from gpustack.scheduler.evaluator import vllm_version_placement_model
+    from gpustack.scheduler.metadata_errors import VLLMBackendUnavailable
     from gpustack.scheduler.scheduler import model_gpus_per_replica
 
     if role_takes_no_accelerator(model_in, role_name):
@@ -350,13 +355,26 @@ async def _role_gpu_width(
         if resolved is not None:
             projected = _frozen_role_width_model(projected, backend, resolved)
         elif backend == BackendEnum.VLLM:
-            projected = await vllm_version_placement_model(
-                session,
-                projected,
-                backend,
-                role_name,
-                owner_principal_id=owner_principal_id,
-            )
+            role_backend = get_backend(projected)
+            lookup_kwargs: dict[str, Any] = {
+                "owner_principal_id": owner_principal_id,
+            }
+            if backend_definitions and role_backend in backend_definitions:
+                lookup_kwargs["definition"] = backend_definitions[role_backend]
+            try:
+                projected = await vllm_version_placement_model(
+                    session,
+                    projected,
+                    backend,
+                    role_name,
+                    **lookup_kwargs,
+                )
+            except VLLMBackendUnavailable:
+                logger.debug(
+                    "Falling back to submitted launch inputs for role '%s'",
+                    role_name,
+                    exc_info=True,
+                )
         return model_gpus_per_replica(projected, backend_family=backend)
     except Exception:
         logger.debug(
