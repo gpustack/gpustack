@@ -216,7 +216,7 @@ class WorkerSyncer:
         http_client_getter: Callable[[], Optional[aiohttp.ClientSession]],
         http_client_no_proxy_getter: Callable[[], Optional[aiohttp.ClientSession]],
         interval=15,
-        worker_unreachable_timeout=10,
+        worker_unreachable_timeout=20,
         heartbeat_interval=5,
     ):
         self._interval = interval
@@ -377,7 +377,11 @@ class WorkerSyncer:
                     or worker.state.is_provisioning
                     or (
                         worker.id in probed_ids
-                        and _probe_identity(worker) != identities.get(worker.id)
+                        and not _probe_observation_matches(
+                            worker,
+                            identities.get(worker.id),
+                            observed[worker.id].unreachable,
+                        )
                     )
                 ):
                     continue
@@ -481,8 +485,8 @@ def _should_probe_worker(worker: Worker) -> bool:
     return not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
 
 
-def _probe_identity(worker: Worker) -> tuple:
-    """Bind a network observation to the registration that was actually probed."""
+def _probe_registration_identity(worker: Worker) -> tuple:
+    """Registration fields that remain constant across a tunnel disconnect."""
     return (
         worker.cluster_id,
         worker.system_principal_id,
@@ -491,9 +495,38 @@ def _probe_identity(worker: Worker) -> tuple:
         worker.advertise_address,
         worker.port,
         worker.proxy_mode,
-        worker.proxy_address,
         worker.token,
     )
+
+
+def _probe_identity(worker: Worker) -> tuple:
+    """Bind a network observation to the registration that was actually probed."""
+    return (*_probe_registration_identity(worker), worker.proxy_address)
+
+
+def _probe_observation_matches(
+    worker: Worker,
+    probed_identity: Optional[tuple],
+    observed_unreachable: bool,
+) -> bool:
+    """Return whether a probe observation still applies to the locked row.
+
+    Normally every field of ``_probe_identity`` must match so a late probe
+    cannot overwrite a re-registered worker. When a TUNNEL worker's disconnect
+    callback clears ``proxy_address`` to ``None`` while a probe is in flight, a
+    failed probe (``observed_unreachable=True``) with all other identity fields
+    unchanged still describes that disconnected worker and must not be dropped.
+    """
+    if _probe_identity(worker) == probed_identity:
+        return True
+    if (
+        not observed_unreachable
+        or probed_identity is None
+        or worker.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL
+        or worker.proxy_address is not None
+    ):
+        return False
+    return _probe_registration_identity(worker) == probed_identity[:-1]
 
 
 def _set_maintenance_proxy_heartbeat(worker: Worker, check_unreachable: bool) -> bool:
