@@ -185,6 +185,10 @@ Yukarıdaki komut satırı parametreleri dışında kalan ortam değişkenleri i
 
 ## Yapılandırma dosyası { #config-file }
 
+!!! warning "Ağ geçidi kullanım raporlarının kimlik doğrulaması"
+
+    Sunucuyu, `gpustack-token-usage` 1.7.0 modülünü ve oluşturulan yapılandırmayı birlikte güncelleyin. Özel URL de aynı sürümü göstermelidir. Rapor kimlik bilgilerini yalnızca `report_header_add` içine koyun, `header_add` veya harici kimlik doğrulama başlıklarına eklemeyin. Farklı sürümler birlikte kullanılırsa yeniden denemeler tükendiğinde kullanım kayıtları kaybolabilir. Geri almak için çıkarım trafiğini durdurun, dahili raporlama uç noktasına dış erişimi engelleyin ve üç bileşeni birlikte geri yükleyin. Veritabanı geçişi gerekmez.
+
 GPUStack sunucusu veya worker başlatılırken başlangıç seçeneklerini YAML biçimindeki bir yapılandırma dosyasında belirtebilirsiniz. Aşağıda
 eksiksiz bir örnek verilmiştir:
 

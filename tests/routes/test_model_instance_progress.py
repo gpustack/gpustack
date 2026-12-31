@@ -35,6 +35,7 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     PDRevisionState,
     RouterCPURejection,
+    SGLangRoutingPlan,
     SourceEnum,
 )
 from gpustack.schemas.principals import PrincipalType
@@ -488,7 +489,14 @@ def test_missing_workloads_keeps_legacy_contract():
     ],
 )
 def test_manifest_round_trips_through_existing_json_column(dialect, workloads):
-    servers = DistributedServers(workloads=workloads)
+    servers = DistributedServers(
+        workloads=workloads,
+        sglang_routing_plan=(
+            {"ranks": 2, "attention": True, "router": "native"}
+            if workloads == []
+            else None
+        ),
+    )
     column_type = ModelInstance.__table__.c.distributed_servers.type
     stored = column_type.bind_processor(dialect)(servers)
     restored = column_type.result_processor(dialect, None)(stored)
@@ -1491,6 +1499,36 @@ async def test_legacy_runtime_report_is_local_and_generation_fenced(
 
 
 @pytest.mark.asyncio
+async def test_legacy_primary_report_preserves_resource_snapshot(report_api):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    _legacy_report_instance(api)
+    selector = GPUTypeSelector(type="a100-slice")
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={0: 8192}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            "/model-instances/7/workload-report",
+            json={
+                "restart_count": 0,
+                "gpu_indexes": [3],
+                "computed_resource_claim": {"vram": {"3": 8192}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    claim = ComputedResourceClaim.model_validate(
+        response.json()["computed_resource_claim"]
+    )
+    assert claim == ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={3: 8192}
+    )
+
+
+@pytest.mark.asyncio
 async def test_legacy_metadata_snapshot_cannot_clear_runtime_failure(report_api):
     api = report_api
     _legacy_report_instance(api)
@@ -1921,6 +1959,9 @@ async def test_legacy_update_cannot_enable_managed_path(report_api):
 @pytest.mark.asyncio
 async def test_create_cannot_bypass_manifest_registration(report_api):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -2718,8 +2759,11 @@ async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
         _sg_component(api_port=40000, dp_size=2),
         _sg_component('sglang_smg', api_port=40001, metrics_port=40002),
     ]
+    plan = SGLangRoutingPlan(ranks=2, attention=True, router='legacy')
+    api.instance.distributed_servers.sglang_routing_plan = plan
     payload = api.instance.model_dump(mode='json')
     payload['distributed_servers'].pop('smg_create_attempt', None)
+    payload['distributed_servers'].pop('sglang_routing_plan')
     claim = {'restart_count': 0, 'smg_create_attempt': 0}
     path = '/model-instances/7/workload-report'
     async with httpx.AsyncClient(
@@ -2730,11 +2774,18 @@ async def test_smg_create_claim_survives_reports_and_old_snapshots(report_api):
         assert first.json()['distributed_servers']['smg_create_attempt'] == 0
         assert (await client.put(path, json=claim)).status_code == 409
         assert (await client.put('/model-instances/7', json=payload)).status_code == 200
+        payload['distributed_servers']['sglang_routing_plan'] = {
+            **plan.model_dump(),
+            'ranks': 4,
+        }
+        assert (await client.put('/model-instances/7', json=payload)).status_code == 409
+        payload['distributed_servers'].pop('sglang_routing_plan')
         payload['distributed_servers']['smg_create_attempt'] = 1
         assert (await client.put('/model-instances/7', json=payload)).status_code == 409
     tasks = api.instance.distributed_servers.workloads
     assert (await put(api, tasks)).status_code == 200
     assert api.instance.distributed_servers.smg_create_attempt == 0
+    assert api.instance.distributed_servers.sglang_routing_plan == plan
 
 
 @pytest.mark.asyncio
@@ -3676,6 +3727,7 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
     [
         {'stop_requested': True},
         {'smg_create_attempt': 0},
+        {'sglang_routing_plan': {'ranks': 2, 'attention': True, 'router': 'native'}},
         {'group_recovery': False},
         {'group_recovery': True},
         {'router_cpu_rejection': {'worker_ids': [1], 'message': 'OutOfcpu'}},
@@ -3683,6 +3735,9 @@ async def test_snapshot_cannot_forge_or_clear_server_stop_release(
 )
 async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
     api = report_api
+    api.ctx.user.kind = PrincipalType.USER
+    api.ctx.is_platform_admin = True
+    api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode="json")
     payload["distributed_servers"]["workloads"] = None
     payload['distributed_servers'].update(intent)
@@ -3698,6 +3753,10 @@ async def test_create_cannot_supply_server_recovery_intent(report_api, intent):
 @pytest.mark.parametrize('method', ['POST', 'PUT'])
 async def test_external_requests_cannot_claim_router_recovery_names(report_api, method):
     api = report_api
+    if method == 'POST':
+        api.ctx.user.kind = PrincipalType.USER
+        api.ctx.is_platform_admin = True
+        api.ctx.scoped_cluster_id = None
     payload = api.instance.model_dump(mode='json')
     payload['name'] = 'router-7-1-rr'
     payload['distributed_servers'] = None
@@ -4710,6 +4769,84 @@ async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_inst
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, snapshot, reported",
+    [
+        (PrincipalType.SYSTEM, {"non_model_workload": True, "cpu": 1.5}, {"ram": 2048}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, {"ram": 1}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, None),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False, "gpu_type_selector": {"type": "a100-slice"}},
+            {"ram": 2048},
+        ),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False},
+            {"ram": 2048, "gpu_type_selector": {"type": "a100-slice"}},
+        ),
+        (PrincipalType.USER, {}, {"ram": 2048, "non_model_workload": True, "cpu": 2}),
+    ],
+)
+async def test_status_put_preserves_resource_snapshot(
+    report_api, monkeypatch, kind, snapshot, reported
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.ctx.user.kind = kind
+    api.instance.distributed_servers = None
+    api.instance.computed_resource_claim = ComputedResourceClaim(ram=2048, **snapshot)
+    worker = SimpleNamespace(
+        id=api.instance.worker_id,
+        name="worker-1",
+        ip="10.0.0.1",
+        advertise_address=None,
+        ifname="eth0",
+    )
+    monkeypatch.setattr(
+        routes.Worker, "all_by_fields", AsyncMock(return_value=[worker])
+    )
+    payload = api.instance.model_dump(mode="json")
+    payload.update(state="starting", computed_resource_claim=reported)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=2048, **snapshot
+    )
+
+
+@pytest.mark.asyncio
+async def test_managed_snapshot_preserves_placement_fields_from_older_worker(
+    report_api,
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    stored = ComputedResourceClaim(
+        ram=2048,
+        vram={0: 8192},
+        non_model_workload=False,
+        gpu_type_selector={"type": "a100-slice"},
+    )
+    api.instance.computed_resource_claim = stored
+    payload = api.instance.model_dump(mode="json")
+    payload["computed_resource_claim"] = {"ram": 2048, "vram": {"0": 8192}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.computed_resource_claim == stored
+
+
+@pytest.mark.asyncio
 async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_api):
     from gpustack.schemas.models import ComputedResourceClaim
 
@@ -5116,8 +5253,9 @@ async def test_active_worker_snapshot_clears_stale_subordinates_when_single_work
 @pytest.mark.parametrize(
     "shape", ["per_card", "collapsed_with_devices", "collapsed_missing_device"]
 )
+@pytest.mark.parametrize("placement", ["legacy", "selector_removed", "selector_added"])
 async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
-    report_api, monkeypatch, shape
+    report_api, monkeypatch, shape, placement
 ):
     from gpustack.policies.resource_view import ResourceView
     from gpustack.scheduler import scheduler
@@ -5181,8 +5319,14 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     api.instance.gpu_type = "cuda"
     api.instance.gpu_indexes = None
     api.instance.gpu_addresses = None
+    selector = model.gpu_type_selector if placement == "selector_removed" else None
+    if placement == "selector_removed":
+        model.gpu_type_selector = None
+    mode = None if placement == "legacy" else False
     api.instance.computed_resource_claim = ComputedResourceClaim(
-        vram={0: per_card, 1: per_card}
+        vram={0: per_card, 1: per_card},
+        non_model_workload=mode,
+        gpu_type_selector=selector,
     )
 
     payload = api.instance.model_dump(mode="json")
@@ -5194,6 +5338,8 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     else:
         payload["gpu_indexes"] = [3]
         payload["computed_resource_claim"] = {"vram": {"3": per_card * 2}}
+    if placement == "selector_added":
+        payload["computed_resource_claim"]["non_model_workload"] = False
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -5201,7 +5347,9 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
         response = await client.put("/model-instances/7", json=payload)
 
     assert response.status_code == 200, response.text
-    if shape == "collapsed_missing_device":
+    assert api.instance.computed_resource_claim.non_model_workload is mode
+    assert api.instance.computed_resource_claim.gpu_type_selector == selector
+    if shape == "collapsed_missing_device" or placement == "selector_added":
         assert api.instance.gpu_addresses is None
         assert api.instance.gpu_indexes is None
         assert api.instance.computed_resource_claim.vram == {0: per_card, 1: per_card}

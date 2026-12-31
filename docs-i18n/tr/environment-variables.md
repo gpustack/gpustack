@@ -17,9 +17,20 @@ Yapılandırma değerleri aşağıdaki öncelik sırasına göre uygulanır (en 
 1. Komut satırı argümanları
 2. Ortam değişkenleri
 3. Yapılandırma dosyası
-4. Varsayılan değerler
+4. Ayarlar sayfasında kaydedilmiş etkin değerler (desteklenen seçenekler için)
+5. Varsayılan değerler
 
 Bu, komut satırı argümanlarının her zaman ortam değişkenlerini geçersiz kılacağı ve ortam değişkenlerinin de yapılandırma dosyasındaki değerleri geçersiz kılacağı anlamına gelir.
+
+### Genel ve sorun giderme { #general-and-troubleshooting }
+
+Platform yöneticisi olarak **Ayarlar → Genel ve sorun giderme** bölümünü açın. Dağıtım sırasında açıkça belirtilen değerler önceliklidir ve ilgili seçenekler arayüzde salt okunur olur. Bu değerleri kaldırdıktan sonra askıya alınan ayarları yeniden uygulamak için gözden geçirip kaydedin.
+
+- **Harici sunucu URL’si** (`GPUSTACK_SERVER_EXTERNAL_URL`). Oturum açma geri çağrıları ve küme erişimi için HTTPS temel URL’sini girin. Adresi kaydettikten veya sildikten sonra **tüm sunucuları** yeniden başlatın.
+- **Varsayılan imaj kayıt defteri** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Adresi `registry.example.com:5000/team` örneğindeki gibi protokolsüz girin. Worker süreçleri varsayılan kayıt defterini kayıt sırasında alır. Değişikliğin sonraki dağıtımlarda geçerli olması için mevcut Worker süreçlerini yeniden başlatın. Kümede belirtilen kayıt defteri önceliklidir.
+- **Sunucu günlük düzeyi** (dağıtım sırasında hata ayıklama modunu `GPUSTACK_DEBUG` belirler). Her sunucu, GPUStack uygulamasının günlük düzeyindeki değişiklikleri 5 saniyede bir kontrol eder. `DEBUG` ve `TRACE` düzeylerinde hata ayıklama modu açıktır. Kapatıldığında `INFO` düzeyine dönülür. Worker günlükleri etkilenmez.
+
+GPUStack sürümünü elle kontrol etmek için **Güncellemeleri denetle** seçeneğine tıklayın. Aynı sayfada model kataloğu, yerleşik altyapılar, topluluk altyapıları, yerleşik yönlendiriciler ve KV önbellek sağlayıcıları için güncelleme kaynaklarını yönetebilirsiniz.
 
 ## GPUStack Çekirdek Ortam Değişkenleri { #gpustack-core-environment-variables }
 
@@ -106,8 +117,16 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. | `120` | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Ayarlarda saklanan kimlik bilgilerini şifreleyen Fernet anahtarı. Açıkça belirtilen değer yerel anahtardan önceliklidir. JWT imzalama anahtarından farklı bir anahtar kullanın. | (ayarlanmamış) | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Farklı sunucu sürümleri birlikte çalışırken yöneticilerin sistem ayarlarını değiştirmesini veya test etmesini engeller. Mevcut ayarlar geçerliliğini korur. | `false` | Sunucu |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Arayan tarafından sağlanan bir temel URL'yi (`/get-models`, `/test-model`, `/test-decision-model`) çevirerek sağlayıcı uç noktalarının ulaşabileceği CIDR'lerin, IP adreslerinin ve DNS adlarının izin verilenler listesi. Bir hedefe yalnızca ana bilgisayar adının adlardan birine eşit olması veya bu adlardan biriyle bitmesi (nokta sınırı) veya çözümlenen her adresin CIDR'lerden birinin içinde olması durumunda izin verilir; http(s) olmayan temel URL dahil olmak üzere diğer her şey reddedilir. Boş, kısıtlama olmadığı anlamına gelir. örneğin, `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (boş) | Sunucu |
 | `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | İşçi `/files/*` uç noktalarının `cache_dir` ile birlikte inceleyebileceği virgülle ayrılmış mutlak dizin yolları listesi. Boş olmadığında, her `/files/*` isteği sembolik bağlantılar çözümlendikten sonra listedeki dizinlerden birinin veya `cache_dir` dizininin içinde yer almalıdır; listedeki göreli yollar, `..` bölümleri ve kök dizin yok sayılır. Boş bırakıldığında `cache_dir` dışındaki mevcut `local_path` dağıtımları korunur, ancak `data_dir` altında `cache_dir` dışındaki işçi çalışma zamanı dosyalarına erişim yine de engellenir. Örneğin `/models,/mnt/nfs/models` | (boş) | İşçi |
+
+Yerleşik veritabanı kullanan bağımsız bir Docker sunucusunda anahtar belirtilmezse ilk başlatmada `<data_dir>/system_settings_key` oluşturulur ve sonraki başlatmalarda aynı dosya kullanılır. Dosyayı veritabanından ayrı yedekleyin. Şifrelenmiş ayarlar varsa GPUStack kaybolan veya bozulan anahtarı otomatik olarak değiştirmez. Özgün anahtarı yedekten geri yükleyin.
+
+Helm veya harici veritabanı kullanıyorsanız kimlik bilgilerini okuyan veya kaydeden tüm sunucularda aynı kalıcı `GPUSTACK_SYSTEM_SETTINGS_KEY` değerini kullanın. Helm’de `server.settingsKeySecretName` alanına bu anahtarı içeren Secret nesnesinin adını girin.
+
+Anahtarları yenilemek için önce tüm sunuculara `old,new`, ardından tümüne `new,old` değerini uygulayın. Gerçek anahtarları virgülle ayırın. Yazma sırasında yalnızca ilk anahtar kullanılır. Askıya alınanlar dahil, şifrelenmiş kimlik bilgileri içeren tüm grupları yeni anahtarla yeniden kaydedin. Yalnızca yeni anahtarla şifrelerinin çözülebildiğini doğruladıktan sonra eski anahtarı kaldırın. Askıya alınan grupları sırf anahtar yenilemek için etkinleştirmeyin.
 
 ### Ağ Geçidi Yapılandırması { #gateway-configuration }
 
@@ -134,6 +153,8 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Kapsam |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Yerleşik Tempo’yu koruyarak yönetilen izleme yolunu etkinleştirir. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Yönetilen günlük aktarımı için yapılandırılmış günlükleri etkinleştirir. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | GPUStack tarafından yönetilen iz aktarımını ve yerleşik Tempo'yu devre dışı bırakır. | `false` | Sunucu & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | İzleri aktarmak için harici OTLP/gRPC `host:port` adresi. Ayarlandığında varsayılan yerleşik Tempo alıcısının yerine kullanılır. | — | Sunucu & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |
@@ -288,7 +309,9 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | Otomatik sunum komutu komut dosyası yürütmesini devre dışı bırakın. `1` veya `true` olarak ayarlandığında, paket kurulumunu ve diğer kurulum görevlerini yürüten komut dosyası çalışmayacaktır. | `0`     | Modeli |
 | `PYPI_PACKAGES_INSTALL`                                   | Model sunumu veya kıyaslama kapsayıcısı başlatılmadan önce kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`, aksi takdirde `pip install` kullanır. Kıyaslamalar için kıyaslamanın `env` alanı üzerinden yapılandırılır (örneğin, `transformers` sürümünü yükseltmek veya tokenizer bağımlılıklarını kurmak için). | (boş) | Model ve Kıyaslama |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | Kapasite planlaması için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen RAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | Model ağırlıklarını yüklemeyen bağımsız servisler için hızlandırıcı atamadan zamanlamayı etkinleştirir (`true`, `1`, `yes` veya `on`, büyük/küçük harf ayrımı yoktur). [Model Yüklemeyen İş Yükleri](#non-model-workloads) bölümüne bakın. | `false` | Modeli |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | Model yüklemeyen iş yükleri için isteğe bağlı CPU çekirdek sayısı; sonlu ve pozitif bir sayı olmalıdır. GPUStack zamanlama kapasitesinde değil, konteyner kaynaklarında kullanılır. | (boş) | Modeli |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | Zamanlayıcının kapasite planlaması için kullanıcı tarafından belirtilen RAM gereksinimi (bayt). `GPUSTACK_NON_MODEL_WORKLOAD=true` olduğunda, varsayılan 2 GiB zamanlayıcı ayırmasını ve konteyner bellek sınırını geçersiz kılar; en az 64 MiB (67108864 bayt) olan bir tam sayı olmalıdır. | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için hızlandırıcı türü ön kontrolü atlanır. P/D eşleşme kontrolleri yalnızca bir doğrulama ilkesi ayarlanmamışsa atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 sonrasında eklendi. Yeni vLLM MP sürümlerinde ayrı dağıtımlar üzerinden manuel DP yöntemini korumak için `1` olarak ayarlayın. | `0` | Modeli |
@@ -321,6 +344,65 @@ Sunum komut dosyası otomatik olarak şunları yönetir:
 - `PYPI_PACKAGES_INSTALL`'de belirtilen ek PyPI paketlerini yükleme
 - Paket kurulumu için hem `uv pip` hem de `pip` desteği
 - Özel PyPI endekslerini `PIP_INDEX_URL` ve `PIP_EXTRA_INDEX_URL` aracılığıyla yönetme
+
+#### Model Yüklemeyen İş Yükleri { #non-model-workloads }
+
+Dynamo frontend gibi model ağırlıklarını yüklemeyen bağımsız bir servis için,
+dağıtımın ortam değişkenlerinde `GPUSTACK_NON_MODEL_WORKLOAD=true` ayarlayın:
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+Bu mod, model mimarisi ve ağırlıklara dayalı kaynak değerlendirmesini atlar.
+GPUStack GPU atamaz ve VRAM ayırmaz. Kaynak dosyası kontrolleri, indirmeler ve bağlamalar
+uygulanmaya devam eder; böylece servis tokenizer dosyalarını kullanabilir. Bayrak,
+arka uç sürümünün çerçevesinden bağımsızdır ve normal CPU model çıkarımını değiştirmez.
+
+Kademeli yükseltme sırasında zamanlayıcı, model dışı iş yüklerini yalnızca bu yüklerin
+CPU ve bellek ayarlarını desteklediğini bildiren çalışanlara atar. Uygun bir çalışan
+yoksa uyumlu bir çalışan kullanılabilir olana kadar örnek beklemede kalır.
+
+Zamanlayıcı, Custom dışındaki arka uçlar dahil tüm bağımsız dağıtımlar için GPU türü
+seçimi dahil kaynak gereksinimlerini kaydeder. Örneğin sonraki her başlatılması,
+kaydedilen kaynak tahsisini kullanır.
+Bayrağı, CPU/RAM bildirimlerini veya GPU türü seçimini değiştirmek mevcut tahsisi değiştirmez.
+Custom dışındaki bir arka uç Custom olarak değiştirildikten sonra aynı örnek yerinde
+yeniden başlatıldığında da bu geçerlidir. Yeni kaynak ayarları, örnek yeniden
+zamanlandığında veya yeni bir örnek oluşturulduğunda uygulanır.
+Model dışı iş yüklerinde konteyner bellek sınırı, kaydedilen RAM tahsisini kullanır.
+Bu yalnızca kaynak yapılandırmasının tutarlılığını sağlar; görüntü, komut ve diğer
+arka uç ayarları sabitlenmez. Kaydı olmayan eski örnekler uyumluluk davranışını korur.
+GPUStack, bunların güncel dağıtım ayarlarından kayıt oluşturmaz; aynı kaynak
+güvencelerini sağlamak için yeniden zamanlanmaları gerekir.
+
+Model dışı iş yükleri için zamanlayıcı varsayılan olarak 2 GiB RAM ayırır ve
+konteynerin kesin bellek sınırı da 2 GiB'dir. Açıkça belirtilen
+`GPUSTACK_MODEL_RAM_CLAIM` her iki değerin yerini alır.
+CPU kaynakları yalnızca `GPUSTACK_MODEL_CPU_CLAIM` ayarlandığında bildirilir. Geçersiz kaynak
+bildirimleri dağıtım oluşturulurken veya güncellenirken reddedilir.
+
+Açıkça belirtilen CPU için Docker CPU shares (göreli ağırlık) kullanırken Kubernetes,
+CPU requests ve limits değerlerini eşit ayarlar (kesin üst sınır). Her iki çalışma zamanı
+da bellek sınırını uygular. Docker ayrıca bellek sınırı ile bellek ve swap toplamı sınırını
+aynı değere ayarlayarak ek swap kullanımını devre dışı bırakır. Kubernetes, bellek requests
+ve limits değerlerini eşit ayarlar; varsayılan değer 2 GiB'dir. CPU bildirilmediğinde Pod,
+Burstable QoS sınıfındadır. CPU bildirildiğinde Pod'un QoS sınıfı diğer konteynerlerin
+kaynak ayarlarına da bağlıdır; bkz. [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/).
+
+Model dışı mod, yalnızca özel arka uç sürümü veya görüntü ve komutun açıkça belirtildiği
+**Custom** arka ucunu kullanan bağımsız dağıtımları destekler. Manuel
+`gpu_selector.gpu_ids`, açıkça belirtilen
+`gpu_selector.gpus_per_replica`, `gpu_type_selector`, `GPUSTACK_MODEL_VRAM_CLAIM`,
+`distributed_inference_across_workers=true` ve yerel çok rollü/PD dağıtımları
+reddedilir. Bu ayarları kullanmak için bayrağı
+kapatın. Konteyner ayrıcalıkları ve ortam değişkenleri Custom arka ucunun normal
+davranışını izler. Görüntü ve uygulamayı CPU çalışması için yapılandırın: konteynerler
+GPU aygıtlarına erişmeye devam edebilir ve Docker yansıtılmış dağıtımları worker'ın
+aygıt isteklerini devralabilir.
 
 ## GPUStack Çalışma Zamanı Ortamı Değişkenleri { #gpustack-runtime-environment-variables }
 

@@ -17,6 +17,7 @@ from gpustack.scheduler.group_schedule import _eligible_port_probe_workers
 from gpustack.scheduler.scheduler import (
     _load_scheduling_workers,
     _needs_remote_worker_evaluation,
+    clear_light_worker_summary_cache,
 )
 from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
 from gpustack.schemas.models import (
@@ -42,6 +43,15 @@ from gpustack.schemas.workers import (
     WorkerStateEnum,
     WorkerStatus,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_light_worker_summary_cache():
+    # Cache entries are keyed by engine id(), which Python may reuse once an earlier
+    # test's engine is freed, and rows added with session.add() do not invalidate them.
+    clear_light_worker_summary_cache()
+    yield
+    clear_light_worker_summary_cache()
 
 
 def _gpu_status() -> WorkerStatus:

@@ -12,7 +12,7 @@ name list: the field names below are shared by the families that have them
 and survive a release, while a name list ages out with every new model.
 """
 
-from typing import Any, Optional, Set
+from typing import Any, Optional, Set, Tuple
 
 HYBRID_MODEL_DOC_URL = (
     "https://docs.gpustack.ai/latest/user-guide/cache-service-management/"
@@ -50,10 +50,10 @@ _RECURRENT_STATE_ATTRS = (
 configs written before their family spelled out ``layer_types``."""
 
 _NESTED_CONFIG_ATTRS = (
-    "text_config",
     "llm_config",
-    "language_config",
+    "text_config",
     "thinker_config",
+    "language_config",
 )
 """Where a multimodal wrapper keeps its language model's config: the
 recurrent layers are declared there, not beside the vision tower."""
@@ -115,16 +115,55 @@ def is_hybrid_attention(pretrained_config: Optional[Any]) -> bool:
     )
 
 
+_QWEN3_GDN_MODEL_TYPES = (
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen3_next",
+)
+
+
+def _is_nested_config(value: Any) -> bool:
+    if value is None or isinstance(
+        value, (str, bytes, int, float, bool, list, tuple, set)
+    ):
+        return False
+    if isinstance(value, dict):
+        return bool(value)
+    return True
+
+
+def _model_type(config: Any) -> Optional[str]:
+    value = _field(config, "model_type")
+    if isinstance(value, str):
+        return value.strip() or None
+    return None
+
+
+def _language_config(config: Any) -> Tuple[Any, Optional[str]]:
+    current = config
+    model_type = _model_type(current)
+    seen = {id(current)}
+    while True:
+        next_config = None
+        for attr in _NESTED_CONFIG_ATTRS:
+            candidate = _field(current, attr)
+            if _is_nested_config(candidate) and id(candidate) not in seen:
+                next_config = candidate
+                break
+        if next_config is None:
+            return current, model_type
+        seen.add(id(next_config))
+        current = next_config
+        nested_model_type = _model_type(current)
+        if nested_model_type is not None:
+            model_type = nested_model_type
+
+
 def has_qwen3_gdn_state(pretrained_config: Any) -> bool:
     """Recognize Qwen3's GDN state, whose shape depends on speculative depth."""
-    text_config = _field(pretrained_config, "text_config") or pretrained_config
-    model_type = _field(text_config, "model_type")
-    if model_type is None:
-        model_type = _field(pretrained_config, "model_type")
-    return model_type in (
-        "qwen3_5",
-        "qwen3_5_text",
-        "qwen3_5_moe",
-        "qwen3_5_moe_text",
-        "qwen3_next",
-    ) and is_hybrid_attention(text_config)
+    if not pretrained_config:
+        return False
+    text_config, model_type = _language_config(pretrained_config)
+    return model_type in _QWEN3_GDN_MODEL_TYPES and is_hybrid_attention(text_config)

@@ -1238,7 +1238,13 @@ async def test_f_a_role_wider_than_one_machine_spans_several(config):
 
 
 @pytest.mark.asyncio
-async def test_f_manual_sglang_decode_replicas_take_disjoint_worker_pairs(config):
+async def test_f_manual_sglang_decode_replicas_take_disjoint_worker_pairs(
+    config, monkeypatch
+):
+    monkeypatch.setattr(
+        "gpustack.schemas.inference_backend.InferenceBackend.cached_all",
+        AsyncMock(return_value=[]),
+    )
     decode_workers = _fleet("H100x8", 4)
     prefill_workers = _fleet("H100x8", 4)
     for worker in prefill_workers:

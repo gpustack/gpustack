@@ -140,7 +140,13 @@ The receiver accepts up to 16 simultaneous uploads and uses at most four databas
 
 If a Worker receives a new API key during registration, restart the running model instances that export traces through that Worker's local proxy so they receive fresh trace credentials. Ordinary Worker restarts with the same API key keep the existing trace credentials valid.
 
-External receiver authentication and network isolation are the operator's responsibility. Prevent workload containers from writing directly to a shared receiver; a reachable unauthenticated receiver does not provide tenant isolation. Keep platform credentials and the Worker data directory inaccessible to workload containers. Host-privileged containers require separate trusted Workers. Switching to an external receiver or disabling tracing stops built-in Tempo.
+External receiver authentication and network isolation are the operator's responsibility. Prevent workload containers from writing directly to a shared receiver; a reachable unauthenticated receiver does not provide tenant isolation. Keep platform credentials and the Worker data directory inaccessible to workload containers. Host-privileged containers require separate trusted Workers. Configuring a direct external trace receiver at deployment or disabling tracing stops built-in Tempo.
+
+Platform administrators can enable **experimental** trace and log export independently in **Settings > Observability**. First, enable collection for the signal you need. For Docker, set `GPUSTACK_MANAGED_TRACE_EXPORT=true` or `GPUSTACK_MANAGED_LOG_EXPORT=true` and recreate the Server container. For Helm, upgrade the Server release with `tracing.managedExport` or `logging.managedExport` enabled. Managed tracing keeps built-in Tempo and sends a copy to the external receiver. Leave the direct destination for that signal unset. Log collection requires access to the log sources.
+
+For logs from a separate Docker Worker, also set `GPUSTACK_MANAGED_LOG_EXPORT=true` on that Worker. Its Server URL must use HTTPS with a verifiable certificate. Leave the external collector credential on the Server. A Worker-only Helm release keeps its own log destination.
+
+Set the OTLP/gRPC trace address (`host:port`) and full OTLP/HTTP log URL independently. Saving `Authorization` requires TLS for traces, HTTPS for logs and a [Settings encryption key (automatic or `GPUSTACK_SYSTEM_SETTINGS_KEY`)](../environment-variables.md#authentication-security). The optional test sends one sample from the Server without saving. Success means the Collector accepted the sample. The Server loads saved changes within a few seconds. Export covers all organizations. Overload or a receiver outage can cause gaps, so check actual delivery at the receiver.
 
 ### Configure Docker
 
@@ -245,7 +251,9 @@ Platform administrators can inspect control-plane health and query exported Loki
 - **Control-plane health** (`GET /v2/system/health`, `inspect_system_health` tool): Returns database probe latency, Event Bus subscriber queue saturation, unhealthy workers and model instances, and whether log export, log querying, tracing, and trace querying are configured. Works without a log query backend.
 - **Exported system logs** (`GET /v2/system/logs`, `query_system_logs` tool): Queries exported logs from Loki with bounded structured filters (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress`, or `gpustack.engine`; minimum `severity` (`ERROR`, `WARNING` or `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; time window up to 24 hours, default `15m`; `limit` up to 100). Credentials found in returned diagnostic text are redacted.
 
-To enable `/v2/system/logs` and `query_system_logs`, configure the Loki base URL on the GPUStack Server:
+To search existing logs with `/v2/system/logs` or `query_system_logs`, configure **Settings > Observability > Loki query** separately from log export. Enter the Loki base URL. The optional `Authorization` header requires HTTPS and is independent of the export credential. When changing the URL, replace or clear the query credential. A test runs without saving and can succeed with no matches. Settings accepts private network destinations but blocks loopback and metadata addresses.
+
+You can also configure queries at deployment. Setting any of these options makes the entire Loki query group read-only in Settings.
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) base URL (for example `https://loki.example.com:3100`).
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Optional `Authorization` header value for authenticated HTTPS Loki endpoints.
@@ -373,8 +381,9 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:cluster                            | Info  | Cluster information (ID, name, provider).                     |
 | gpustack:cluster_status                     | Gauge | Cluster status (with state label).                            |
 | gpustack:model                              | Info  | Model information (ID, name, runtime, source, category).      |
-| gpustack:model_desired_instances            | Gauge | Desired number of model instances.                            |
-| gpustack:model_running_instances            | Gauge | Number of running model instances.                            |
+| gpustack:model_desired_instances            | Gauge | Target instance count across all roles, zero when stopped.    |
+| gpustack:model_running_instances            | Gauge | Running instances, including routers and draining instances.  |
+| gpustack:model_unready_instances            | Gauge | Sum of positive shortfalls in ready instances per role.       |
 | gpustack:model_instance_status              | Gauge | Status of each model instance (with state label).             |
 | gpustack:model_instance_restart_count       | Gauge | Model instance restart count.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Model instance latest restart time as Unix timestamp seconds. |

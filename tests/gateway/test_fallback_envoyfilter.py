@@ -248,6 +248,64 @@ def test_get_4xx_5xx_fallback_value_single_exact_code():
     )
 
 
+@pytest.mark.parametrize(
+    ("codes", "expected_status_exacts"),
+    [
+        (["5xx"], ["5xx"]),
+        (["4xx", "5xx"], ["4xx", "5xx"]),
+        (["503"], ["503"]),
+    ],
+)
+def test_lb_reentry_predicate_triggers_on_503_and_excludes_max_inflight_reject(
+    codes, expected_status_exacts
+):
+    # The LB redirect variant omits response headers, intercepts upstream and
+    # Envoy-synthesised 503s via the configured predicate, and excludes
+    # x-gpustack-lb-reject (including max_inflight) so a 429 cap rejection on
+    # the fallback tier never loops back into the route.
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        extra_req_headers=None,
+        include_response_headers=False,
+        max_internal_redirects=2,
+        fallback_status_codes=codes,
+    )
+    policy = _redirect_policy(value)
+    assert policy["max_internal_redirects"] == 2
+    assert policy["only_redirect_upstream_code"] is False
+    assert "response_headers_to_add" not in policy
+    assert policy["request_headers_to_add"] == [
+        {
+            "append": False,
+            "header": {
+                "key": "x-higress-fallback-from",
+                "value": "ai-route-route-41.internal",
+            },
+        }
+    ]
+
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_pred, not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    status_items = status_pred.get("or_matcher", {}).get("predicate") or [status_pred]
+    assert [
+        p["single_predicate"]["value_match"]["exact"] for p in status_items
+    ] == expected_status_exacts
+
+    excluded = sorted(
+        p["single_predicate"]["value_match"]["exact"]
+        for p in not_lb["not_matcher"]["or_matcher"]["predicate"]
+    )
+    assert excluded == sorted(LB_REJECTION_REASONS)
+    assert "max_inflight" in excluded
+    for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
+        assert p["single_predicate"]["input"]["typed_config"] == {
+            "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput",
+            "header_name": LB_REJECTION_HEADER,
+        }
+
+
 def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
     value = get_4xx_5xx_fallback_value(
         "ai-route-route-41.internal",

@@ -8,6 +8,22 @@ GPUStack 支持 OIDC、SAML 和 CAS 等单点登录（SSO）认证方式，让�
 
 同一时间只有一种 SSO 方式处于启用状态，登录页的 SSO 按钮会显示所用协议，例如 `Log in with OIDC`。如果希望显示身份提供商名称，例如 `Log in with Okta`，请设置 `--external-auth-provider-name`。
 
+平台管理员可在**设置 > 认证与 SSO**中选择 OIDC、SAML 或 CAS，配置身份提供商和属性映射。请使用在身份提供商处登记的 HTTPS 回调地址。通过 SSH 隧道访问时，请填写登记的域名，避免使用回环地址。使用 CAS 时，服务地址需允许动态参数 `gpustack_cas_state`。保存客户端密钥或私钥需要[系统设置加密密钥（自动生成或由 `GPUSTACK_SYSTEM_SETTINGS_KEY` 指定）](../environment-variables.md#authentication-security)。
+
+启用或切换 SSO 前，请在另一个浏览器会话中确认本地管理员可以登录。测试配置并保存后，再验证登录与登出。仅检查连接无法验证用户身份和权限。已有账号可能限制身份提供商或用户名映射的变更。部署时显式指定了 SSO 参数后，整个 SSO 分组只读。移除这些参数后，此前暂停的在线设置不会自动恢复。
+
+## 将部署参数管理的 SSO 迁移到设置页面 { #move-sso-from-deployment-options-to-settings }
+
+迁移前，请确认是否依赖用户组同步、跳过 TLS 证书验证（`--external-auth-insecure-skip-tls-verify`）、自定义 SAML 安全设置（`--saml-security`）或自定义登出后重定向参数名（`--external-auth-post-logout-redirect-key`）。设置页面不支持这些选项，且身份提供商的地址必须使用 HTTPS，不能带查询参数。如果仍需使用这些选项、HTTP 地址或查询参数，请继续通过部署参数管理 SSO。
+
+只读升级期间，请保持身份提供商、用户名映射、OIDC 客户端 ID（`--oidc-client-id`）、是否跳过 UserInfo 查询（`--oidc-skip-userinfo`）和 SAML SP 实体 ID（`--saml-sp-entity-id`）不变。任一项与已记录的身份信息冲突，Server 都会拒绝启动。请恢复原部署参数并重启 Server，再继续升级。如确需修改，请先完成升级并解除只读模式。
+
+1. **移除 SSO 参数前**，请保留原有参数，至少启动一次新版 GPUStack。滚动升级时，先完成所有 Server 的升级，再保留原有参数并解除 `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` 限制。GPUStack 会记录生效的身份提供商和用户名映射，不会复制部署中的密钥。
+2. 使用本地管理员账号登录。移除部署中的全部 SSO 参数，重启各 Server。在设置页启用 SSO 前，用户暂时无法通过 SSO 重新登录。
+3. 在**设置 > 认证与 SSO**中填写或核对原配置，补齐所需凭据，启用并保存。使用已有账号验证登录。
+
+如果该协议已有账号，身份信息不一致或缺少记录时，GPUStack 会返回 HTTP 409。若跳过了第 1 步，请恢复原部署参数，重启后按上述步骤重试。如果部署参数曾临时接管设置页的配置，重新启用时，身份信息必须与部署最后使用的一致。
+
 ## OIDC { #oidc }
 
 可以配置任何支持 OIDC 的认证提供商。如果可用，会使用 `email`、`name` 和 `picture` 声明。允许的重定向 URI 应包含 `<server-url>/auth/oidc/callback`。
@@ -198,6 +214,8 @@ sudo docker run -d --name gpustack \
     并非所有 IdP 都提供标准 SAML 单点注销（SLO）。Auth0 SAML 连接通常不暴露 `singleLogoutService`。如果不可用，GPUStack 在注销时仍会清除本地会话；要通过 Auth0 完整退出浏览器登录，可以考虑使用其 OIDC `v2/logout`，并允许 `client_id` 和 `returnTo`。
 
 ## CAS { #cas }
+
+通过设置页配置 CAS 时，请从接收回调的 HTTPS 域名发起登录。只有配置了有效的 HTTPS Server 外部访问地址，才能留空 CAS 回调地址。否则请核对并保存页面预填的 HTTPS 回调地址，或手动填写在 CAS 服务器登记的地址。
 
 !!! note
 

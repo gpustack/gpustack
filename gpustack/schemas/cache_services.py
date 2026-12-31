@@ -15,6 +15,7 @@ from gpustack.schemas.common import (
     PaginatedList,
     UTCDateTime,
     pydantic_column_type,
+    str_enum_column_type,
 )
 from gpustack.schemas.principals import _platform_principal_id
 
@@ -144,7 +145,9 @@ class CacheServiceBase(SQLModel):
     )
     state: CacheServiceStateEnum = Field(
         default=CacheServiceStateEnum.PENDING,
-        sa_column=Column(String(length=64), nullable=False),
+        sa_column=Column(
+            str_enum_column_type(CacheServiceStateEnum, length=64), nullable=False
+        ),
     )
     state_message: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
@@ -269,7 +272,9 @@ class CacheServiceInstanceBase(SQLModel):
 
     state: CacheServiceStateEnum = Field(
         default=CacheServiceStateEnum.PENDING,
-        sa_column=Column(String(length=64), nullable=False),
+        sa_column=Column(
+            str_enum_column_type(CacheServiceStateEnum, length=64), nullable=False
+        ),
     )
     state_message: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)

@@ -1,9 +1,19 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union, Set
+from typing import (
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from cachetools import LRUCache
-from sqlalchemy import delete, func, or_, inspect
+from sqlalchemy import delete, event as sa_event, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -18,6 +28,7 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DELETED_API_KEY_RETENTION, DeletedApiKey
 from gpustack.schemas.benchmark import (
     Benchmark,
     BenchmarkStateEnum,
@@ -297,7 +308,15 @@ class UserService:
         # table from the model. That is exactly why the cache is what's left:
         # losing this loop leaves every key of a deleted user authenticating
         # from its cached entry for the rest of the TTL.
-        apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
+        #
+        # The same rows are what a usage report still in flight resolves by,
+        # so each gets its tombstone first, in this transaction: the delete's
+        # commit takes the rows and keeps the copies. The tombstone table has
+        # no foreign keys, so the cascade cannot reach them. The read covers
+        # both foreign keys the cascade follows -- the key's user, and the
+        # principal it acts as (an Org is a principal too).
+        apikeys = await APIKeyService(self.session).get_by_principal_id(user.id)
+        await DeletedApiKeyService(self.session).record(apikeys)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
         await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
@@ -783,6 +802,31 @@ class APIKeyService:
             self.session.expunge(result)
         return results
 
+    async def get_by_principal_id(self, principal_id: int) -> List[ApiKey]:
+        """The keys deleting ``principal_id`` cascades away from ``api_keys``.
+
+        Both foreign keys into ``principals`` carry ``ON DELETE CASCADE``:
+        the key's user, and the principal it acts as -- an Org is a
+        principal too, and its keys name it as owner. Detached like
+        ``get_by_user_id``, for callers that read the rows after the cascade
+        has taken them.
+        """
+        results = await ApiKey.all_by_fields(
+            self.session,
+            fields={},
+            extra_conditions=[
+                or_(
+                    ApiKey.user_id == principal_id,
+                    ApiKey.owner_principal_id == principal_id,
+                )
+            ],
+        )
+        if results is None:
+            return []
+        for result in results:
+            self.session.expunge(result)
+        return results
+
     async def update(self, api_key: ApiKey, source: Union[dict, SQLModel, None] = None):
         result = await api_key.update(self.session, source)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
@@ -792,6 +836,92 @@ class APIKeyService:
         result = await api_key.delete(self.session)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
         return result
+
+
+class DeletedApiKeyService:
+    """Writes and purges the tombstones of deleted API keys.
+
+    ``record`` runs in the caller's transaction and does not commit: the
+    hard delete that follows commits both, so a key is never removed without
+    its identity being kept for the usage reports still in flight, nor left
+    with a tombstone while it is still there.
+
+    Every ``DELETE`` names one row a plain read has just found, by primary
+    key, and the ids go in ascending order. Under InnoDB's REPEATABLE READ a
+    ``DELETE`` that matches nothing takes a gap lock, and a multi-row
+    ``IN (...)`` over a large share of the table is planned as a scan that
+    locks every row it passes, tombstones other transactions have not
+    committed yet included; the tombstone ``INSERT`` of a concurrent delete
+    then waits on those locks. The UI's batch delete sends one request per
+    key in parallel, so either could deadlock it, and MySQL would abort the
+    request with the key still live. A plain read takes no lock, a single-id
+    equality is an index lookup that locks that row alone, and one order
+    keeps two deletes of overlapping rows from waiting on each other.
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def record(self, api_keys: Iterable[ApiKey]) -> int:
+        """Copy each key's identity into ``deleted_api_keys``; return the count.
+
+        A tombstone already under the same id is replaced. Ids are the keys'
+        own, and a database that reuses one (SQLite without AUTOINCREMENT,
+        MySQL before 8.0 after a restart) means the newer key is the one
+        in-flight reports name. Every write also purges the tombstones past
+        ``DELETED_API_KEY_RETENTION``.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        api_keys = list(api_keys)
+        await self._drop_tombstones_under([api_key.id for api_key in api_keys])
+        for api_key in api_keys:
+            self.session.add(
+                DeletedApiKey(
+                    id=api_key.id,
+                    access_key=api_key.access_key,
+                    name=api_key.name,
+                    is_custom=api_key.is_custom,
+                    user_id=api_key.user_id,
+                    owner_principal_id=api_key.owner_principal_id,
+                    deleted_at=now,
+                )
+            )
+        await self.purge(now)
+        return len(api_keys)
+
+    async def _drop_tombstones_under(self, ids: List[int]) -> int:
+        """Delete the tombstones under ``ids`` that exist; none when none do."""
+        if not ids:
+            return 0
+        existing = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(DeletedApiKey.id.in_(ids))
+            )
+        ).all()
+        return await self._delete(existing)
+
+    async def purge(self, now: Optional[datetime] = None) -> int:
+        """Delete the tombstones past their retention; return how many went."""
+        if now is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        expired = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(
+                    DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+                )
+            )
+        ).all()
+        return await self._delete(expired)
+
+    async def _delete(self, ids: List[int]) -> int:
+        """``DELETE`` one id per statement, in ascending order; nothing when empty."""
+        deleted = 0
+        for id in sorted(ids):
+            result = await self.session.exec(
+                delete(DeletedApiKey).where(DeletedApiKey.id == id)
+            )
+            deleted += int(result.rowcount or 0)
+        return deleted
 
 
 class ClusterService:
@@ -1161,22 +1291,15 @@ async def collect_route_cache_names(
 ) -> Set[str]:
     """Names to invalidate when a route's resolution may change.
 
-    Callers in routes/openai.py and gateway/auth callbacks key the
-    @locked_cached entries by whatever string they receive — that is
-    the raw route_name for the platform Org and the
-    ``<owner-name>/<route-name>`` effective name for any other Org.
-    Both must be cleared.
+    Caches are keyed by the request string. The resolver accepts an explicit
+    Org prefix even for a platform route advertised under its raw name.
     """
     names = {route_name}
     route = await ModelRoute.one_by_id(session, route_id)
     if route:
         owner = await Principal.one_by_id(session, route.owner_principal_id)
-        if owner:
-            names.add(
-                effective_route_name(
-                    route_name, owner.name, owner.id == platform_principal_id()
-                )
-            )
+        if owner and owner.name:
+            names.add(f"{owner.name}/{route_name}")
     return names
 
 
@@ -1362,11 +1485,15 @@ class ModelRouteService:
         await self.evict_route_caches(model_route, old_name)
         return result
 
-    async def evict_route_caches(self, model_route: ModelRoute, *old_names: str):
-        """Clear the route caches under the route's name and any former names,
-        raw and Org-prefixed. A caller that commits later (``auto_commit=False``)
-        calls this again after its commit, so a lookup made before the commit
-        cannot leave a stale entry behind."""
+    async def evict_route_caches(
+        self, model_route: ModelRoute, *old_names: str, defer: bool = False
+    ) -> None:
+        """Evict raw and Org-prefixed lookups under current and former names.
+
+        Inside a larger write, defer eviction until the outer transaction
+        ends. Releasing a savepoint still leaves concurrent readers able to
+        repopulate the caches with the old committed state.
+        """
         names = await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
@@ -1375,11 +1502,41 @@ class ModelRouteService:
                 names |= await collect_route_cache_names(
                     self.session, model_route.id, old_name
                 )
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        await self._evict_route_lookups(model_route.id, names, defer=defer)
+
+    async def _evict_route_lookups(
+        self, route_id: int, names: Set[str], *, defer: bool
+    ) -> None:
+        lookups = [
+            (method, name)
+            for name in names
+            for method in (
+                ModelRouteService.get_model_auth_info_by_name,
+                ModelRouteService.resolve_route_targets,
+                ModelRouteService.get_by_name,
+            )
+        ]
+        lookups.append((ModelRouteService.get_live_target_model_ids, route_id))
+        if defer:
+            self._defer_route_evictions(lookups)
+            return
+        for method, key in lookups:
+            await delete_cache_by_key(method, key)
+
+    def _defer_route_evictions(self, lookups) -> None:
+        pending = self.session.info.get("pending_route_evictions")
+        if pending is None:
+            pending = self.session.info["pending_route_evictions"] = set()
+
+            @sa_event.listens_for(self.session.sync_session, "after_transaction_end")
+            def invalidate(_session, transaction):
+                if transaction.parent is not None:
+                    return
+                for method, key in pending:
+                    invalidate_cache_by_key_sync(method, key)
+                pending.clear()
+
+        pending.update(lookups)
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.
@@ -1387,11 +1544,7 @@ class ModelRouteService:
             self.session, model_route.id, model_route.name
         )
         result = await model_route.delete(self.session, auto_commit=auto_commit)
-        for name in names:
-            await delete_cache_by_key(self.get_model_auth_info_by_name, name)
-            await delete_cache_by_key(self.resolve_route_targets, name)
-            await delete_cache_by_key(self.get_by_name, name)
-        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
+        await self._evict_route_lookups(model_route.id, names, defer=not auto_commit)
         return result
 
 
@@ -2555,11 +2708,20 @@ class ModelInstanceService:
                     computed_resource_claim=None,
                 )
             return source, None
-        family = get_backend(model)
+        from gpustack.scheduler.evaluator import ordinary_replica_launch
+        from gpustack.utils.vllm_topology import vllm_lb_mode
+
+        family, plan = get_backend(model), None
         if instance.role is None:
-            family = await resolve_backend_family_name(
-                self.session, family, model.owner_principal_id, cached=False
-            )
+            launch = await ordinary_replica_launch(self.session, model, cached=False)
+            if launch.error:
+                # Keep the stopped generation and its reservations intact until
+                # a valid launch can take ownership of them.
+                return {"state_message": launch.error}, None
+            family, plan = launch.family, launch.plan
+            if servers.sglang_routing_plan and servers.sglang_routing_plan != plan:
+                source.update(port=None, ports=None, named_ports=None)
+            servers.sglang_routing_plan = plan
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
             from gpustack.server.controllers import model_spec_digest
@@ -2582,9 +2744,6 @@ class ModelInstanceService:
                     backend_version=model.backend_version,
                     api_detected_backend_version=None,
                 )
-        from gpustack.utils.model_instance_workers import sglang_smg_mode
-        from gpustack.utils.vllm_topology import vllm_lb_mode
-
         sglang_engines = any(
             item.component is not None and item.component.kind == "sglang_engine"
             for item in workloads
@@ -2601,7 +2760,7 @@ class ModelInstanceService:
         single_entry = (
             vllm_lb_mode(model.backend_parameters) == 'internal'
             if family == BackendEnum.VLLM
-            else not sglang_smg_mode(model, backend_family=family)
+            else plan is None or plan.router is None
         )
         if (
             instance.role is None

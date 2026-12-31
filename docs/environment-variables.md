@@ -13,9 +13,20 @@ Configuration values are applied in the following priority order (highest to low
 1. Command line arguments
 2. Environment variables
 3. Configuration file
-4. Default values
+4. Active values saved in Settings, where supported
+5. Default values
 
 This means that command line arguments will always override environment variables, and environment variables will override values in the configuration file.
+
+### General and Troubleshooting
+
+As a platform administrator, open **Settings → General & troubleshooting**. If you explicitly set any of the following options at deployment, that option takes precedence and is read-only in the UI. After removing an override, review and save any suspended value to apply it again.
+
+- **External Server URL** (`GPUSTACK_SERVER_EXTERNAL_URL`). Enter the HTTPS base URL for login callbacks and cluster access. After saving or clearing the URL, restart **all Servers**.
+- **Default container registry** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Enter a registry without a scheme, such as `registry.example.com:5000/team`. Workers receive this default when they register. Restart existing Workers to apply changes to future deployments. A registry set on the cluster takes precedence.
+- **Server log level** (`GPUSTACK_DEBUG` controls debug mode at deployment). Each Server checks for changes to the GPUStack application log level every 5 seconds. Debug mode is on for `DEBUG` and `TRACE`. Turning it off restores `INFO`. Worker logs are unaffected.
+
+Select **Check for updates** to check the GPUStack version manually. On the same page, manage update sources for the model catalog, built-in backends, community backends, built-in routers and KV cache providers.
 
 ## GPUStack Core Environment Variables
 
@@ -102,8 +113,16 @@ Set these on the server container and restart it. Empty values leave the corresp
 | Variable                            | Description                                                                                                                                                                              | Default | Applies to      |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Lifetime of each Web UI session token and its cookie, in minutes (1 to 525600). Active sessions can renew before expiration. | `120` | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Fernet key for credentials saved in Settings. An explicit value takes precedence over the local key. Use a key distinct from the JWT signing key. | (unset) | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Prevent administrators from changing or testing system settings while Server versions differ. Existing settings still apply. | `false` | Server |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Allowlist of CIDRs, IP addresses and DNS names that the provider endpoints dialing a caller-supplied base URL (`/get-models`, `/test-model`, `/test-decision-model`) may reach. A target is allowed only when its hostname equals or ends with one of the names (dot boundary), or every resolved address falls inside one of the CIDRs; anything else — including a non-http(s) base URL — is refused. Empty means no restriction. e.g., `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (empty) | Server          |
 | `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | Comma-separated absolute directory paths that worker `/files/*` endpoints may inspect alongside the worker's `cache_dir`. When non-empty, every `/files/*` request must resolve (following symlinks) inside one of the listed directories or `cache_dir`; relative paths, `..` segments, and filesystem roots in the list are ignored. Empty preserves existing `local_path` deployments outside `cache_dir` while still blocking worker state under `data_dir` outside `cache_dir`. e.g., `/models,/mnt/nfs/models` | (empty) | Worker          |
+
+With the embedded database, a standalone Docker Server creates `<data_dir>/system_settings_key` on first startup and reuses it on restart if no key is supplied. Back up this file separately from the database. If encrypted settings exist, a missing or damaged key must be restored from backup. GPUStack will not replace it.
+
+For Helm or an external database, supply the same persistent `GPUSTACK_SYSTEM_SETTINGS_KEY` to every Server that stores or reads credentials. For Helm, set `server.settingsKeySecretName` to a Secret containing that entry.
+
+To rotate keys, roll out `old,new` to every Server, then `new,old` to every Server. Use the actual keys separated by a comma. Only the first key encrypts new writes. Keep the old key until every group with encrypted credentials, including suspended groups, has been rewritten and verified with the new key alone. Do not enable a suspended group just to rotate its key.
 
 ### Gateway Configuration
 
@@ -143,6 +162,8 @@ warning.
 
 | Variable | Description | Default | Scope |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Enable the managed trace pipeline for Settings with built-in Tempo. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Enable structured logs for the managed log pipeline in Settings. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | Disable GPUStack-managed trace export and embedded Tempo. | `false` | Server & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | External OTLP/gRPC `host:port` for trace export. Setting it replaces the default embedded Tempo receiver. | — | Server & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | External OTLP/gRPC receiver `host:port` advertised in new Worker registration commands. GPUStack ignores this setting when Server trace ingest is enabled, including with built-in Tempo. | — | Server |
@@ -327,7 +348,9 @@ These weights and windows apply to deployments that declare roles — a prefill-
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | Disable the automatic serving command script execution. When set to `1` or `true`, the script that handles package installation and other setup tasks will not run.                                                                                                                                                         | `0`     | Model          |
 | `PYPI_PACKAGES_INSTALL`                                   | Additional PyPI packages to install in the model serving or benchmark container environment before startup. Multiple packages should be space-separated. The script uses `uv pip install` if available, otherwise `pip install`. For benchmarks, configure via the benchmark's `env` field (for example, to upgrade `transformers` or install tokenizer dependencies). | (empty) | Model & Benchmark |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | User-declared RAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                         | (empty) | Model          |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | Enable accelerator-free scheduling for standalone services that do not load model weights (`true`, `1`, `yes`, or `on`, case-insensitive). See [Non-model Workloads](#non-model-workloads). | `false` | Model |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | Optional CPU cores for non-model workloads; must be a finite, positive number. Used for container resources, not GPUStack scheduling capacity. | (empty) | Model |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | User-declared RAM requirement (in bytes) for scheduler capacity planning. With `GPUSTACK_NON_MODEL_WORKLOAD=true`, overrides the default 2 GiB scheduler reservation and container memory limit; must be an integer of at least 64 MiB (67108864 bytes). | (empty) | Model |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | User-declared VRAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                        | (empty) | Model          |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Set a non-empty value such as `1` in the deployment's top-level `env` to continue the preview after model metadata evaluation errors. Catalog model specs can supply this value as a default. The preview still validates inputs and estimates resources when possible. For PD, the flag skips the early accelerator type check and skips P/D pairing checks only when no validation policy is set. Actual scheduling and startup checks still apply. | (empty) | Model          |
 | `GPUSTACK_MANUAL_DP`                                      | Added after GPUStack 2.3.1. Set to `1` to preserve manual DP across separate deployments with newer vLLM MP versions.                                                                                                                                                                                                       | `0`     | Model          |
@@ -360,6 +383,64 @@ The serving command script automatically handles:
 - Installing additional PyPI packages specified in `PYPI_PACKAGES_INSTALL`
 - Supporting both `uv pip` and `pip` for package installation
 - Handling custom PyPI indices via `PIP_INDEX_URL` and `PIP_EXTRA_INDEX_URL`
+
+#### Non-model Workloads
+
+Set `GPUSTACK_NON_MODEL_WORKLOAD=true` in the deployment's environment for a
+standalone service that does not load model weights, such as a Dynamo frontend:
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+This mode skips model architecture and weight-based resource evaluation. GPUStack
+assigns no GPU and reserves no VRAM. Source file checks, downloads, and mounts still
+apply, so the service can use tokenizer files. The flag is independent of the
+backend version's framework and does not change ordinary CPU model inference.
+
+During a rolling upgrade, the scheduler places non-model workloads only on workers
+that report support for their CPU and memory settings. If none qualify, the instance
+stays pending until a compatible worker becomes available.
+
+The scheduler records resource requirements, including the GPU type selection, for
+all standalone deployments, including non-Custom backends. Each instance uses its
+recorded allocation on subsequent starts. Changing this flag, the CPU/RAM
+declarations, or the GPU type selection does not alter an existing allocation.
+This also applies when switching a non-Custom backend to Custom and restarting the
+same instance in place. New resource settings take effect when an instance is
+rescheduled or a new instance is created.
+For non-model workloads, the container memory limit uses the recorded RAM allocation.
+This preserves resource configuration only; images, commands, and other backend
+settings are not frozen. Older instances without a record retain the compatibility
+behavior. GPUStack does not create a record from their current deployment settings;
+they must be rescheduled to obtain the same resource guarantees.
+
+For non-model workloads, the scheduler reserves 2 GiB RAM by default and the container
+has a 2 GiB hard memory limit. An explicit `GPUSTACK_MODEL_RAM_CLAIM` replaces both
+values. CPU resources are declared only when `GPUSTACK_MODEL_CPU_CLAIM` is set.
+Invalid resource declarations are rejected when creating or updating a deployment.
+
+For a declared CPU value, Docker uses CPU shares (relative weight), while Kubernetes
+sets equal CPU requests and limits (a hard cap). Both runtimes enforce the memory limit;
+Docker also disables additional swap by setting the memory and memory-plus-swap
+limits to the same value. Kubernetes sets equal memory requests and limits, using
+2 GiB by default. Without a CPU declaration, the Pod has Burstable QoS. When CPU is
+declared, the Pod's QoS class also depends on the resource settings of its other
+containers; see [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/).
+
+Non-model mode only supports standalone deployments using a custom backend version
+or the **Custom** backend with an explicit image and command. Manual
+`gpu_selector.gpu_ids`, an explicit `gpu_selector.gpus_per_replica`,
+`gpu_type_selector`, `GPUSTACK_MODEL_VRAM_CLAIM`,
+`distributed_inference_across_workers=true`, and native multi-role/PD deployments
+are rejected. Disable the flag to use those settings. Container privileges and
+environment variables follow the Custom
+backend's normal behavior. Configure the image and application for CPU execution:
+containers may still access GPU devices, and Docker mirrored deployments can
+inherit the worker's device requests.
 
 ## GPUStack Runtime Environment Variables
 

@@ -660,6 +660,15 @@ EOF
 
 ## Entrypoint
 
+## Search the host's /usr/lib64 for user-space driver libraries a container
+## runtime bind-mounts there (the Ascend 950 generation's UB family: liburma,
+## libummu). It lands after every vendor directory the sections below declare,
+## so a host file never shadows an image one; the image's own /usr/lib64 stays
+## empty until something mounts there. The guard form keeps an unset value
+## from baking a leading empty entry, which the loader reads as the current
+## working directory.
+ENV LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/lib64"
+
 ## Active all AMD devices detection,
 ## works with (default) ROCm container runtime and privileged mode.
 ## See https://rocm.docs.amd.com/projects/amdsmi/en/latest/reference/amdsmi-py-api.html.

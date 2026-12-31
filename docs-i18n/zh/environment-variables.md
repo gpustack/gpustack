@@ -17,9 +17,20 @@ GPUStack 支持通过多种环境变量进行配置。
 1. 命令行参数
 2. 环境变量
 3. 配置文件
-4. 默认值
+4. 在设置页保存且已生效的值（仅限支持的选项）
+5. 默认值
 
 这意味着命令行参数始终覆盖环境变量，环境变量则覆盖配置文件中的值。
+
+### 常规与排障 { #general-and-troubleshooting }
+
+平台管理员可打开 **设置 → 常规与排障**。部署时显式指定的选项优先，页面上对应的选项只读。移除部署配置后，如有已暂停的设置，核对并重新保存后才会生效。
+
+- **Server 外部访问地址**（`GPUSTACK_SERVER_EXTERNAL_URL`）。填写登录回调和集群访问使用的 HTTPS 基址。保存或清空地址后，请重启**所有 Server**。
+- **系统默认镜像仓库**（`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）。填写不带协议的仓库地址，例如 `registry.example.com:5000/team`。Worker 在注册时获取默认仓库。已有 Worker 需重启，后续部署才会使用新仓库。集群指定的仓库优先。
+- **Server 日志级别**（部署时用 `GPUSTACK_DEBUG` 控制调试模式）。每台 Server 每 5 秒检查一次 GPUStack 应用日志级别的变化。`DEBUG` 和 `TRACE` 对应调试模式，关闭后恢复 `INFO`。Worker 日志不受影响。
+
+点击 **检查更新** 可手动检查 GPUStack 版本。还可在同一页面管理模型库、内置后端、社区后端、内置 Router 和 KV 缓存供应商的更新源。
 
 ## GPUStack 核心环境变量 { #gpustack-core-environment-variables }
 
@@ -106,8 +117,16 @@ GPUStack 支持通过多种环境变量进行配置。
 | 变量                            | 说明                                                                                                                                                                              | 默认值 | 适用对象      |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | 每个 Web UI 会话令牌及其 Cookie 的有效期（分钟，1 到 525600）。活跃会话可在过期前续签。 | `120` | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | 用于加密设置页保存的凭据。显式指定的 Fernet 密钥优先于本地密钥。请勿复用 JWT 签名密钥。 | （未设置） | Server |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | 禁止管理员修改或测试系统设置，适用于 Server 版本不一致的升级期间。已生效的设置继续使用。 | `false` | Server |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | 提供方端点（`/get-models`、`/test-model`、`/test-decision-model`）连接调用方指定的基础 URL 时，允许访问的 CIDR、IP 地址和 DNS 名称列表。仅当目标主机名等于某个允许名称或以该名称结尾（以点为边界），或所有解析出的地址均位于某个允许 CIDR 内时，才允许访问。其他目标均被拒绝，包括非 http(s) 基础 URL。为空表示不限制。例如 `api.openai.com,10.0.1.0/24,vllm.internal.corp`。 | (empty) | Server          |
 | `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | Worker `/files/*` 接口除自身 `cache_dir` 外允许访问的绝对目录路径列表（逗号分隔）。非空时，所有 `/files/*` 请求解析符号链接后必须落在列表目录或 `cache_dir` 内；列表中的相对路径、`..` 路径段及根目录会被忽略。为空时兼容 `cache_dir` 之外的现有 `local_path` 部署，但仍会拦截 `data_dir` 内除 `cache_dir` 外的 Worker 运行状态文件。例如 `/models,/mnt/nfs/models`。 | (empty) | Worker          |
+
+使用内置数据库的单机 Docker Server 未显式指定密钥时，首次启动会生成 `<data_dir>/system_settings_key`，重启后继续使用。请将该文件与数据库分开备份。已有加密配置时，密钥丢失或损坏后须从备份恢复，GPUStack 不会自动替换。
+
+使用 Helm 或外部数据库时，所有读写凭据的 Server 必须共用同一个持久化的 `GPUSTACK_SYSTEM_SETTINGS_KEY`。使用 Helm 时，将 `server.settingsKeySecretName` 指向包含该键的 Secret。
+
+轮换密钥时，先将所有 Server 更新为 `old,new`，再全部更新为 `new,old`。用英文逗号分隔两个实际密钥，写入时只使用第一把密钥。所有含凭据的配置组（包括已挂起的组）都用新密钥重写，并验证仅用新密钥即可解密后，才能移除旧密钥。不要为了轮换密钥而启用已挂起的组。
 
 ### 网关配置 { #gateway-configuration }
 
@@ -137,6 +156,8 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 
 | 变量 | 描述 | 默认值 | 作用范围 |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | 启用设置页管理的追踪通路，保留内置 Tempo。 | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | 启用结构化日志，供设置页管理的日志通路使用。 | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | 禁用 GPUStack 管理的追踪上报和内置 Tempo。 | `false` | Server & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | 外部追踪接收端的 OTLP/gRPC `host:port`。配置后替代默认的内置 Tempo 接收端。 | — | Server & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
@@ -291,7 +312,9 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | 禁用自动推理服务命令脚本。设为 `1` 或 `true` 时，不执行负责软件包安装及其他准备任务的脚本。                                                                                                                                                         | `0`     | 模型          |
 | `PYPI_PACKAGES_INSTALL`                                   | 在模型推理或基准测试容器启动前安装的额外 PyPI 包。多个包以空格分隔。可用时脚本使用 `uv pip install`，否则使用 `pip install`。用于基准测试时，可通过基准测试的 `env` 字段配置（例如升级 `transformers` 或安装分词器依赖）。 | (empty) | 模型 & 基准测试 |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | 用户声明的模型 RAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                         | (empty) | 模型          |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | 为不加载模型权重的独立服务启用无加速器调度（接受 `true`、`1`、`yes` 或 `on`，不区分大小写）。参见[非模型工作负载](#non-model-workloads)。 | `false` | 模型 |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | 非模型工作负载的可选 CPU 核数，必须为有限的正数。用于容器资源配置，不参与 GPUStack 的调度容量计算。 | (empty) | 模型 |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | 用户声明的 RAM 需求（单位为字节），供调度器进行容量规划。设置 `GPUSTACK_NON_MODEL_WORKLOAD=true` 时，覆盖默认的 2 GiB 调度预留和容器内存限制；必须为不小于 64 MiB（67108864 字节）的整数。 | (empty) | 模型 |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置会跳过早期卡型检查，且仅在未设置校验策略时跳过 P/D 配对检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 之后新增。设为 `1`，可在新版 vLLM MP 部署中保留通过多个独立部署手动部署 DP 的方式。 | `0` | 模型 |
@@ -324,6 +347,55 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 - 安装 `PYPI_PACKAGES_INSTALL` 指定的额外 PyPI 包
 - 同时支持使用 `uv pip` 和 `pip` 安装软件包
 - 通过 `PIP_INDEX_URL` 和 `PIP_EXTRA_INDEX_URL` 处理自定义 PyPI 索引
+
+#### 非模型工作负载 { #non-model-workloads }
+
+对于不加载模型权重的独立服务（例如 Dynamo frontend），在部署的环境变量中设置
+`GPUSTACK_NON_MODEL_WORKLOAD=true`：
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+此模式跳过模型架构和基于权重的资源评估。GPUStack 不分配 GPU、不预留显存。
+文件来源检查、下载和挂载仍然生效，服务可以继续使用 tokenizer 文件。该开关独立于
+后端版本的推理框架，不改变普通 CPU 模型推理行为。
+
+滚动升级期间，Worker 必须明确上报支持非模型工作负载的 CPU 和内存配置，才会参与此类工作负载的调度。
+如果没有符合条件的 Worker，实例会保持待调度状态，直到有兼容的 Worker 可用。
+
+调度器为所有独立部署（包括非 Custom 后端）记录资源要求（包括 GPU 类型选择），
+实例此后每次启动都使用记录的分配结果。修改该开关、CPU/RAM 声明或 GPU 类型选择不会改变现有分配。
+将非 Custom 后端切换为 Custom 后，同一实例原地重启时也沿用记录的资源配置。
+新的资源配置在实例重新调度或新建实例时生效。
+非模型工作负载的容器内存上限使用调度时记录的 RAM 分配值。
+这只保证资源配置一致性，不会冻结镜像、命令及其他后端配置。
+没有记录的旧实例继续沿用兼容行为，GPUStack 不会根据当前部署配置补造资源记录；
+需要重新调度后才能获得同样的资源保证。
+
+对于非模型工作负载，调度器默认预留 2 GiB RAM，容器的内存硬上限也是 2 GiB。显式设置
+`GPUSTACK_MODEL_RAM_CLAIM` 会覆盖这两个值。仅在设置 `GPUSTACK_MODEL_CPU_CLAIM`
+时声明 CPU 资源。
+创建或更新部署时会拒绝非法的资源声明。
+
+对于显式声明的 CPU，Docker 使用 CPU shares（相对权重），Kubernetes 则设置相同的 CPU
+requests 和 limits（硬上限）。两种运行时都会执行内存限制；Docker
+还会将内存上限与内存加 swap 上限设为相同的值，从而禁止额外使用 swap。
+Kubernetes 的内存 requests 和 limits 相等，默认均为 2 GiB。未声明 CPU 时，Pod 的
+QoS 等级为 Burstable。声明 CPU 后，Pod 的 QoS 等级还取决于其他容器的资源设置，
+参见 [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/)。
+
+非模型模式仅支持使用自定义后端版本，或直接指定镜像和命令的 **Custom** 后端的独立部署。
+启用时拒绝手动指定
+`gpu_selector.gpu_ids`、显式设置 `gpu_selector.gpus_per_replica`、`gpu_type_selector`、
+`GPUSTACK_MODEL_VRAM_CLAIM`、`distributed_inference_across_workers=true`，
+以及原生多角色/PD 部署；使用这些配置时
+需关闭该开关。容器权限和环境变量沿用 Custom 后端的常规处理方式。请自行配置镜像和
+应用以 CPU 方式运行：容器仍可能访问 GPU 设备，Docker 镜像继承部署模式也可能继承
+worker 的设备请求。
 
 ## GPUStack Runtime 环境变量 { #gpustack-runtime-environment-variables }
 

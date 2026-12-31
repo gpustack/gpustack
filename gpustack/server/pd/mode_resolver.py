@@ -1244,9 +1244,18 @@ def resolve_pd_deployment(  # noqa: C901
             )
             if probe.plan is not None and probe.status != 'mismatch':
                 available_features.append(feature)
+    from gpustack.utils.pd_router_membership import plan_membership_update_policy
+
     result = PDDeploymentResolution(
         status=candidate.status,
         plan=plan,
+        membership_update=(
+            plan_membership_update_policy(
+                plan, router_role=find_role(deployment, 'router')
+            )
+            if plan is not None
+            else None
+        ),
         reasons=candidate.reasons,
         candidates=[item for item, _ in attempts],
         available_features=available_features,
@@ -1619,6 +1628,49 @@ def _required_pd_backend_names(deployment: ModelSpecBase, catalog=None) -> Set[s
     return engine_names - {'Custom'}
 
 
+async def _load_ready_cluster_workers(
+    session: AsyncSession,
+    *,
+    cluster_id: Optional[int] = None,
+    cluster_ids: Optional[Set[int]] = None,
+) -> List[Worker]:
+    from gpustack.scheduler.scheduler import (
+        _hydrate_workers_by_ids,
+        _load_light_worker_summaries,
+    )
+    from gpustack.server.cluster_load import session_dialect_name
+
+    fields: Dict[str, Any] = {'state': WorkerStateEnum.READY}
+    extra_conditions: List[Any] = [Worker.deleted_at.is_(None)]
+    if cluster_ids is not None:
+        if not cluster_ids:
+            return []
+        extra_conditions.append(col(Worker.cluster_id).in_(cluster_ids))
+    elif cluster_id is not None:
+        fields['cluster_id'] = cluster_id
+    else:
+        return []
+
+    if session_dialect_name(session) is not None:
+        light_workers = await _load_light_worker_summaries(
+            session,
+            fields=fields,
+            extra_conditions=extra_conditions,
+        )
+        light_by_id = {
+            w.id: w for w in light_workers if getattr(w, 'id', None) is not None
+        }
+        return await _hydrate_workers_by_ids(
+            session, list(light_by_id.keys()), light_by_id=light_by_id
+        )
+
+    return await Worker.all_by_fields(
+        session,
+        fields,
+        extra_conditions=extra_conditions,
+    )
+
+
 async def prepare_pd_plan_probe(
     session: AsyncSession,
     deployment: ModelSpecBase,
@@ -1655,15 +1707,7 @@ async def prepare_pd_plan_probe(
             fingerprint=fingerprint,
         )
 
-    workers = (
-        await Worker.all_by_fields(
-            session,
-            {'cluster_id': cluster_id, 'state': WorkerStateEnum.READY},
-            extra_conditions=[Worker.deleted_at.is_(None)],
-        )
-        if cluster_id is not None
-        else []
-    )
+    workers = await _load_ready_cluster_workers(session, cluster_id=cluster_id)
     backends = await _visible_pd_backends(
         session, owner_principal_id, set(independent_engine_backends(deployment))
     )
@@ -1740,13 +1784,8 @@ async def preload_pd_resolution_context(
     cluster_ids = {cluster_id for _, _, cluster_id in items if cluster_id is not None}
     workers_by_cluster: Dict[int, List[Worker]] = {}
     if cluster_ids:
-        worker_rows = await Worker.all_by_fields(
-            session,
-            {'state': WorkerStateEnum.READY},
-            extra_conditions=[
-                col(Worker.cluster_id).in_(cluster_ids),
-                Worker.deleted_at.is_(None),
-            ],
+        worker_rows = await _load_ready_cluster_workers(
+            session, cluster_ids=cluster_ids
         )
         for worker in worker_rows:
             if worker.cluster_id is not None:
@@ -1809,15 +1848,7 @@ async def _load_resolution_workers_and_catalogs(
             else []
         )
     else:
-        workers = (
-            await Worker.all_by_fields(
-                session,
-                {'cluster_id': cluster_id, 'state': WorkerStateEnum.READY},
-                extra_conditions=[Worker.deleted_at.is_(None)],
-            )
-            if cluster_id is not None
-            else []
-        )
+        workers = await _load_ready_cluster_workers(session, cluster_id=cluster_id)
     catalog = (
         resolution_context.catalog
         if resolution_context is not None and resolution_context.catalog is not None

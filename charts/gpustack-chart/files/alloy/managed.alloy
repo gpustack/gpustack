@@ -1,0 +1,82 @@
+local.file "token" {
+  filename = "/run/gpustack/logging/managed-token"
+  is_secret = true
+}
+
+otelcol.auth.bearer "bridge" {
+  token = local.file.token.content
+}
+
+otelcol.exporter.otlphttp "bridge" {
+{{- if .Values.tracing.managedExport }}
+  traces_endpoint = "http://127.0.0.1:19318/v1/traces"
+{{- end }}
+{{- if .Values.logging.managedExport }}
+  logs_endpoint = "http://127.0.0.1:19318/v1/logs"
+{{- end }}
+  client {
+    endpoint = "http://127.0.0.1:19318"
+    auth = otelcol.auth.bearer.bridge.handler
+    compression = "none"
+    timeout = "1s"
+  }
+  sending_queue {
+    enabled = false
+  }
+  retry_on_failure {
+    enabled = false
+  }
+}
+{{ if .Values.tracing.managedExport }}
+otelcol.receiver.otlp "traces" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+    tls {
+      cert_file = "/etc/gpustack/trace-receiver/server.crt"
+      key_file = "/etc/gpustack/trace-receiver/server.key"
+      client_ca_file = "/etc/gpustack/trace-receiver/ca.crt"
+    }
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+    tls {
+      cert_file = "/etc/gpustack/trace-receiver/server.crt"
+      key_file = "/etc/gpustack/trace-receiver/server.key"
+      client_ca_file = "/etc/gpustack/trace-receiver/ca.crt"
+    }
+  }
+  output {
+    traces = [otelcol.exporter.otlphttp.tempo.input, otelcol.exporter.otlphttp.bridge.input]
+  }
+}
+
+otelcol.exporter.otlphttp "tempo" {
+  client {
+    endpoint = {{ printf "https://%s:4318" (include "gpustack.tempoHost" .) | quote }}
+    tls {
+      cert_file = "/etc/gpustack/tempo-query-tls/client.crt"
+      key_file = "/etc/gpustack/tempo-query-tls/client.key"
+      ca_file = "/etc/gpustack/tempo-query-tls/ca.crt"
+    }
+  }
+  sending_queue {
+    sizer = "bytes"
+    queue_size = 16777216
+  }
+}
+{{ end }}
+{{ if .Values.logging.managedExport }}
+otelcol.receiver.otlp "logs" {
+  http {
+    endpoint = "0.0.0.0:4319"
+    tls {
+      cert_file = "/etc/gpustack/log-receiver/server.crt"
+      key_file = "/etc/gpustack/log-receiver/server.key"
+      client_ca_file = "/etc/gpustack/log-receiver/ca.crt"
+    }
+  }
+  output {
+    logs = [otelcol.exporter.otlphttp.bridge.input]
+  }
+}
+{{ end }}

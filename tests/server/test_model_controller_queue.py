@@ -713,6 +713,7 @@ def _freeze_service_clock(
 
 @pytest.fixture
 def managed_recovery(monkeypatch):
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
     model = Model(
         id=1,
         name="m",
@@ -2036,8 +2037,8 @@ def db_loaded_engine_model():
 async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
     db_loaded_engine_model, monkeypatch
 ):
+    from gpustack.scheduler import evaluator
     from gpustack.server import controllers
-    from gpustack.utils import model_instance_workers
 
     model = db_loaded_engine_model("vendor-sglang")
     catalog = AsyncMock(
@@ -2057,8 +2058,8 @@ async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
     monkeypatch.setattr(
         controllers, "get_draft_model_source", AsyncMock(return_value=None)
     )
-    probe = MagicMock(wraps=model_instance_workers.sglang_smg_mode)
-    monkeypatch.setattr(controllers, "sglang_smg_mode", probe)
+    probe = MagicMock(wraps=evaluator.sglang_routing_plan)
+    monkeypatch.setattr(evaluator, "sglang_routing_plan", probe)
     create = AsyncMock()
     monkeypatch.setattr(ModelInstanceService, "create", create)
 
@@ -3917,3 +3918,99 @@ async def test_sync_model_status_rolls_back_lock_when_intent_changes(monkeypatch
     assert updated is False
     session.rollback.assert_awaited_once_with()
     update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+async def test_managed_restart_rebinds_sglang_command_ranks(
+    smg_recovery, monkeypatch, ranks
+):
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.models import SGLangRoutingPlan
+
+    ctx = smg_recovery
+    ctx.model.backend = ctx.instance.backend = BackendEnum.SGLANG
+    ctx.model.backend_version = "release-custom"
+    ctx.instance.computed_resource_claim.ram = 3 << 30
+    servers = ctx.instance.distributed_servers
+    servers.sglang_routing_plan = SGLangRoutingPlan(
+        ranks=2, attention=True, router="native"
+    )
+    for workload in servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "image_name": "gpustack/runner:cuda13.0-sglang1.0.0",
+                    "run_command": f"--attn-dp-size={ranks}",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[definition, None])
+    )
+    source, _ = await ctx.service._managed_restart(ctx.instance, servers.workloads)
+    updated = source["distributed_servers"]
+    if ranks == 1:
+        assert updated.workloads is None and updated.sglang_routing_plan is None
+        assert source["computed_resource_claim"].ram == 1 << 30
+    else:
+        assert updated.workloads == []
+        assert updated.sglang_routing_plan.ranks == ranks
+        assert "computed_resource_claim" not in source
+    for field in ("port", "ports", "named_ports"):
+        if ranks == 2:
+            assert field not in source
+        else:
+            assert source[field] is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_sglang_restart_preserves_stopped_generation(
+    smg_recovery, monkeypatch
+):
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.models import SGLangRoutingPlan
+
+    ctx = smg_recovery
+    ctx.model.backend = ctx.instance.backend = BackendEnum.SGLANG
+    ctx.model.backend_version = "release-custom"
+    ctx.instance.state = ModelInstanceStateEnum.ERROR
+    ctx.instance.computed_resource_claim.ram = 3 << 30
+    servers = ctx.instance.distributed_servers
+    servers.sglang_routing_plan = SGLangRoutingPlan(
+        ranks=2, attention=True, router="native"
+    )
+    for workload in servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "image_name": "gpustack/runner:cuda13.0-sglang1.0.0",
+                    "run_command": "--attn-dp-size=bad",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[definition, None] * 2)
+    )
+    before = ctx.instance.model_dump(exclude={"state_message"})
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert "--attn-dp-size requires a positive integer" in ctx.instance.state_message
+    assert ctx.instance.model_dump(exclude={"state_message"}) == before
+
+    definition.version_configs.root["release-custom"].run_command = "--attn-dp-size=2"
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert ctx.instance.restart_count == 1
+    assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
+    assert (
+        ctx.instance.distributed_servers.sglang_routing_plan
+        == servers.sglang_routing_plan
+    )
+    assert ctx.instance.computed_resource_claim.ram == 3 << 30

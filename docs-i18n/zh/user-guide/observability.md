@@ -144,7 +144,13 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 如果 Worker 在注册时获得新的 API key，请重启通过该 Worker 本地代理上报 trace 的模型实例，使它们获得新的追踪凭据。普通 Worker 重启沿用同一个 API key 时，现有追踪凭据仍然有效。
 
-外部接收端的认证和网络隔离由运维方负责。必须阻止工作负载容器绕过认证入口直接写入共享接收端；可访问但无认证的接收端不提供租户隔离。平台凭据和 Worker 数据目录不可向工作负载容器开放；拥有宿主机级权限的容器需要独立的可信 Worker。切换到外部接收端或禁用追踪时，内置 Tempo 会停止。
+外部接收端的认证和网络隔离由运维方负责。必须阻止工作负载容器绕过认证入口直接写入共享接收端；可访问但无认证的接收端不提供租户隔离。平台凭据和 Worker 数据目录不可向工作负载容器开放；拥有宿主机级权限的容器需要独立的可信 Worker。在部署时配置追踪直连外部接收端或禁用追踪，都会停止内置 Tempo。
+
+平台管理员可在**设置 > 可观测性**中分别启用追踪导出和日志导出，两项均为**实验性功能**。首次使用前，Docker 部署需设置 `GPUSTACK_MANAGED_TRACE_EXPORT=true` 或 `GPUSTACK_MANAGED_LOG_EXPORT=true`，再重建 Server 容器。Helm 部署需在 Server 所在的 release 中启用 `tracing.managedExport` 或 `logging.managedExport` 并执行升级。托管追踪保留内置 Tempo，另向外部接收端发送一份追踪数据。同一信号不能同时配置直连目标。日志采集需要相应的日志源读取权限。
+
+如需采集独立 Docker Worker 的日志，还需在该 Worker 上设置 `GPUSTACK_MANAGED_LOG_EXPORT=true`。Worker 连接 Server 时必须使用证书可验证的 HTTPS 地址。外部采集器凭据只在 Server 上配置。仅含 Worker 的 Helm release 继续使用自己的日志目标。
+
+分别填写 OTLP/gRPC 追踪地址（`host:port`）和完整的 OTLP/HTTP 日志 URL。保存 `Authorization` 需要[系统设置加密密钥（自动生成或由 `GPUSTACK_SYSTEM_SETTINGS_KEY` 指定）](../environment-variables.md#authentication-security)，追踪需启用 TLS，日志需使用 HTTPS。可选测试会从 Server 发送一条样本，不会保存配置。测试成功表示接收端已接受该样本。Server 会在保存后的几秒内加载新配置。导出涵盖所有组织。过载或接收端故障可能导致部分数据丢失，请在接收端核对实际投递情况。
 
 ### 配置 Docker { #configure-docker }
 
@@ -249,7 +255,9 @@ logging:
 - **控制面健康状态**（`GET /v2/system/health`、`inspect_system_health` 工具）：返回数据库探测延迟、Event Bus 订阅者队列饱和度、异常 Worker 与模型实例，以及日志导出、日志查询、链路追踪和追踪查询的配置状态。无需配置日志查询后端即可使用。
 - **导出系统日志**（`GET /v2/system/logs`、`query_system_logs` 工具）：通过有界的结构化过滤条件查询 Loki 中已导出的日志（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress` 或 `gpustack.engine`；最低日志级别 `severity`（`ERROR`、`WARNING` 或 `INFO`）；`request_id`；`trace_id`；`worker_id`；`model_id`；`model_instance_id`；`keyword`；时间窗口最长 24 小时，默认 `15m`；`limit` 最多 100 条）。返回诊断文本中识别到的凭据会被自动脱敏。
 
-若要启用 `/v2/system/logs` 与 `query_system_logs`，请在 GPUStack Server 上配置 Loki 基础 URL：
+要通过 `/v2/system/logs` 或 `query_system_logs` 搜索已有日志，请在**设置 > 可观测性 > Loki 查询**中单独配置 Loki 基础 URL。可选的 `Authorization` 请求头要求使用 HTTPS，查询凭据与日志导出凭据相互独立。更换 URL 时，须重新填写或清除查询凭据。测试不会保存配置，没有匹配结果也算查询成功。设置页允许使用私有网段的目标地址，但会拦截回环地址和元数据服务地址。
+
+也可以在部署时配置查询。显式指定以下任一参数后，设置页中的整个 Loki 查询组将只读。
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki HTTP(S) 基础 URL（例如 `https://loki.example.com:3100`）。
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`：可选，用于需要认证的 HTTPS Loki 端点的 `Authorization` 请求头值。
@@ -377,8 +385,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster | Info | 集群信息（ID、名称、提供商）。 |
 | gpustack:cluster_status | Gauge | 集群状态（包含 state 标签）。 |
 | gpustack:model | Info | 模型信息（ID、名称、运行时、来源、类别）。 |
-| gpustack:model_desired_instances | Gauge | 期望的模型实例数量。 |
-| gpustack:model_running_instances | Gauge | 运行中的模型实例数量。 |
+| gpustack:model_desired_instances | Gauge | 各角色的期望实例数之和，部署停止时为 0。 |
+| gpustack:model_running_instances | Gauge | 运行中的实例数，包括路由实例和正在排空请求的实例。 |
+| gpustack:model_unready_instances | Gauge | 各角色的就绪实例缺口之和。某一角色多出的实例不会抵消其他角色的缺口。 |
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |

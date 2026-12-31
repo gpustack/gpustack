@@ -20,6 +20,7 @@ from gpustack.gateway.plugins import (
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
@@ -453,12 +454,29 @@ class TestTransformerPlugin:
             for header in rule["headers"]
         }
         assert {
+            GATEWAY_API_KEY_ID_HEADER,
             GATEWAY_AUTH_TOKEN_HEADER,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
             GATEWAY_REQUEST_PRIORITY_HEADER,
             GATEWAY_HOP_HEADER,
         } <= removed
+
+    def test_strips_a_client_supplied_key_id_at_810(self):
+        """The key id is the server's to publish on ``/token-auth`` and the
+        token-usage plugin's to copy onto its usage report. A client copy
+        would name any key on a report path, so it goes before ext-auth runs,
+        at the same priority as every other gateway-only header."""
+        spec = self._rules()
+        removed = {
+            header["key"]
+            for rule in spec.defaultConfig["reqRules"]
+            if rule["operate"] == "remove"
+            for header in rule["headers"]
+        }
+
+        assert GATEWAY_API_KEY_ID_HEADER in removed
+        assert spec.priority == 810
 
     @pytest.mark.parametrize(
         ("gateway_mode", "namespace", "gateway_namespace", "expected_ingress"),

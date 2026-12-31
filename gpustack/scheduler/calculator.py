@@ -18,6 +18,7 @@ from gpustack.client.worker_filesystem_client import (
     probe_workers_until_first,
 )
 from gpustack.config.config import get_global_config
+from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
@@ -1054,7 +1055,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
     Read a file from LOCAL_PATH model by querying workers.
 
     Steps:
-    1. Apply filters (GPU selector, label selector) to reduce broadcast scope
+    1. Apply filters (cluster, GPU selector, label selector, local path) to reduce broadcast scope
     2. Broadcast to filtered workers
 
     Args:
@@ -1083,6 +1084,14 @@ async def read_local_path_file_from_workers(  # noqa: C901
     # Step 1: Apply filters to reduce broadcast scope
     filtered_workers = workers
     filter_messages = []
+
+    # Scope worker filesystem queries to the model's cluster
+    if getattr(model, "cluster_id", None) is not None:
+        cluster_filter = ClusterFilter(model)
+        filtered_workers, cluster_messages = await cluster_filter.filter(
+            filtered_workers
+        )
+        filter_messages.extend(cluster_messages)
 
     # Apply GPUMatchingFilter
     if model.gpu_selector:
@@ -1236,6 +1245,14 @@ async def _calculate_from_workers(  # noqa: C901
     # Step 1: Apply worker filters before broadcasting
     filtered_workers = workers
     filter_messages = []
+
+    # Scope worker filesystem queries to the model's cluster
+    if getattr(model, "cluster_id", None) is not None:
+        cluster_filter = ClusterFilter(model)
+        filtered_workers, cluster_messages = await cluster_filter.filter(
+            filtered_workers
+        )
+        filter_messages.extend(cluster_messages)
 
     # Apply GPUMatchingFilter
     if model.gpu_selector:

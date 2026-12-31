@@ -122,7 +122,6 @@ from gpustack.utils.model_instance_workers import (
     managed_worker_observed_ready,
     managed_workload_serving_apis,
     model_instance_endpoints,
-    sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
@@ -133,7 +132,6 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
-    resolve_backend_family_name,
 )
 from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -256,6 +254,7 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.model_revisions import pd_revision_status
 from gpustack.server.pd.runtime import (
     bound_member_may_launch,
@@ -1114,13 +1113,13 @@ class ModelInstanceController:
                     and "state" in (event.changed_fields or {})
                     and model_instance.state != ModelInstanceStateEnum.RUNNING
                 )
-                any_lora_route_deleted = False
+                lora_routes_changed = False
                 if should_cleanup_lora_routes:
-                    any_lora_route_deleted = await cleanup_orphan_lora_routes(
+                    lora_routes_changed = await cleanup_orphan_lora_routes(
                         session, model
                     )
 
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     # Committed on its own: the status pass may dial routers
                     # and ends its read transaction before doing so.
                     await session.commit()
@@ -1130,7 +1129,7 @@ class ModelInstanceController:
                 if model is None:
                     return
                 await _notify_model_instance_endpoints(session, model, event)
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     await revoke_model_access_cache(session=session)
         except Exception as e:
             logger.error(
@@ -2349,19 +2348,18 @@ async def _reap_managed_instances(
 
 async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
     """Converge ordinary replicas with event-driven task cleanup."""
+    from gpustack.scheduler.evaluator import ordinary_replica_launch
 
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     if len(instances) < model.replicas:
-        family = await resolve_backend_family_name(
-            session, get_backend(model), model.owner_principal_id
-        )
+        launch = await ordinary_replica_launch(session, model, cached=True)
         managed = (
-            family == BackendEnum.VLLM
+            launch.family == BackendEnum.VLLM
             and not manual_dp_enabled(model.env)
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or sglang_smg_mode(model, backend_family=family)
+        ) or (launch.plan is not None and launch.plan.router is not None)
         for _ in range(model.replicas - len(instances)):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
@@ -2375,7 +2373,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 model_scope_model_id=model.model_scope_model_id,
                 model_scope_file_path=model.model_scope_file_path,
                 local_path=model.local_path,
-                state=ModelInstanceStateEnum.PENDING,
+                state=(
+                    ModelInstanceStateEnum.ERROR
+                    if launch.error
+                    else ModelInstanceStateEnum.PENDING
+                ),
+                state_message=launch.error,
                 cluster_id=model.cluster_id,
                 # Inherit the parent Model's tenant binding — the schema
                 # default of platform_principal_id() would otherwise
@@ -2386,8 +2389,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
+            if managed or launch.plan is not None:
+                instance.distributed_servers = DistributedServers(
+                    workloads=[] if managed else None,
+                    sglang_routing_plan=launch.plan,
+                )
             if managed:
-                instance.distributed_servers = DistributedServers(workloads=[])
                 instance.spec_digest = await model_spec_digest(session, model)
 
             await ModelInstanceService(session).create(instance)
@@ -8688,6 +8695,7 @@ class WorkerProvisioningController:
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
                 worker.cluster.system_default_container_registry,
+                effective_registry,
             ),
             os_image=worker.worker_pool.os_image,
             secret_configs=secret_configs,
@@ -9814,29 +9822,34 @@ class ModelRouteTargetController:
     async def _update_orphan_route(
         self, session: AsyncSession, target: ModelRouteTarget, event: Event
     ) -> bool:
-        """
-        Update the orphan route if the target is deleted or has no associated model.
-        If the target model is not deleted, transfer model_route to a non model-created model.
-        """
-
-        if event.type != EventType.DELETED:
+        """Release an orphaned route and return whether to notify its parents."""
+        if event.type != EventType.DELETED or target.model_id is None:
             return True
-        if target.model_id is None:
-            return True
-        model = await Model.one_by_id(session, target.model_id)
-        if not model or model.deleted_at is not None:
-            return True
-        # If the model is not deleted, transfer the model route to a non model-created model route to avoid service disruption.
-        # The model route will be automatically deleted by the controller after the target is deleted.
-        orphan_route = await ModelRoute.one_by_id(session=session, id=target.route_id)
+        # Route writers lock the parent before editing its targets. Check the
+        # committed bindings under that lock, including targets not yet ready.
+        orphan_route = await ModelRoute.one_by_id(
+            session, target.route_id, for_update=True
+        )
         if (
             not orphan_route
             or orphan_route.deleted_at is not None
             or orphan_route.created_model_id is None
         ):
-            # The route is already deleted or not created by model, no need to transfer.
-            # returns true to trigger parent notification and state sync to update the route state if needed.
             return True
+        if await ModelRouteTarget.exist_by_fields(
+            session,
+            {
+                "route_id": orphan_route.id,
+                "model_id": orphan_route.created_model_id,
+                "deleted_at": None,
+            },
+        ):
+            return True
+
+        model = await Model.one_by_id(session, target.model_id)
+        if not model or model.deleted_at is not None:
+            return True
+        # A manual detachment must keep the route available to other deployments.
         try:
             route_service = ModelRouteService(session=session)
             await route_service.update(
@@ -9866,6 +9879,11 @@ class ModelRouteTargetController:
             )
             return
         async with async_session() as session:
+            # Lock before any snapshot reads so the binding check also sees
+            # concurrent target edits on databases using repeatable read.
+            should_notify_parents = await self._update_orphan_route(
+                session, target, event
+            )
             # Cover cascade create/delete that bypass ModelRouteService.
             # UPDATED is skipped — it cannot change the resolved target set.
             if event.type in (EventType.CREATED, EventType.DELETED):
@@ -9887,9 +9905,6 @@ class ModelRouteTargetController:
                             route_service.get_model_auth_info_by_name, name
                         )
 
-            should_notify_parents = await self._update_orphan_route(
-                session, target, event
-            )
             if should_notify_parents:
                 await self._notify_parents(session, target, event)
             await self._sync_state(session, target, event)

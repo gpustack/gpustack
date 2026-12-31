@@ -11,15 +11,23 @@ import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from gpustack.schemas.usage import (
+    USAGE_METRIC_AUDIO_CHARACTERS,
+    USAGE_METRIC_AUDIO_SECONDS,
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
     USAGE_METRIC_INPUT_CACHED_TOKENS,
     USAGE_METRIC_INPUT_TOKENS,
     USAGE_METRIC_OUTPUT_TOKENS,
     USAGE_METRIC_TOTAL_TOKENS,
+    USAGE_METRIC_VIDEO_COUNT,
+    USAGE_METRIC_VIDEO_SECONDS,
 )
 from gpustack.schemas.usage_requests import UsageRequestItem
-from gpustack.utils.usage_details_export import duration_ms, operation_from_label
+from gpustack.utils.usage_details_export import (
+    duration_ms,
+    media_fields_from_row,
+    operation_from_label,
+)
 from gpustack.utils.usage_export import export_column_title
 
 # Sheet key: names the CSV member / worksheet (``usage_requests_by_<key>``).
@@ -51,6 +59,15 @@ REQUESTS_EXPORT_COLUMNS = (
     (USAGE_METRIC_TOTAL_TOKENS, export_column_title(USAGE_METRIC_TOTAL_TOKENS)),
     (USAGE_METRIC_IMAGE_COUNT, export_column_title(USAGE_METRIC_IMAGE_COUNT)),
     (USAGE_METRIC_IMAGE_PIXELS, export_column_title(USAGE_METRIC_IMAGE_PIXELS)),
+    (USAGE_METRIC_VIDEO_COUNT, export_column_title(USAGE_METRIC_VIDEO_COUNT)),
+    (USAGE_METRIC_VIDEO_SECONDS, export_column_title(USAGE_METRIC_VIDEO_SECONDS)),
+    ("video_width", "Video Width"),
+    ("video_height", "Video Height"),
+    (
+        USAGE_METRIC_AUDIO_CHARACTERS,
+        export_column_title(USAGE_METRIC_AUDIO_CHARACTERS),
+    ),
+    (USAGE_METRIC_AUDIO_SECONDS, export_column_title(USAGE_METRIC_AUDIO_SECONDS)),
 )
 
 
@@ -104,6 +121,12 @@ def requests_export_row(item: UsageRequestItem) -> Sequence[Any]:
         USAGE_METRIC_TOTAL_TOKENS: item.total_tokens,
         USAGE_METRIC_IMAGE_COUNT: item.image_count,
         USAGE_METRIC_IMAGE_PIXELS: item.image_pixels,
+        USAGE_METRIC_VIDEO_COUNT: item.video_count,
+        USAGE_METRIC_VIDEO_SECONDS: item.video_seconds,
+        "video_width": item.video_width,
+        "video_height": item.video_height,
+        USAGE_METRIC_AUDIO_CHARACTERS: item.audio_characters,
+        USAGE_METRIC_AUDIO_SECONDS: item.audio_seconds,
     }
     return [values[key] for key in _REQUESTS_EXPORT_COLUMN_KEYS]
 
@@ -118,6 +141,16 @@ def requests_export_row_from_record(row: Any, model_name: str) -> Tuple[Any, ...
     input_tokens = int(row.prompt_token_count or 0)
     output_tokens = int(row.completion_token_count or 0)
     operation = operation_from_label(row.operation)
+    (
+        image_count,
+        image_pixels,
+        video_count,
+        video_seconds,
+        video_width,
+        video_height,
+        audio_characters,
+        audio_seconds,
+    ) = media_fields_from_row(row, operation)
     api_key_id = row.api_key_id
     return (
         row.request_time,
@@ -138,6 +171,12 @@ def requests_export_row_from_record(row: Any, model_name: str) -> Tuple[Any, ...
         int(row.prompt_cached_token_count or 0),
         output_tokens,
         input_tokens + output_tokens,
-        int(row.image_count or 0),
-        int(row.image_pixel_count or 0),
+        image_count,
+        image_pixels,
+        video_count,
+        video_seconds,
+        video_width,
+        video_height,
+        audio_characters,
+        audio_seconds,
     )

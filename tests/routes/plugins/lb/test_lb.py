@@ -535,6 +535,136 @@ class TestRenderRoute:
             True
         ]
 
+    @pytest.mark.parametrize(
+        ("proxy_mode", "worker_ip", "advertise_address", "proxy_address", "expected"),
+        [
+            (
+                "direct",
+                "10.0.0.2",
+                None,
+                None,
+                "outbound|80||model-2-10.static",
+            ),
+            (
+                "direct",
+                "10.0.0.2",
+                "worker-direct.internal",
+                None,
+                "outbound|40001||model-2-10.dns",
+            ),
+            (
+                "tunnel",
+                "10.0.0.2",
+                None,
+                "http://10.0.0.1:10161",
+                "outbound|80||model-2-10.static",
+            ),
+        ],
+    )
+    def test_fallback_target_preserves_max_running_requests_across_worker_modes(
+        self, proxy_mode, worker_ip, advertise_address, proxy_address, expected
+    ):
+        # A fallback model target carrying max_running_requests must render in
+        # the fallback tier with maxRunningRequests intact and no weight across
+        # both Direct and Tunnel worker proxy modes.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.gateway.utils import model_instances_registry_list
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+        from gpustack.schemas.config import ModelInstanceProxyModeEnum
+        from gpustack.schemas.models import ModelInstance
+        from gpustack.schemas.workers import Worker
+
+        worker = Worker(
+            id=5,
+            ip=worker_ip,
+            port=10150,
+            advertise_address=advertise_address,
+            proxy_mode=ModelInstanceProxyModeEnum(proxy_mode),
+            proxy_address=proxy_address,
+        )
+        instance = ModelInstance(
+            id=10,
+            model_id=2,
+            model_name="qwen3-0.6b",
+            worker_id=worker.id,
+            worker_ip=worker_ip,
+            worker_advertise_address=advertise_address,
+            port=40001,
+        )
+        provider_reg = SimpleNamespace(
+            port=80, get_service_name=lambda: "provider-1.static"
+        )
+
+        async def destinations(session, target):
+            if target.provider_id is not None:
+                return [(1, "mock-503", provider_reg)]
+            return model_instances_registry_list(
+                [instance],
+                {worker.id: worker},
+                downstream_model_name="qwen3-0.6b",
+            )
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        targets = [
+            ModelRouteTarget(
+                id=1,
+                name="primary-provider",
+                route_name="r",
+                route_id=1,
+                provider_id=1,
+                overridden_model_name="mock-503",
+                weight=100,
+                state=TargetStateEnum.ACTIVE,
+            ),
+            ModelRouteTarget(
+                id=2,
+                name="fallback-model",
+                route_name="r",
+                route_id=1,
+                model_id=2,
+                weight=0,
+                max_running_requests=1,
+                fallback_status_codes=["5xx"],
+                state=TargetStateEnum.ACTIVE,
+            ),
+        ]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            rendered = asyncio.run(render_route(None, route))
+
+        assert rendered is not None
+        assert rendered.fallback_status_codes == ["5xx"]
+        assert rendered.model_mappers == {
+            "1": {"*": "mock-503"},
+            "2": {"*": "qwen3-0.6b"},
+        }
+        by_id = {c["targetId"]: c for c in rendered.candidates}
+        assert by_id["1"] == {
+            "cluster": "outbound|80||provider-1.static",
+            "targetId": "1",
+            "kind": "provider",
+            "modelName": "mock-503",
+            "weight": 100,
+        }
+        assert by_id["2"] == {
+            "cluster": expected,
+            "targetId": "2",
+            "kind": "instance",
+            "modelName": "qwen3-0.6b",
+            "maxRunningRequests": 1,
+            "fallback": True,
+        }
+
     def test_no_rendered_fallback_leaves_the_codes_empty(self):
         # A fallback target that renders no candidate (UNAVAILABLE, or no
         # destination) is not in the tier, so its classes must not reach
@@ -1459,6 +1589,71 @@ class TestSyncModelRouteLb:
             reentry_status_codes=None,
         )
         assert self.filter_bodies[0].spec == former_default.spec
+
+    def test_fallback_target_with_max_running_requests_syncs_candidate_and_5xx_filter(
+        self, monkeypatch
+    ):
+        # A route with a provider primary and a capped fallback model publishes
+        # the fallback candidate with fallback=True and maxRunningRequests=1
+        # and installs a 5xx re-entry filter that excludes x-gpustack-lb-reject.
+        from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+            LB_REJECTION_HEADER,
+            LB_REJECTION_REASONS,
+        )
+
+        candidates = [
+            {
+                "cluster": "outbound|80||provider-1.static",
+                "targetId": "1",
+                "kind": "provider",
+                "modelName": "mock-503",
+                "weight": 100,
+            },
+            {
+                "cluster": "outbound|80||model-2-10.static",
+                "targetId": "2",
+                "kind": "instance",
+                "modelName": "qwen3-0.6b",
+                "maxRunningRequests": 1,
+                "fallback": True,
+            },
+        ]
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=candidates,
+            fallback_codes=["5xx"],
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert config["fallbackMaxReselections"] == 0
+        assert config["candidates"] == candidates
+        assert filters == [(True, 2, True, ["5xx"])]
+
+        cluster_patch, redirect_patch = self.filter_bodies[0].spec.configPatches
+        assert cluster_patch.patch.value == {
+            "route": {"cluster_header": "x-higress-target-cluster"}
+        }
+        matcher = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+        status_pred, not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+        assert "or_matcher" not in status_pred
+        assert status_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
+        assert status_pred["single_predicate"]["input"]["typed_config"][
+            "@type"
+        ].endswith("HttpResponseStatusCodeClassMatchInput")
+        excluded = sorted(
+            p["single_predicate"]["value_match"]["exact"]
+            for p in not_lb["not_matcher"]["or_matcher"]["predicate"]
+        )
+        assert excluded == sorted(LB_REJECTION_REASONS)
+        assert "max_inflight" in excluded
+        for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
+            assert (
+                p["single_predicate"]["input"]["typed_config"]["header_name"]
+                == LB_REJECTION_HEADER
+            )
 
     def test_codes_without_a_rendered_tier_keep_the_connectivity_code(
         self, monkeypatch

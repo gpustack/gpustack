@@ -819,6 +819,12 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
             return model_obj
 
         monkeypatch.setattr("gpustack.routes.models.ModelService.update", _fake_update)
+        monkeypatch.setattr(
+            "gpustack.routes.models.ModelInstance.all_by_fields",
+            AsyncMock(
+                return_value=[SimpleNamespace(worker_id=7, distributed_servers=None)]
+            ),
+        )
         session = SimpleNamespace(
             bind=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
             commit=AsyncMock(),

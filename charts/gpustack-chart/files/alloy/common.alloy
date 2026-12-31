@@ -20,6 +20,26 @@ declare "logs" {
     optional = false
   }
 
+  argument "managed" {
+    optional = true
+    default = false
+  }
+
+  argument "auth" {
+    optional = true
+    default = null
+  }
+
+  argument "cert_file" {
+    optional = true
+    default = ""
+  }
+
+  argument "key_file" {
+    optional = true
+    default = ""
+  }
+
   argument "redact_pattern" {
     optional = true
     // Scope each rule's flags. With no rules, a word boundary and its
@@ -76,18 +96,26 @@ declare "logs" {
     client {
       endpoint = argument.endpoint.value
       headers = argument.headers.value
+      auth = argument.auth.value
+      compression = {"true" = "none", "false" = "gzip"}[string.format("%t", argument.managed.value)]
 
       tls {
         ca_file = argument.ca_file.value
+        cert_file = argument.cert_file.value
+        key_file = argument.key_file.value
       }
     }
 
+    // A managed destination can change without restarting this process.
+    // Never replay a batch to a different destination.
     sending_queue {
+      enabled = !argument.managed.value
       sizer = "bytes"
       queue_size = 16777216
     }
 
     retry_on_failure {
+      enabled = !argument.managed.value
       max_elapsed_time = "300s"
     }
   }

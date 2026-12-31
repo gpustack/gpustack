@@ -66,6 +66,8 @@ def cluster(tmp_path, monkeypatch, request):
             service_port_range="40000-40063",
         )
         manager = ServeManager(lambda w=worker_id: w, lambda c=clientset: c, config)
+        manager._inference_backend_manager = MagicMock()
+        manager._inference_backend_manager.get_backend_by_name.return_value = None
         app = FastAPI()
         app.state.config = config
         app.state.token = f"worker-{worker_id}"

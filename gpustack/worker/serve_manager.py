@@ -54,7 +54,7 @@ from gpustack.utils.sglang_port_layout import (
     SGLANG_CONNECTING_BAND,
     SGLANG_KV_EVENTS_BAND,
     SGLANG_LOAD_BAND,
-    sglang_port_layout,
+    sglang_pd_launch,
     sglang_port_layout_for_instance,
 )
 from gpustack.utils.convert import safe_int
@@ -142,7 +142,9 @@ from gpustack.schemas.models import (
     validate_workload_manifest,
     ModelInstanceStateEnum,
     frozen_backend_family,
+    is_frozen_pd_role,
     get_backend,
+    instance_gpu_type_selector,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
     CategoryEnum,
@@ -157,6 +159,7 @@ from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
     SMG_SERVER_UPGRADE_MESSAGE,
     WORKLOAD_RESTART_COUNT_LABEL,
+    bound_sglang_pd_launch,
     get_model_instance_workloads,
     model_instance_legacy_stop,
     has_model_instance_stop_barrier,
@@ -184,6 +187,7 @@ logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
 _SGLANG_ROUTING_ERROR = 'SGLang routing: '
+_BACKEND_NOT_LOADED = object()
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -739,7 +743,10 @@ class ServeManager(ContainerLogPersister):
             and mi.role in (None, "prefill", "decode")
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or (mi.role is None and sglang_smg_mode(model, backend_family=family))
+        ) or (
+            mi.role is None
+            and sglang_smg_mode(model, backend_family=family, instance=mi)
+        )
 
     @staticmethod
     def _has_hybrid_components(mi: ModelInstance) -> bool:
@@ -1481,8 +1488,11 @@ class ServeManager(ContainerLogPersister):
         """Check the registered Engine contract without selecting a new image."""
         if not routing.needs_kv_events:
             return None
-        if current.backend_version and not is_native_sglang_version(
-            current.backend_version
+        plan = current.distributed_servers.sglang_routing_plan
+        if (plan is not None and plan.native_router is False) or (
+            not plan
+            and current.backend_version
+            and not is_native_sglang_version(current.backend_version)
         ):
             raise ValueError(
                 'The Engine version does not support native event routing.'
@@ -2915,7 +2925,7 @@ class ServeManager(ContainerLogPersister):
                 # Otherwise, update model instance state to RUNNING if everything is fine.
                 try:
                     model = self._get_model(model_instance)
-                    if model.gpu_type_selector:
+                    if instance_gpu_type_selector(model_instance, model):
                         # vGPU: read back the real device allocation the operator
                         # device plugin wrote onto the workload's annotations.
                         self._sync_vgpu_allocation(
@@ -5720,9 +5730,8 @@ class ServeManager(ContainerLogPersister):
 
     @staticmethod
     def _select_sglang_ports(mi, model, unavailable, port_range) -> None:
-        counts = port_accelerator_counts(mi, mi.distributed_servers.subordinate_workers)
-        layout = sglang_port_layout(
-            model, mi.role, counts, backend_family=BackendEnum.SGLANG
+        layout = sglang_port_layout_for_instance(
+            model, mi, backend_family=BackendEnum.SGLANG
         )
         if not layout.components:
             raise ValueError(
@@ -5730,9 +5739,7 @@ class ServeManager(ContainerLogPersister):
             )
         bands = ServeManager._allocate_port_plan(
             mi,
-            model_port_requests(
-                model, mi.role, counts, backend_family=BackendEnum.SGLANG
-            ),
+            layout.port_requests(),
             unavailable,
             port_range,
         )
@@ -5766,9 +5773,16 @@ class ServeManager(ContainerLogPersister):
                 else None
             ),
         )
-        requests = model_port_requests(
-            model, mi.role, counts, managed=False, backend_family=backend
-        )
+        if backend == BackendEnum.SGLANG and mi.role is None:
+            requests = sglang_port_layout_for_instance(
+                model, mi, backend_family=backend
+            ).port_requests()
+        else:
+            if backend == BackendEnum.SGLANG:
+                model = self._with_sglang_pd_launch(mi, model)
+            requests = model_port_requests(
+                model, mi.role, counts, managed=False, backend_family=backend
+            )
         bands = self._allocate_port_plan(mi, requests, unavailable_ports, port_range)
         connector_names = [spec.name for spec in band_specs_for(model, mi.role)]
         named = dict(mi.named_ports or {})
@@ -6400,7 +6414,30 @@ class ServeManager(ContainerLogPersister):
 
         model = self._get_model(mi)
         definition = self._get_engine_backend(mi, model, include_built_in=True)
-        return model, definition
+        return self._with_sglang_pd_launch(mi, model, definition), definition
+
+    def _with_sglang_pd_launch(
+        self, mi: ModelInstance, model: Model, definition=_BACKEND_NOT_LOADED
+    ) -> Model:
+        """Share one backend lookup between port allocation and the child process."""
+        if (
+            mi.role not in ('encoder', 'prefill', 'decode')
+            or is_frozen_pd_role(model, mi.role)
+            or bound_sglang_pd_launch(model) is not None
+        ):
+            return model
+        # Direct port selection knows the engine family but has no definition.
+        # A launch lookup returning None must not retry against a newer catalog.
+        if definition is _BACKEND_NOT_LOADED:
+            definition = self._get_engine_backend(mi, model, include_built_in=True)
+        elif (
+            backend_family_for_launch(model, definition, role=mi.role)
+            != BackendEnum.SGLANG
+        ):
+            return model
+        projected = model.model_copy()
+        projected._sglang_pd_launch = sglang_pd_launch(model, mi.role, definition)
+        return projected
 
     def _read_instance_model(self, mi: ModelInstance, **options: bool):
         if getattr(mi, "pd_revision_id", None) is None:
@@ -6476,6 +6513,14 @@ class ServeManager(ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
+        if (
+            not independent
+            and is_frozen_pd_role(model, mi.role)
+            and backend == BackendEnum.SGLANG
+        ):
+            return InferenceBackend(
+                backend_name=backend, backend_family=frozen_backend_family(model)
+            )
         definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )
@@ -6770,25 +6815,28 @@ def is_ready(
 
 def _get_inference_endpoint_and_payload(model: Model) -> tuple[str, dict] | None:
     """Return a minimal inference request, or None for health endpoint fallback."""
+    categories = model.categories or []
     skip_categories = {
         CategoryEnum.IMAGE,
         CategoryEnum.VIDEO,
         CategoryEnum.SPEECH_TO_TEXT,
         CategoryEnum.TEXT_TO_SPEECH,
         CategoryEnum.UNKNOWN,
-        # A decision deployment answers the Jev /v1/systemone contract,
-        # not the generation/embedding/rerank endpoints this probe imitates;
-        # probing /v1/chat/completions would mark it unavailable.
-        CategoryEnum.DECISION,
     }
-    if not skip_categories.isdisjoint(model.categories):
+    if not skip_categories.isdisjoint(categories):
+        return None
+
+    # A decision-only deployment serves /v1/systemone rather than the OpenAI
+    # chat/embedding/rerank endpoints this probe targets, so skip it unless
+    # the model also carries the llm category (dual-capability LLM+decision).
+    if CategoryEnum.DECISION in categories and CategoryEnum.LLM not in categories:
         return None
 
     # Return endpoint and payload based on model type (priority order)
-    if CategoryEnum.EMBEDDING in model.categories:
+    if CategoryEnum.EMBEDDING in categories:
         return "/v1/embeddings", {"model": model.name, "input": "test"}
 
-    if CategoryEnum.RERANKER in model.categories:
+    if CategoryEnum.RERANKER in categories:
         return "/v1/rerank", {
             "model": model.name,
             "query": "test",

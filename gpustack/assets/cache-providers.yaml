@@ -195,12 +195,14 @@
       default: 20
       min: 1
       step: 1
+      allow_secret_reuse_on_change: true
     - name: eviction_policy
       label: { default: Eviction Policy, zh-CN: 淘汰策略 }
       default: LRU
       # Engine enum values: they reach the command line verbatim and stay
       # untranslated, so what each one means lives in the description.
       options: [LRU, IsolatedLRU, noop]
+      allow_secret_reuse_on_change: true
       description:
         default: >-
           Controls L1 memory cache eviction independently of L2 storage.
@@ -218,6 +220,7 @@
       min: 0
       max: 1
       step: 0.05
+      allow_secret_reuse_on_change: true
       description:
         default: Memory usage fraction (0-1) that triggers eviction.
         zh-CN: 触发淘汰的内存使用率（0-1）。
@@ -228,6 +231,7 @@
       min: 0
       max: 1
       step: 0.05
+      allow_secret_reuse_on_change: true
       description:
         default: Fraction of memory (0-1) evicted per trigger.
         zh-CN: 每次触发所淘汰的内存比例（0-1）。
@@ -244,6 +248,7 @@
       type: number
       min: 1
       step: 1
+      allow_secret_reuse_on_change: true
     # Peer-to-peer reads: a server that misses locally pulls the chunk
     # from a peer's cache over the transfer channel, so a deployment sees
     # the fleet's pool rather than its node's. Off by default — it needs
@@ -260,6 +265,7 @@
           会额外运行一个 coordinator 组件用于节点发现。
       type: boolean
       default: false
+      allow_secret_reuse_on_change: true
   l2_adapter_flag: "--l2-adapter"
   l2_backends:
     fs_native:
@@ -368,6 +374,7 @@
               当前缓存服务实例所统计缓存的目标容量，不是 Redis/Valkey 服务端的总内存上限。
               用量可能短时超过此目标。填 0 或留空时，不会触发基于容量水位的自动清理。
           type: number
+          allow_secret_reuse_on_change: true
         - name: auto_cleanup
           label: { default: Automatic Cleanup, zh-CN: 自动清理 }
           description:
@@ -381,6 +388,7 @@
               清理 L2 缓存，独立于 L1 淘汰配置。关闭后容量仅用于用量统计，存储占用可能持续增长。
           type: boolean
           default: true
+          allow_secret_reuse_on_change: true
           enabled_adapter_options:
             eviction:
               eviction_policy: LRU
@@ -429,6 +437,7 @@
               当前缓存服务实例所统计缓存的目标容量，不是整个 bucket 的存储配额。
               用量可能短时超过此目标。填 0 或留空时，不会触发基于容量水位的自动清理。
           type: number
+          allow_secret_reuse_on_change: true
         - name: auto_cleanup
           label: { default: Automatic Cleanup, zh-CN: 自动清理 }
           description:
@@ -442,6 +451,7 @@
               清理 L2 缓存，独立于 L1 淘汰配置。关闭后容量仅用于用量统计，存储占用可能持续增长。
           type: boolean
           default: true
+          allow_secret_reuse_on_change: true
           enabled_adapter_options:
             eviction:
               eviction_policy: LRU
@@ -713,10 +723,12 @@
       default: 20
       min: 1
       step: 1
+      allow_secret_reuse_on_change: true
     - name: eviction_policy
       label: { default: Eviction Policy, zh-CN: 淘汰策略 }
       default: LRU
       options: [LRU, IsolatedLRU, noop]
+      allow_secret_reuse_on_change: true
       description:
         default: >-
           Controls L1 memory cache eviction independently of L2 storage.
@@ -734,6 +746,7 @@
       min: 0
       max: 1
       step: 0.05
+      allow_secret_reuse_on_change: true
       description:
         default: Memory usage fraction (0-1) that triggers eviction.
         zh-CN: 触发淘汰的内存使用率（0-1）。
@@ -744,6 +757,7 @@
       min: 0
       max: 1
       step: 0.05
+      allow_secret_reuse_on_change: true
       description:
         default: Fraction of memory (0-1) evicted per trigger.
         zh-CN: 每次触发所淘汰的内存比例（0-1）。
@@ -760,6 +774,7 @@
       type: number
       min: 1
       step: 1
+      allow_secret_reuse_on_change: true
   l2_adapter_flag: "--l2-adapter"
   # The store is the only L2 tier MeshFusion is deployed with; a lone
   # declared backend is what the service form preselects.

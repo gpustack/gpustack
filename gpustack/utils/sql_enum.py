@@ -60,11 +60,12 @@ def modify_mysql_table_column_enum(
         # No such table/column in this database; nothing to rewrite.
         return
     result, is_nullable, default = definition
+    if not result or not str(result).lower().startswith("enum("):
+        # Column is not an ENUM (e.g. VARCHAR on MySQL/OceanBase); nothing to rewrite.
+        return
 
-    existing_values = []
-    if result:
-        enum_str = result.split("enum(")[1].split(")")[0]
-        existing_values = [v.strip("'") for v in enum_str.split("','")]
+    enum_str = result.split("enum(")[1].split(")")[0]
+    existing_values = [v.strip("'") for v in enum_str.split("','")]
 
     new_values = [v for v in existing_values if v not in to_remove_values]
     new_values.extend(to_add_values)

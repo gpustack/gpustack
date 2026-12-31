@@ -327,6 +327,7 @@ async def test_sglang_version_command_sizes_the_actual_placement(
     from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
 
     worker = linux_nvidia_4_4080_16gx4()
+    worker.system_principal_id = worker.id
     definition = InferenceBackend(
         backend_name=BackendEnum.SGLANG,
         is_built_in=True,

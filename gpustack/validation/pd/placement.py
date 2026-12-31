@@ -1,9 +1,12 @@
 """Validate topology constraints and resolve per-role placement widths."""
 
+import asyncio
+import json
 import logging
 from collections import Counter
-from typing import List, Optional, Set, Tuple, Union, Mapping
+from typing import Any, List, Optional, Sequence, Set, Tuple, Union, Mapping
 
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import BadRequestException
@@ -19,6 +22,10 @@ from gpustack.schemas.models import (
     find_role,
 )
 from gpustack.schemas.workers import Worker
+from gpustack.server.cluster_load import (
+    resolve_worker_statuses,
+    session_dialect_name,
+)
 from gpustack.validation.pd.common import effective_model_spec
 
 logger = logging.getLogger(__name__)
@@ -182,18 +189,78 @@ async def roles_that_must_span(
     if not widths:
         return [], 0
 
-    workers = await Worker.all_by_field(session, "cluster_id", effective_cluster_id)
     from gpustack.policies.worker_filters.pd_mode_filter import required_vendors
 
     wanted = required_vendors(model_in)
-    widest = max(
-        (_worker_gpu_capacity(worker, wanted) for worker in workers),
-        default=0,
-    )
+    if session_dialect_name(session) is not None:
+        res = await session.exec(
+            select(Worker.id, Worker.updated_at)
+            .where(
+                Worker.cluster_id == effective_cluster_id,
+                Worker.deleted_at.is_(None),
+            )
+            .execution_options(autoflush=False)
+        )
+        light_rows = res.all() if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(session, light_rows)
+        raw_statuses = [statuses_by_id.get(row[0]) for row in light_rows]
+        if len(raw_statuses) > 100:
+            widest = await asyncio.to_thread(
+                _widest_gpu_capacity_from_raw_statuses, raw_statuses, wanted
+            )
+        else:
+            widest = _widest_gpu_capacity_from_raw_statuses(raw_statuses, wanted)
+    else:
+        workers = await Worker.all_by_field(session, "cluster_id", effective_cluster_id)
+        widest = max(
+            (_worker_gpu_capacity(worker, wanted) for worker in workers),
+            default=0,
+        )
     if widest == 0:
         return [], 0
 
     return [(name, width) for name, width in widths if width > widest], widest
+
+
+def _raw_status_gpu_capacity(raw_status: Any, wanted: Optional[Set[str]]) -> int:
+    if wanted == set() or raw_status is None:
+        return 0
+    if isinstance(raw_status, (str, bytes, bytearray)):
+        try:
+            raw_status = json.loads(raw_status)
+        except (TypeError, ValueError):
+            return 0
+    if isinstance(raw_status, dict):
+        devices = raw_status.get("gpu_devices") or []
+    else:
+        devices = getattr(raw_status, "gpu_devices", None) or []
+    if not isinstance(devices, list):
+        return 0
+    counts: Counter[str] = Counter()
+    for device in devices:
+        if isinstance(device, dict):
+            vendor = (device.get("vendor") or "").lower()
+        else:
+            vendor = (getattr(device, "vendor", None) or "").lower()
+        counts[vendor] += 1
+    unknown = counts.pop("", 0)
+    return unknown + max(
+        (
+            count
+            for vendor, count in counts.items()
+            if wanted is None or vendor in wanted
+        ),
+        default=0,
+    )
+
+
+def _widest_gpu_capacity_from_raw_statuses(
+    raw_statuses: Sequence[Any], wanted: Optional[Set[str]]
+) -> int:
+    return max(
+        (_raw_status_gpu_capacity(raw_status, wanted) for raw_status in raw_statuses),
+        default=0,
+    )
 
 
 def _worker_gpu_capacity(worker: Worker, wanted: Optional[Set[str]]) -> int:

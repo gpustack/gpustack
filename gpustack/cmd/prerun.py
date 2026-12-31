@@ -11,7 +11,7 @@ from gpustack.schemas.config import GatewayModeEnum
 from gpustack.envs import MIGRATION_DATA_DIR, DATA_MIGRATION
 from gpustack.logging import check_log_redact_patterns, setup_logging
 from gpustack.gateway.embedded_config import prepare_gateway_config
-from gpustack.observability.alloy import prepare_log_collection
+from gpustack.observability.alloy import docker_managed_exports, prepare_log_collection
 from gpustack.observability.tempo import prepare_builtin_tempo
 from gpustack.cmd.start import (
     start_cmd_options,
@@ -30,6 +30,8 @@ from gpustack.utils.s6_services import (
     migration_services,
     observability_services,
     log_collection_services,
+    managed_export_bridge,
+    managed_trace_receivers,
     trace_storage_services,
     trace_ingest_services,
     usage_ingest_services,
@@ -66,11 +68,21 @@ def run(args: argparse.Namespace):
             "Starting pre-run checks and setup s6-overlay configuration for GPUStack..."
         )
         s6_base_path = args.s6_base_path or "/etc/s6-overlay/s6-rc.d"
-        if cfg.log_otlp_endpoint and not cfg.log_pod_release:
+        managed = docker_managed_exports(cfg)
+        if (
+            cfg.log_otlp_endpoint or (managed and cfg.managed_log_export)
+        ) and not cfg.log_pod_release:
             # Fail before startup: invalid patterns would stop all log shipping.
             check_log_redact_patterns()
-        logs_active = prepare_log_collection(cfg)
         tempo_active = prepare_builtin_tempo(cfg)
+        if (
+            managed
+            and cfg.managed_trace_export
+            and cfg.server_role() != Config.ServerRole.WORKER
+            and not tempo_active
+        ):
+            raise ValueError("Docker managed traces require built-in Tempo")
+        logs_active = prepare_log_collection(cfg)
         enabled_services = determine_enabled_services(
             cfg, logs_active=logs_active, tempo_active=tempo_active
         )
@@ -150,6 +162,11 @@ def ports_for_services(cfg: Config) -> Dict[int, str]:
 
     if cfg.use_builtin_tempo():
         trace_storage_services.set_ports(cfg, ports)
+
+    if docker_managed_exports(cfg):
+        managed_export_bridge.set_ports(cfg, ports)
+        if cfg.managed_trace_export and is_server:
+            managed_trace_receivers.set_ports(cfg, ports)
 
     return ports
 

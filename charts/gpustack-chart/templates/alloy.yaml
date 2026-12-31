@@ -1,4 +1,4 @@
-{{- if .Values.logging.endpoint }}
+{{- if or .Values.logging.endpoint .Values.logging.managedExport }}
 {{- $common := required "Missing Alloy common config" (.Files.Get "files/alloy/common.alloy") }}
 {{- $pipeline := required "Missing Alloy Kubernetes config" (.Files.Get "files/alloy/kubernetes.alloy") }}
 apiVersion: v1
@@ -78,7 +78,7 @@ spec:
         runAsNonRoot: true
       containers:
         - name: alloy
-          image: {{ printf "%s/gpustack/mirrored-alloy:v1.22.0" (include "gpustack.hub" .) | quote }}
+          image: {{ include "gpustack.alloyImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - run
@@ -101,7 +101,19 @@ spec:
               value: {{ printf "%s;%s" (get $selector "app" | regexQuoteMeta) (get $selector "higress" | regexQuoteMeta) | quote }}
             {{- end }}
             - name: GPUSTACK_LOG_OTLP_ENDPOINT
+              {{- if .Values.logging.managedExport }}
+              value: {{ printf "https://%s:4319/v1/logs" (include "gpustack.alloyHost" .) | quote }}
+            - name: GPUSTACK_MANAGED_LOG_EXPORT
+              value: "true"
+            - name: GPUSTACK_LOG_OTLP_CA_FILE
+              value: /etc/gpustack/log-tls/ca.crt
+            - name: GPUSTACK_LOG_OTLP_CERT_FILE
+              value: /etc/gpustack/log-tls/client.crt
+            - name: GPUSTACK_LOG_OTLP_KEY_FILE
+              value: /etc/gpustack/log-tls/client.key
+              {{- else }}
               value: {{ .Values.logging.endpoint | quote }}
+              {{- end }}
             - name: GPUSTACK_LOG_REDACT_PATTERNS
               {{- /* Keep Kubernetes from expanding $(VAR) inside a pattern. */}}
               value: {{ .Values.logging.redactPatterns | mustToJson | replace "$" "\\u0024" | quote }}
@@ -127,6 +139,11 @@ spec:
               readOnly: true
             - name: alloy-state
               mountPath: /var/lib/alloy
+            {{- if .Values.logging.managedExport }}
+            - name: log-tls
+              mountPath: /etc/gpustack/log-tls
+              readOnly: true
+            {{- end }}
             {{- with (include "gpustack.loggingCaMount" . | trim) }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -136,7 +153,85 @@ spec:
             name: {{ .Release.Name }}-alloy
         - name: alloy-state
           emptyDir: {}
+        {{- if .Values.logging.managedExport }}
+        - name: log-tls
+          secret:
+            secretName: {{ .Release.Name }}-alloy-logs-tls
+            defaultMode: 0440
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: client.crt, path: client.crt}
+              - {key: client.key, path: client.key}
+        {{- end }}
         {{- with (include "gpustack.loggingCaVolume" . | trim) }}
         {{- . | nindent 8 }}
         {{- end }}
+{{- end }}
+
+{{- if or .Values.tracing.managedExport .Values.logging.managedExport }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-managed-alloy
+  namespace: {{ .Release.Namespace }}
+data:
+  managed.alloy: |
+    {{- include "gpustack.managedAlloyConfig" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-alloy
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ .Release.Name }}-server
+  ports:
+    {{- if .Values.tracing.managedExport }}
+    - {name: otlp-grpc, port: 4317, targetPort: otlp-grpc}
+    - {name: otlp-http, port: 4318, targetPort: otlp-http}
+    {{- end }}
+    {{- if .Values.logging.managedExport }}
+    - {name: otlp-logs, port: 4319, targetPort: otlp-logs}
+    {{- end }}
+{{- /* Separate trust roots keep the namespace log reader out of the trace
+       receiver. Neither requires replacing the existing Tempo CA or SAN. */}}
+{{- $host := include "gpustack.alloyHost" . }}
+{{- range $suffix, $enabled := dict "alloy-tls" .Values.tracing.managedExport "alloy-logs-tls" .Values.logging.managedExport }}
+{{- if $enabled }}
+{{- $name := printf "%s-%s" $.Release.Name $suffix }}
+{{- $existing := lookup "v1" "Secret" $.Release.Namespace $name }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    gpustack.ai/receiver-host: {{ $host | quote }}
+type: Opaque
+data:
+  {{- $data := dict }}
+  {{- if $existing }}
+  {{- if ne (dig "annotations" "gpustack.ai/receiver-host" "" $existing.metadata) $host }}
+  {{- fail (printf "Rotate %s for the Alloy receiver host %s before upgrading." $name $host) }}
+  {{- end }}
+  {{- range $key := list "ca.crt" "server.crt" "server.key" "client.crt" "client.key" }}
+  {{- $_ := set $data $key (required (printf "Alloy TLS Secret %s requires %s." $name $key) (get $existing.data $key)) }}
+  {{- end }}
+  {{- else }}
+  {{- $ca := genCA $name 3650 }}
+  {{- $server := genSignedCert $host nil (list $host) 3650 $ca }}
+  {{- $client := genSignedCert $name nil nil 3650 $ca }}
+  {{- $data = dict "ca.crt" ($ca.Cert | b64enc) "server.crt" ($server.Cert | b64enc) "server.key" ($server.Key | b64enc) "client.crt" ($client.Cert | b64enc) "client.key" ($client.Key | b64enc) }}
+  {{- end }}
+  {{- if eq $suffix "alloy-tls" }}
+  {{- $_ := set $data "tls.crt" (get $data "client.crt") }}
+  {{- $_ := set $data "tls.key" (get $data "client.key") }}
+  {{- end }}
+  {{- toYaml $data | nindent 2 }}
+{{- end }}
+{{- end }}
 {{- end }}

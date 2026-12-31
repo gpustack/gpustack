@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from typing import Iterable, List, Optional, Set
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -31,22 +31,343 @@ from gpustack.schemas.api_keys import (
     ApiKeyPublic,
     ApiKeysPublic,
     ApiKeyUpdate,
+    PermissionScope,
 )
 from gpustack.schemas.principals import (
     OrgRole,
     PrincipalType,
+    REQUEST_PRIORITY_BASELINE,
+    RequestPriorityPolicyEnum,
     class_within_ceiling,
     key_class_selection_allowed,
+    resolve_request_priority,
 )
 from gpustack.schemas.request_priority_classes import (
     RequestPriorityClass,
     lock_request_priority_class,
 )
 from gpustack.schemas.users import User
-from gpustack.server.services import APIKeyService
+from gpustack.server.services import APIKeyService, DeletedApiKeyService
 from gpustack.utils.api_keys import get_masked_api_key_value
 
 router = APIRouter()
+
+
+def _normalize_scopes(scopes: Optional[Iterable[PermissionScope]]) -> Set[str]:
+    if not scopes:
+        return set()
+    return {s.value if isinstance(s, PermissionScope) else str(s) for s in scopes}
+
+
+def _normalize_allowed_models(
+    allowed_model_names: Optional[List[str]],
+) -> Optional[Set[str]]:
+    return set(allowed_model_names) if allowed_model_names else None
+
+
+def _has_management_scope(scopes: Optional[Iterable[PermissionScope]]) -> bool:
+    normalized = _normalize_scopes(scopes)
+    return (
+        PermissionScope.ALL.value in normalized
+        or PermissionScope.MANAGEMENT.value in normalized
+    )
+
+
+def _has_inference_scope(scopes: Optional[Iterable[PermissionScope]]) -> bool:
+    normalized = _normalize_scopes(scopes)
+    return (
+        PermissionScope.ALL.value in normalized
+        or PermissionScope.INFERENCE.value in normalized
+    )
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _validate_scope_and_allowed_models(
+    scope: Optional[Iterable[PermissionScope]],
+    allowed_model_names: Optional[List[str]],
+) -> None:
+    """Reject keys that combine management/wildcard scope with model restrictions.
+
+    A key with management access can administer platform resources and API keys,
+    so pairing it with an ``allowed_model_names`` allowlist is contradictory.
+    Model-restricted keys must use the ``inference`` scope only.
+    """
+    if _has_management_scope(scope) and allowed_model_names:
+        raise InvalidException(
+            message=(
+                "API keys with management or wildcard ('*') scope cannot set "
+                "allowed_model_names; use the 'inference' scope for "
+                "model-restricted keys."
+            )
+        )
+
+
+def _ensure_scope_within_caller(
+    caller_key: ApiKey,
+    target_scope: Optional[Iterable[PermissionScope]],
+) -> None:
+    caller_scopes = _normalize_scopes(caller_key.scope)
+    if PermissionScope.ALL.value in caller_scopes:
+        return
+    requested_scopes = _normalize_scopes(target_scope)
+    if PermissionScope.ALL.value in requested_scopes or not (
+        requested_scopes <= caller_scopes
+    ):
+        raise ForbiddenException(message="API key cannot grant scopes beyond its own.")
+
+
+def _ensure_allowed_models_within_caller(
+    caller_key: ApiKey,
+    resulting_scope: Optional[Iterable[PermissionScope]],
+    target_allowed_models: Optional[List[str]],
+    *,
+    existing_allowed_models: Optional[List[str]] = None,
+    is_update: bool = False,
+) -> None:
+    if not _has_inference_scope(resulting_scope):
+        return
+
+    target_models = _normalize_allowed_models(target_allowed_models)
+    caller_models = _normalize_allowed_models(caller_key.allowed_model_names)
+
+    if not _has_inference_scope(caller_key.scope):
+        if not is_update:
+            raise ForbiddenException(
+                message="API key without inference scope cannot grant model access."
+            )
+        existing_models = _normalize_allowed_models(existing_allowed_models)
+        if existing_models is not None and (
+            target_models is None or not (target_models <= existing_models)
+        ):
+            raise ForbiddenException(
+                message=(
+                    "API key without inference scope cannot widen "
+                    "allowed_model_names."
+                )
+            )
+        return
+
+    if caller_models is not None and (
+        target_models is None or not (target_models <= caller_models)
+    ):
+        raise ForbiddenException(
+            message=(
+                "API key cannot grant model access beyond its own "
+                "allowed_model_names."
+            )
+        )
+
+
+def _ensure_caller_key_can_create(
+    caller_key: ApiKey,
+    key_in: ApiKeyCreate,
+    expires_at: Optional[datetime],
+) -> None:
+    """Enforce that an API-key caller cannot mint a key beyond its own bounds."""
+    _ensure_scope_within_caller(caller_key, key_in.scope)
+    _ensure_allowed_models_within_caller(
+        caller_key,
+        key_in.scope,
+        key_in.allowed_model_names,
+        is_update=False,
+    )
+    if caller_key.expires_at is not None:
+        caller_expiry = _as_utc(caller_key.expires_at)
+        if expires_at is None or _as_utc(expires_at) > caller_expiry:
+            raise ForbiddenException(
+                message=(
+                    "API key cannot create a key that expires later than "
+                    "or outlives itself."
+                )
+            )
+
+
+def _ensure_caller_key_can_update(
+    caller_key: ApiKey,
+    target_key: ApiKey,
+    resulting_scope: Optional[Iterable[PermissionScope]],
+    resulting_allowed_models: Optional[List[str]],
+    *,
+    scope_changed: bool,
+    models_changed: bool,
+    mutating_capabilities: bool,
+) -> None:
+    """Enforce that an API-key caller cannot widen any key beyond its own bounds."""
+    if mutating_capabilities and caller_key.expires_at is not None:
+        caller_expiry = _as_utc(caller_key.expires_at)
+        if (
+            target_key.expires_at is None
+            or _as_utc(target_key.expires_at) > caller_expiry
+        ):
+            raise ForbiddenException(
+                message=(
+                    "API key cannot modify permissions of a key that outlives "
+                    "itself."
+                )
+            )
+    if scope_changed:
+        _ensure_scope_within_caller(caller_key, resulting_scope)
+    if models_changed or scope_changed:
+        _ensure_allowed_models_within_caller(
+            caller_key,
+            resulting_scope,
+            resulting_allowed_models,
+            existing_allowed_models=target_key.allowed_model_names,
+            is_update=True,
+        )
+
+
+async def _lookup_class_value(session, class_id: Optional[int]) -> Optional[int]:
+    if class_id is None:
+        return None
+    cls = await RequestPriorityClass.one_by_id(session, class_id)
+    return cls.value if cls is not None else None
+
+
+async def _resolve_caller_priority_ceiling(
+    session,
+    caller_user: User,
+    caller_key: ApiKey,
+) -> Optional[int]:
+    """Return the calling API key's effective priority ceiling, or None if uncapped.
+
+    Matches ``resolve_request_priority``:
+    - ``FIXED`` ignores the key's class at runtime, so the key is not capped
+      below its owner.
+    - An explicit ``caller_key.request_priority_class_id`` caps the key at that
+      class, further bounded by ``caller_user``'s current class when lower.
+    - Under ``CEILING``, a key with ``request_priority_class_id=None`` runs at
+      ``min(REQUEST_PRIORITY_BASELINE, owner_class_value)`` when the owner has
+      a class.
+    - Under ``DECREASE_ONLY`` with ``request_priority_class_id=None``, the key
+      has no extra key-level cap beyond its owner's grant.
+    """
+    policy = (
+        caller_user.request_priority_policy
+        or RequestPriorityPolicyEnum.DECREASE_ONLY.value
+    )
+    if policy == RequestPriorityPolicyEnum.FIXED.value:
+        return None
+
+    owner_val = await _lookup_class_value(
+        session, caller_user.request_priority_class_id
+    )
+    if caller_key.request_priority_class_id is not None:
+        key_val = await _lookup_class_value(
+            session, caller_key.request_priority_class_id
+        )
+        if key_val is None:
+            raise ForbiddenException(
+                message="Calling API key request priority class is unavailable."
+            )
+        return min(key_val, owner_val) if owner_val is not None else key_val
+
+    if (
+        policy == RequestPriorityPolicyEnum.CEILING.value
+        and caller_user.request_priority_class_id is not None
+    ):
+        if owner_val is None:
+            raise ForbiddenException(
+                message="Calling user request priority class is unavailable."
+            )
+        if owner_val > REQUEST_PRIORITY_BASELINE:
+            return resolve_request_priority(None, owner_val, policy)
+
+    return None
+
+
+def _ensure_null_target_class_within_ceiling(
+    caller_ceiling: int,
+    target_policy: str,
+    target_owner_val: Optional[int],
+) -> None:
+    if target_policy == RequestPriorityPolicyEnum.CEILING.value:
+        effective = resolve_request_priority(None, target_owner_val, target_policy)
+        target_val = effective if effective is not None else REQUEST_PRIORITY_BASELINE
+        if not class_within_ceiling(target_val, caller_ceiling):
+            raise ForbiddenException(
+                message=(
+                    "API key cannot create or modify a key whose priority "
+                    f"({target_val}) exceeds its own ceiling ({caller_ceiling})."
+                )
+            )
+        return
+    if target_policy == RequestPriorityPolicyEnum.FIXED.value:
+        if target_owner_val is not None and not class_within_ceiling(
+            target_owner_val, caller_ceiling
+        ):
+            raise ForbiddenException(
+                message=(
+                    "API key cannot modify permissions of a key whose priority "
+                    f"({target_owner_val}) exceeds its own ceiling "
+                    f"({caller_ceiling})."
+                )
+            )
+        return
+    raise ForbiddenException(
+        message=(
+            "API key with a priority ceiling cannot create or modify a key "
+            "that inherits its owner's request priority class."
+        )
+    )
+
+
+async def _ensure_caller_key_class_within_ceiling(
+    session,
+    caller_user: User,
+    caller_key: ApiKey,
+    target_owner: Optional[User],
+    target_class_id: Optional[int],
+    *,
+    priority_changed: bool = True,
+) -> None:
+    """Enforce that a priority-capped API key cannot grant or widen a higher-priority key."""
+    caller_ceiling = await _resolve_caller_priority_ceiling(
+        session, caller_user, caller_key
+    )
+    if caller_ceiling is None:
+        return
+
+    target_policy = (
+        target_owner.request_priority_policy if target_owner else None
+    ) or RequestPriorityPolicyEnum.DECREASE_ONLY.value
+    target_owner_val = await _lookup_class_value(
+        session,
+        target_owner.request_priority_class_id if target_owner is not None else None,
+    )
+
+    if target_class_id is None:
+        _ensure_null_target_class_within_ceiling(
+            caller_ceiling, target_policy, target_owner_val
+        )
+        return
+
+    target_key_val = await _lookup_class_value(session, target_class_id)
+    if target_key_val is None:
+        raise ForbiddenException(
+            message="Target API key request priority class is unavailable."
+        )
+
+    if priority_changed:
+        target_val = target_key_val
+    else:
+        effective = resolve_request_priority(
+            target_key_val, target_owner_val, target_policy
+        )
+        target_val = effective if effective is not None else target_key_val
+
+    if not class_within_ceiling(target_val, caller_ceiling):
+        raise ForbiddenException(
+            message=(
+                "API key cannot grant or modify permissions for a key with "
+                f"priority ({target_val}) above its own ceiling ({caller_ceiling})."
+            )
+        )
 
 
 def _is_system_owned(api_key: ApiKey) -> bool:
@@ -233,9 +554,22 @@ async def get_api_keys(
 
 @router.post("", response_model=ApiKeyPublic)
 async def create_api_key(
-    session: SessionDep, ctx: TenantContextDep, key_in: ApiKeyCreate
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    key_in: ApiKeyCreate,
 ):
     user = ctx.user
+    current = datetime.now(timezone.utc)
+    expires_at = None
+    if key_in.expires_in and key_in.expires_in > 0:
+        expires_at = current + timedelta(seconds=key_in.expires_in)
+
+    caller_key: Optional[ApiKey] = getattr(request.state, "api_key", None)
+    if caller_key is not None:
+        _ensure_caller_key_can_create(caller_key, key_in, expires_at)
+    _validate_scope_and_allowed_models(key_in.scope, key_in.allowed_model_names)
+
     # Admin "All" mode (no Org context) creates an untenant-pinned key:
     # ``owner_principal_id`` stays NULL so ``_resolve_requested_principal_id``
     # falls through to user-based resolution on each request and admin
@@ -274,14 +608,18 @@ async def create_api_key(
             )
             raise AlreadyExistsException(message=message)
 
-    current = datetime.now(timezone.utc)
-    expires_at = None
-    if key_in.expires_in and key_in.expires_in > 0:
-        expires_at = current + timedelta(seconds=key_in.expires_in)
-
     class_id = await ensure_key_class_allowed(
         session, user, key_in.request_priority_class_id
     )
+    if caller_key is not None:
+        await _ensure_caller_key_class_within_ceiling(
+            session,
+            user,
+            caller_key,
+            user,
+            class_id,
+            priority_changed=True,
+        )
     hashed_secret_key = await asyncio.to_thread(get_secret_hash, secret_key)
     try:
         api_key = ApiKey(
@@ -350,6 +688,11 @@ async def delete_api_key(session: SessionDep, ctx: TenantContextDep, id: int):
         raise NotFoundException(message="Api key not found")
 
     try:
+        # The tombstone is written first and left uncommitted; the delete
+        # below commits both. A key is never removed without its identity
+        # being kept for the usage reports still in flight, nor kept for a
+        # key that is still there.
+        await DeletedApiKeyService(session).record([api_key])
         await APIKeyService(session).delete(api_key)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete api key: {e}")
@@ -357,18 +700,70 @@ async def delete_api_key(session: SessionDep, ctx: TenantContextDep, id: int):
 
 @router.put("/{id}", response_model=ApiKeyPublic)
 async def update_api_key(
-    session: SessionDep, ctx: TenantContextDep, id: int, key_in: ApiKeyUpdate
+    request: Request,
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    key_in: ApiKeyUpdate,
 ):
     api_key = await ApiKey.one_by_id(session, id, options=[selectinload(ApiKey.user)])
     user_name = api_key.user.name if api_key and api_key.user else None
     if not api_key or not _api_key_in_scope(api_key, ctx):
         raise NotFoundException(message="Api key not found")
     source = key_in.model_dump(exclude_unset=True)
+    resulting_scope = source.get("scope", api_key.scope)
+    resulting_allowed_models = (
+        source["allowed_model_names"]
+        if "allowed_model_names" in source
+        else api_key.allowed_model_names
+    )
+    resulting_class_id = (
+        source["request_priority_class_id"]
+        if "request_priority_class_id" in source
+        else api_key.request_priority_class_id
+    )
+
+    scope_changed = "scope" in source and _normalize_scopes(
+        source["scope"]
+    ) != _normalize_scopes(api_key.scope)
+    models_changed = "allowed_model_names" in source and _normalize_allowed_models(
+        source["allowed_model_names"]
+    ) != _normalize_allowed_models(api_key.allowed_model_names)
+    priority_changed = (
+        "request_priority_class_id" in source
+        and source["request_priority_class_id"] != api_key.request_priority_class_id
+    )
+    mutating_capabilities = scope_changed or models_changed or priority_changed
+
+    caller_key: Optional[ApiKey] = getattr(request.state, "api_key", None)
+    if caller_key is not None:
+        _ensure_caller_key_can_update(
+            caller_key,
+            api_key,
+            resulting_scope,
+            resulting_allowed_models,
+            scope_changed=scope_changed,
+            models_changed=models_changed,
+            mutating_capabilities=mutating_capabilities,
+        )
+    if scope_changed or models_changed:
+        _validate_scope_and_allowed_models(resulting_scope, resulting_allowed_models)
+
     # Whoever edits the key, the owner's grant is the ceiling (see
     # ``ensure_key_class_allowed``).
     if "request_priority_class_id" in source:
         source["request_priority_class_id"] = await ensure_key_class_allowed(
             session, api_key.user, source["request_priority_class_id"]
+        )
+        resulting_class_id = source["request_priority_class_id"]
+    if caller_key is not None and mutating_capabilities:
+        await _ensure_caller_key_class_within_ceiling(
+            session,
+            ctx.user,
+            caller_key,
+            api_key.user,
+            resulting_class_id,
+            priority_changed=priority_changed,
         )
     try:
         await APIKeyService(session).update(

@@ -845,6 +845,23 @@ def get_pd_modes() -> List[PDMode]:
     return load_pd_mode_catalog().modes
 
 
+def get_public_pd_modes() -> List[PDMode]:
+    """Return catalog modes using each mode's default P/D recipe router."""
+    catalog = load_pd_mode_catalog()
+    result: List[PDMode] = []
+    for mode in catalog.modes:
+        default_pd = next(
+            (
+                recipe
+                for recipe in catalog.recipes.get(mode.name, [])
+                if recipe.topology == "pd" and recipe.default
+            ),
+            None,
+        )
+        result.append(default_pd.mode_spec if default_pd is not None else mode)
+    return result
+
+
 def get_pd_mode(name: str) -> Optional[PDMode]:
     return load_pd_mode_catalog().mode(name)
 
@@ -855,9 +872,16 @@ def pd_mode_for_model(model) -> Optional[PDMode]:
     if frozen is not None:
         return frozen
     disaggregation = getattr(model, "disaggregation", None)
-    return (
-        get_pd_mode(disaggregation.mode.value) if disaggregation is not None else None
+    if disaggregation is None:
+        return None
+    mode = (
+        disaggregation.get("mode")
+        if isinstance(disaggregation, dict)
+        else getattr(disaggregation, "mode", None)
     )
+    if mode is None:
+        return None
+    return get_pd_mode(mode.value if hasattr(mode, "value") else str(mode))
 
 
 def get_kv_leases() -> Dict[str, PDKVLease]:

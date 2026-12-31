@@ -1640,6 +1640,18 @@ def test_managed_backend_reads_current_configuration_before_preparation(managed,
         (
             "gpustack/runner:cuda12.8-vllm0.10.2",
             None,
+            "quay.nju.edu.cn/gpustack/runner:cuda12.8-vllm0.10.2",
+            "quay.nju.edu.cn",
+        ),
+        (
+            "quay.io/gpustack/runtime:pause",
+            None,
+            "quay.io/gpustack/runtime:pause",
+            "quay.nju.edu.cn",
+        ),
+        (
+            "gpustack/runner:cuda12.8-vllm0.10.2",
+            None,
             "quay.io/gpustack/runner:cuda12.8-vllm0.10.2",
             "quay.io",
         ),
@@ -1647,7 +1659,7 @@ def test_managed_backend_reads_current_configuration_before_preparation(managed,
             "lmsysorg/sglang:v0.5.5",
             "",
             "lmsysorg/sglang:v0.5.5",
-            None,
+            "quay.nju.edu.cn",
         ),
     ],
 )
@@ -6443,6 +6455,66 @@ def test_explicit_sglang_runner_uses_catalog_router(
     assert model.backend_parameters == ['--dp-size=2', f'--policy={policy}']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit_image', [True, False])
+@pytest.mark.parametrize('command_ranks', [True, False])
+async def test_independent_sglang_uses_selected_runner_for_routing(
+    config, monkeypatch, explicit_image, command_ranks
+):
+    from unittest.mock import AsyncMock
+    from gpustack.routes.models import _validate_sglang_smg_policy
+    from gpustack.scheduler import evaluator
+    from gpustack.utils import network
+    from gpustack.worker.serve_manager import ServeManager
+    from tests.server.test_sync_replicas_roles import _run as sync_replicas
+
+    backend = _sglang_launch_backend(config, monkeypatch)
+    model, mi = backend._model, backend._model_instance
+    model.backend, model.backend_version = 'vendor-sglang', 'release'
+    image = 'gpustack/runner:cuda13.0-sglang1.0.0'
+    model.image_name = image if explicit_image else None
+    model.backend_parameters = ['--dp-rank-policy=round_robin']
+    if not command_ranks:
+        model.backend_parameters.append('--dp-size=2')
+    definition = InferenceBackend(
+        backend_name=model.backend,
+        backend_family=BackendEnum.SGLANG,
+        version_configs=VersionConfigDict(
+            root={
+                'release': VersionConfig(
+                    image_name='private/other' if explicit_image else image,
+                    run_command='--model-path {{model_path}}'
+                    + (' --dp-size=2' if command_ranks else ''),
+                )
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, 'load_backend_definition', AsyncMock(return_value=definition)
+    )
+    monkeypatch.setattr(network, 'is_port_available', lambda *args, **kwargs: True)
+    backend.inference_backend = definition
+    backend._backend_family = BackendEnum.SGLANG
+    session = AsyncMock()
+    template = await evaluator._load_launch_template(session, model)
+    _validate_sglang_smg_policy(
+        model, backend_family=BackendEnum.SGLANG, launch_template=template
+    )
+    [replica] = (await sync_replicas(model, [])).created
+    mi.distributed_servers = replica.distributed_servers
+    assert mi.distributed_servers.sglang_routing_plan.router == 'native'
+    mi.gpu_indexes = [0, 1]
+    ServeManager._select_sglang_ports(mi, model, set(), '40000-40063')
+    assert '_sglang_smg_metrics' not in mi.named_ports
+    backend._start()
+    (engine, _), (_, router) = backend._workload_plan_callback.call_args.args
+    assert engine.component.dp_size == 2 and engine.component.router_version == '0.1.0'
+    assert router.containers[0].execution.command == ['sgl-router']
+    assert router.containers[0].image == image
+    assert model.backend == 'vendor-sglang' and model.backend_version == 'release'
+    assert model.image_name == (image if explicit_image else None)
+
+
 def test_explicit_sglang_runner_requires_consistent_platform_metadata(monkeypatch):
     from gpustack.utils import model_instance_workers as workers
 
@@ -7523,6 +7595,20 @@ def _set_sglang_pipeline_workers(backend, local_width, nodes):
     backend._get_selected_gpu_devices = lambda: [
         types.SimpleNamespace(index=i, vendor="NVIDIA") for i in instance.gpu_indexes
     ]
+
+
+@pytest.mark.parametrize('count', [1, 14])
+def test_unmanaged_sglang_checks_dpa_in_entrypoint(count):
+    backend = _sglang_command_contract_backend('--model-path "{{model_path}}"')
+    _set_sglang_pipeline_workers(backend, 1, 2)
+    backend._model.image_name = 'vendor/sglang:latest'
+    backend._model_instance.named_ports['_sglang_connecting'].count = count
+    entrypoint = ['sglang', 'serve', '--attn-dp-size=2']
+    if count == 1:
+        with pytest.raises(ValueError, match='14 ports'):
+            backend._build_command_args(40000, True, True, entrypoint=entrypoint)
+    else:
+        backend._build_command_args(40000, True, True, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("command_source", ["model", "version", "family-default"])

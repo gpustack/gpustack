@@ -45,8 +45,9 @@ from gpustack.schemas.common import (
     PaginatedList,
     UTCDateTime,
     pydantic_column_type,
+    str_enum_column_type,
 )
-from gpustack.schemas.pd_modes import PDMode
+from gpustack.schemas.pd_modes import PDMode, PDRouterMembershipUpdateEnum
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.links import (
     ModelInstanceDraftModelFileLink,
@@ -54,7 +55,7 @@ from gpustack.schemas.links import (
 )
 from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
-from gpustack.utils.command import find_parameter, find_bool_parameter
+from gpustack.utils.command import SGLangPDLaunch, find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
@@ -1249,6 +1250,18 @@ def canonicalize_changed_role_backends(
     return canonical_roles
 
 
+class SGLangRoutingPlan(BaseModel):
+    """Routing dimensions fixed before an ordinary Engine is placed."""
+
+    ranks: PositiveInt
+    attention: bool
+    router: Optional[Literal["native", "legacy", "auto"]]
+
+    @property
+    def native_router(self) -> Optional[bool]:
+        return None if self.router == "auto" else self.router == "native"
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1295,6 +1308,8 @@ class ModelSpecBase(SQLModel, ModelSource):
     # Keep them out of model.env, which also controls resource overrides.
     _vllm_command_env: Optional[Dict[str, str]] = PrivateAttr(default=None)
     _vllm_entrypoint_args: Optional[List[str]] = PrivateAttr(default=None)
+    _sglang_routing_plan: Optional[SGLangRoutingPlan] = PrivateAttr(default=None)
+    _sglang_pd_launch: Optional[SGLangPDLaunch] = PrivateAttr(default=None)
 
     # Whether this deployment's inference server implements the Anthropic
     # Messages API itself, letting the gateway forward an inbound /v1/messages
@@ -1477,15 +1492,15 @@ class Model(ModelBase, BaseModelMixin, table=True):
     # One writer only: `sync_model_status` computes all five from a single
     # scan of the model's instances, in one transaction behind one change
     # gate. There is no second owner.
-    # String, not sa.Enum — following CacheService.state. A bare
-    # `Optional[ModelStateEnum]` maps to `sa.Enum(name="modelstateenum")`, and
-    # that breaks twice over: asyncpg then renders `$1::modelstateenum` on
-    # every read and write, against a column the migration created as VARCHAR;
-    # and sa.Enum persists member *names*, so the row would hold "RUNNING"
-    # while the API, the enum's own value and the `?state=` filter all say
-    # "running".
+    # Non-native VARCHAR-backed Enum, storing `.value` strings ("running",
+    # "partial", ...) with no DB enum type or CHECK constraint, so asyncpg
+    # never emits `$1::modelstateenum` casts against a VARCHAR column and ORM
+    # loads hydrate back as `ModelStateEnum` members.
     state: Optional[ModelStateEnum] = Field(
-        default=None, sa_column=Column(String(length=64), nullable=True)
+        default=None,
+        sa_column=Column(
+            str_enum_column_type(ModelStateEnum, length=64), nullable=True
+        ),
     )
     state_message: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
@@ -1699,6 +1714,7 @@ class PDPlanSummary(BaseModel):
     mode: str
     topology: str
     router: str
+    membership_update: Optional[PDRouterMembershipUpdateEnum] = None
     features: List[str] = PydanticField(default_factory=list)
     roles: Dict[str, PDPlanRoleSummary]
 
@@ -1741,6 +1757,7 @@ class ModelPublic(
     )
     pd_revision_status: Optional[PDRevisionStatus] = None
     pd_running_plan: Optional[PDPlanSummary] = None
+    pd_membership_update: Optional[PDRouterMembershipUpdateEnum] = None
 
     @field_validator("categories", mode="before")
     @classmethod
@@ -1989,17 +2006,20 @@ def member_worker_ids(entry) -> List[int]:
 
 
 def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
-    """Whether this role should be placed without claiming any GPU.
+    """Whether this service should be placed without claiming any GPU.
 
-    The router is a proxy that forwards requests to
-    the members that hold the weights and loads none itself — so this is a
-    property of what the role *is*, and the answer cannot depend on anyone
-    remembering to tick anything. That holds for a router the user brings
-    themselves (image *and* command) too: the only sizing available is
-    `estimate_model_vram`, which returns the model's weights, so giving any
-    router a card would book a proxy at the whole model — leaving it
-    unschedulable beside the prefill and decode it serves.
+    Routers and KV Conductors load no model weights. Standalone non-model
+    workloads explicitly opt into the same accelerator-free placement.
     """
+    from gpustack.utils.model_env import non_model_workload_enabled
+
+    if (
+        role_name is None
+        and not getattr(model, "roles", None)
+        and getattr(model, "disaggregation", None) is None
+        and non_model_workload_enabled(model)
+    ):
+        return True
     if role_name == RoleNameEnum.KV_CONDUCTOR:
         return True
     role = find_role(model, role_name)
@@ -2009,14 +2029,17 @@ def role_takes_no_accelerator(model, role_name: Optional[str]) -> bool:
 
 
 def role_container_resources(model, role_name: Optional[str]) -> RoleResources:
-    """CPU and memory for a role that claims no accelerator.
+    """Container CPU and memory for a service that claims no accelerator.
 
-    Returns the declared values where given and the role's defaults otherwise, so
-    a caller never has to know whether the deployment said anything. Callers
-    that also handle accelerator-bearing roles must gate on
-    `role_takes_no_accelerator` first: this returns the floor for any role
-    name, and applying it to prefill would override what sizing computed.
+    Non-model workloads default RAM to 2 GiB and declare CPU only when configured.
+    Routers and KV Conductors use their role-specific defaults. Callers that also
+    handle accelerator-bearing roles must gate on `role_takes_no_accelerator`
+    first to avoid overriding their computed resources.
     """
+    if role_name is None and role_takes_no_accelerator(model, role_name):
+        from gpustack.utils.model_resources import non_model_workload_resources
+
+        return non_model_workload_resources(model)
     role = find_role(model, role_name)
     declared = role.resources if role else None
     if role_name == RoleNameEnum.KV_CONDUCTOR:
@@ -2205,6 +2228,27 @@ class ComputedResourceClaim(BaseModel):
     """CPU reserved by a PD Router on its assigned Worker."""
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
+    cpu: Optional[float] = None
+    non_model_workload: Optional[bool] = None
+    """True declares container CPU and uses ram as its memory limit;
+    False records ordinary deployment resources without adding container limits;
+    None keeps compatibility for placements without a recorded mode.
+    """
+    gpu_type_selector: Optional[GPUTypeSelector] = None
+
+
+def instance_gpu_type_selector(
+    instance: "ModelInstance", model: ModelSpecBase
+) -> Optional[GPUTypeSelector]:
+    """Read the GPU resource shape from placement, with a legacy model fallback."""
+    claim = getattr(instance, "computed_resource_claim", None)
+    if (
+        getattr(instance, "role", None) is None
+        and claim is not None
+        and claim.non_model_workload is not None
+    ):
+        return None if claim.non_model_workload else claim.gpu_type_selector
+    return getattr(model, "gpu_type_selector", None)
 
 
 class ModelInstanceSubordinateWorker(BaseModel):
@@ -2613,6 +2657,13 @@ class DistributedServers(BaseModel):
     )
     workloads: Optional[List[ModelInstanceWorkload]] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
+    )
+    # Only the resolved dimensions cross the Worker boundary. Version commands
+    # can contain private environment values and can change after placement.
+    sglang_routing_plan: Optional[SGLangRoutingPlan] = PydanticField(
+        default=None,
+        exclude_if=lambda value: value is None,
+        json_schema_extra={"readOnly": True},
     )
     # There is one SMG per instance. Its create claim survives Worker restarts,
     # including loss of the runtime response before the first RUNNING report.
@@ -3370,6 +3421,14 @@ def get_engine_version(
         role_backend_field(role, "backend_version", model.backend_version)
         if role is not None
         else model.backend_version
+    )
+
+
+def is_frozen_pd_role(model: ModelSpecBase, role: Optional[str]) -> bool:
+    """A saved role owns its launch inputs even when its entrypoint is empty."""
+    return role is not None and (
+        getattr(model, "_frozen_pd_mode", None) is not None
+        or role in getattr(model, "_frozen_pd_entrypoints", {})
     )
 
 

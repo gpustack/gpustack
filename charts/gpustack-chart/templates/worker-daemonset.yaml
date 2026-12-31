@@ -90,7 +90,7 @@ spec:
     metadata:
       labels:
         app: {{ $w.dsName }}
-        {{- if $.Values.logging.endpoint }}
+        {{- if or $.Values.logging.endpoint $.Values.logging.managedExport }}
         gpustack.ai/log-release: {{ $.Release.Name | quote }}
         gpustack.ai/log-source: application
         {{- end }}
@@ -181,6 +181,29 @@ spec:
               value: "all"
             - name: NVIDIA_MIG_MONITOR_DEVICES
               value: "all"
+            {{- end }}
+            {{- if eq $w.runtime "ascend" }}
+            {{- /*
+              The Ascend container runtime injects the driver and the UB
+              user-space libraries (liburma, on the 950 generation) only into
+              a pod that names its devices; without this variable it injects
+              nothing at all. It accepts integers and a-b ranges only, so
+              "all" aborts container creation. One id activates detection of
+              every NPU because DCMI enumerates through the manager device.
+            */}}
+            - name: ASCEND_VISIBLE_DEVICES
+              value: "0"
+            {{- /*
+              Mirrored deployment fills every env name this pod carries into
+              the model pods it deploys, and a device-selection variable
+              would pin a class-carrying model pod to device 0 instead of the
+              scheduler's allocation. The pod env replaces the image's
+              ignore list, so it restates the MIG declarations the image
+              filters: envFrom can carry them onto any vendor's worker, and
+              a replaced list would let them mirror again.
+            */}}
+            - name: GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS
+              value: "ASCEND_VISIBLE_DEVICES;NVIDIA_MIG_CONFIG_DEVICES;NVIDIA_MIG_MONITOR_DEVICES"
             {{- end }}
             {{- with (include "gpustack.observabilityEnv" (merge (dict "isWorker" true) $) | trim) }}
             {{- . | nindent 12 }}

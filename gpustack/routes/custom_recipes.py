@@ -14,10 +14,10 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_org_owned_writable,
     bypass_tenant_filter,
-    cluster_visibility_conditions,
+    cluster_scoped_system,
+    tenant_list_conditions,
     validate_owner_principal,
 )
-from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.custom_recipes import (
     CustomRecipe,
     CustomRecipeImportRequest,
@@ -87,29 +87,35 @@ def _active_owner(ctx: TenantContext) -> Optional[int]:
 
 
 async def _visible_workers(session, ctx: TenantContext) -> List[Worker]:
-    """The workers of every cluster the caller sees."""
-    workers = await cluster_workers(session)
-    if bypass_tenant_filter(ctx):
-        return workers
-    clusters = await Cluster.all_by_fields(
-        session, {}, extra_conditions=cluster_visibility_conditions(ctx, Cluster)
+    """The workers owned by the caller's active Org, or all eligible workers
+    for an unscoped platform admin. Shared-cluster visibility alone does not
+    grant access to probe another tenant's workers."""
+    if (
+        not bypass_tenant_filter(ctx)
+        and not cluster_scoped_system(ctx)
+        and ctx.current_principal_id is None
+    ):
+        return []
+    return await cluster_workers(
+        session, extra_conditions=tenant_list_conditions(ctx, Worker)
     )
-    visible = {cluster.id for cluster in clusters}
-    return [worker for worker in workers if worker.cluster_id in visible]
 
 
 async def _stored(
     session, ctx: TenantContext, recipe_in: CustomRecipeIn, label: str = ""
 ) -> dict:
-    # A checkpoint's local path may be on any worker of a cluster the caller
-    # sees; it is named on the checkpoint or by a configuration deploying
-    # from it.
+    # A checkpoint's local path may be on a worker owned by the caller's Org;
+    # it is named on the checkpoint or by a configuration deploying from it.
     local = any(m.local_path for m in recipe_in.models) or any(
         v.source == SourceEnum.LOCAL_PATH for v in recipe_in.variants
     )
     workers = await _visible_workers(session, ctx) if local else []
     try:
-        recipe = await prepare_custom_recipe(recipe_in, workers)
+        recipe = await prepare_custom_recipe(
+            recipe_in,
+            workers,
+            allow_server_local_path=ctx.is_platform_admin,
+        )
     except ValueError as e:
         raise BadRequestException(message=f"{label}{e}")
     return recipe.model_dump(mode="json", exclude_defaults=True)

@@ -530,3 +530,62 @@ async def test_build_xlsx_closes_cleanly_when_cancelled_mid_write():
     assert ticks == 5
     # A late-starting batch write after close is a safe no-op.
     assert real_write_rows(captured_writer[0], None, 1, [[99]], None, None) == 1
+
+
+@pytest.mark.asyncio
+async def test_sheet_name_truncation_strips_exposed_trailing_apostrophe():
+    payload = await build_xlsx(
+        [
+            ("a" * 30 + "'s Usage", ["A"], _rows([["x"]])),
+            ("'" + "a" * 30 + "'b", ["A"], _rows([["y"]])),
+        ]
+    )
+
+    names = _workbook_names(payload)
+    assert names == ["a" * 30, "a" * 29 + "_2"]
+
+
+@pytest.mark.asyncio
+async def test_sheet_names_with_supplementary_unicode_respect_utf16_limit():
+    emoji_name = "📊 " + "a" * 30
+    dup_emoji = "📊 " + "a" * 28
+    payload = await build_xlsx(
+        [
+            (emoji_name, ["A"], _rows([["x"]])),
+            (dup_emoji, ["A"], _rows([["y"]])),
+            (dup_emoji, ["A"], _rows([["z"]])),
+        ]
+    )
+
+    names = _workbook_names(payload)
+    assert len(names) == 3 and len(set(names)) == 3
+    assert all(len(name.encode("utf-16-le")) // 2 <= 31 for name in names)
+
+
+@pytest.mark.asyncio
+async def test_sheet_name_control_characters_do_not_corrupt_workbook_xml():
+    import xml.etree.ElementTree as ET
+
+    payload = await build_xlsx([("GPU\x00Usage\x1fTab", ["A"], _rows([["x"]]))])
+    xml_bytes = zipfile.ZipFile(io.BytesIO(payload)).read("xl/workbook.xml")
+    root = ET.fromstring(xml_bytes)
+    titles = [el.attrib["name"] for el in root.iter() if el.tag.endswith("sheet")]
+    assert titles == ["GPU_Usage_Tab"]
+
+
+@pytest.mark.asyncio
+async def test_build_xlsx_closes_row_stream_on_early_sheet_setup_error():
+    closed = False
+
+    async def source():
+        nonlocal closed
+        try:
+            yield ["row1"]
+            yield ["row2"]
+        finally:
+            closed = True
+
+    with pytest.raises(TypeError):
+        await build_xlsx([("Sheet", [None], source())])
+
+    assert closed is True

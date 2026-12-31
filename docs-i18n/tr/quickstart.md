@@ -26,9 +26,9 @@ sudo docker run -d --name gpustack \
     gpustack/gpustack
 ```
 
-??? Note "Alternatif: Quay Container Registry Mirror'ı kullanın"
+??? Note "Quay aynasından kurulum"
 
-    Docker Hub'dan görüntü alamıyorsanız veya indirme işlemi çok yavaşsa kayıt defterinizi `quay.io`'e yönlendirerek Quay Container Registry aynamızı kullanabilirsiniz:
+    Çin ana karasında Docker Hub’a erişemiyorsanız veya indirme yavaşsa sunucu imajını [Nanjing Üniversitesinin Quay aynasından](https://sci.nju.edu.cn/9e/05/c30384a564741/page.htm) çekebilirsiniz.
 
     ```bash
     sudo docker run -d --name gpustack \
@@ -36,8 +36,8 @@ sudo docker run -d --name gpustack \
         --stop-timeout 60 \
         -p 80:80 \
         --volume gpustack-data:/var/lib/gpustack \
-        quay.io/gpustack/gpustack \
-        --system-default-container-registry quay.io
+        quay.nju.edu.cn/gpustack/gpustack \
+        --system-default-container-registry quay.nju.edu.cn
     ```
 
 GPUStack başlangıç günlüklerini kontrol edin:

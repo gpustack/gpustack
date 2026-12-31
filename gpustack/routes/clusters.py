@@ -50,6 +50,7 @@ from gpustack.server.cluster_load import (
     populate_clusters_summary_and_load,
 )
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_request import get_worker_http_clients, stream_to_worker
 from gpustack.schemas.clusters import (
@@ -688,7 +689,7 @@ def _shuihua_pull_decision(
             f"which {ClusterProvider.Shuihua.value} instances cannot reach.",
         )
 
-    registry = cluster_registry or cfg.system_default_container_registry
+    registry = cluster_registry or effective_registry(cfg)
     source = "system_default_container_registry"
     return (
         registry,
@@ -1409,7 +1410,9 @@ def get_registration_from_cluster(
         token=cluster.registration_token,
         server_url=server_url,
         image=get_cluster_image_name(
-            cluster.worker_config, cluster.system_default_container_registry
+            cluster.worker_config,
+            cluster.system_default_container_registry,
+            effective_registry,
         ),  # Default image, can be customized
         env=env,
         args=[],
@@ -1497,7 +1500,7 @@ async def get_cluster_manifests(
         "cpu_worker_enabled": not disable_cpu_worker,
         "k8s_options": k8s_options,
         "system_default_container_registry": cluster.system_default_container_registry
-        or cfg.system_default_container_registry,
+        or effective_registry(cfg),
     }
     if worker_config:
         if worker_config.worker_port is not None:

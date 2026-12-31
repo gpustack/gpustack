@@ -1,12 +1,15 @@
+import asyncio
+from dataclasses import dataclass
+import json
 import logging
-import math
-from typing import Any, List, Set, Tuple, Optional, Dict
+from typing import Any, List, Sequence, Set, Tuple, Optional, Dict
 
 import yaml
 from fastapi import APIRouter, Body
 from gpustack_runner.runner import ServiceVersionedRunner
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, StatementError
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.responses import StreamingResponse
 
@@ -26,6 +29,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     bypass_tenant_filter,
     cluster_scoped_system,
+    tenant_cache_scope,
     tenant_list_conditions,
     validate_owner_principal,
 )
@@ -72,6 +76,12 @@ from gpustack.schemas.inference_backend_source import (
     InferenceBackendSource,
     compute_disappearing_backend_versions,
     normalize_backend_yaml,
+)
+from gpustack.server.cache import is_distributed_cache_enabled
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
+    session_dialect_name,
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
@@ -457,8 +467,162 @@ def _resolve_default_version(
     return backend.default_version
 
 
+_WORKER_GPU_INVENTORY_CACHE_TTL_SECONDS = 5.0
+_WORKER_GPU_INVENTORY_LARGE_FLEET_TTL_SECONDS = 30.0
+_WORKER_GPU_INVENTORY_HA_LARGE_FLEET_TTL_SECONDS = 10.0
+_WORKER_GPU_INVENTORY_LARGE_FLEET_THRESHOLD = 500
+_WORKER_GPU_INVENTORY_CACHE_THRESHOLD = 100
+
+
+@dataclass
+class _WorkerGPUInventory:
+    gpu_types: Optional[Set[str]]
+    raw_gpu_types: Set[str]
+    query_conditions: Set[Tuple[Optional[str], Optional[str]]]
+    worker_count: int = 0
+
+
+def _worker_gpu_inventory_ttl(inventory: _WorkerGPUInventory) -> float:
+    if inventory.worker_count >= _WORKER_GPU_INVENTORY_LARGE_FLEET_THRESHOLD:
+        return (
+            _WORKER_GPU_INVENTORY_HA_LARGE_FLEET_TTL_SECONDS
+            if is_distributed_cache_enabled()
+            else _WORKER_GPU_INVENTORY_LARGE_FLEET_TTL_SECONDS
+        )
+    return _WORKER_GPU_INVENTORY_CACHE_TTL_SECONDS
+
+
+_WORKER_GPU_INVENTORY_STORE: WorkerDerivedCache[
+    Tuple[Any, ...], _WorkerGPUInventory
+] = WorkerDerivedCache(ttl=_worker_gpu_inventory_ttl)
+_WORKER_GPU_INVENTORY_TTL_CACHE = _WORKER_GPU_INVENTORY_STORE.entries
+
+
+def invalidate_worker_gpu_inventory_cache() -> None:
+    _WORKER_GPU_INVENTORY_STORE.invalidate()
+
+
+def _decode_raw_status(raw_status: Any) -> Any:
+    if not raw_status:
+        return None
+    if isinstance(raw_status, str):
+        try:
+            parsed = json.loads(raw_status)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return raw_status
+
+
+def _status_field(obj: Any, field: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(field)
+    return getattr(obj, field, None)
+
+
+def _parse_raw_worker_gpu_inventory(
+    rows: Sequence[Tuple[Any, Any]],
+) -> _WorkerGPUInventory:
+    if not rows:
+        return _WorkerGPUInventory(
+            gpu_types=None, raw_gpu_types=set(), query_conditions=set()
+        )
+
+    has_reported_inventory = False
+    gpu_types: Set[str] = set()
+    raw_gpu_types: Set[str] = set()
+    query_conditions: Set[Tuple[Optional[str], Optional[str]]] = set()
+    ascend_value = ManufacturerEnum.ASCEND.value
+
+    for state, raw_status in rows:
+        status = _decode_raw_status(raw_status)
+        if status is None:
+            continue
+        devices = _status_field(status, "gpu_devices")
+        if devices is None:
+            continue
+        if isinstance(devices, list) and devices:
+            for gpu in devices:
+                if gpu is None:
+                    continue
+                raw_type = _status_field(gpu, "type")
+                raw_gpu_types.add(raw_type)
+                normalized = (raw_type or "").strip().lower()
+                if normalized:
+                    has_reported_inventory = True
+                    gpu_types.add(normalized)
+                variant = None
+                vendor = _status_field(gpu, "vendor")
+                arch_family = _status_field(gpu, "arch_family")
+                if (
+                    vendor == ManufacturerEnum.ASCEND or vendor == ascend_value
+                ) and arch_family:
+                    cann_variant = get_ascend_cann_variant(arch_family)
+                    variant = cann_variant.lower() if cann_variant else None
+                query_conditions.add((raw_type, variant))
+            continue
+
+        if isinstance(state, WorkerStateEnum) and state.is_provisioning:
+            continue
+        cpu_total = _status_field(_status_field(status, "cpu"), "total") or 0
+        mem_total = _status_field(_status_field(status, "memory"), "total") or 0
+        if cpu_total > 0 or mem_total > 0:
+            has_reported_inventory = True
+
+    return _WorkerGPUInventory(
+        gpu_types=gpu_types if has_reported_inventory else None,
+        raw_gpu_types=raw_gpu_types,
+        query_conditions=query_conditions,
+        worker_count=len(rows),
+    )
+
+
+async def _load_worker_gpu_inventory(
+    session: AsyncSession,
+    worker_fields: Dict[str, Any],
+    worker_conditions: Sequence[Any],
+    cache_key: Tuple[Any, ...],
+) -> Optional[_WorkerGPUInventory]:
+    if not session_dialect_name(session):
+        return None
+
+    async def _load() -> Tuple[_WorkerGPUInventory, bool]:
+        stmt = select(Worker.id, Worker.updated_at, Worker.state)
+        for field_name, field_value in worker_fields.items():
+            col_attr = getattr(Worker, field_name)
+            if field_value is None:
+                stmt = stmt.where(col_attr.is_(None))
+            else:
+                stmt = stmt.where(col_attr == field_value)
+        if worker_conditions:
+            stmt = stmt.where(*worker_conditions)
+        res = await session.exec(stmt.execution_options(autoflush=False))
+        light_rows = list(res.all()) if res is not None else []
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        rows = [(row[2], statuses_by_id.get(row[0])) for row in light_rows]
+        if len(rows) > _WORKER_GPU_INVENTORY_CACHE_THRESHOLD:
+            inventory = await asyncio.to_thread(_parse_raw_worker_gpu_inventory, rows)
+            return inventory, True
+        return _parse_raw_worker_gpu_inventory(rows), False
+
+    return await _WORKER_GPU_INVENTORY_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+    )
+
+
 def merge_list_runners(  # noqa: C901
-    backend_name: str, workers: List[Worker], overrides: List[RunnerOverrideEntry]
+    backend_name: str,
+    workers: List[Worker],
+    overrides: List[RunnerOverrideEntry],
+    query_conditions: Optional[Set[Tuple[Optional[str], Optional[str]]]] = None,
 ) -> Tuple[Dict[str, List[ServiceVersionedRunner]], VersionConfigDict, Optional[str]]:
     """
     Merge runner versions and configs from multiple workers.
@@ -470,6 +634,7 @@ def merge_list_runners(  # noqa: C901
         backend_name: The name of the backend service
         workers: List of workers to extract GPU information from
         overrides: Runner override rows to fill-gap merge with the packaged catalog
+        query_conditions: Optional pre-extracted ``(gpu_type, variant)`` tuples
 
     Returns:
         A tuple containing:
@@ -478,18 +643,19 @@ def merge_list_runners(  # noqa: C901
         - Optional[str]: Default version (from first query)
     """
     # Collect unique query conditions from all workers
-    query_conditions = set()
-    for worker in workers:
-        if worker.status and worker.status.gpu_devices:
-            for gpu in worker.status.gpu_devices:
-                # Extract variant for Ascend GPUs. An unmapped SoC yields
-                # None, which queries without a variant.
-                variant = None
-                if gpu.vendor == ManufacturerEnum.ASCEND and gpu.arch_family:
-                    cann_variant = get_ascend_cann_variant(gpu.arch_family)
-                    variant = cann_variant.lower() if cann_variant else None
+    if query_conditions is None:
+        query_conditions = set()
+        for worker in workers:
+            if worker.status and worker.status.gpu_devices:
+                for gpu in worker.status.gpu_devices:
+                    # Extract variant for Ascend GPUs. An unmapped SoC yields
+                    # None, which queries without a variant.
+                    variant = None
+                    if gpu.vendor == ManufacturerEnum.ASCEND and gpu.arch_family:
+                        cann_variant = get_ascend_cann_variant(gpu.arch_family)
+                        variant = cann_variant.lower() if cann_variant else None
 
-                query_conditions.add((gpu.type, variant))
+                    query_conditions.add((gpu.type, variant))
 
     merged_runner_versions: Dict[str, List[ServiceVersionedRunner]] = {}
     merged_version_configs = VersionConfigDict()
@@ -591,8 +757,20 @@ async def list_backend_configs(  # noqa: C901
 
     # Process all backends from database (includes both built-in and custom backends)
     try:
-        workers = await Worker.all_by_fields(
-            session, worker_fields, extra_conditions=worker_conditions
+        cache_scope = (
+            "list",
+            cluster_id if (cluster_id and cluster_id > 0) else None,
+            tenant_cache_scope(ctx),
+        )
+        inventory = await _load_worker_gpu_inventory(
+            session, worker_fields, worker_conditions, cache_scope
+        )
+        workers = (
+            []
+            if inventory is not None
+            else await Worker.all_by_fields(
+                session, worker_fields, extra_conditions=worker_conditions
+            )
         )
 
         overrides = await RunnerOverrideEntry.all(session)
@@ -627,7 +805,14 @@ async def list_backend_configs(  # noqa: C901
                 grouped[backend.backend_name] = merge_backend_definitions(
                     platform, owner
                 )
-        worker_gpu_types = _collect_worker_gpu_types(workers)
+        worker_gpu_types = (
+            inventory.gpu_types
+            if inventory is not None
+            else _collect_worker_gpu_types(workers)
+        )
+        runner_query_conditions = (
+            inventory.query_conditions if inventory is not None else None
+        )
 
         for backend in grouped.values():
             if (
@@ -662,7 +847,10 @@ async def list_backend_configs(  # noqa: C901
             if backend.is_built_in:
                 # For built-in backends, add runner versions and use special show name
                 runner_versions, version_configs, default_version = merge_list_runners(
-                    backend.backend_name, workers, overrides
+                    backend.backend_name,
+                    workers,
+                    overrides,
+                    query_conditions=runner_query_conditions,
                 )
                 # Merge runner versions with existing versions, excluding any
                 # version key whose configured override was rejected above
@@ -1074,13 +1262,18 @@ async def get_inference_backends(  # noqa: C901
         )
 
         # Get worker GPU information for framework sorting
-        workers = await Worker.all(session)
-
-    framework_list = set()
-    for worker in workers:
-        if worker.status and worker.status.gpu_devices:
-            for gpu in worker.status.gpu_devices:
-                framework_list.add(gpu.type)
+        inventory = await _load_worker_gpu_inventory(
+            session, {"deleted_at": None}, (), ("all",)
+        )
+        if inventory is not None:
+            framework_list = set(inventory.raw_gpu_types)
+        else:
+            workers = await Worker.all(session)
+            framework_list = set()
+            for worker in workers:
+                if worker.status and worker.status.gpu_devices:
+                    for gpu in worker.status.gpu_devices:
+                        framework_list.add(gpu.type)
 
     # Single-pass filtering and transformation pipeline:
     # 1. Framework sorting (data transformation)
@@ -1168,7 +1361,7 @@ async def get_inference_backends(  # noqa: C901
         start_idx = (params.page - 1) * params.perPage
         end_idx = start_idx + params.perPage
         paginated_backends = filter_backends[start_idx:end_idx]
-        total_page = max(math.ceil(total / params.perPage), 1)
+        total_page = max((total + params.perPage - 1) // params.perPage, 1)
 
     pagination = Pagination(
         page=params.page,
@@ -1447,7 +1640,11 @@ async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
     for _ in range(2):
         try:
             return await InferenceBackend.create(session, new_row, auto_commit=False)
-        except IntegrityError as e:
+        except StatementError as e:
+            # The bound parameters can hold environment values.
+            e.hide_parameters = True
+            if not isinstance(e, IntegrityError):
+                raise
             last_error = e
             # The rollback expires every instance in the session, so the
             # winner is re-read fresh instead of reusing expired state.
@@ -1613,9 +1810,8 @@ async def delete_inference_backend(session: SessionDep, ctx: TenantContextDep, i
     try:
         await backend.delete(session)
     except Exception as e:
-        raise InternalServerErrorException(
-            message=f"Failed to delete inference backend: {e}"
-        )
+        _log_route_failure("delete inference backend", e)
+        raise InternalServerErrorException(message="Failed to delete inference backend")
 
 
 @router.post("/from-yaml", response_model=InferenceBackend)

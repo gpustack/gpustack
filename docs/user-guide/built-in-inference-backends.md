@@ -136,6 +136,10 @@ When a non-PD language model has multiple DP ranks, the gateway selects a replic
 
 With a SGLang 1.0+ Runner, use `--dp-size=2` on one worker or `--tp-size=2 --attn-dp-size=2` for attention DP on one or two workers. Use only one of the two DP options. Replace the legacy `--dp-size=N --enable-dp-attention` with `--attn-dp-size=N`.
 
+GPUStack reads DP sizes from the version entrypoint, then the run command, then Backend Parameters. The last value for each option wins. A model's `run_command` replaces the version's `run_command`. Put Router options such as `--policy` and `--dp-rank-policy` in Backend Parameters.
+
+For a custom version, GPUStack matches the image against the Runner catalog. An explicit model image takes precedence. If the image is unknown and only the command declares multiple ranks, GPUStack warns and leaves routing to the Engine. Managed Router options and metrics are unavailable in that case.
+
 On compatible GPUStack Runners, `--policy` selects the Engine policy and `--dp-rank-policy` breaks ties or selects a rank when there is no match.
 
 - `--policy=session_aware` keeps requests with the same nonempty `x-session-id` on the same rank within the replica. Only this policy accepts a custom header such as `--session-id-header=session-id`.
@@ -159,7 +163,7 @@ To use the same key at both layers, set `--dp-size=2 --policy=cache_aware`, conf
 
 SGLang `0.5.23` with `sglang-router` `0.3.2` defaults to the legacy `cache_aware` policy and also supports `random`, `power_of_two`, `round_robin` and `manual`. GPUStack rejects incompatible explicit policies.
 
-Upgrade the server and participating workers before deploying a native Router.
+Upgrade the server and all participating workers first. Existing replicas keep their workloads and ports. Use **Restart Model** to recreate them with managed routing. Each new or recreated multi-rank replica with a managed Router needs one extra workload and 2 GiB of RAM on its primary worker.
 
 #### Distributed Inference Across Workers (Experimental)
 

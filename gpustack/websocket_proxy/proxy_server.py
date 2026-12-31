@@ -166,8 +166,6 @@ async def _handle_connect(
     connection_manager: BaseConnectionManager,
 ) -> None:
     """Handle CONNECT request for HTTPS tunnel"""
-    logger.debug(f"[Proxy] CONNECT target: {target}")
-
     try:
         host, port = _split_authority(target)
     except ValueError:
@@ -215,18 +213,6 @@ HOP_BY_HOP_HEADERS = {
     # 'transfer-encoding',
     'host',
 }
-
-# Headers whose values are credentials; they are masked in logs so a
-# trace-level capture never records a usable token.
-SENSITIVE_HEADERS = frozenset(('authorization', 'proxy-authorization'))
-
-
-def _redact_headers(headers: Dict[str, str]) -> Dict[str, str]:
-    """Copy ``headers`` with credential values masked, for logging."""
-    return {
-        key: ('<redacted>' if key.lower() in SENSITIVE_HEADERS else value)
-        for key, value in headers.items()
-    }
 
 
 def _filter_headers(headers) -> list[tuple[str, str]]:
@@ -325,7 +311,7 @@ async def _handle_http(
         await client_connection.send_error(400, "Invalid URI")
         return
 
-    logger.debug(f"[Proxy] {method} {uri} -> {host}:{port}")
+    logger.debug("[Proxy] %s -> %s:%s", method, host, port)
 
     # Filter hop-by-hop headers
     filtered_headers: list[tuple[str, str]] = _filter_headers(headers)
@@ -820,8 +806,9 @@ class HTTPSProxyServer:
             method, uri, _ = parts[0], parts[1], parts[2]
 
             headers = await _read_headers(reader)
-            logger.debug(f"[Proxy] Received request: {method} {uri} from {client_addr}")
-            logger.trace(f"[Proxy] Headers: {_redact_headers(headers)}")
+            # The URI and arbitrary header values can contain credentials.
+            logger.debug("[Proxy] Received request: %s from %s", method, client_addr)
+            logger.trace("[Proxy] Header names: %s", list(headers))
 
             # Authenticate before any other processing. No method or path is
             # exempt: an exemption derived from the client-controlled URI
