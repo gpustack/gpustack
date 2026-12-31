@@ -4,7 +4,7 @@ the two no change may be lost, whoever commits it and whenever."""
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -379,6 +379,36 @@ async def test_a_follower_that_is_back_is_told_as_well(sessions):
     await _add(sessions, instance)
 
     assert len(await _announced(sessions, _back(follower))) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnect_announces_matching_replicas_in_one_commit(
+    sessions, monkeypatch
+):
+    worker = _worker()
+    for instance_id, worker_id in [(2, worker.id), (1, worker.id), (3, 77)]:
+        row = _instance(id=instance_id, worker_id=worker_id, state=UNREACHABLE)
+        row.name = f"model-{instance_id}"
+        await _add(sessions, row)
+    commit = AsyncMock()
+    original = AsyncSession.commit
+    searched = ModelInstance.all_by_fields
+    queried = []
+
+    async def counted(session):
+        await commit()
+        await original(session)
+
+    async def load_candidates(*args, **kwargs):
+        rows = await searched(*args, **kwargs)
+        queried.extend(row.id for row in rows)
+        return rows
+
+    monkeypatch.setattr(ModelInstance, "all_by_fields", load_candidates)
+    monkeypatch.setattr(AsyncSession, "commit", counted)
+    assert len(await _announced(sessions, _back(worker))) == 2
+    assert sorted(queried) == [1, 2]
+    commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio

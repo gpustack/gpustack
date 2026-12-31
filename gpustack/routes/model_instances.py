@@ -2616,13 +2616,14 @@ def _take_over_start_without_sleep(target, reported) -> None:
     so a report from before that does not take it back.
     """
     claim = target.computed_resource_claim
-    if (
-        claim is not None
-        and claim.pool_sleep
-        and reported is not None
-        and reported.pool_sleep is False
-    ):
+    if claim is None or reported is None:
+        return
+    if claim.pool_sleep and reported.pool_sleep is False:
         target.computed_resource_claim = claim.model_copy(update={"pool_sleep": False})
+    elif target.gpu_type == "cann" and reported.native_sleep_disabled is True:
+        target.computed_resource_claim = claim.model_copy(
+            update={"native_sleep_disabled": True}
+        )
 
 
 def _has_valid_rekey_devices(target) -> bool:
@@ -3085,6 +3086,9 @@ def _preserve_managed_fields(
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
+        # A snapshot may be older than the drain, or than its end. The Server
+        # alone withdraws a replica and takes it back.
+        update.draining_since = instance.draining_since
         return
     # A legacy snapshot may omit the manifest. Preserve it even if the snapshot
     # carries distributed_servers=null or an old subordinate status list.
@@ -3316,8 +3320,14 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     if reported_state != ModelInstanceStateEnum.RUNNING:
         return {}
     # A subordinate's full snapshot includes the parent's state, but only
-    # the primary can confirm that the inference endpoint is serving.
-    if worker.id != instance.worker_id or instance.draining_since is not None:
+    # the primary can confirm that the inference endpoint is serving. A replica
+    # that drains does not come up again, but one whose Worker was away for a
+    # moment goes on answering what it has left.
+    ends = (
+        instance.draining_since is not None
+        and instance.state != ModelInstanceStateEnum.UNREACHABLE
+    )
+    if worker.id != instance.worker_id or ends:
         return {"state": instance.state, "state_message": instance.state_message}
     if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:
@@ -3358,14 +3368,14 @@ def _legacy_snapshot_readiness(instance, update, worker):
 def _guard_sleep(instance: ModelInstance, source) -> None:
     """Keep reports from changing whether an engine sleeps.
 
-    The Server alone puts engines to sleep and wakes them. While one sleeps, a
-    report may only say that its container failed.
+    The Server alone puts engines to sleep and wakes them. A report that
+    changes a sleeping instance's state may only report container failure.
     """
     if isinstance(source, dict):
         state = source.get("state", instance.state)
         source.pop("sleep_status", None)
     else:
-        state = source.state
+        state = source.state if "state" in source.model_fields_set else instance.state
         source.sleep_status = instance.sleep_status
     sleeping = instance.state == ModelInstanceStateEnum.SLEEPING
     if state == instance.state or state is None:

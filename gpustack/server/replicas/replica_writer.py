@@ -112,10 +112,16 @@ def _is_off(model: Model) -> bool:
     return model.replicas == 0 and (status is None or status.scaled_to_zero_at is None)
 
 
+def _submitted_values(changes: Union[Dict[str, Any], ModelUpdate]) -> Dict[str, Any]:
+    if isinstance(changes, dict):
+        return changes
+    return {name: getattr(changes, name) for name in changes.model_fields_set}
+
+
 def outranked_by(
     model: Model,
     source: ReplicaSource,
-    changes: Dict[str, Any],
+    changes: Union[Dict[str, Any], ModelUpdate],
     now: Optional[datetime] = None,
 ) -> Optional[ReplicaSource]:
     """What keeps ``source`` from making these changes, None if nothing does.
@@ -127,7 +133,8 @@ def outranked_by(
             decide.
         now: Current time.
     """
-    if source == ReplicaSource.USER or not changes.keys() & {"replicas", "roles"}:
+    values = _submitted_values(changes)
+    if source == ReplicaSource.USER or not values.keys() & {"replicas", "roles"}:
         return None
     policy = model.autoscaling_policy
     if held_by_user(model) or (
@@ -135,7 +142,7 @@ def outranked_by(
     ):
         # The count is the user's too while decisions are only recorded.
         return ReplicaSource.USER
-    if source < ReplicaSource.COLD_START and _breaks_guarantee(model, changes, now):
+    if source < ReplicaSource.COLD_START and _breaks_guarantee(model, values, now):
         return ReplicaSource.GUARANTEE
     if source == ReplicaSource.AUTOSCALING and model.replicas == 0:
         # From zero it takes a request, a guarantee or a user.
@@ -215,11 +222,7 @@ def _within_reached(
 
     Here and not where a writer builds its status, so that none can forget it.
     """
-    if isinstance(changes, dict):
-        values = changes
-    else:
-        fields = changes.model_fields_set & {"replicas", "roles"}
-        values = {field: getattr(changes, field) for field in fields}
+    values = _submitted_values(changes)
     status = values.get("scaling_status", model.scaling_status)
     lowered = with_reached_within(
         status,

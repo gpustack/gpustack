@@ -173,6 +173,7 @@ from gpustack.envs import (
 )
 from gpustack.server.coordinator import leadership
 from gpustack.server.coordinator import LocalCoordinator
+from gpustack.server.replicas.engine_sleep import driver as engine_sleep_driver
 from gpustack.server.coordinator.cache import preload_cache
 from gpustack.server.coordinator.models import (
     external_topics,
@@ -503,6 +504,8 @@ class Server:
             if gc_tuned:
                 gc.unfreeze()
                 gc.set_threshold(*prev_gc_threshold)
+            await self._cancel_gateway_plugin_refresh()
+            await engine_sleep_driver.close()
 
     async def _cancel_gateway_plugin_refresh(self):
         task = self._gateway_plugin_refresh_task
@@ -2037,6 +2040,9 @@ class Server:
         # Its observation window starts now, so stored heartbeats get the same
         # grace period as on a fresh process before they count as silence.
         mark_observation_start()
+
+        # Resumes unfinished sleeps and wakes as the controllers meet them.
+        engine_sleep_driver.start(self._coordinator)
 
         # Scheduler
         self._start_scheduler()
