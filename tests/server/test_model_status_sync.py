@@ -10,8 +10,9 @@ Two properties are load-bearing and pinned here:
 * a model with no ``roles`` behaves exactly as it did before the field
   existed — ``ready_replicas`` stays a plain count of RUNNING instances, and
   the servability gate stays equivalent to ``ready_replicas > 0``;
-* a group is servable when *every* role has at least one ready member, so a
-  3P1D group with the router down is four RUNNING instances and no service.
+* a group requires its router, ready engine roles, and membership confirmation
+  before it can serve. Motor hybrid fallback allows one engine role to serve
+  when its peer is unavailable.
 """
 
 from datetime import datetime, timezone
@@ -48,6 +49,9 @@ from gpustack.server.controllers import (
     upstream_registration_ready,
 )
 from gpustack.server.bus import Event, EventType
+from gpustack.server.pd import membership as pd_membership, motor_membership
+from gpustack.server.pd.mode_catalog import get_pd_mode
+from gpustack.server.pd.motor_config import motor_mode_spec
 
 
 def _model(replicas=1, roles=None, **kwargs) -> Model:
@@ -795,6 +799,286 @@ async def test_route_target_goes_unavailable_when_a_group_loses_a_role():
     await _run_sync_state(model, target)
 
     assert target.state == TargetStateEnum.UNAVAILABLE
+
+
+def _motor_model(*, fallback=True, router_backend="MindIE-Motor", dependencies=None):
+    roles = _pd_roles(prefill=1)
+    roles[-1].backend = router_backend
+    roles[-1].dependencies = dependencies
+    return _model(
+        backend="vLLM",
+        roles=roles,
+        disaggregation=DisaggregationSpec(
+            mode="vllm-ascend-mooncake",
+            features=["hybrid_fallback"] if fallback else [],
+        ),
+    )
+
+
+@pytest.fixture
+def motor_route(monkeypatch):
+    """Exercise the controller through a recorded Motor readiness response."""
+    target = _target()
+    monkeypatch.setattr(
+        controllers.ModelRouteTarget, "all_by_fields", AsyncMock(return_value=[target])
+    )
+    monkeypatch.setattr(controllers.Model, "one_by_id", AsyncMock())
+    monkeypatch.setattr(
+        controllers, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    restart = AsyncMock()
+    monkeypatch.setattr(controllers, "_restart_unreachable_routers", restart)
+    control = SimpleNamespace(ready=True, target=target, restart=restart)
+
+    async def reconcile_motor(session, model, instances, dial):
+        engine_ready = any(
+            instance.role in ("prefill", "decode")
+            and instance.state == ModelInstanceStateEnum.RUNNING
+            for instance in instances
+        )
+        router_ready = any(
+            instance.role == "router"
+            and instance.state == ModelInstanceStateEnum.RUNNING
+            for instance in instances
+        )
+        ok = control.ready and engine_ready and router_ready
+        pd_membership.record(
+            model.id,
+            pd_membership.MembershipOutcome(
+                ok=ok, reason=None if ok else "waiting for Motor readiness"
+            ),
+        )
+
+    async def sync(model, members):
+        controllers.Model.one_by_id.return_value = model
+        return await _sync(model, members)
+
+    control.sync = sync
+    monkeypatch.setattr(motor_membership, "reconcile_motor_router", reconcile_motor)
+    yield control
+    pd_membership.forget(target.model_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_role", ["prefill", "decode"])
+@pytest.mark.parametrize("fallback", [True, False])
+async def test_motor_status_when_an_engine_goes_offline_and_recovers(
+    motor_route, lost_role, fallback
+):
+    model = _motor_model(fallback=fallback)
+    model._frozen_pd_mode = motor_mode_spec(get_pd_mode("vllm-ascend-mooncake"))
+    members = _members({"prefill": 1, "decode": 1, "router": 1})
+    lost = next(member for member in members if member.role == lost_role)
+    survivor = next(
+        member for member in members if member.role not in (lost_role, "router")
+    )
+
+    await motor_route.sync(model, members)
+    assert model.state == ModelStateEnum.RUNNING
+    assert model.degradations is None
+    assert motor_route.target.state == TargetStateEnum.ACTIVE
+
+    lost.state = ModelInstanceStateEnum.UNREACHABLE
+    await motor_route.sync(model, members)
+    assert model.role_status[lost_role].ready == 0
+    if fallback:
+        assert model.state == ModelStateEnum.RUNNING
+        assert model.degradations == ["ratio_unmet", "hybrid_fallback"]
+        assert (
+            model.state_message
+            == f"serving in hybrid fallback mode ({lost_role} unavailable)"
+        )
+        assert motor_route.target.state == TargetStateEnum.ACTIVE
+    else:
+        assert model.state == ModelStateEnum.PARTIAL
+        assert model.degradations is None
+        assert model.state_message == f"roles not ready: {lost_role}"
+        assert motor_route.target.state == TargetStateEnum.UNAVAILABLE
+    assert is_model_servable(model) is fallback
+    assert survivor.state == ModelInstanceStateEnum.RUNNING
+    assert survivor.restart_count == 0
+    motor_route.restart.assert_not_awaited()
+
+    lost.state = ModelInstanceStateEnum.RUNNING
+    await motor_route.sync(model, members)
+    assert model.state == ModelStateEnum.RUNNING
+    assert model.degradations is None
+    assert model.state_message is None
+    assert motor_route.target.state == TargetStateEnum.ACTIVE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lost_roles,control_ready,message",
+    [
+        ({"prefill", "decode"}, True, "roles not ready: decode, prefill"),
+        ({"decode", "router"}, True, "roles not ready: router"),
+        ({"prefill", "kv-conductor"}, True, "roles not ready: kv-conductor"),
+        (
+            {"decode"},
+            False,
+            "waiting for upstream registration; waiting for Motor readiness",
+        ),
+    ],
+)
+async def test_motor_fallback_requires_a_router_an_engine_and_membership(
+    motor_route, lost_roles, control_ready, message
+):
+    model = _motor_model()
+    model.roles.append(RoleSpec(name="kv-conductor"))
+    model._frozen_pd_mode = motor_mode_spec(get_pd_mode("vllm-ascend-mooncake"))
+    members = _members({role.name: 1 for role in model.roles})
+    await motor_route.sync(model, members)
+    assert motor_route.target.state == TargetStateEnum.ACTIVE
+
+    motor_route.ready = control_ready
+    await motor_route.sync(
+        model, [member for member in members if member.role not in lost_roles]
+    )
+
+    assert model.state == ModelStateEnum.PARTIAL
+    assert model.state_message == message
+    assert model.degradations is None
+    assert not is_model_servable(model)
+    assert motor_route.target.state == TargetStateEnum.UNAVAILABLE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_fallback", [True, False])
+async def test_motor_fallback_degradation_follows_the_running_plan(
+    motor_route, monkeypatch, running_fallback
+):
+    model = _motor_model(fallback=not running_fallback)
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=11, execution_id="run"
+    )
+    runtime = _motor_model(fallback=running_fallback)
+    runtime._frozen_pd_mode = motor_mode_spec(get_pd_mode("vllm-ascend-mooncake"))
+    load = AsyncMock(return_value=runtime)
+    monkeypatch.setattr(controllers, "load_pd_execution_model", load)
+    monkeypatch.setattr(
+        controllers, "model_members_stale", AsyncMock(return_value=True)
+    )
+    members = _members({"decode": 1, "router": 1})
+    for member in members:
+        member.group_id = "1-run"
+        member.pd_revision_id = 11
+
+    await motor_route.sync(model, members)
+
+    assert load.await_args.args[2] == 11
+    assert is_model_servable(model) is running_fallback
+    assert ("hybrid_fallback" in (model.degradations or [])) is running_fallback
+
+
+@pytest.mark.parametrize(
+    "fallback,router_backend,dependencies,expected",
+    [
+        (True, "MindIE-Motor", None, True),
+        (False, "MindIE-Motor", None, False),
+        (True, "vLLM Router", None, False),
+        (True, "MindIE-Motor", ["prefill", "decode"], False),
+        (True, "MindIE-Motor", [], True),
+    ],
+)
+def test_only_motor_fallback_relaxes_implicit_router_dependencies(
+    fallback, router_backend, dependencies, expected
+):
+    model = _motor_model(
+        fallback=fallback, router_backend=router_backend, dependencies=dependencies
+    )
+    router = model.roles[-1]
+    assert (
+        controllers._dependencies_ready(model, router, _members({"decode": 1}))
+        is expected
+    )
+    assert controllers._dependencies_ready(model, router, []) is (dependencies == [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_role", ["prefill", "decode"])
+async def test_motor_replaces_a_coordinator_lost_with_either_engine(
+    motor_route, monkeypatch, lost_role
+):
+    model = _motor_model()
+    model.pd_revision_state = PDRevisionState(
+        running_revision_id=11, execution_id="run"
+    )
+    runtime = model.model_copy(deep=True)
+    runtime._frozen_pd_mode = motor_mode_spec(get_pd_mode("vllm-ascend-mooncake"))
+    monkeypatch.setattr(
+        controllers, "load_pd_execution_model", AsyncMock(return_value=runtime)
+    )
+    monkeypatch.setattr(
+        controllers, "model_members_stale", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        controllers, "model_spec_digest", AsyncMock(return_value="current")
+    )
+    monkeypatch.setattr(
+        controllers, "get_draft_model_source", AsyncMock(return_value=None)
+    )
+    member_service = MagicMock()
+    member_service.return_value.batch_create = AsyncMock()
+    member_service.return_value.batch_delete = AsyncMock()
+    monkeypatch.setattr(controllers, "ModelInstanceService", member_service)
+
+    members = _members({"prefill": 1, "decode": 1, "router": 1})
+    for member in members:
+        member.group_id = "1-run"
+        member.spec_digest = "current"
+        member.pd_revision_id = 11
+    await motor_route.sync(model, members)
+    assert motor_route.target.state == TargetStateEnum.ACTIVE
+
+    survivor = next(
+        member for member in members if member.role not in (lost_role, "router")
+    )
+    survivors = [survivor]
+    await motor_route.sync(model, survivors)
+    assert model.state == ModelStateEnum.PARTIAL
+    assert model.state_message == "roles not ready: router"
+    assert motor_route.target.state == TargetStateEnum.UNAVAILABLE
+
+    monkeypatch.setattr(
+        ModelInstance, "all_by_field", AsyncMock(return_value=survivors)
+    )
+    await controllers._sync_replicas_per_role(MagicMock(), model)
+    service = member_service.return_value
+    created = [call.args[0][0] for call in service.batch_create.await_args_list]
+    assert {member.role for member in created} == {lost_role, "router"}
+    coordinator = next(member for member in created if member.role == "router")
+    assert coordinator.state == ModelInstanceStateEnum.PENDING
+    assert coordinator.backend == "MindIE-Motor"
+    assert coordinator.group_id == survivor.group_id
+    assert coordinator.pd_revision_id == survivor.pd_revision_id
+    service.batch_delete.assert_not_awaited()
+
+    router = ModelInstance.model_validate(
+        coordinator,
+        update={
+            "id": 10,
+            "state": ModelInstanceStateEnum.RUNNING,
+            "worker_ip": "10.0.0.2",
+            "port": 40000,
+        },
+    )
+    await motor_route.sync(model, [survivor, router])
+
+    assert model.state == ModelStateEnum.RUNNING
+    assert model.degradations == ["ratio_unmet", "hybrid_fallback"]
+    assert is_model_servable(model)
+    assert motor_route.target.state == TargetStateEnum.ACTIVE
+    upstreams = controllers._gateway_registrable_instances(model, [survivor, router])
+    assert upstreams == [router]
+    [(weight, _, registration)] = controllers.mcp_handler.model_instances_registry_list(
+        upstreams
+    )
+    assert weight == 1
+    assert registration.domain == "10.0.0.2:40000"
+    assert survivor.state == ModelInstanceStateEnum.RUNNING
+    assert survivor.restart_count == 0
+    motor_route.restart.assert_not_awaited()
 
 
 @pytest.mark.asyncio

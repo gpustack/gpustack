@@ -2250,7 +2250,7 @@ def test_available_features_reflects_actual_catalog_and_router_support():
     assert nixl_res.plan is not None
     assert nixl_res.available_features == []
 
-    # Ascend Mooncake with verified 0.30.0 runner + MindIE-Motor catalog supports kv_event_routing.
+    # A verified Ascend runner and Motor catalog expose both Motor features.
     ascend_draft = deployment()
     ascend_draft.image_name = None
     ascend_draft.backend_version = "0.30.0"
@@ -2266,7 +2266,74 @@ def test_available_features_reflects_actual_catalog_and_router_support():
         conductor_platforms={"linux/arm64"},
     )
     assert ascend_res.plan is not None
-    assert ascend_res.available_features == ["kv_event_routing"]
+    assert ascend_res.available_features == ["kv_event_routing", "hybrid_fallback"]
+
+
+@pytest.mark.parametrize(
+    "mode,topology,backend,router,vendor",
+    [
+        ("vllm-ascend-mooncake", "pd", "vLLM", "vLLM Router", "ascend"),
+        ("vllm-ascend-mooncake", "epd", "vLLM", "vLLM Router", "ascend"),
+        ("vllm-nixl", "pd", "vLLM", "vLLM Router", "nvidia"),
+        ("sglang-nixl", "pd", "SGLang", "sgl-router", "nvidia"),
+        ("sglang-nixl", "pd", "SGLang", "SGLang Model Gateway", "nvidia"),
+        ("custom", "pd", "vLLM", "MindIE-Motor", "ascend"),
+    ],
+)
+def test_hybrid_fallback_rejects_other_modes_routers_and_topologies(
+    mode, topology, backend, router, vendor
+):
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    draft = deployment(backend=router)
+    draft.backend = backend
+    draft.disaggregation = DisaggregationSpec(
+        mode=mode, topology=topology, features=["hybrid_fallback"]
+    )
+    if topology == "epd":
+        draft.roles.append(RoleSpec(name="encoder"))
+    if mode == "custom":
+        draft.roles[-1].image_name = "example/custom-motor:dev"
+
+    result = resolve_pd_deployment(draft, {vendor}, {}, {})
+
+    assert result.status == "mismatch"
+    assert result.plan is None
+    assert "hybrid_fallback" not in result.available_features
+    assert result.reasons[0].code == "feature_unavailable"
+    assert result.reasons[0].params == {"features": "hybrid_fallback"}
+
+
+def test_hybrid_fallback_with_an_unversioned_custom_motor_image_needs_confirmation():
+    from gpustack.server.pd.mode_resolver import (
+        resolution_can_commit,
+        resolve_pd_deployment,
+    )
+
+    draft = deployment(backend="MindIE-Motor", image_name="example/custom-motor:dev")
+    draft.image_name = None
+    draft.backend_version = "0.30.0"
+    draft.disaggregation = DisaggregationSpec(
+        mode="vllm-ascend-mooncake", features=["hybrid_fallback"]
+    )
+
+    result = resolve_pd_deployment(
+        draft,
+        {"ascend"},
+        {},
+        {"vLLM": [_ascend_030_runner(_ASCEND_030_MANIFEST)]},
+        router_platforms={"linux/arm64"},
+    )
+
+    assert result.status == "needs_confirmation", result.reasons
+    assert resolution_can_commit(result)
+    assert result.plan.roles["router"].backend_version is None
+    assert "hybrid_fallback" in result.available_features
+    assert any(
+        reason.code == "version_unconfirmed" and reason.role == "router"
+        for reason in result.reasons
+    )
 
 
 def test_preview_token_requires_explicit_resolution_without_global_fallback(

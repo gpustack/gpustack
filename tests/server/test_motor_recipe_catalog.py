@@ -6,6 +6,7 @@ import pytest
 from gpustack.schemas.models import ModelCreate
 from gpustack.schemas.motor_artifacts import MotorCompatibility
 from gpustack.schemas.router_source import role_images_from_router_json
+from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
 from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 from tests.pd_role_catalog import role_catalog
 
@@ -19,6 +20,7 @@ def _resolve_motor(
     conductor=None,
     coordinator_version=None,
     conductor_platforms=('linux/arm64',),
+    features=('kv_event_routing',),
 ):
     model = ModelCreate.model_validate(
         {
@@ -29,7 +31,7 @@ def _resolve_motor(
             'backend_version': version,
             'disaggregation': {
                 'mode': 'vllm-ascend-mooncake',
-                'features': ['kv_event_routing'],
+                'features': features,
             },
             'roles': [
                 {'name': 'prefill'},
@@ -65,6 +67,40 @@ def _resolve_motor(
         router_platforms={'linux/arm64'},
         conductor_platforms=set(conductor_platforms),
     )
+
+
+def test_hybrid_fallback_is_declared_only_for_the_motor_pd_recipe():
+    catalog = load_pd_mode_catalog()
+    declarations = {
+        (mode, recipe.topology, recipe.router): recipe.features['hybrid_fallback']
+        for mode, recipes in catalog.recipes.items()
+        for recipe in recipes
+        if 'hybrid_fallback' in recipe.features
+    }
+    motor_pd = ('vllm-ascend-mooncake', 'pd', 'MindIE-Motor')
+    assert set(declarations) == {motor_pd}
+    assert declarations[motor_pd].requires.versions == {'router': '>=3.2.0'}
+
+
+@pytest.mark.parametrize('kv_events', [False, True])
+def test_hybrid_fallback_resolves_with_a_prerelease_motor_image(kv_events):
+    catalog = role_catalog()
+    [image] = [entry for entry in catalog.images if entry.motor]
+    router, conductor = image.programs
+    router = router.model_copy(update={'version': '3.3.0b1'})
+    image = image.model_copy(update={'programs': [router, conductor]})
+    catalog = catalog.model_copy(update={'images': [image]})
+    features = ['hybrid_fallback']
+    if kv_events:
+        features.append('kv_event_routing')
+
+    result = _resolve_motor(catalog, features=features)
+
+    assert result.status == 'satisfied', result.reasons
+    assert result.plan.features == features
+    assert result.plan.roles['router'].backend_version == '3.3.0b1'
+    assert 'hybrid_fallback' in result.available_features
+    assert ('kv-conductor' in result.plan.roles) == kv_events
 
 
 @pytest.mark.parametrize(

@@ -1349,6 +1349,10 @@ modes:
                     - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:{{ports.kv_events}}","topic":""}'
                 decode:
                   args: [--block-size, "128"]
+          hybrid_fallback:
+            requires:
+              versions:
+                router: ">=3.2.0"
       # Was rev 1 and rev 2 with identical requires and mode_spec; rev 2 only
       # added kv_event_routing.
       - topology: epd

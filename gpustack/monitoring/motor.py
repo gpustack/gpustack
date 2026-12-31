@@ -15,6 +15,7 @@ from gpustack.schemas.model_metrics import (
     KVConductorStatus,
 )
 from gpustack.schemas.models import Model, ModelInstance
+from gpustack.server.pd.motor_config import HYBRID_FALLBACK_FEATURE
 from gpustack.server.pd.motor_membership import (
     desired_sources,
     fingerprint,
@@ -62,12 +63,14 @@ async def motor_upstream_ids(
                     session, model, revision
                 )
             running_model = projected[revision]
+            features = running_model.disaggregation.features
             sources = desired_sources(
                 running_model,
                 router,
                 members,
                 worker_ips,
-                affinity='kv_event_routing' in running_model.disaggregation.features,
+                affinity='kv_event_routing' in features,
+                hybrid_fallback=HYBRID_FALLBACK_FEATURE in features,
             )
         except (ValueError, ConflictException):
             logger.debug('Motor member identity unavailable for Router %s', router.id)

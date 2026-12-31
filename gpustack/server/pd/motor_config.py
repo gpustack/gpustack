@@ -5,6 +5,7 @@ import hmac
 import json
 from typing import Optional
 
+from gpustack.schemas.models import Model, PDModeEnum, RoleNameEnum
 from gpustack.schemas.motor import MotorConductorEndpoint
 from gpustack.utils.motor_kv_conductor import (  # noqa: F401
     MOTOR_ENTRYPOINT,
@@ -17,6 +18,32 @@ from gpustack.utils.motor_parameters import MotorTuningArgs
 MOTOR_RUN_DIR = "/run/gpustack-motor"
 MOTOR_TOKENIZER_DIR = f"{MOTOR_RUN_DIR}/tokenizer"
 MOTOR_KV_BLOCK_SIZE = 128
+HYBRID_FALLBACK_FEATURE = "hybrid_fallback"
+
+
+def motor_hybrid_fallback_enabled(model: Model) -> bool:
+    """Check whether the model's Motor deployment opts into hybrid inference."""
+    from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+    disaggregation = getattr(model, "disaggregation", None)
+    if disaggregation is None or HYBRID_FALLBACK_FEATURE not in (
+        disaggregation.features or ()
+    ):
+        return False
+
+    mode = pd_mode_for_model(model)
+    if mode and mode.router and mode.router.adapter == "motor_v1":
+        return True
+
+    return (
+        getattr(model, "_frozen_pd_mode", None) is None
+        and disaggregation.mode == PDModeEnum.VLLM_ASCEND_MOONCAKE
+        and disaggregation.topology != "epd"
+        and any(
+            role.name == RoleNameEnum.ROUTER and role.backend == "MindIE-Motor"
+            for role in (model.roles or ())
+        )
+    )
 
 
 def launch_fence(instance) -> dict:
@@ -54,6 +81,7 @@ def coordinator_config(
     *,
     conductor: Optional[MotorConductorEndpoint] = None,
     tuning: Optional[MotorTuningArgs] = None,
+    hybrid_fallback: bool = False,
 ) -> dict:
     """Produce a non-secret configuration with separate business/control/metrics."""
     named = instance.named_ports or {}
@@ -72,7 +100,7 @@ def coordinator_config(
     scheduler = {
         "prefill_scheduler_type": "kv_cache_affinity" if conductor else "load_balance",
         "decode_scheduler_type": "load_balance",
-        "enable_pd_separation_fallback_to_hybrid": False,
+        "enable_pd_separation_fallback_to_hybrid": bool(hybrid_fallback),
         "kv_conductor_config": {"conductor_service": ""},
     }
     if conductor:

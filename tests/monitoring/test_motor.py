@@ -217,33 +217,58 @@ def test_motor_marks_router_request_duration_unsupported():
 
 
 @pytest.mark.asyncio
-async def test_motor_endpoint_ids_wait_for_readback_of_current_membership(monkeypatch):
+@pytest.mark.parametrize('hybrid_fallback', [True, False])
+async def test_motor_endpoint_ids_wait_for_readback_of_current_membership(
+    monkeypatch, hybrid_fallback
+):
     from gpustack.monitoring import motor
+    from gpustack.server.pd.motor_config import HYBRID_FALLBACK_FEATURE
 
-    router = _member(14, 'router')
-    prefill = _member(16, 'prefill')
-    modes = SimpleNamespace(disaggregation=SimpleNamespace(features=[]))
-    member_key = 'native-prefill-endpoint'
-    sources = {
-        member_key: {
-            'job_name': 'gpustack-16',
-            'endpoints': {'10.0.0.2': {'0': {'id': 0}}},
-        }
-    }
+    router = _member(14, 'router', model_id=24)
+    engine = _member(
+        16,
+        'decode' if hybrid_fallback else 'prefill',
+        model_id=24,
+        state='running',
+        last_restart_time=None,
+        distributed_servers=None,
+        gpu_indexes=[0],
+        port=40000,
+    )
+    worker_ips = {2: '10.0.0.2'}
+    running_model = SimpleNamespace(
+        name='motor-model',
+        roles=[],
+        backend_parameters=[],
+        disaggregation=SimpleNamespace(
+            features=[HYBRID_FALLBACK_FEATURE] if hybrid_fallback else []
+        ),
+    )
+    sources = motor.desired_sources(
+        running_model,
+        router,
+        [engine],
+        worker_ips,
+        affinity=False,
+        hybrid_fallback=hybrid_fallback,
+    )
+    (member_key,) = sources
     state = SimpleNamespace(
         confirmed_fingerprint='confirmed-previous-generation',
         identities={member_key: 4},
     )
     monkeypatch.setattr(motor, 'get_motor_state', lambda _router: state)
-    monkeypatch.setattr(motor, 'load_pd_execution_model', AsyncMock(return_value=modes))
-    monkeypatch.setattr(motor, 'desired_sources', lambda *_args, **_kwargs: sources)
+    monkeypatch.setattr(
+        motor, 'load_pd_execution_model', AsyncMock(return_value=running_model)
+    )
 
-    inputs = (None, SimpleNamespace(id=24), [router], [prefill], {2: '10.0.0.2'})
+    live_model = SimpleNamespace(id=24, disaggregation=SimpleNamespace(features=[]))
+    inputs = (None, live_model, [router], [engine], worker_ips)
     assert await motor.motor_upstream_ids(*inputs) == {}
 
     state.confirmed_fingerprint = motor.fingerprint(sources)
     assert await motor.motor_upstream_ids(*inputs) == {
-        (14, '4', '0', 'prefill'): 16,
+        (14, '4', '0', engine.role): 16,
     }
 
     assert await motor.motor_upstream_ids(*inputs[:3], [], inputs[4]) == {}

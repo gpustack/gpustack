@@ -43,12 +43,68 @@ def test_motor_config_uses_platform_ports_and_launch_fences_private_key():
     assert config["api_config"]["coordinator_api_mgmt_port"] == 40002
     assert config["api_config"]["coordinator_obs_port"] == 40003
     assert config["scheduler_config"]["prefill_scheduler_type"] == "load_balance"
+    assert (
+        config["scheduler_config"]["enable_pd_separation_fallback_to_hybrid"] is False
+    )
     key = management_key("server-test-secret", router)
     assert len(key) == 64 and key not in str(config)
     assert key != management_key("server-test-secret", _router(pd_revision_id=92))
     assert key != management_key("server-test-secret", _router(restart_count=1))
     with pytest.raises(ValueError, match="distinct"):
         coordinator_config(_router(port=40003))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_motor_coordinator_config_uses_hybrid_fallback_opt_in(enabled):
+    from gpustack.server.pd.motor_config import coordinator_config
+
+    config = coordinator_config(_router(), hybrid_fallback=enabled)
+    scheduler = config["motor_coordinator_config"]["scheduler_config"]
+    assert scheduler["enable_pd_separation_fallback_to_hybrid"] is enabled
+
+
+@pytest.mark.parametrize(
+    "mode,topology,backend,frozen_adapter,enabled",
+    [
+        ("vllm-ascend-mooncake", None, "MindIE-Motor", None, True),
+        ("vllm-ascend-mooncake", "pd", "MindIE-Motor", None, True),
+        ("vllm-ascend-mooncake", "epd", "MindIE-Motor", None, False),
+        ("vllm-ascend-mooncake", "pd", "vLLM Router", None, False),
+        ("vllm-ascend-mooncake", "pd", None, None, False),
+        ("vllm-nixl", "pd", "MindIE-Motor", None, False),
+        ("vllm-ascend-mooncake", "pd", "vLLM Router", "motor_v1", True),
+        ("vllm-ascend-mooncake", "pd", "MindIE-Motor", "vllm_router", False),
+    ],
+)
+def test_motor_hybrid_fallback_uses_bound_adapter_or_unbound_role(
+    mode, topology, backend, frozen_adapter, enabled
+):
+    from gpustack.schemas.models import DisaggregationSpec, Model, RoleSpec
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.server.pd.motor_config import (
+        motor_hybrid_fallback_enabled,
+        motor_mode_spec,
+    )
+
+    model = Model(
+        roles=[RoleSpec(name="router", backend=backend)] if backend else [],
+        disaggregation=DisaggregationSpec(
+            mode=mode, topology=topology, features=["hybrid_fallback"]
+        ),
+    )
+    if frozen_adapter is not None:
+        frozen_mode = get_pd_mode(mode)
+        model._frozen_pd_mode = (
+            motor_mode_spec(frozen_mode)
+            if frozen_adapter == "motor_v1"
+            else frozen_mode
+        )
+    assert motor_hybrid_fallback_enabled(model) is enabled
+
+    model.disaggregation.features.clear()
+    assert motor_hybrid_fallback_enabled(model) is False
+    model.disaggregation = None
+    assert motor_hybrid_fallback_enabled(model) is False
 
 
 def test_motor_preserves_unchanged_member_ids_and_never_reuses_retired_ids():
@@ -104,7 +160,9 @@ async def test_motor_reconcile_updates_only_its_namespace(monkeypatch):
     session = SimpleNamespace(add=Mock(), commit=AsyncMock(), rollback=AsyncMock())
     sources = {"prefill": {"role": "prefill"}, "decode": {"role": "decode"}}
     monkeypatch.setattr(
-        motor_membership, "_control_inputs", AsyncMock(return_value=(router, sources))
+        motor_membership,
+        "_control_inputs",
+        AsyncMock(return_value=(router, sources, False)),
     )
 
     reservation = await motor_membership.reserve_membership(
@@ -347,8 +405,9 @@ def test_motor_tuning_accepts_padded_tokens_in_saved_plans(argv):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hybrid_fallback", [False, True])
 async def test_private_motor_launch_requires_worker_and_exact_fence(
-    monkeypatch, config
+    monkeypatch, config, hybrid_fallback
 ):
     from fastapi import Response
 
@@ -379,7 +438,7 @@ async def test_private_motor_launch_requires_worker_and_exact_fence(
         plan=SimpleNamespace(
             mode_spec=SimpleNamespace(router=SimpleNamespace(adapter="motor_v1")),
             roles={"router": SimpleNamespace(backend_parameters=[])},
-            features=[],
+            features=["hybrid_fallback"] if hybrid_fallback else [],
         )
     )
     monkeypatch.setattr(
@@ -409,6 +468,10 @@ async def test_private_motor_launch_requires_worker_and_exact_fence(
     assert material["launch_identity"] == launch_fence(instance)
     assert material["management_key"] == management_key(config.jwt_secret_key, instance)
     assert material["management_key"] not in str(material["coordinator_config"])
+    scheduler = material["coordinator_config"]["motor_coordinator_config"][
+        "scheduler_config"
+    ]
+    assert scheduler["enable_pd_separation_fallback_to_hybrid"] is hybrid_fallback
 
     router = locked.plan.roles["router"]
     router.backend_parameters = ["--log-level", " debug "]
@@ -937,12 +1000,13 @@ async def test_motor_control_inputs_locks_instances_in_pk_order_without_one_by_i
         AsyncMock(return_value={8: "10.1.0.4"}),
     )
 
-    found_router, sources = await motor_membership._control_inputs(
+    found_router, sources, hybrid_fallback = await motor_membership._control_inputs(
         SimpleNamespace(), model.id, router.id
     )
 
     assert found_router is router
     assert len(sources) == 2
+    assert hybrid_fallback is False
     one_instance.assert_not_awaited()
     assert lock_calls == [
         ("model", 12, True, True),

@@ -1124,7 +1124,12 @@ def reconcile_after(model: Model) -> Optional[float]:
     return max(0.0, RESETTLE_AFTER_SECONDS - (time.monotonic() - remembered[1]))
 
 
-def record(model_id: int, outcome: MembershipOutcome) -> None:
+def record(
+    model_id: int,
+    outcome: MembershipOutcome,
+    *,
+    explain_persistent_failure: bool = True,
+) -> None:
     # Tracked apart from `_failures`: that counter drives the wording of a
     # persistent failure, this one drives an action.
     if outcome.unreadable:
@@ -1151,7 +1156,11 @@ def record(model_id: int, outcome: MembershipOutcome) -> None:
     else:
         count = _failures.get(model_id, 0) + 1
         _failures[model_id] = count
-        if count >= PERSISTENT_FAILURE_PASSES and outcome.reason:
+        if (
+            explain_persistent_failure
+            and count >= PERSISTENT_FAILURE_PASSES
+            and outcome.reason
+        ):
             # Stable diagnostics keep status events from bypassing the retry timer.
             outcome = MembershipOutcome(
                 ok=False,

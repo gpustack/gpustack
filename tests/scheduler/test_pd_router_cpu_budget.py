@@ -14,6 +14,7 @@ from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
+    DisaggregationSpec,
     DistributedServers,
     Model,
     ModelInstance,
@@ -24,15 +25,20 @@ from gpustack.schemas.models import (
     RouterCPURejection,
     SourceEnum,
 )
+from gpustack.schemas.pd_mode_resolution import PDResolvedRole
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import (
     CPUInfo,
+    KernelInfo,
     MemoryInfo,
     SystemReserved,
     Worker,
     WorkerStateEnum,
     WorkerStatus,
 )
+from gpustack.server.pd.mode_catalog import get_pd_mode
+from gpustack.server.pd.motor_config import motor_mode_spec
+from gpustack.utils.motor_kv_conductor import MOTOR_IMAGE_PLATFORM
 
 
 def _worker(number=1, cores=2):
@@ -161,6 +167,54 @@ async def test_router_cpu_refusal_is_available_when_another_worker_fits(scheduli
 
     assert candidate.worker.id == 2
     assert 'Worker worker-1: CPU capacity 1000m available' in ''.join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('surviving_role', ['prefill', 'decode'])
+async def test_motor_replacement_can_share_the_surviving_engine_worker(
+    scheduling, surviving_role
+):
+    failed = _worker(1, cores=4)
+    failed.state = WorkerStateEnum.UNREACHABLE
+    healthy = _worker(2, cores=4)
+    for worker in (failed, healthy):
+        worker.status.kernel = KernelInfo(name='Linux', architecture='aarch64')
+
+    model = _model()
+    model.roles[0].backend = 'MindIE-Motor'
+    model.roles += [RoleSpec(name='prefill'), RoleSpec(name='decode')]
+    model.disaggregation = DisaggregationSpec(
+        mode='vllm-ascend-mooncake', features=['hybrid_fallback']
+    )
+    model._frozen_pd_mode = motor_mode_spec(get_pd_mode(model.disaggregation.mode))
+    model._frozen_pd_role_platforms = {'router': MOTOR_IMAGE_PLATFORM}
+    model._frozen_pd_router = PDResolvedRole(
+        backend='MindIE-Motor',
+        image_source='catalog',
+        command_source='recipe',
+        ports=model._frozen_pd_mode.router.ports,
+    )
+    engine = _instance(10, model.id, healthy.id)
+    engine.role = surviving_role
+    engine.state = ModelInstanceStateEnum.RUNNING
+    engine.group_id = 'running'
+    engine.port = 40000
+    engine.gpu_indexes = [0]
+    engine.computed_resource_claim = ComputedResourceClaim(vram={0: 16 * 1024**3})
+    candidate, messages = await scheduler.find_candidate(
+        None,
+        scheduling,
+        model,
+        [failed, healthy],
+        [engine],
+        role='router',
+        group_id=engine.group_id,
+        resource_view=ResourceView([engine]),
+    )
+
+    assert candidate is not None, messages
+    assert candidate.worker.id == healthy.id
+    assert not candidate.gpu_indexes
 
 
 @pytest.mark.asyncio
