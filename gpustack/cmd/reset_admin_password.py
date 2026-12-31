@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import sys
 
 import requests
 
@@ -93,6 +94,10 @@ def run(args):
         print(f"Reset admin password: {reset_password}")
     except Exception as e:
         logger.fatal(f"Failed to reset admin password: {e}")
+        # Every other subcommand that logs a fatal error exits non-zero; this
+        # one returned 0, so a failed reset looked like a successful one to
+        # anything checking the exit code.
+        sys.exit(1)
 
 
 def _resolve_jwt_secret(args) -> str:
