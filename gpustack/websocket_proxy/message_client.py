@@ -40,6 +40,10 @@ RECONNECT_JITTER_FACTOR = 0.3
 # heartbeat; keep the interval well below that timeout.
 HEARTBEAT_INTERVAL = 10.0
 
+# Bound on closing the WebSocket during client shutdown so a half-open
+# socket cannot hang cancellation indefinitely.
+CLOSE_TIMEOUT = 2.0
+
 
 def _tunnel_proxy(server_uri: str) -> Optional[str]:
     """Select an HTTP(S) forward proxy without system or SOCKS discovery."""
@@ -130,18 +134,27 @@ class MessageClient:
             with contextlib.suppress(Exception):
                 await websocket.close()
 
+    @staticmethod
+    async def _close_websocket(websocket) -> None:
+        close = getattr(websocket, "close", None)
+        if not callable(close):
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(close(), timeout=CLOSE_TIMEOUT)
+
     async def run(self) -> None:
         """Connect to server and handle incoming messages with automatic reconnect"""
         reconnect_delay = INITIAL_RECONNECT_DELAY
 
         while True:
             connection_manager = None
+            websocket = None
             async with self._lock:
                 headers = self._client_info.to_headers()
                 advertised_cidrs = list(self._client_info.cidrs)
             self._authenticator.inject_headers(headers)
             try:
-                self._websocket = await connect(
+                websocket = await connect(
                     self.server_uri,
                     proxy=_tunnel_proxy(self.server_uri),
                     additional_headers=headers,
@@ -151,6 +164,7 @@ class MessageClient:
                         else None
                     ),
                 )
+                self._websocket = websocket
                 logger.debug(
                     f"[Client] Connected to {self.server_uri} "
                     f"with client_id: {self._client_info.client_id}"
@@ -162,19 +176,17 @@ class MessageClient:
                     # established, so it could not close it; replace it right
                     # away so the server registers the current CIDRs instead
                     # of stale ones.
-                    await self._websocket.close(code=1008, reason="CIDRs updated")
+                    await websocket.close(code=1008, reason="CIDRs updated")
                     reconnect_delay = INITIAL_RECONNECT_DELAY
                     continue
-                connection_manager = ClientConnectionManager(self._websocket)
-                heartbeat_task = asyncio.create_task(
-                    self._send_heartbeats(self._websocket)
-                )
+                connection_manager = ClientConnectionManager(websocket)
+                heartbeat_task = asyncio.create_task(self._send_heartbeats(websocket))
                 reconnect_delay = (
                     INITIAL_RECONNECT_DELAY  # Reset delay on successful connection
                 )
 
                 try:
-                    async for raw_data in self._websocket:
+                    async for raw_data in websocket:
                         msg = parse_message(raw_data)
                         logger.trace(f"[Client] Received: {msg.get_type()}")
 
@@ -192,12 +204,16 @@ class MessageClient:
             except asyncio.CancelledError:
                 # Task was cancelled externally - exit gracefully
                 logger.debug("[Client] Task was cancelled, stopping")
+                if websocket is not None:
+                    await self._close_websocket(websocket)
                 return
 
             except Exception as e:
                 logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
 
             finally:
+                if self._websocket is websocket:
+                    self._websocket = None
                 if connection_manager is not None:
                     # Nothing can reach the server over this WebSocket any
                     # more; on cancellation too, so a dial still in flight

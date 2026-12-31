@@ -2043,7 +2043,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     from fastapi import Depends
 
     if component == 'engine-dp3':
-        status = 404
+        status = 503
     manager, authority, instance = component_getter
     if component == 'hybrid-w1':
         authority.model_instances.get_cached.return_value = hybrid_instance.__wrapped__(
@@ -2168,7 +2168,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
             '/v1/models',
             headers={'X-GPUStack-Model-Instance': 'model-1-7.static'},
         )
-    assert response.status_code == 404
+    assert response.status_code == 503
     forward.assert_not_called()
     authority.model_instances.get_cached.assert_called_once_with(7)
 
@@ -2332,7 +2332,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
                     },
                     json={'prompt': 'hi', 'routed_dp_rank': 8, 'data_parallel_rank': 9},
                 )
-    assert response.status_code == 404
+    assert response.status_code == 503
     assert received == []
     clientset.model_instances.get_cached.assert_called_once_with(7)
 
@@ -2659,7 +2659,7 @@ async def test_worker_proxy_routing_middleware_passthrough_without_header():
             200,
             "40007",
         ),
-        ("model-1-99.static", None, 404, None),
+        ("model-1-99.static", None, 503, None),
         ("not-a-valid-target", None, 404, None),
     ],
 )
@@ -2693,7 +2693,42 @@ async def test_worker_proxy_routing_middleware_resolves_target(
             "endpoint_port": 40007,
         }
     else:
-        assert response.json()["code"] == 404
+        assert response.json()["code"] == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [
+        # Another replica can serve these, so the gateway has to be able to
+        # re-select on 503.
+        ("POST", "/v1/chat/completions", 503),
+        ("POST", "/v1/videos", 503),
+        ("POST", "/v1/videos/sync", 503),
+        ("GET", "/v1/models?limit=1", 503),
+        # A video job lives only on the instance that created it.
+        ("GET", "/v1/videos/job-1", 404),
+        ("GET", "/v1/videos/job-1?source=playground", 404),
+        ("GET", "/v1/videos/job-1/content", 404),
+        ("DELETE", "/v1/videos/job-1", 404),
+    ],
+)
+async def test_worker_proxy_missing_instance_matches_unavailable_instance_status(
+    method, path, expected_status
+):
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=None)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.request(
+            method, path, headers={router_header_key: "model-1-99.static"}
+        )
+
+    assert response.status_code == expected_status
+    assert response.json()["code"] == expected_status
 
 
 @pytest.mark.asyncio
