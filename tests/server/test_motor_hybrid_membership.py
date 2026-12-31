@@ -138,8 +138,9 @@ def motor_group(monkeypatch):
     dial = AsyncMock(return_value=(ips[router.worker_id], None, None))
     session = SimpleNamespace(bind=object())
 
-    async def reconcile():
-        await motor_membership.reconcile_motor_router(session, frozen, instances, dial)
+    async def reconcile(*, include_router=True):
+        members = instances if include_router else list(engines.values())
+        await motor_membership.reconcile_motor_router(session, frozen, members, dial)
         return membership.outcome_for(model.id)
 
     try:
@@ -249,3 +250,50 @@ async def test_motor_reports_unreachable_running_router(
     assert outcome.unreadable_router_ids == (
         [motor_group.router.id] if router_state == 'running' else []
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replacement_state', ['absent', 'pending', 'starting'])
+async def test_motor_restart_budget_requires_a_readable_registry(
+    motor_group, replacement_state
+):
+    router = motor_group.router
+    model_id = motor_group.frozen.id
+    http = motor_group.http
+    transport_error = aiohttp.ClientConnectionError('connection reset')
+
+    async def record_running_failures():
+        router.state = 'running'
+        http.errors['/instances'] = transport_error
+        for _ in range(membership.RESTART_AFTER_UNREADABLE_PASSES):
+            outcome = await motor_group.reconcile()
+            assert outcome.unreadable_router_ids == [router.id]
+
+    for _ in range(membership.RESTART_ATTEMPT_LIMIT):
+        await record_running_failures()
+        assert membership.should_restart_router(model_id, router.id)
+        membership.note_restart_ordered(model_id, [router.id])
+
+        router.id += 10
+        router.adapter_state = None
+        router.state = 'starting' if replacement_state == 'starting' else 'pending'
+        outcome = await motor_group.reconcile(
+            include_router=replacement_state != 'absent'
+        )
+        assert not outcome.ok
+        assert not outcome.unreadable
+
+    await record_running_failures()
+    assert membership.restarts_exhausted(model_id)
+    assert not membership.should_restart_router(model_id, router.id)
+
+    del http.errors['/instances']
+    http.ready = False
+    outcome = await motor_group.reconcile()
+    assert not outcome.ok
+    assert not outcome.unreadable
+    assert {item['role'] for item in http.registry.values()} == {'prefill', 'decode'}
+    assert not membership.restarts_exhausted(model_id)
+
+    await record_running_failures()
+    assert membership.should_restart_router(model_id, router.id)

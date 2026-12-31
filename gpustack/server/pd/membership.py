@@ -1129,6 +1129,7 @@ def record(
     outcome: MembershipOutcome,
     *,
     explain_persistent_failure: bool = True,
+    reset_restart_budget: bool = True,
 ) -> None:
     # Tracked apart from `_failures`: that counter drives the wording of a
     # persistent failure, this one drives an action.
@@ -1141,13 +1142,10 @@ def record(
         }
     else:
         _unreadable.pop(model_id, None)
-        # A read that got through is proof the path works, so whatever the
-        # earlier restarts were fighting is over and the budget is fresh.
-        # Deliberately reset HERE and not when a restart is ordered: the
-        # question the budget answers is "has restarting ever helped", and
-        # clearing it on the attempt would make every attempt look like the
-        # first one -- which is precisely the loop.
-        _restarts.pop(model_id, None)
+        # A replacement can clear the unreadable streak before its management
+        # endpoint answers. Carry the restart budget through that startup gap.
+        if reset_restart_budget:
+            _restarts.pop(model_id, None)
 
     if outcome.reason or not outcome.ok:
         _settled.pop(model_id, None)

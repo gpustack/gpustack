@@ -502,6 +502,7 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
     model_id = model.id
     lock = _control_locks.setdefault(model_id, asyncio.Lock())
     ready = bool(router_ids)
+    any_readable = False
     reason = (
         "Waiting for Motor membership confirmation"
         if router_ids
@@ -544,6 +545,7 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                             proxy=proxy,
                             proxy_token=proxy_token,
                         )
+                        any_readable = True
                         roles = {member["role"] for member in reserved.desired}
                         roles_ready = (
                             bool(roles)
@@ -612,4 +614,5 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
         ),
         # Motor readiness may stay false even when its management API is healthy.
         explain_persistent_failure=False,
+        reset_restart_budget=any_readable,
     )
