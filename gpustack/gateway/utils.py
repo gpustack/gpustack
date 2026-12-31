@@ -66,7 +66,6 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstancePublic,
-    ModelInstanceStateEnum,
     RequestPriorityModeEnum,
     RoleNameEnum,
     RoleSpec,
@@ -1321,8 +1320,8 @@ def model_instance_registry(
     )
 
 
-def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
-    if not address or port is None:
+def _is_valid_worker_address(address: Optional[str]) -> bool:
+    if not address:
         return False
     try:
         validate_host_address(
@@ -1334,6 +1333,15 @@ def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bo
             block_unspecified=True,
             block_multicast=True,
         )
+    except URLSecurityError:
+        return False
+    return True
+
+
+def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bool:
+    if port is None or not _is_valid_worker_address(address):
+        return False
+    try:
         validate_port(port, field_name="worker port")
     except URLSecurityError:
         return False
@@ -1341,7 +1349,10 @@ def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bo
 
 
 def _worker_reserve_proxy_registry(
-    worker: Worker, name_override: Optional[str] = None
+    worker: Worker,
+    name_override: Optional[str] = None,
+    *,
+    require_proxy_ready: bool = True,
 ) -> Optional[McpBridgeRegistry]:
     """Build an McpBridgeRegistry entry for a worker in DIRECT or WORKER proxy mode.
 
@@ -1350,10 +1361,11 @@ def _worker_reserve_proxy_registry(
     and the host:port pair is encoded in the domain field; for hostnames the
     type is ``dns`` and the port is carried separately.
 
-    Returns ``None`` if the worker has no resolvable address or port, or if a
-    ``WORKER``-mode proxy listener has not yet reported ready.
+    Returns ``None`` if the worker has no resolvable address or port, or if
+    ``require_proxy_ready`` is True and a ``WORKER``-mode proxy listener has
+    not yet reported ready.
     """
-    if not worker.is_worker_proxy_ready():
+    if require_proxy_ready and not worker.is_worker_proxy_ready():
         return None
     address = worker.advertise_address or worker.ip
     if not _is_valid_worker_endpoint(address, worker.port):
@@ -2467,7 +2479,7 @@ def model_instances_registry_list(
 def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
     return (
         worker is not None
-        and not maintenance_inference_path_unavailable(worker)
+        and worker.deleted_at is None
         and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
         and worker.get_proxy_address() is None
     )
@@ -2479,21 +2491,22 @@ def _pending_tunnel_workload_service_names(
 ) -> Set[str]:
     endpoint_names: Set[str] = set()
     has_pending_tunnel = False
-    for endpoint in model_instance_endpoints(model_instance):
+    endpoints = model_instance_endpoints(
+        model_instance, include_draining=True
+    ) or _prospective_model_instance_endpoints(model_instance)
+    for endpoint in endpoints:
         worker = (workers or {}).get(endpoint.worker_id)
         owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
-        if owns_endpoint and maintenance_inference_path_unavailable(worker):
-            continue
-        if owns_endpoint and _is_pending_tunnel_worker(worker):
+        if not owns_endpoint:
+            return set()
+        if _is_pending_tunnel_worker(worker):
             has_pending_tunnel = True
             endpoint_names.add(f"{endpoint.registry_name}.static")
             continue
-        registry = model_instance_registry(
-            model_instance, worker=worker, endpoint=endpoint
-        )
-        if registry is None:
+        name = _prospective_registry_service_name(endpoint, workers)
+        if name is None:
             return set()
-        endpoint_names.add(registry.get_service_name())
+        endpoint_names.add(name)
     return endpoint_names if has_pending_tunnel else set()
 
 
@@ -2501,19 +2514,17 @@ def pending_tunnel_service_names(
     model_instances: List[Union[ModelInstance, ModelInstancePublic]],
     workers: Optional[Dict[int, Worker]] = None,
 ) -> Set[str]:
-    """Return service names for RUNNING instances on TUNNEL workers whose
-    tunnel proxy address is not yet populated.
+    """Return service names for instances on TUNNEL workers whose tunnel
+    proxy address is not yet populated.
 
-    A worker restarting into tunnel mode updates ``proxy_mode`` before its
-    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
-    deployment's static service names in ai-proxy across that window avoids
-    stripping upstream credential injection while routing transitions onto
-    the tunnel proxy.
+    A worker restarting, entering maintenance, or disconnecting in tunnel mode
+    can clear ``proxy_address`` while its instances are in any lifecycle state.
+    Keeping the deployment's static service names in ai-proxy across that
+    window avoids stripping upstream credential injection while routing
+    transitions onto or off the tunnel proxy.
     """
     names: Set[str] = set()
     for model_instance in model_instances:
-        if model_instance.state != ModelInstanceStateEnum.RUNNING:
-            continue
         if get_model_instance_workloads(model_instance) is not None:
             names.update(
                 _pending_tunnel_workload_service_names(model_instance, workers)
@@ -2681,19 +2692,67 @@ def _prospective_registry_service_name(
     endpoint: ModelInstanceEndpoint,
     workers: Optional[Dict[int, Worker]],
 ) -> Optional[str]:
-    """Resolve an endpoint's service name from its worker's proxy identity."""
+    """Resolve an endpoint's ai-proxy service name from its worker's proxy identity.
+
+    Retains service names across maintenance, disconnected tunnel states, and
+    unready ``WORKER``-mode proxy listeners so ai-proxy does not strip upstream
+    credentials during withdrawal or recovery.
+    """
     worker = (workers or {}).get(endpoint.worker_id)
-    if worker is None or maintenance_inference_path_unavailable(worker):
+    if worker is None or worker.deleted_at is not None:
         return None
     name = endpoint.registry_name
-    if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
-        registry = _worker_reserve_proxy_registry(worker, name)
-        return registry.get_service_name() if registry is not None else None
     if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
-        registry = _worker_tunnel_proxy_registry(worker, name)
+        return f"{name}.static"
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
+        registry = _worker_reserve_proxy_registry(
+            worker, name, require_proxy_ready=False
+        )
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
     if not _is_valid_worker_endpoint(address, endpoint.port):
+        return None
+    return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+
+
+def _legacy_ai_proxy_service_name(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Optional[str]:
+    """Resolve a legacy instance's ai-proxy service name.
+
+    Retains credentials across maintenance, disconnected tunnels, unready
+    ``WORKER``-mode proxy listeners, and pre-port scheduling or initialization
+    states while preserving host and port security validation.
+    """
+    worker = (
+        (workers or {}).get(model_instance.worker_id)
+        if model_instance.worker_id is not None
+        else None
+    )
+    if worker is not None and worker.deleted_at is not None:
+        worker = None
+    name = model_instance_prefix(model_instance)
+    if worker is not None:
+        if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+            return f"{name}.static"
+        if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
+            registry = _worker_reserve_proxy_registry(
+                worker, name, require_proxy_ready=False
+            )
+            if registry is not None:
+                return registry.get_service_name()
+            address = worker.advertise_address or worker.ip
+            if worker.port is None and _is_valid_worker_address(address):
+                return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+            return None
+    address = model_instance.worker_advertise_address or model_instance.worker_ip
+    if not address and worker is not None:
+        address = worker.advertise_address or worker.ip
+    if model_instance.port is not None:
+        if not _is_valid_worker_endpoint(address, model_instance.port):
+            return None
+    elif not _is_valid_worker_address(address):
         return None
     return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
 
@@ -2717,6 +2776,44 @@ def prospective_model_instance_service_names(
             name = _prospective_registry_service_name(endpoint, workers)
             if name is not None:
                 names.add(name)
+    return names
+
+
+def model_instances_ai_proxy_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Resolve all ai-proxy service names for a deployment's instances.
+
+    Unlike ``model_instances_registry_list`` (which governs live routing and
+    McpBridge upstreams), this retains service names across maintenance,
+    disconnected tunnel workers, unready ``WORKER``-mode proxy listeners,
+    draining teardown, and pre-port legacy initialization so upstream
+    credential injection is not stripped while requests may still reach or
+    begin reaching an instance.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if get_model_instance_workloads(model_instance) is not None:
+            endpoints = list(_prospective_model_instance_endpoints(model_instance))
+            seen_keys = {
+                (endpoint.worker_id, endpoint.registry_name) for endpoint in endpoints
+            }
+            for endpoint in model_instance_endpoints(
+                model_instance, include_draining=True
+            ):
+                key = (endpoint.worker_id, endpoint.registry_name)
+                if key not in seen_keys:
+                    endpoints.append(endpoint)
+                    seen_keys.add(key)
+            for endpoint in endpoints:
+                service_name = _prospective_registry_service_name(endpoint, workers)
+                if service_name is not None:
+                    names.add(service_name)
+            continue
+        service_name = _legacy_ai_proxy_service_name(model_instance, workers)
+        if service_name is not None:
+            names.add(service_name)
     return names
 
 
@@ -4170,6 +4267,7 @@ def compare_and_append_proxy_match_rules(
     expected_rules: List[WasmPluginMatchRule],
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
+    preserve_existing_services: bool = False,
 ) -> List[WasmPluginMatchRule]:
     """Merge ``expected_rules`` into the existing list.
 
@@ -4180,22 +4278,55 @@ def compare_and_append_proxy_match_rules(
     per-deployment service-only rule, or the older per-route ingress-keyed
     one, which is how a legacy entry retires in the same write). Rules of
     providers nobody owns are never touched.
+
+    When ``preserve_existing_services`` is True, owned rules are merged
+    additively: existing matched service names are unioned onto the matching
+    expected rule (and an existing owned rule with no replacement in
+    ``expected_rules`` is retained) so pre-route-update writes never strip
+    credentials from services that routes may still target.
     """
-    to_keep_config = []
+    to_keep_config: List[WasmPluginMatchRule] = []
     owned = owned_provider_ids or set()
+    expected_provider_ids = {
+        provider_id
+        for provider_id in map(_match_rule_provider_id, expected_rules)
+        if provider_id is not None
+    }
+    preserved_services_by_provider: Dict[str, Set[str]] = {}
     for rule in existing_rules:
         provider_id: Optional[str] = _match_rule_provider_id(rule)
-        if (
-            provider_id is not None
-            and operating_id_prefix is not None
-            and provider_id.startswith(operating_id_prefix)
-        ):
+        is_owned = provider_id is not None and (
+            (
+                operating_id_prefix is not None
+                and provider_id.startswith(operating_id_prefix)
+            )
+            or provider_id in owned
+        )
+        if not is_owned:
+            to_keep_config.append(rule)
             continue
-        if provider_id is not None and provider_id in owned:
-            continue
-        to_keep_config.append(rule)
+        if preserve_existing_services:
+            if provider_id in expected_provider_ids:
+                preserved_services_by_provider.setdefault(provider_id, set()).update(
+                    rule.service or []
+                )
+            else:
+                to_keep_config.append(rule)
 
-    return_rules = expected_rules.copy()
+    return_rules: List[WasmPluginMatchRule] = []
+    for rule in expected_rules:
+        provider_id = _match_rule_provider_id(rule)
+        extra_services = (
+            preserved_services_by_provider.get(provider_id)
+            if preserve_existing_services and provider_id is not None
+            else None
+        )
+        if extra_services:
+            merged_services = sorted(set(rule.service or []) | extra_services)
+            return_rules.append(rule.model_copy(update={"service": merged_services}))
+        else:
+            return_rules.append(rule)
+
     return_rules.extend(to_keep_config)
     return_rules.sort(key=_match_rule_sort_key)
     return return_rules
@@ -4447,6 +4578,7 @@ def ai_proxy_diff_spec(
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
     cfg: Optional[Config] = None,
+    preserve_existing_services: bool = False,
 ) -> WasmPluginSpec:
     if current_spec is None:
         return current_spec
@@ -4457,6 +4589,7 @@ def ai_proxy_diff_spec(
         expected_rules=expected_match_rules,
         operating_id_prefix=operating_id_prefix,
         owned_provider_ids=owned_provider_ids,
+        preserve_existing_services=preserve_existing_services,
     )
     # Providers are merged against the *resulting* rules so a deployment
     # provider disappears together with the last rule referencing it.

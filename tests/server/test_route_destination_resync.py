@@ -133,11 +133,13 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
             ),
         )
 
-    assert notify.await_count == (1 if should_notify else 0)
+    assert notify.await_count == 0
     assert notify_ai_proxy.await_count == (1 if should_notify else 0)
     if should_notify:
-        assert "instance_endpoints" in notify.await_args.kwargs["event"].changed_fields
         assert notify_ai_proxy.await_args.args[1] == {MODEL_ID}
+        assert (
+            "instance_endpoints" in notify_ai_proxy.await_args.kwargs["changed_fields"]
+        )
 
 
 class _NullSession:

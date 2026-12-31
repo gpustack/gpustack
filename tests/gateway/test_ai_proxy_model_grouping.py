@@ -1895,3 +1895,88 @@ def test_an_entry_shape_that_could_manufacture_a_name_is_refused(mapping):
     # change from shipping one that resolves a request to the deny sentinel.
     with pytest.raises(ValueError):
         _ai_proxy_resolved_names(mapping)
+
+
+def test_additive_diff_preserves_existing_services_across_switch_and_scale_down():
+    """Pre-route additive writes union existing owned service names onto the
+    expected rule so a .static <-> .dns switch or scale-down never strips
+    credentials while routes still target the old service."""
+    live = _spec(
+        providers=[
+            ai_proxy_model_provider_config("gpustack-model-5", ["token"]),
+            ai_proxy_model_provider_config("gpustack-model-9", ["other"]),
+        ],
+        match_rules=[
+            _service_rule("gpustack-model-5", ["model-5-1.static", "model-5-2.static"]),
+            _service_rule("gpustack-model-9", ["model-9-1.static"]),
+        ],
+    )
+    providers, rules = model_ai_proxy_plugin_spec(
+        [
+            ModelAIProxyGroup(
+                model_id=5,
+                api_tokens=["token"],
+                service_names={"model-5-1.dns"},
+            )
+        ]
+    )
+
+    additive = ai_proxy_diff_spec(
+        live.model_copy(deep=True),
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=True,
+    )
+
+    # Caller's expected rules must not be mutated by the union.
+    assert rules[0].service == ["model-5-1.dns"]
+    assert _rule_keys(additive) == [
+        (
+            "gpustack-model-5",
+            (),
+            ("model-5-1.dns", "model-5-1.static", "model-5-2.static"),
+        ),
+        ("gpustack-model-9", (), ("model-9-1.static",)),
+    ]
+
+    exact = ai_proxy_diff_spec(
+        additive.model_copy(deep=True),
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=False,
+    )
+    assert _rule_keys(exact) == [
+        ("gpustack-model-5", (), ("model-5-1.dns",)),
+        ("gpustack-model-9", (), ("model-9-1.static",)),
+    ]
+
+
+def test_additive_diff_retains_owned_rule_when_expected_is_empty():
+    """An additive pre-route pass with no expected rules keeps the deployment's
+    existing rule and provider entry until the post-route exact pass prunes them."""
+    live = _spec(
+        providers=[ai_proxy_model_provider_config("gpustack-model-5", ["token"])],
+        match_rules=[_service_rule("gpustack-model-5", ["model-5-1.static"])],
+    )
+
+    additive = ai_proxy_diff_spec(
+        live.model_copy(deep=True),
+        expected_providers=[],
+        expected_match_rules=[],
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=True,
+    )
+    assert _provider_ids(additive) == ["gpustack-model-5"]
+    assert _rule_keys(additive) == [("gpustack-model-5", (), ("model-5-1.static",))]
+
+    exact = ai_proxy_diff_spec(
+        additive.model_copy(deep=True),
+        expected_providers=[],
+        expected_match_rules=[],
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=False,
+    )
+    assert _provider_ids(exact) == []
+    assert _rule_keys(exact) == []

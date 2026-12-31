@@ -496,6 +496,7 @@ async def test_create_worker_status_wakes_flusher_only_on_proxy_ready_transition
         (False, True, True),
         (True, False, True),
         (None, False, True),
+        (False, None, True),
         (True, True, False),
         (None, True, False),
     ],
@@ -534,6 +535,7 @@ async def test_worker_controller_notifies_routes_on_proxy_ready_transition(
     monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=[model]))
     publish_mock = AsyncMock()
     notify_mock = AsyncMock()
+    real_notify = server_controllers.notify_model_route_target
     monkeypatch.setattr(server_controllers.event_bus, "publish", publish_mock)
     monkeypatch.setattr(server_controllers, "notify_model_route_target", notify_mock)
 
@@ -547,15 +549,42 @@ async def test_worker_controller_notifies_routes_on_proxy_ready_transition(
     )
     await controller._notify_relatives(event)
 
+    notify_mock.assert_not_awaited()
     if expect_notify:
-        notify_mock.assert_awaited_once()
-        called_event = notify_mock.await_args.kwargs["event"]
-        assert called_event.changed_fields["worker_proxy_ready"] == (
+        publish_mock.assert_awaited_once()
+        topic, published_event = publish_mock.await_args.args
+        assert topic == "model_reconcile"
+        assert published_event.changed_fields["worker_proxy_ready"] == (
             old_ready,
             new_ready,
         )
+        route_publish = AsyncMock()
+        target = SimpleNamespace(
+            model_dump=lambda: {
+                "id": 1,
+                "model_id": model.id,
+                "route_id": 1,
+                "name": "target-1",
+            }
+        )
+        with (
+            patch.object(
+                server_controllers.Model, "one_by_id", AsyncMock(return_value=model)
+            ),
+            patch.object(
+                server_controllers.ModelRouteTarget,
+                "all_by_fields",
+                AsyncMock(return_value=[target]),
+            ),
+            patch.object(server_controllers.event_bus, "publish", route_publish),
+        ):
+            await real_notify(
+                session=None, model=published_event.data, event=published_event
+            )
+        route_publish.assert_awaited_once()
+        assert "model" in route_publish.await_args.args[1].changed_fields
     else:
-        notify_mock.assert_not_awaited()
+        publish_mock.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -771,7 +800,8 @@ async def test_flush_worker_status_emits_control_plane_event_only_on_proxy_ready
                 ModelInstance, "all_by_fields", AsyncMock(return_value=[instance])
             )
             monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=[model]))
-            monkeypatch.setattr(server_controllers.event_bus, "publish", AsyncMock())
+            publish_mock = AsyncMock()
+            monkeypatch.setattr(server_controllers.event_bus, "publish", publish_mock)
             notify_mock = AsyncMock()
             monkeypatch.setattr(
                 server_controllers, "notify_model_route_target", notify_mock
@@ -780,10 +810,14 @@ async def test_flush_worker_status_emits_control_plane_event_only_on_proxy_ready
                 server_controllers.WorkerController
             )
             await controller._notify_relatives(event)
-            notify_mock.assert_awaited_once()
-            assert notify_mock.await_args.kwargs["event"].changed_fields[
-                "worker_proxy_ready"
-            ] == (False, True)
+            notify_mock.assert_not_awaited()
+            publish_mock.assert_awaited_once()
+            topic, published_event = publish_mock.await_args.args
+            assert topic == "model_reconcile"
+            assert published_event.changed_fields["worker_proxy_ready"] == (
+                False,
+                True,
+            )
 
             # Steady-state True -> True stays on the Core telemetry fast path.
             orm_ids.clear()

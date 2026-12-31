@@ -1641,10 +1641,19 @@ async def test_worker_notifications_load_models_only_for_matched_instances(
         condition = models.await_args.kwargs['extra_conditions'][0]
         assert list(condition.compile().params.values()) == [[model.id]]
     assert publish.await_count == int(matched)
-    # The direct notification only carries the synthetic ``worker_*``
-    # fields; an `unreachable` flip rides the bare model event through
-    # the Model controller instead of notifying twice.
-    assert notify.await_count == int(matched and field != 'unreachable')
+    # Route updates flow through ModelController via MODEL_RECONCILE_TOPIC so
+    # additive ai-proxy credentials and McpBridge upstreams reconcile first.
+    assert notify.await_count == 0
+    if matched:
+        topic, event = publish.await_args.args
+        assert topic == 'model_reconcile'
+        assert event.data.id == model.id
+        if field == 'proxy_address':
+            assert 'worker_proxy_address' in event.changed_fields
+        elif field == 'ip':
+            assert 'worker_address' in event.changed_fields
+        else:
+            assert event.changed_fields == {}
 
 
 @pytest.mark.asyncio
@@ -1662,7 +1671,7 @@ async def test_maintenance_path_refreshes_routes_after_coalesced_update(
             ModelInstance, "all_by_fields", AsyncMock(return_value=[s.instance])
         ),
         patch.object(Model, "all_by_fields", AsyncMock(return_value=[model])),
-        patch("gpustack.server.controllers.event_bus.publish", AsyncMock()),
+        patch("gpustack.server.controllers.event_bus.publish", AsyncMock()) as publish,
         patch(
             "gpustack.server.controllers.notify_model_route_target", AsyncMock()
         ) as notify,
@@ -1670,8 +1679,11 @@ async def test_maintenance_path_refreshes_routes_after_coalesced_update(
         await WorkerController(MagicMock())._notify_relatives(
             Event(type=EventType.UPDATED, data=s.main, changed_fields=changes)
         )
-    notify.assert_awaited_once()
-    assert "worker_inference_path" in notify.await_args.kwargs["event"].changed_fields
+    notify.assert_not_awaited()
+    publish.assert_awaited_once()
+    topic, event = publish.await_args.args
+    assert topic == "model_reconcile"
+    assert "worker_inference_path" in event.changed_fields
 
 
 @pytest.mark.asyncio
