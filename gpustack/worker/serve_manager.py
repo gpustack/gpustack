@@ -246,6 +246,7 @@ _SERVER_CLASS_MAPPING = {
     BackendEnum.SGLANG: SGLangServer,
     BackendEnum.VOX_BOX: VoxBoxServer,
     BackendEnum.ASCEND_MINDIE: AscendMindIEServer,
+    BackendEnum.DYNAMO: CustomServer,
 }
 
 
@@ -3142,6 +3143,17 @@ class ServeManager(ContainerLogPersister):
         backend_family: Optional[str] = None,
         raise_on_transient_error: bool = False,
     ) -> None:
+        from gpustack.schemas.models import PDModeEnum
+
+        role = getattr(model_instance, "role", None)
+        disagg = getattr(model, "disaggregation", None)
+        if (
+            disagg is not None
+            and getattr(disagg, "mode", None) == PDModeEnum.DYNAMO_NIXL
+            and role in ("prefill", "decode")
+        ):
+            # Dynamo + NIXL prefill/decode workers do not bind /v1/models on mi.port.
+            return
         meta = get_meta_from_running_instance(
             model_instance,
             backend,
@@ -6686,6 +6698,158 @@ def _bound_stock_router_versions(mode, router_version: Optional[str]) -> Optiona
     return ""
 
 
+def _dynamo_served_model_name(model: Model) -> Optional[str]:
+    """Resolve the model name served by Dynamo workers for router readiness.
+
+    Workers normally register under ``model.name`` via ``--served-model-name``.
+    If a role or model override explicitly supplies a literal
+    ``--served-model-name``, probe that name instead so
+    ``/v1/models/<name>/ready`` stays aligned with what workers publish.
+    """
+    import shlex
+
+    from gpustack.schemas.models import find_role
+    from gpustack.utils.command import find_last_parameter
+
+    candidates: list[tuple[list[str], bool]] = []
+    for role_name in ("prefill", "decode"):
+        role = find_role(model, role_name)
+        if role is None:
+            continue
+        if role.backend_parameters:
+            candidates.append((role.backend_parameters, False))
+        if role.run_command:
+            try:
+                candidates.append((shlex.split(role.run_command, posix=True), True))
+            except ValueError:
+                pass
+    model_params = getattr(model, "backend_parameters", None)
+    if model_params:
+        candidates.append((model_params, False))
+    model_cmd = getattr(model, "run_command", None)
+    if model_cmd:
+        try:
+            candidates.append((shlex.split(model_cmd, posix=True), True))
+        except ValueError:
+            pass
+
+    for argv, tokenized in candidates:
+        override = find_last_parameter(argv, ["served-model-name"], tokenized=tokenized)
+        if override and "{{" not in override and "}}" not in override:
+            return override
+    return getattr(model, "name", None)
+
+
+def _dynamo_default_ready_path(model: Model) -> Optional[str]:
+    """Return Dynamo's real readiness endpoint for standalone deployments.
+
+    ``dynamo.frontend`` returns HTTP 200 on ``/health`` before ``dynamo.vllm``
+    finishes registering (observed ~53s false-ready window on 1.6.1).
+    """
+    from urllib.parse import quote
+
+    model_name = _dynamo_served_model_name(model)
+    if not model_name:
+        return None
+    return f"/v1/models/{quote(model_name, safe='')}/ready"
+
+
+def _resolve_health_check_path(
+    backend: str,
+    mi: ModelInstance,
+    model: Optional[Model],
+    health_check_path: Optional[str],
+    *,
+    custom_image: bool,
+    is_built_in: bool,
+) -> tuple[Optional[bool], Optional[str]]:
+    if backend == BackendEnum.ASCEND_MINDIE and not health_check_path:
+        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
+        # /info provides metadata information and requires more time to respond. Use it for health check.
+        return None, "/info"
+    if (
+        backend == BackendEnum.SGLANG
+        and model
+        and is_image_or_video_model(model)
+        and not health_check_path
+    ):
+        version = mi.backend_version or model.backend_version
+        if custom_image:
+            # A custom image's version key does not establish which health
+            # endpoints its server implements.
+            return None, "/health"
+        if not version:
+            # version may be empty at initialization, consider it not ready.
+            return False, None
+        if compare_versions(version, "0.5.5.post3") >= 0:
+            # SGLang Diffusion supported health check path at v0.5.5.post3
+            return None, "/health"
+        # Older versions do not support health check, consider it always ready.
+        return True, None
+    if (
+        backend == BackendEnum.DYNAMO
+        and model is not None
+        and health_check_path in (None, "/health")
+    ):
+        path = _dynamo_default_ready_path(model)
+        return (None, path) if path else (False, None)
+    if (
+        backend in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.DYNAMO)
+        and not health_check_path
+    ):
+        return None, "/health"
+    if is_built_in and backend != BackendEnum.CUSTOM and not health_check_path:
+        # VoxBox uses the OpenAI model list as its default health endpoint.
+        return None, "/v1/models"
+    return None, health_check_path
+
+
+def _dynamo_nixl_component_ready(
+    mi: ModelInstance, model: Model, role: str, *, timeout: int
+) -> bool:
+    """Probe Dynamo + NIXL roles using Dynamo's real readiness endpoints.
+
+    - Prefill/decode workers do not bind an HTTP server on the instance's
+      OpenAI port; readiness is served on DYN_SYSTEM_PORT (/health).
+    - dynamo.frontend returns HTTP 200 on /health even before workers register;
+      per-model PD readiness is exposed on /v1/models/<name>/ready.
+    """
+    from urllib.parse import quote
+
+    if role in ("prefill", "decode"):
+        band = (getattr(mi, "named_ports", None) or {}).get("system")
+        port = band.base if band is not None else None
+        if port is None:
+            from gpustack.schemas.models import find_role, role_effective_env
+
+            role_spec = find_role(model, role)
+            env = (
+                role_effective_env(role_spec, model.env)
+                if role_spec is not None
+                else (model.env or {})
+            )
+            raw_port = env.get("DYN_SYSTEM_PORT")
+            if raw_port and str(raw_port).isdigit():
+                port = int(raw_port)
+        if port is None:
+            return False
+        path = "/health"
+    elif role == "router":
+        port = mi.port
+        model_name = _dynamo_served_model_name(model)
+        if not port or not model_name:
+            return False
+        path = f"/v1/models/{quote(model_name, safe='')}/ready"
+    else:
+        return False
+
+    try:
+        response = requests.get(f"http://{mi.worker_ip}:{port}{path}", timeout=timeout)
+        return response.status_code == 200
+    except requests.RequestException:
+        return False
+
+
 def _pd_component_readiness(
     mi: ModelInstance, model: Optional[Model], timeout: Optional[int]
 ) -> Optional[bool]:
@@ -6694,11 +6858,14 @@ def _pd_component_readiness(
         from gpustack.worker.backends.kv_conductor import kv_conductor_ready
 
         return kv_conductor_ready(mi.worker_ip, mi.port, timeout=timeout or 3)
-    if role in ("prefill", "router") and model is not None:
+    if role in ("prefill", "decode", "router") and model is not None:
+        from gpustack.schemas.models import PDModeEnum
         from gpustack.server.pd.mode_catalog import pd_mode_for_model
 
         mode = pd_mode_for_model(model)
-        if mode and mode.router:
+        if mode and getattr(mode, "name", None) == PDModeEnum.DYNAMO_NIXL.value:
+            return _dynamo_nixl_component_ready(mi, model, role, timeout=timeout or 3)
+        if mode and mode.router and role in ("prefill", "router"):
             if role == "router" and mode.router.adapter == "motor_v1":
                 return _motor_process_ready(mi, timeout=timeout or 1)
             if role == "prefill" and mode.router.vllm_kv_events:
@@ -6752,35 +6919,16 @@ def is_ready(
         # If custom backend does not have health check path, consider it always ready.
         return True
 
-    if backend == BackendEnum.ASCEND_MINDIE and not health_check_path:
-        # Ref: https://www.hiascend.com/document/detail/zh/mindie/21RC2/mindieservice/servicedev/mindie_service0066.html
-        # /info provides metadata information and requires more time to respond. Use it for health check.
-        health_check_path = "/info"
-    elif (
-        backend == BackendEnum.SGLANG
-        and model
-        and is_image_or_video_model(model)
-        and not health_check_path
-    ):
-        version = mi.backend_version or model.backend_version
-        if custom_image:
-            # A custom image's version key does not establish which health
-            # endpoints its server implements.
-            health_check_path = "/health"
-        elif not version:
-            # version may be empty at initialization, consider it not ready.
-            return False
-        elif compare_versions(version, "0.5.5.post3") >= 0:
-            # SGLang Diffusion supported health check path at v0.5.5.post3
-            health_check_path = "/health"
-        else:
-            # Older versions do not support health check, consider it always ready.
-            return True
-    elif backend in (BackendEnum.VLLM, BackendEnum.SGLANG) and not health_check_path:
-        health_check_path = "/health"
-    elif is_built_in and backend != BackendEnum.CUSTOM and not health_check_path:
-        # VoxBox uses the OpenAI model list as its default health endpoint.
-        health_check_path = "/v1/models"
+    ready_override, health_check_path = _resolve_health_check_path(
+        backend,
+        mi,
+        model,
+        health_check_path,
+        custom_image=custom_image,
+        is_built_in=is_built_in,
+    )
+    if ready_override is not None:
+        return ready_override
 
     if timeout is None:
         timeout = (

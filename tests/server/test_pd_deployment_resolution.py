@@ -3262,3 +3262,97 @@ def test_resolved_pairing_respects_legacy_skip_and_explicit_policies(
         reason.code for reason in result.reasons if "different dtype" in reason.message
     ]
     assert dtype_reasons == ([expected_reason] if expected_reason else [])
+
+
+def test_dynamo_nixl_uses_recipe_router_entrypoint_while_custom_requires_command():
+    from gpustack.schemas.models import RoleSpec
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    dynamo_draft = deployment()
+    dynamo_draft.backend = "Dynamo"
+    dynamo_draft.disaggregation = DisaggregationSpec(mode="dynamo-nixl", topology="pd")
+    dynamo_draft.roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=1,
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+        RoleSpec(
+            name="decode",
+            replicas=1,
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+        RoleSpec(
+            name="router",
+            replicas=1,
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+    ]
+    dyn_res = resolve_pd_deployment(dynamo_draft, {"nvidia"}, {}, {})
+    assert dyn_res.plan is not None, dyn_res.reasons
+    assert not any(r.code == "router_command_required" for r in dyn_res.reasons)
+    assert dyn_res.plan.roles["router"].entrypoint == [
+        "python3",
+        "-m",
+        "dynamo.frontend",
+    ]
+    assert dyn_res.plan.roles["router"].command_source == "recipe"
+    for worker_role in ("prefill", "decode"):
+        resolved_worker = dyn_res.plan.roles[worker_role]
+        assert resolved_worker.command_source == "recipe"
+        assert resolved_worker.entrypoint is None
+        assert resolved_worker.run_command == (
+            "python3 -m dynamo.vllm --model {{model_path}} "
+            "--served-model-name {{model_name}}"
+        )
+        assert "dynamo.frontend" not in (resolved_worker.run_command or "")
+
+    # An explicit unmanaged router run_command must not inherit recipe_entrypoint.
+    custom_router_draft = deployment()
+    custom_router_draft.backend = "Dynamo"
+    custom_router_draft.disaggregation = DisaggregationSpec(
+        mode="dynamo-nixl", topology="pd"
+    )
+    custom_router_draft.roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=1,
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+        RoleSpec(
+            name="decode",
+            replicas=1,
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+        RoleSpec(
+            name="router",
+            replicas=1,
+            run_command="my-custom-router --port {{port}}",
+            env={"ETCD_ENDPOINTS": "http://10.0.0.1:2379"},
+        ),
+    ]
+    custom_router_res = resolve_pd_deployment(custom_router_draft, {"nvidia"}, {}, {})
+    assert custom_router_res.plan is not None, custom_router_res.reasons
+    assert custom_router_res.plan.roles["router"].entrypoint is None
+    assert custom_router_res.plan.roles["router"].command_source == "role"
+
+    from gpustack.schemas.inference_backend import get_built_in_backend
+
+    builtin_dynamo = next(
+        b for b in get_built_in_backend() if b.backend_name == "Dynamo"
+    )
+    assert builtin_dynamo.default_entrypoint == "bash"
+    assert "dynamo.vllm" in (builtin_dynamo.default_run_command or "")
+    assert "dynamo.frontend" in (builtin_dynamo.default_run_command or "")
+    assert "--discovery-backend file" in (builtin_dynamo.default_run_command or "")
+
+    custom_draft = deployment()
+    custom_draft.disaggregation = DisaggregationSpec(mode="custom", topology="pd")
+    custom_draft.roles = [
+        RoleSpec(name="prefill", replicas=1),
+        RoleSpec(name="decode", replicas=1),
+        RoleSpec(name="router", replicas=1),
+    ]
+    custom_res = resolve_pd_deployment(custom_draft, {"nvidia"}, {}, {})
+    assert custom_res.plan is None
+    assert any(r.code == "router_command_required" for r in custom_res.reasons)

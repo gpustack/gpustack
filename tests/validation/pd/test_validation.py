@@ -135,23 +135,29 @@ async def test_pd_admission_skips_compatibility_for_all_modes(monkeypatch, mode)
     probe_vendors = AsyncMock(return_value={"amd"})
     monkeypatch.setattr(runtime, "resolve_pairing_model_config", resolve_config)
     monkeypatch.setattr(runtime, "cluster_vendors", probe_vendors)
-    backend = (
-        BackendEnum.SGLANG
-        if mode in (PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL)
-        else BackendEnum.VLLM
-    )
+    if mode in (PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL):
+        backend = BackendEnum.SGLANG
+    elif mode == PDModeEnum.DYNAMO_NIXL:
+        backend = BackendEnum.DYNAMO
+    else:
+        backend = BackendEnum.VLLM
+    env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+    decode_env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "0"}
+    if mode == PDModeEnum.DYNAMO_NIXL:
+        env["ETCD_ENDPOINTS"] = "http://etcd:2379"
+        decode_env["ETCD_ENDPOINTS"] = "http://etcd:2379"
     model = ModelCreate(
         name="pd",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/model",
         backend=backend,
-        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+        env=env,
         roles=[
             RoleSpec(name="prefill", backend_parameters=["--max-model-len=8192"]),
             RoleSpec(
                 name="decode",
                 backend_parameters=["--max-model-len=4096"],
-                env={"GPUSTACK_SKIP_MODEL_EVALUATION": "0"},
+                env=decode_env,
             ),
         ],
         disaggregation=DisaggregationSpec(mode=mode),

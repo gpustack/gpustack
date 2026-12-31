@@ -3442,6 +3442,7 @@ def test_all_providers_share_a_bounded_tool_schema(assistant_deployment):
             "sglang-mooncake",
             "sglang-nixl",
             "vllm-ascend-mooncake",
+            "dynamo-nixl",
             "custom",
         }
         strategy = config["gather"]["properties"]["strategy"]

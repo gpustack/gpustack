@@ -39,6 +39,7 @@ _SHIPPED_BACKENDS = {
     PDModeEnum.VLLM_ASCEND_MOONCAKE.value: [BackendEnum.VLLM.value],
     PDModeEnum.SGLANG_MOONCAKE.value: [BackendEnum.SGLANG.value],
     PDModeEnum.SGLANG_NIXL.value: [BackendEnum.SGLANG.value],
+    PDModeEnum.DYNAMO_NIXL.value: [BackendEnum.DYNAMO.value],
     PDModeEnum.CUSTOM.value: [],
 }
 
@@ -1181,6 +1182,10 @@ def test_every_shipped_router_classifies_its_invocation():
         router = mode.router
         if router is None or router.protocol == PDRouterProtocolEnum.USER_PROVIDED:
             continue
+        if mode.name == "dynamo-nixl":
+            # Dynamo Frontend discovers workers dynamically via etcd
+            # and declares no CLI peer flags.
+            continue
         assert router.entrypoint, f"{mode.name}: no entrypoint"
         assert router.connection_args, f"{mode.name}: no connection_args"
         # The flags a deployment may not set, and the ones it may, must be
@@ -1481,6 +1486,7 @@ def test_nvidia_mooncake_metrics_follow_the_sender_and_keep_ascend_capabilities_
         ("sglang-mooncake", "dynamic"),
         ("sglang-nixl", "dynamic"),
         ("vllm-ascend-mooncake", "dynamic"),
+        ("dynamo-nixl", "manual"),
         ("custom", "manual"),
     ],
 )
@@ -1493,3 +1499,26 @@ def test_dynamic_membership_requires_a_launched_api():
 
     with pytest.raises(ValidationError, match="membership API"):
         PDRouter(protocol="user_provided", membership_update="dynamic")
+
+
+def test_dynamo_nixl_declares_discovery_and_omits_trust_remote_code():
+    catalog = load_pd_mode_catalog()
+    mode = get_pd_mode("dynamo-nixl")
+
+    assert "--trust-remote-code" not in mode.router.connection_args
+    assert "--model-name" not in mode.router.connection_args
+    assert mode.router.env["DYN_NAMESPACE"] == "{{group_id}}"
+    for role_name in ("prefill", "decode"):
+        role = mode.role(role_name)
+        assert "--discovery-backend" in role.args
+        assert role.env["DYN_NAMESPACE"] == "{{group_id}}"
+        assert role.env["DYN_SYSTEM_PORT"] == "{{ports.system}}"
+        assert role.env["DYN_SYSTEM_ENABLED"] == "true"
+        assert any(port.name == "system" for port in role.ports)
+    assert any(
+        arg.flag == "--discovery-backend" and arg.default == "etcd"
+        for arg in mode.router.tunable_args
+    )
+    assert catalog.recipes["dynamo-nixl"]
+    assert catalog.recipes["dynamo-nixl"][0].topology == "pd"
+    assert mode.router.capabilities.kv_expired_metric is False

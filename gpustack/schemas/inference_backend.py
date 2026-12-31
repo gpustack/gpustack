@@ -502,6 +502,43 @@ def get_built_in_backend() -> List[InferenceBackend]:
         ),
         InferenceBackend(backend_name=BackendEnum.VOX_BOX.value, is_built_in=True),
         InferenceBackend(backend_name=BackendEnum.CUSTOM.value, is_built_in=True),
+        InferenceBackend(
+            backend_name=BackendEnum.DYNAMO.value,
+            is_built_in=True,
+            default_version="1.3.0",
+            version_configs=VersionConfigDict(
+                root={
+                    "1.3.0": VersionConfig(
+                        image_name="nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.3.0",
+                        custom_framework="cuda",
+                    )
+                }
+            ),
+            default_entrypoint="bash",
+            default_run_command=(
+                "-c 'set -euo pipefail; "
+                'model_path="$1"; model_name="$2"; host="$3"; port="$4"; shift 4; '
+                'kv_dir="$(mktemp -d)"; export DYN_FILE_KV="$kv_dir"; '
+                'python3 -m dynamo.vllm --model "$model_path" '
+                '--served-model-name "$model_name" --discovery-backend file "$@" & '
+                "vllm_pid=$!; "
+                'python3 -m dynamo.frontend --http-host "$host" --http-port "$port" '
+                "--discovery-backend file & "
+                "frontend_pid=$!; "
+                'cleanup() { kill "$vllm_pid" "$frontend_pid" 2>/dev/null || true; '
+                'wait "$vllm_pid" "$frontend_pid" 2>/dev/null || true; '
+                'rm -rf "$kv_dir"; }; '
+                "trap cleanup EXIT INT TERM; "
+                'wait -n "$vllm_pid" "$frontend_pid"\' '
+                'dynamo-launch "{{model_path}}" "{{model_name}}" '
+                '"{{worker_ip}}" "{{port}}"'
+            ),
+            health_check_path="/health",
+            description=(
+                "NVIDIA AI Dynamo datacenter-scale LLM inference framework "
+                "with disaggregated serving"
+            ),
+        ),
     ]
 
 

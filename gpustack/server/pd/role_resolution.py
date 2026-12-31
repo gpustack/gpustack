@@ -342,6 +342,8 @@ def _command(
     role_command: Optional[str],
     config: VersionConfig,
     backend: Optional[InferenceBackend],
+    recipe_run_command: Optional[str] = None,
+    recipe_entrypoint: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], str, Optional[List[str]]]:
     if role_command and role_command.strip():
         return role_command, 'role', None
@@ -349,6 +351,8 @@ def _command(
     args = shlex.split(entrypoint) if entrypoint else None
     if config.run_command and config.run_command.strip():
         return config.run_command, 'backend_version', args
+    if recipe_run_command and recipe_run_command.strip():
+        return recipe_run_command, 'recipe', recipe_entrypoint
     if backend and backend.default_run_command and backend.default_run_command.strip():
         return backend.default_run_command, 'backend_default', args
     return None, 'image_entrypoint', args
@@ -515,12 +519,14 @@ def resolve_engine_role(
         artifact = _artifact(runner)
     else:
         artifact = None
+    settings = recipe.mode_spec.role(role.name)
     command, source, entrypoint = _command(
         role_backend_field(role, 'run_command', model.run_command),
         config,
         backend,
+        recipe_run_command=settings.run_command if settings else None,
+        recipe_entrypoint=settings.entrypoint if settings else None,
     )
-    settings = recipe.mode_spec.role(role.name)
     args = settings.args if settings else []
     required = {flag: 'recipe' for flag, _ in argument_groups(args) if flag}
     if settings and settings.connector:
@@ -1616,7 +1622,8 @@ def resolve_router_role(  # noqa: C901
                     setting="image_name",
                 )
             )
-    if not managed and not (command or entrypoint):
+    recipe_entrypoint = list(router.entrypoint) if router.entrypoint else None
+    if not managed and not (command or entrypoint or recipe_entrypoint):
         raise PDRoleConflict(
             'router_command_required',
             'Custom transport needs a Router command.',
@@ -1639,14 +1646,18 @@ def resolve_router_role(  # noqa: C901
         image_name=artifact.image_name if artifact else None,
         image_source=image.source,
         run_command=command,
-        command_source='recipe' if managed and not (command or entrypoint) else source,
+        command_source=(
+            'recipe'
+            if (managed or recipe_entrypoint) and not (command or entrypoint)
+            else source
+        ),
         entrypoint=(
             [bundle.entrypoint, *bundle.args]
             if bundle
             else (
                 None
                 if role_replaces_executable and router.adapter != "motor_v1"
-                else entrypoint or (router.entrypoint if managed else None)
+                else entrypoint or (recipe_entrypoint if not command else None)
             )
         ),
         artifact=artifact,
