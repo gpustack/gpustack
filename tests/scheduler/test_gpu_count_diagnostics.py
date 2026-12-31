@@ -9,11 +9,18 @@ from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import scheduler
 from gpustack.schemas.models import BackendEnum, GPUSelector
 from gpustack.schemas.port_reservations import WorkerPortAvailability
-from gpustack.schemas.workers import WorkerStateEnum, WorkerStatus
+from gpustack.schemas.workers import (
+    GPUDeviceConfig,
+    GPUMaintenance,
+    WorkerStateEnum,
+    WorkerStatus,
+)
+from gpustack.utils.gpu_config import gpu_primary_key
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_0_4090_24gx1,
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_3_4090_24gx1,
+    linux_nvidia_4_4080_16gx4,
 )
 from tests.utils.model import new_model, new_model_instance
 
@@ -87,7 +94,7 @@ async def test_sglang_manual_gpu_pool_reports_inventory_and_vram(
     assert candidate is None
     assert "Matched 2 workers by gpu selector" in diagnostic
     assert "requires 2 GPUs per replica (TP=1, PP=2)" in diagnostic
-    assert "report only 1 GPU in the selected pool" in diagnostic
+    assert "provide only 1 eligible GPU in the selected pool" in diagnostic
     if status is None:
         assert (
             "Selected workers without reported status or GPU inventory: B."
@@ -110,3 +117,58 @@ async def test_sglang_manual_gpu_pool_reports_inventory_and_vram(
         "C",
     }
     assert "GPUs per replica" not in "\n".join(messages)
+
+
+@pytest.mark.asyncio
+async def test_gpu_count_shortfall_uses_eligible_wording_after_maintenance_filter(
+    config, monkeypatch
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.state = WorkerStateEnum.READY
+    worker.cluster_id = 1
+    worker.gpu_device_configs = {
+        gpu_primary_key(gpu): GPUDeviceConfig(
+            uuid=gpu.uuid,
+            type=gpu.type,
+            index=gpu.index,
+            maintenance=GPUMaintenance(enabled=True, message="maintenance"),
+        )
+        for gpu in worker.status.gpu_devices[:2]
+    }
+    model = new_model(
+        1,
+        "vllm-maintenance-shortfall",
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        cluster_id=1,
+        backend=BackendEnum.VLLM,
+        image_name="gpustack/runner:cuda12.8-vllm0.18.0",
+        backend_parameters=["--tensor-parallel-size=4"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 << 30)},
+    )
+    instance = new_model_instance(1, "pending", model.id)
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=16, max_position_embeddings=32768
+            )
+        ),
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+
+    candidate, messages = await scheduler.find_candidate(
+        None,
+        config,
+        model,
+        [worker],
+        [instance],
+        exclude_instance_id=instance.id,
+        resource_view=ResourceView([]),
+    )
+    diagnostic = "\n".join(messages)
+    assert candidate is None
+    assert "Excluded 2 GPUs in maintenance mode." in diagnostic
+    assert "requires 4 GPUs per replica (TP=4)" in diagnostic
+    assert "provide only 2 eligible GPUs" in diagnostic
+    assert "report only" not in diagnostic

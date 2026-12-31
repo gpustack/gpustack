@@ -75,7 +75,7 @@ async def test_automatic_mindie_reports_gpu_count_shortfall(
     [shortfall] = set(selector.get_messages()) - set(selector.get_notes())
     assert "requires 4 GPUs" in shortfall
     assert f"({parallelism})" in shortfall
-    assert f"{available} GPU" in shortfall
+    assert f"{available} eligible GPU" in shortfall
     assert "4.0 GiB VRAM" in "\n".join(selector.get_notes())
 
 
@@ -120,10 +120,10 @@ async def test_mindie_reports_missing_devices(config, manual):
     assert "4.0 GiB VRAM" in messages
     assert "VRAM allocatable" in messages
     if manual:
-        assert "report only 1 GPU" in messages
+        assert "provide only 1 eligible GPU" in messages
         assert f"Selected workers reporting no GPUs: {empty_worker.name}." in messages
     else:
-        assert "report only 0 GPUs" in messages
+        assert "provide only 0 eligible GPUs" in messages
 
 
 @pytest.mark.asyncio

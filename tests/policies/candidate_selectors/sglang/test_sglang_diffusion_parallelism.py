@@ -288,7 +288,7 @@ async def test_diffusion_auto_refusal_handles_missing_worker_status(
     diagnostic = " ".join(selector.get_messages())
     assert diagnostic.count("requires 2 GPUs") == 1
     assert "(num-gpus=2) on a single worker" in diagnostic
-    assert "reports more than 0 GPUs" in diagnostic
+    assert "provides more than 0 eligible GPUs" in diagnostic
     assert "GiB of VRAM" in diagnostic
     assert "requires 2 GPUs" not in " ".join(selector.get_notes())
 

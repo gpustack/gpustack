@@ -356,7 +356,7 @@ async def test_custom_backend_manual_gpu_shortfall(config, parameters, reported)
     messages = "\n".join(selector.get_messages())
     assert "requires 2 GPUs" in messages
     assert "(gpus_per_replica=2)" in messages
-    assert f"reports more than {reported} GPU" in messages
+    assert f"provides more than {reported} eligible GPU" in messages
     assert "4.0 GiB of VRAM" in messages
     assert "requires 2 GPUs" not in "\n".join(selector.get_notes())
     if reported == 0:
@@ -388,7 +388,7 @@ async def test_custom_backend_automatic_gpu_shortfall(config, reported):
     messages = "\n".join(selector.get_messages())
     assert "requires 2 GPUs" in messages
     assert "(gpus_per_replica=2)" in messages
-    assert f"reports more than {reported} GPU" in messages
+    assert f"provides more than {reported} eligible GPU" in messages
     assert "4.0 GiB of VRAM" in messages
 
 

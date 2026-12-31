@@ -211,11 +211,18 @@ async def test_managed_lb_uses_backend_override_for_placement_and_launch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tp,cards,pinned,expected",
-    [(2, 2, False, None), (2, 4, False, 4), (1, 2, False, 2), (2, 2, True, 2)],
+    "tp,pcp,dpl,cards,pinned,expected",
+    [
+        (2, None, None, 2, False, None),
+        (2, 2, None, 2, False, None),
+        (2, None, 2, 2, False, None),
+        (2, None, None, 4, False, 4),
+        (1, None, None, 2, False, 2),
+        (2, None, None, 2, True, 2),
+    ],
 )
 async def test_manual_dp_gpu_count_diagnostic_and_controls(
-    config, monkeypatch, tp, cards, pinned, expected
+    config, monkeypatch, tp, pcp, dpl, cards, pinned, expected
 ):
     worker = linux_nvidia_12_A40_48gx2() if cards == 2 else linux_nvidia_4_4080_16gx4()
     server = _vllm_server(None, worker.id)
@@ -226,6 +233,10 @@ async def test_manual_dp_gpu_count_diagnostic_and_controls(
         "--data-parallel-size",
         "2",
     ]
+    if pcp is not None:
+        model.backend_parameters.extend(["--prefill-context-parallel-size", str(pcp)])
+    if dpl is not None:
+        model.backend_parameters.extend(["--data-parallel-size-local", str(dpl)])
     if pinned:
         model.gpu_selector = GPUSelector(
             gpu_ids=[
@@ -249,15 +260,20 @@ async def test_manual_dp_gpu_count_diagnostic_and_controls(
         assert "GPUs per replica" not in diagnostic
     else:
         assert candidate is None
-        (shortfall,) = [message for message in messages if "requires 4 GPUs" in message]
-        assert "requires 4 GPUs per replica (TP=2, DP=2)" in shortfall
-        assert "report only 2 GPUs" in shortfall
-        assert (
-            "\n- With GPUSTACK_MANUAL_DP=1, each deployment runs one DP rank"
-            in shortfall
-        )
-        assert "manually select" in shortfall
-        assert "TP × PP = 2 GPUs" in shortfall
+        required = tp * 2 * (pcp or 1)
+        rank_width = tp * (pcp or 1)
+        parallelism_parts = [f"TP={tp}", "DP=2"]
+        if pcp is not None:
+            parallelism_parts.append(f"PCP={pcp}")
+        parallelism_desc = ", ".join(parallelism_parts)
+        (shortfall,) = [
+            message for message in messages if f"requires {required} GPUs" in message
+        ]
+        assert f"requires {required} GPUs per replica ({parallelism_desc})" in shortfall
+        assert "provide only 2 eligible GPUs" in shortfall
+        assert "\n- With GPUSTACK_MANUAL_DP=1, manually select" in shortfall
+        assert "each deployment runs one DP rank" not in shortfall
+        assert f"TP × PP × PCP = {rank_width} GPUs per DP rank" in shortfall
         assert shortfall.endswith("\n")
         assert "GiB of VRAM" in diagnostic
         assert "--gpu-memory-utilization" in diagnostic
@@ -284,7 +300,7 @@ async def test_vllm_dp_modes_report_missing_gpu_count(config, monkeypatch, mode)
     diagnostic = "\n".join(messages)
     assert candidate is None
     assert "requires 4 GPUs per replica (TP=2, DP=2)" in diagnostic
-    assert "report only 2 GPUs" in diagnostic
+    assert "provide only 2 eligible GPUs" in diagnostic
     assert "GPUSTACK_MANUAL_DP" not in diagnostic
     assert "--gpu-memory-utilization" in diagnostic
 

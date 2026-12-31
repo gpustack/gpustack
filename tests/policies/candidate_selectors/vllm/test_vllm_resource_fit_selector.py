@@ -2728,7 +2728,7 @@ async def test_vllm_gpu_count_shortfall_across_lb_modes(distributed_selector, lb
     assert await selector.select_candidates([worker]) == []
     messages = "\n".join(selector.get_messages())
     assert "requires 4 GPUs per replica (TP=2, DP=2) on a single worker" in messages
-    assert "no matching worker reports more than 2 GPUs" in messages
+    assert "no matching worker provides more than 2 eligible GPUs" in messages
     assert "The model requires approximately" in messages
     assert "--gpu-memory-utilization=0.9" in messages
     assert "GPUSTACK_MANUAL_DP" not in messages
@@ -2739,8 +2739,8 @@ async def test_vllm_gpu_count_shortfall_across_lb_modes(distributed_selector, lb
 @pytest.mark.parametrize(
     "distributed,inventory",
     [
-        (False, "no matching worker reports more than 2 GPUs"),
-        (True, "the matching workers report only 4 GPUs"),
+        (False, "no matching worker provides more than 2 eligible GPUs"),
+        (True, "the matching workers provide only 4 eligible GPUs"),
     ],
 )
 async def test_vllm_gpu_count_includes_context_parallelism(
@@ -2765,7 +2765,7 @@ async def test_vllm_gpu_count_includes_context_parallelism(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "inventory,parameters,primary_index",
-    [("0 GPUs", [], 99), ("1 GPU", ["--tp=2"], 0)],
+    [("0 eligible GPUs", [], 99), ("1 eligible GPU", ["--tp=2"], 0)],
 )
 @pytest.mark.parametrize(
     "empty_status", [None, WorkerStatus(), WorkerStatus(gpu_devices=[])]
@@ -2788,7 +2788,8 @@ async def test_vllm_gpu_count_uses_reported_manual_pins(
     messages = "\n".join(selector.get_messages())
     assert "requires 2 GPUs per replica" in messages
     assert (
-        f"the matching workers report only {inventory} in the selected pool" in messages
+        f"the matching workers provide only {inventory} in the selected pool"
+        in messages
     )
     assert ("TP=2" if parameters else "gpus_per_replica=2") in messages
     assert f"Selected workers reporting no GPUs: {follower.name}" in messages

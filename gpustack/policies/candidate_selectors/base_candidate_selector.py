@@ -965,19 +965,19 @@ class ScheduleCandidatesSelector(ABC):
         if details:
             requirement += f" ({details})"
         available_label = "GPU" if available == 1 else "GPUs"
-        inventory = f"{available} {available_label}"
+        inventory = f"{available} eligible {available_label}"
         if len(reported) > 1:
             inventory += " of the same type"
         if self._selected_gpu_workers:
             inventory += " in the selected pool"
         if allow_distributed:
             message = (
-                f"{requirement}, but the matching workers report only {inventory}."
+                f"{requirement}, but the matching workers provide only {inventory}."
             )
         else:
             message = (
                 f"{requirement} on a single worker, but no matching worker "
-                f"reports more than {inventory}."
+                f"provides more than {inventory}."
             )
         messages = ListMessageBuilder(message)
         if empty_workers:

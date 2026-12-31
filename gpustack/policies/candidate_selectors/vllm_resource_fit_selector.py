@@ -355,12 +355,14 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             and manual_dp_enabled(self._model.env)
             and (parallelism.dp or 1) > 1
         ):
-            rank_width = (parallelism.tp or 1) * (parallelism.pp or 1)
+            rank_width = (
+                (parallelism.tp or 1) * (parallelism.pp or 1) * (parallelism.pcp or 1)
+            )
             gpu_label = "GPU" if rank_width == 1 else "GPUs"
             hint = ListMessageBuilder(
-                "With GPUSTACK_MANUAL_DP=1, each deployment runs one DP rank. "
-                "In each deployment, manually select the GPUs for its rank "
-                f"(TP × PP = {rank_width} {gpu_label})."
+                "With GPUSTACK_MANUAL_DP=1, manually select the GPUs for this "
+                f"deployment's DP rank(s) (TP × PP × PCP = {rank_width} {gpu_label} "
+                "per DP rank)."
             )
             shortfall = gpu_count_messages[-1].rstrip("\n")
             gpu_count_messages[-1] = f"{shortfall}\n{hint}\n"

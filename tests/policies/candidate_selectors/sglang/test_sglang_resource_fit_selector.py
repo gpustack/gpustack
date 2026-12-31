@@ -713,7 +713,7 @@ async def test_reloaded_sglang_model_placement(
             assert candidate is None
             diagnostic = " ".join(messages)
             assert "requires 2 GPUs per replica" in diagnostic
-            assert "report only 1" in diagnostic
+            assert "provide only 1 eligible GPU" in diagnostic
         else:
             assert candidate is not None, messages
             assert not candidate.overcommit
@@ -741,19 +741,19 @@ async def test_reloaded_sglang_model_placement(
             True,
             [linux_nvidia_1_4090_24gx1(), linux_rocm_1_7800_16gx1()],
             2,
-            "only 1 GPU of the same type",
+            "only 1 eligible GPU of the same type",
         ),
         (
             False,
             [linux_mix_1_nvidia_4080_16gx1_rocm_7800_16gx1()],
             2,
-            "more than 1 GPU of the same type",
+            "more than 1 eligible GPU of the same type",
         ),
         (
             True,
             [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()],
             3,
-            "report only 2",
+            "provide only 2 eligible GPUs",
         ),
     ],
 )
@@ -808,10 +808,11 @@ async def test_sglang_automatic_shortfall_includes_vram_diagnostics(
     assert await selector.select_candidates([worker]) == []
 
     diagnostic = " ".join(selector.get_messages())
+    eligible_available = available.replace(" GPU", " eligible GPU")
     assert f"requires {required} per replica ({parallelism})" in diagnostic
-    assert f"report only {available}" in diagnostic
+    assert f"provide only {eligible_available}" in diagnostic
     assert "GiB of VRAM" in diagnostic
-    assert f"report only {available}" not in " ".join(selector.get_notes())
+    assert f"provide only {eligible_available}" not in " ".join(selector.get_notes())
 
 
 @pytest.mark.asyncio
@@ -857,12 +858,12 @@ async def test_sglang_manual_pool_shortfall_keeps_vram_diagnostics(
 
     diagnostic = " ".join(selector.get_messages())
     assert f"requires 2 GPUs per replica ({parallelism})" in diagnostic
-    assert "report only 1 GPU in the selected pool" in diagnostic
+    assert "provide only 1 eligible GPU in the selected pool" in diagnostic
     assert "Selected workers reporting no GPUs: B." in diagnostic
     assert "GiB of VRAM" in diagnostic
     if layout_hint:
         assert layout_hint in diagnostic
-    assert "report only 1 GPU" not in " ".join(selector.get_notes())
+    assert "provide only 1 eligible GPU" not in " ".join(selector.get_notes())
 
     if not spare_pin:
         return
@@ -875,7 +876,7 @@ async def test_sglang_manual_pool_shortfall_keeps_vram_diagnostics(
         "A",
         "C",
     }
-    assert "report only" not in " ".join(selector.get_messages())
+    assert "provide only" not in " ".join(selector.get_messages())
 
 
 @pytest.mark.asyncio
