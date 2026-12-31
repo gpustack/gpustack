@@ -16,6 +16,7 @@ because both fail silently rather than loudly:
 """
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -182,10 +183,11 @@ async def test_refs_holds_a_custom_key_only_where_none_may_be_published(monkeypa
     # Keyed by api_keys.id, and deliberately carrying no user_id: a custom key's
     # consumer embeds its access_key, which is itself a hash of the secret and
     # so is exactly what the switch withholds. user_id alone could not rebuild
-    # the consumer anyway. ``unrestricted`` is the one thing a refs entry does
-    # share with a keys entry -- a marker or a cache hit can name a ref, and
-    # both may then skip an authed route's call.
-    assert refs["2"] == {"unrestricted": True}
+    # the consumer anyway. ``id`` and ``unrestricted`` are what a refs entry
+    # shares with a keys entry: the id is what the plugin stamps as the key id
+    # header, and a marker or a cache hit can name a ref, so it may skip an
+    # authed route's call.
+    assert refs["2"] == {"id": 2, "unrestricted": True}
     assert "user_id" not in refs["2"]
 
 
@@ -376,10 +378,29 @@ async def test_keys_carry_the_user_id_for_local_consumer_rebuilding():
     keys, _ = await build_local_auth_tables(_FakeSession([_row(user_id=7)]))
 
     assert keys["3192253c1f4a9b7e"] == {
+        "id": 1,
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
         "unrestricted": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_every_entry_in_either_table_carries_the_keys_own_id(monkeypatch):
+    """The plugin stamps ``X-GPUStack-Api-Key-Id`` from this field on the
+    routes it admits without calling ``/token-auth``, so it has to be on the
+    entry whichever table the key landed in -- for ``refs`` that repeats the
+    map key, which is the point: one field, one entry shape."""
+    monkeypatch.setattr(envs, "GATEWAY_AUTH_ALLOW_CUSTOM_KEYS", False)
+    rows = [
+        _row(id=11, access_key="ak-generated"),
+        _row(id=12, access_key="ak-custom", is_custom=True),
+    ]
+
+    keys, refs = await build_local_auth_tables(_FakeSession(rows))
+
+    assert (list(keys), keys["ak-generated"]["id"]) == (["ak-generated"], 11)
+    assert (list(refs), refs["12"]["id"]) == (["12"], 12)
 
 
 @pytest.mark.asyncio
@@ -597,6 +618,7 @@ async def test_the_flag_rides_the_entry_it_belongs_to():
     keys, _ = await build_local_auth_tables(session)
 
     assert keys["3192253c1f4a9b7e"] == {
+        "id": 1,
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
         "unrestricted": True,
@@ -1324,6 +1346,27 @@ def test_everything_together_stays_inside_the_budget():
             ) * ROUTE_ID_BYTES + published * KEY_ENTRY_BYTES
             assert used <= 1_100_000, f"{public_routes} routes / {keys} keys overran"
             assert public_rules <= public_routes
+
+
+def test_the_entry_figure_covers_the_widest_rendered_entry():
+    """``KEY_ENTRY_BYTES`` is a measured figure rounded up, and every entry is
+    sized by it: if the widest entry a key can produce rendered over it, a
+    table that added up on paper would still overrun the etcd object limit.
+    Widest: the truncated digest, a ten-digit key id and user id, the
+    unrestricted flag, and the widest request priority."""
+    entry = {
+        "0123456789abcdef": {
+            "id": 2147483647,
+            "digest": _CONFIG_DIGEST,
+            "user_id": 2147483647,
+            "unrestricted": True,
+            "priority": 2147483647,
+        }
+    }
+
+    rendered = len(json.dumps(entry, separators=(",", ":")).encode())
+
+    assert rendered <= KEY_ENTRY_BYTES
 
 
 def test_public_rules_squeeze_the_key_table():

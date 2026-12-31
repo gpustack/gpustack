@@ -26,6 +26,7 @@ from starlette.datastructures import Headers
 
 from gpustack import envs
 from gpustack.api.auth import (
+    GATEWAY_API_KEY_ID_HEADER,
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
@@ -220,6 +221,38 @@ async def test_form_b_skips_authentication_and_keeps_the_consumer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["credential", "asserted"])
+async def test_a_key_caller_is_answered_with_its_key_id(
+    monkeypatch, route_policy, form
+):
+    """The header names the key row the caller was authenticated as, for the
+    token-usage plugin to copy onto its report -- whichever way the gateway
+    authenticated it: a credential the server verified, or an identity the
+    plugin verified locally and asserted."""
+    api_key = _api_key(id=58)
+    user = _principal()
+    headers = {GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN, "x-higress-llm-model": MODEL}
+    if form == "asserted":
+        _install_asserted_lookups(monkeypatch, api_key, user)
+        _forbid_credential_auth(monkeypatch)
+        headers[GATEWAY_ASSERTED_ACCESS_KEY_HEADER] = ACCESS_KEY
+    else:
+
+        async def _authenticate(request, **kwargs):
+            request.state.api_key = api_key
+            request.state.user = user
+            return user
+
+        monkeypatch.setattr("gpustack.routes.token.authenticate_request", _authenticate)
+        headers["authorization"] = f"Bearer gpustack_{ACCESS_KEY}_secret"
+
+    response = await server_auth(_request(headers), session=object())
+
+    assert response.status_code == 200
+    assert response.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+
+
+@pytest.mark.asyncio
 async def test_form_a_returns_a_key_ref_and_the_same_consumer(
     monkeypatch, route_policy
 ):
@@ -316,6 +349,8 @@ async def test_anonymous_request_on_a_public_route_stays_anonymous(
     assert GATEWAY_ASSERTED_KEY_REF_HEADER not in response.headers
     # No caller, so nobody's priority to publish.
     assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+    # Nor anybody's key to name.
+    assert GATEWAY_API_KEY_ID_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
@@ -737,6 +772,8 @@ async def test_a_marker_names_the_key_it_was_minted_for(monkeypatch, route_polic
 
     assert response.status_code == 200
     assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+    # Nor the replacement's id: the marker named a key that is gone.
+    assert GATEWAY_API_KEY_ID_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
@@ -777,6 +814,91 @@ async def test_a_pre_binding_marker_is_matched_by_access_key(monkeypatch, route_
     replacement = _api_key(id=88, user_id=8)
     _live["keys"][ACCESS_KEY] = replacement
     assert GATEWAY_REQUEST_PRIORITY_HEADER not in (await hit()).headers
+
+
+@pytest.mark.asyncio
+async def test_a_marker_hit_names_the_same_key_as_the_mint_did(
+    monkeypatch, route_policy
+):
+    """A replay is indistinguishable from a fresh authentication: the hit
+    re-reads the row the marker names and answers with its id. Once that row
+    is gone -- the one thing the re-read exists to catch -- the hit still
+    answers the consumer but names no key."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy, priority=30)()
+    hit = _request(
+        {
+            AUTH_CACHE_HEADER: marker,
+            "x-higress-llm-model": MODEL,
+            GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+        }
+    )
+
+    response = await server_auth(hit, session=object())
+
+    assert response.status_code == 200
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "30"
+    assert response.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+
+    del _live["keys_by_id"][58]
+    response = await server_auth(hit, session=object())
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+    assert GATEWAY_API_KEY_ID_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_a_pre_binding_marker_names_the_key_by_its_access_key(
+    monkeypatch, route_policy
+):
+    """A marker minted before the row binding carries no key id, so the hit
+    resolves the key the way that marker always has -- by access key, checked
+    to be the marker's own user's -- and names that row."""
+    _classes[99] = 30
+    user = _principal(id=7, request_priority_class_id=99)
+    original = _api_key()
+    _live["users"][user.id] = user
+    _live["keys"][ACCESS_KEY] = original
+    marker = JWTManager(secret_key="jwt-secret").create_token(
+        {"consumer": f"{ACCESS_KEY}.gpustack-7", "model": MODEL, "conn": CONN},
+        expires_delta=timedelta(minutes=5),
+    )
+
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.headers[GATEWAY_API_KEY_ID_HEADER] == "58"
+
+
+@pytest.mark.asyncio
+async def test_a_cookie_caller_is_never_answered_with_a_key_id(
+    monkeypatch, route_policy
+):
+    """A cookie session has no key on the mint or on the hit."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy, with_key=False)()
+
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == "gpustack-7"
+    assert GATEWAY_API_KEY_ID_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
@@ -969,6 +1091,9 @@ async def test_deployment_token_consumer_uses_only_the_user_identity(
     )
 
     assert response.headers["X-Mse-Consumer"] == "gpustack-7"
+    # A deployment token is a key row, but its id names nothing a usage
+    # report can attribute; it answers without the header, as without a ref.
+    assert GATEWAY_API_KEY_ID_HEADER not in response.headers
 
 
 def test_consumer_golden_value():
