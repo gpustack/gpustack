@@ -55,6 +55,7 @@ from gpustack.schemas.recipes import (
     RecipeFeatureChoice,
     RecipeFitEnum,
     RecipeHardware,
+    RecipeHardwareOption,
     RecipeIdentifyResponse,
     RecipeMatch,
     RecipeMatchedByEnum,
@@ -970,6 +971,57 @@ def _listing_order(row: RecipeVariantRow) -> Tuple[bool, str]:
     return True, ""
 
 
+_HARDWARE_SEP = re.compile(r"[\s_-]+")
+
+
+def _hardware_key(value: str) -> str:
+    return _HARDWARE_SEP.sub("", value.strip().lower())
+
+
+def _matches_hardware(hardware: Optional[str], variant: RecipeVariant) -> bool:
+    if not hardware:
+        return True
+    if not variant.hardware:
+        return False
+    target = _hardware_key(hardware)
+    if not target:
+        return True
+    return target in (
+        _hardware_key(variant.hardware.label),
+        _hardware_key(variant.hardware.id),
+    )
+
+
+def hardware_options(
+    index: "RecipeIndex", vendor: Optional[str] = None
+) -> List[RecipeHardwareOption]:
+    """List distinct GPU models declared across visible recipes, most common first."""
+    wanted_vendor = (vendor or "").strip().lower()
+    counts: Dict[Tuple[str, str], Counter] = {}
+    for recipe in index.recipes.values():
+        for variant in recipe.variants:
+            hw = variant.hardware
+            if not hw or not hw.label.strip():
+                continue
+            hw_vendor = hw.vendor.strip().lower()
+            if wanted_vendor and hw_vendor != wanted_vendor:
+                continue
+            key = (hw_vendor, _hardware_key(hw.label))
+            if not key[1]:
+                continue
+            counts.setdefault(key, Counter())[hw.label.strip()] += 1
+    options = [
+        RecipeHardwareOption(
+            label=labels.most_common(1)[0][0],
+            vendor=hw_vendor,
+            count=sum(labels.values()),
+        )
+        for (hw_vendor, _), labels in counts.items()
+    ]
+    options.sort(key=lambda item: (-item.count, item.label.lower(), item.vendor))
+    return options
+
+
 def variant_rows(
     index: "RecipeIndex",
     search: Optional[str] = None,
@@ -978,6 +1030,7 @@ def variant_rows(
     vendor: Optional[str] = None,
     verified: bool = False,
     origin: Optional[str] = None,
+    hardware: Optional[str] = None,
 ) -> List[RecipeVariantRow]:
     """List custom configurations by name, followed by configurations in catalog order.
 
@@ -989,6 +1042,7 @@ def variant_rows(
         vendor: The vendor of the cards it is written for.
         verified: Only those GPUStack or upstream has run as written.
         origin: Exact source in the listing, including ``community``.
+        hardware: GPU model label or hardware id declared by the configuration.
     """
     needle = (search or "").strip().lower()
     rows = []
@@ -1004,6 +1058,8 @@ def variant_rows(
             if backend and variant.backend != backend:
                 continue
             if vendor and vendor.lower() not in declared_vendors(variant):
+                continue
+            if not _matches_hardware(hardware, variant):
                 continue
             if verified and variant.verification not in _VERIFIED:
                 continue

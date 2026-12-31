@@ -528,6 +528,18 @@ class RecipeVariantRow(BaseModel):
     variant: RecipeVariant
 
 
+class RecipeHardwareOption(BaseModel):
+    """One GPU model declared by recipes visible to the caller."""
+
+    label: str
+    vendor: str
+    count: int = 0
+
+
+class RecipeHardwareOptions(BaseModel):
+    items: List[RecipeHardwareOption] = Field(default_factory=list)
+
+
 class RecipePublic(Recipe):
     id: str
     revision: str
