@@ -116,13 +116,16 @@ cache = TTLCache(maxsize=3, ttl=3600)
 
 @cached(cache)
 def determine_default_registry(override: Optional[str] = None) -> Optional[str]:
-    if override is not None and len(override) > 0:
+    """Prefer Docker Hub, then the NJU Quay mirror and finally Quay itself.
+
+    An explicit registry bypasses probing. Returning None leaves the image
+    unqualified so the container runtime can use its configured Hub mirrors.
+    """
+    if override:
         return override
-    docker_hub_reachable = check_registry_reachable("https://registry-1.docker.io")
-    quay_io_reachable = check_registry_reachable("https://quay.io")
-    if docker_hub_reachable:
+    if check_registry_reachable("https://registry-1.docker.io"):
         return None
-    elif quay_io_reachable:
-        return "quay.io"
-    else:
-        return None
+    for registry in ("quay.nju.edu.cn", "quay.io"):
+        if check_registry_reachable(f"https://{registry}"):
+            return registry
+    return None

@@ -10,6 +10,8 @@ hand; this test is what stops that list from growing.
 """
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+from sqlmodel import select
 
 from gpustack.schemas.models import (
     Model,
@@ -52,15 +54,22 @@ def test_spec_fields_are_client_writable_and_readable():
 
 
 def test_the_status_columns_are_strings_not_pg_enums():
-    """A bare `Optional[SomeEnum]` annotation maps to `sa.Enum`, which breaks
-    twice over: asyncpg then casts every read and write to a Postgres type the
-    migration never created, and sa.Enum persists member *names* so the row
-    would hold "RUNNING" while the API, the enum's own value and the `?state=`
-    filter all say "running". Following `CacheService.state`, these are plain
-    strings."""
+    """`Model.state` uses a non-native VARCHAR-backed Enum so asyncpg never
+    casts to a Postgres enum type and values persist as `.value` strings while
+    hydrating back as `ModelStateEnum` members."""
     state = Model.__table__.c.state.type
-    assert not isinstance(state, sa.Enum), repr(state)
     assert isinstance(state, sa.String)
+    assert isinstance(state, sa.Enum)
+    assert not state.native_enum
+    assert not state.create_constraint
+
+    statement = select(Model).where(Model.state == ModelStateEnum.RUNNING)
+    compiled = statement.compile(
+        dialect=postgresql.asyncpg.dialect(),
+        compile_kwargs={"render_postcompile": True},
+    )
+    assert "::modelstateenum" not in str(compiled)
+    assert "running" in compiled.params.values()
 
 
 def test_the_enum_serialises_as_its_value():

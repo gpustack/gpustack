@@ -89,6 +89,13 @@ def _build_sync_worker_rows(rows) -> list[_SyncWorkerRow]:
 
 _HEARTBEAT_SQL_SAFETY_MARGIN_SECONDS = 2
 
+_SYNCABLE_STATES = (
+    WorkerStateEnum.NOT_READY,
+    WorkerStateEnum.UNREACHABLE,
+    WorkerStateEnum.READY,
+    WorkerStateEnum.MAINTENANCE,
+)
+
 
 def _build_sync_worker_stmt(*, candidates_only: bool = False):
     stmt = select(
@@ -134,12 +141,14 @@ async def _load_sync_workers(
     session,
     *,
     should_check_unreachable: Optional[Callable[[int], bool]] = None,
+    candidates_only: Optional[bool] = None,
 ) -> tuple[list[Any], Optional[bool]]:
     """Load the columns needed for reachability and heartbeat state checks.
 
     When active reachability probing is disabled (explicitly or via the ``auto``
-    fleet-size threshold), push the conservative state-transition filter into
-    SQL so steady-state READY workers with fresh heartbeats are skipped without
+    fleet-size threshold), or when ``candidates_only=True`` is requested by the
+    heartbeat-only loop, push the conservative state-transition filter into SQL
+    so steady-state READY workers with fresh heartbeats are skipped without
     transferring or materializing the full fleet every tick.
     """
     if not session_dialect_name(session):
@@ -171,19 +180,22 @@ async def _load_sync_workers(
 
     conn = await session.connection()
     check_unreachable: Optional[bool] = None
-    if should_check_unreachable is not None:
-        mode = envs.WORKER_UNREACHABLE_CHECK_MODE
-        if mode in ("disabled", "enabled"):
-            check_unreachable = should_check_unreachable(0)
-        else:
-            total_count = int(
-                (await conn.execute(select(func.count(Worker.id)))).scalar_one() or 0
-            )
-            if total_count == 0:
-                return [], False
-            check_unreachable = should_check_unreachable(total_count)
+    if candidates_only is None:
+        if should_check_unreachable is not None:
+            mode = envs.WORKER_UNREACHABLE_CHECK_MODE
+            if mode in ("disabled", "enabled"):
+                check_unreachable = should_check_unreachable(0)
+            else:
+                total_count = int(
+                    (await conn.execute(select(func.count(Worker.id)))).scalar_one()
+                    or 0
+                )
+                if total_count == 0:
+                    return [], False
+                check_unreachable = should_check_unreachable(total_count)
+        candidates_only = check_unreachable is False
 
-    stmt = _build_sync_worker_stmt(candidates_only=(check_unreachable is False))
+    stmt = _build_sync_worker_stmt(candidates_only=candidates_only)
     rows = (await conn.execute(stmt)).fetchall()
     if not rows:
         return [], check_unreachable
@@ -205,9 +217,11 @@ class WorkerSyncer:
         http_client_no_proxy_getter: Callable[[], Optional[aiohttp.ClientSession]],
         interval=15,
         worker_unreachable_timeout=20,
+        heartbeat_interval=5,
     ):
         self._interval = interval
         self._worker_unreachable_timeout = worker_unreachable_timeout
+        self._heartbeat_interval = heartbeat_interval
         self._http_client_getter = http_client_getter
         self._http_client_no_proxy_getter = http_client_no_proxy_getter
 
@@ -216,6 +230,22 @@ class WorkerSyncer:
         )
 
     async def start(self):
+        await asyncio.gather(
+            self._run_heartbeat_loop(),
+            self._run_reachability_loop(),
+        )
+
+    async def _run_heartbeat_loop(self):
+        while True:
+            await asyncio.sleep(self._heartbeat_interval)
+            try:
+                await self._sync_workers_heartbeats()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Failed to sync worker heartbeats: {e}")
+
+    async def _run_reachability_loop(self):
         client = self._http_client_getter()
         while True:
             await asyncio.sleep(self._interval)
@@ -225,8 +255,55 @@ class WorkerSyncer:
                     logger.debug("HTTP client not available, skipping worker sync")
                     continue
                 await self._sync_workers_states()
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to sync workers: {e}")
+
+    async def _sync_workers_heartbeats(self):
+        """
+        Sync workers' readiness based solely on persisted heartbeat timestamps.
+        """
+        async with async_session() as session:
+            all_workers, _ = await _load_sync_workers(
+                session,
+                candidates_only=True,
+            )
+
+        if not all_workers:
+            return
+
+        state_changed_workers = self.filter_state_change_workers(all_workers)
+        should_update_workers = [
+            worker
+            for worker in state_changed_workers
+            if worker and worker.state in _SYNCABLE_STATES
+        ]
+        if not should_update_workers:
+            return
+
+        state_to_worker_name = {state: [] for state in _SYNCABLE_STATES}
+        async with async_session() as session:
+            current = await Worker.all_by_ids(
+                session,
+                [worker.id for worker in should_update_workers],
+                for_update=True,
+                refresh=True,
+            )
+            changed = []
+            for worker in current:
+                if worker.deleted_at is not None or worker.state.is_provisioning:
+                    continue
+                prior = (worker.state, worker.state_message)
+                worker.compute_state()
+                if (worker.state, worker.state_message) != prior:
+                    changed.append(worker)
+                    state_to_worker_name[worker.state].append(worker.name)
+            await WorkerService(session).batch_update(changed, sync_coordinator=False)
+
+        for state, worker_names in state_to_worker_name.items():
+            if worker_names:
+                logger.info(f"Marked worker {', '.join(worker_names)} as {state}")
 
     async def _sync_workers_states(self):
         """
@@ -247,10 +324,10 @@ class WorkerSyncer:
 
         if check_unreachable is None:
             check_unreachable = self._should_check_unreachable(len(all_workers))
-        to_probe = []
+        workers_to_probe = []
         if check_unreachable:
-            to_probe = [
-                worker for worker in all_workers if not worker.state.is_provisioning
+            workers_to_probe = [
+                worker for worker in all_workers if _should_probe_worker(worker)
             ]
         elif envs.WORKER_UNREACHABLE_CHECK_MODE != "disabled":
             # Only a probe clears the flag, so keep probing workers marked before
@@ -258,16 +335,16 @@ class WorkerSyncer:
             # above it, which bounds this set. Select by the flag rather than the
             # state: maintenance mode hides it from the state, but the flag still
             # blocks the inference path.
-            to_probe = [
+            workers_to_probe = [
                 worker
                 for worker in all_workers
                 if worker.unreachable
                 and worker.deleted_at is None
-                and not worker.state.is_provisioning
+                and _should_probe_worker(worker)
             ]
-        probed_ids = {worker.id for worker in to_probe}
+        probed_ids = {worker.id for worker in workers_to_probe}
         await asyncio.gather(
-            *(self._set_worker_unreachable(worker) for worker in to_probe)
+            *(self._set_worker_unreachable(worker) for worker in workers_to_probe)
         )
 
         maintenance_changed_ids = {
@@ -289,12 +366,7 @@ class WorkerSyncer:
         )
 
         should_update_workers = []
-        state_to_worker_name = {
-            WorkerStateEnum.NOT_READY: [],
-            WorkerStateEnum.UNREACHABLE: [],
-            WorkerStateEnum.READY: [],
-            WorkerStateEnum.MAINTENANCE: [],
-        }
+        state_to_worker_name = {state: [] for state in _SYNCABLE_STATES}
         for worker in state_changed_workers:
             if worker and worker.state in state_to_worker_name:
                 should_update_workers.append(worker)
@@ -315,7 +387,14 @@ class WorkerSyncer:
                 if (
                     worker.deleted_at is not None
                     or worker.state.is_provisioning
-                    or _probe_identity(worker) != identities.get(worker.id)
+                    or (
+                        worker.id in probed_ids
+                        and not _probe_observation_matches(
+                            worker,
+                            identities.get(worker.id),
+                            observed[worker.id].unreachable,
+                        )
+                    )
                 ):
                     continue
                 prior = (worker.unreachable, worker.state, worker.state_message)
@@ -402,8 +481,24 @@ class WorkerSyncer:
         return state_changed_workers
 
 
-def _probe_identity(worker: Worker) -> tuple:
-    """Bind a network observation to the registration that was actually probed."""
+def _should_probe_worker(worker: Worker) -> bool:
+    """Return whether a worker should be actively probed over HTTP.
+
+    Non-maintenance workers whose heartbeat is already past the grace period
+    are marked NOT_READY from DB state alone; skipping their probe avoids
+    burning the reachability timeout budget on suspended or dead workers.
+    Maintenance workers keep being probed because gateway inference routing
+    relies on ``unreachable`` while ``state`` remains ``MAINTENANCE``.
+    """
+    if worker.state.is_provisioning:
+        return False
+    if worker.maintenance and worker.maintenance.enabled:
+        return True
+    return not is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+
+
+def _probe_registration_identity(worker: Worker) -> tuple:
+    """Registration fields that remain constant across a tunnel disconnect."""
     return (
         worker.cluster_id,
         worker.system_principal_id,
@@ -412,9 +507,38 @@ def _probe_identity(worker: Worker) -> tuple:
         worker.advertise_address,
         worker.port,
         worker.proxy_mode,
-        worker.proxy_address,
         worker.token,
     )
+
+
+def _probe_identity(worker: Worker) -> tuple:
+    """Bind a network observation to the registration that was actually probed."""
+    return (*_probe_registration_identity(worker), worker.proxy_address)
+
+
+def _probe_observation_matches(
+    worker: Worker,
+    probed_identity: Optional[tuple],
+    observed_unreachable: bool,
+) -> bool:
+    """Return whether a probe observation still applies to the locked row.
+
+    Normally every field of ``_probe_identity`` must match so a late probe
+    cannot overwrite a re-registered worker. When a TUNNEL worker's disconnect
+    callback clears ``proxy_address`` to ``None`` while a probe is in flight, a
+    failed probe (``observed_unreachable=True``) with all other identity fields
+    unchanged still describes that disconnected worker and must not be dropped.
+    """
+    if _probe_identity(worker) == probed_identity:
+        return True
+    if (
+        not observed_unreachable
+        or probed_identity is None
+        or worker.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL
+        or worker.proxy_address is not None
+    ):
+        return False
+    return _probe_registration_identity(worker) == probed_identity[:-1]
 
 
 def _set_maintenance_proxy_heartbeat(worker: Worker, check_unreachable: bool) -> bool:

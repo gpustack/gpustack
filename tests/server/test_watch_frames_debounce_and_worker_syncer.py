@@ -411,6 +411,17 @@ async def test_worker_syncer_sql_candidate_filter_skips_healthy_ready_fleet():
         assert mock_should_check.call_count == 1
         assert sorted(r.id for r in disabled_rows) == [56, 57, 58, 59, 60, 61]
 
+        with patch(
+            "gpustack.server.worker_syncer.envs.WORKER_UNREACHABLE_CHECK_MODE",
+            "enabled",
+        ):
+            hb_rows, hb_check = await _load_sync_workers(
+                session,
+                candidates_only=True,
+            )
+        assert hb_check is None
+        assert sorted(r.id for r in hb_rows) == [56, 57, 58, 59, 60, 61]
+
     await engine.dispose()
 
 
