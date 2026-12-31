@@ -62,6 +62,7 @@ def cluster(tmp_path, monkeypatch, request):
         clientset.cache_service_instances.list.return_value = SimpleNamespace(items=[])
         config = SimpleNamespace(
             token="registration-token",
+            data_dir=str(tmp_path / str(worker_id)),
             log_dir=str(tmp_path / str(worker_id)),
             service_port_range="40000-40063",
         )

@@ -724,8 +724,11 @@ def test_conductor_watches_until_starting_when_initially_initializing(monkeypatc
     executable = _conductor_execution()
     clientset = Mock()
     clientset.model_instances.get.side_effect = [initializing, starting, starting]
-    clientset.model_instances.watch.side_effect = (
-        lambda callback, stop_condition, params: stop_condition(
+
+    def watch(*, stop_condition, params, on_activity):
+        assert params == {"id": initializing.id}
+        on_activity()
+        return stop_condition(
             Event(
                 type=EventType.UPDATED,
                 data={
@@ -738,7 +741,8 @@ def test_conductor_watches_until_starting_when_initially_initializing(monkeypatc
                 },
             )
         )
-    )
+
+    clientset.model_instances.watch.side_effect = watch
     clientset.model_instances.get_pd_execution_config.return_value = SimpleNamespace(
         plan=SimpleNamespace(
             roles={KV_CONDUCTOR_ROLE: executable}, features=['kv_event_routing']
