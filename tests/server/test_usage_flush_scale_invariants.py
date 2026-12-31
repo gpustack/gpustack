@@ -122,15 +122,17 @@ def _detail_inserts(statements: List[str]) -> List[str]:
 
 
 @pytest.mark.asyncio
-async def test_statements_do_not_grow_with_the_requests_of_a_flush(engine):
+async def test_only_detail_inserts_grow_with_the_requests_of_a_flush(engine):
     # The rollup rows exist after the first flush, so the two that are compared
     # take the same path.
     await _flush(engine, len(USER_IDS), "warmup")
     small = await _flush(engine, 30, "small")
     large = await _flush(engine, 300, "large")
 
-    assert len(_detail_inserts(small)) == 1
-    assert len(large) == len(small)
+    # Detail rows are inserted in batches, which have a test of their own.
+    assert len(large) - len(_detail_inserts(large)) == len(small) - len(
+        _detail_inserts(small)
+    )
 
 
 @pytest.mark.asyncio
