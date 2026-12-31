@@ -178,7 +178,6 @@ from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
     TargetStateEnum,
-    validate_model_route_name,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
 from gpustack.schemas.principals import OrgRole, PrincipalType, platform_principal_id
@@ -1292,10 +1291,6 @@ async def validate_model_in(
     )
 
     if not pause_only:
-        # An adapter that would need a route name the route schema cannot
-        # hold is refused here, on every backend, instead of failing when the
-        # route is written.
-        validate_lora_route_names(effective, stopping_only=stopping_only)
         if (
             canonical_builtin_backend_name(family)
             in (
@@ -1480,40 +1475,6 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
                     "from the base model."
                 )
             )
-
-
-def validate_lora_route_names(
-    effective: ModelSpecBase, *, stopping_only: bool = False
-) -> None:
-    """Refuse an adapter name that cannot become a model route.
-
-    A deployment with ``enable_model_route`` gets one route per adapter, named
-    ``<base>:<lora>``. A name the route schema cannot hold is refused here, at
-    the request boundary, rather than failing when the route is written: that
-    happens after the model row is built and comes back as a generic 500.
-    A deployment without a model route keeps accepting the same names, and a
-    request that only stops an existing deployment is never refused.
-    """
-    if stopping_only or not getattr(effective, "enable_model_route", False):
-        return
-    base_name = getattr(effective, "name", "") or ""
-    for item in getattr(effective, "lora_list", None) or []:
-        entry = LoraListEntry.model_validate(item) if isinstance(item, dict) else item
-        short_name = (entry.lora_name or "").strip()
-        prefix = f"{base_name}:"
-        if prefix != ":" and short_name.startswith(prefix):
-            short_name = short_name[len(prefix) :]
-        route_name = lora_route_name_for(base_name, short_name)
-        try:
-            validate_model_route_name(route_name, field_name="lora_name")
-        except ValueError as exc:
-            raise BadRequestException(
-                message=(
-                    f"LoRA adapter name '{short_name}' cannot be used as a model "
-                    f"route: {exc}. Turn off enable_model_route to deploy the "
-                    f"adapter without a route of its own."
-                )
-            ) from exc
 
 
 def normalize_lora_list(

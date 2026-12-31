@@ -23,6 +23,7 @@ from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
     TargetStateEnum,
+    validate_model_route_name,
 )
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.services import ModelRouteService
@@ -224,6 +225,24 @@ async def lora_route_savepoint(
         )
 
 
+def _require_route_name(route_name: str) -> None:
+    """Refuse a name the route schema cannot hold, before the row is built.
+
+    A route written with such a name fails validation deep in the write and
+    comes back as a generic 500. The adapter name is the caller's to fix, so
+    it is a 400 instead.
+    """
+    try:
+        validate_model_route_name(route_name, field_name="lora_name")
+    except ValueError as exc:
+        raise BadRequestException(
+            message=(
+                f"LoRA adapter name '{route_name}' cannot be used as a model "
+                f"route: {exc}"
+            )
+        ) from exc
+
+
 async def _check_lora_route_name(
     session: AsyncSession,
     model: Model,
@@ -231,6 +250,7 @@ async def _check_lora_route_name(
     *,
     current_route_id: Optional[int] = None,
 ) -> None:
+    _require_route_name(route_name)
     conflict = await ModelRoute.one_by_fields(
         session, {"name": route_name, "owner_principal_id": model.owner_principal_id}
     )
