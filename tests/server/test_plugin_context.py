@@ -34,6 +34,7 @@ from gpustack.extension import (
     PluginContext,
     plugin_needs_instantiation,
 )
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.app import _load_extension_plugins
 from gpustack.server.coordinator.models import (
     _ModelRegistry,
@@ -287,7 +288,7 @@ async def test_legacy_coordinator_wins_when_registered_first(monkeypatch):
             ("static-second", StaticCoordinatorPlugin),
         ],
     )
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     await server._init_coordinator(app)
 
     assert server._coordinator is legacy_coordinator
@@ -320,7 +321,7 @@ async def test_static_coordinator_wins_when_registered_first(monkeypatch):
             ("legacy-second", LegacyCoordinatorPlugin),
         ],
     )
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     await server._init_coordinator(app)
 
     assert server._coordinator is static_coordinator
@@ -338,11 +339,42 @@ async def test_failing_build_coordinator_refuses_startup(monkeypatch):
             raise RuntimeError("coordinator exploded")
 
     app = _load_plugins(monkeypatch, [("broken", Broken)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     # Skipping a failed coordinator would silently fall through to
     # LocalCoordinator in a multi-instance deployment.
     with pytest.raises(RuntimeError, match="Failed to build coordinator.*'broken'"):
         await server._init_coordinator(app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "distributed, gateway_mode, warned",
+    [
+        (True, GatewayModeEnum.embedded, True),
+        (True, GatewayModeEnum.external, False),
+        (True, GatewayModeEnum.incluster, False),
+        (True, GatewayModeEnum.disabled, False),
+        (False, GatewayModeEnum.embedded, False),
+    ],
+)
+async def test_servers_that_may_be_several_are_warned_about_the_embedded_gateway(
+    monkeypatch, caplog, distributed, gateway_mode, warned
+):
+    _stub_coordinator_plumbing(monkeypatch)
+
+    class CoordinatorPlugin(Plugin):
+        @classmethod
+        def build_coordinator(cls, ctx):
+            return _FakeCoordinator("shared") if distributed else None
+
+    app = _load_plugins(monkeypatch, [("any", CoordinatorPlugin)])
+    server = Server(SimpleNamespace(gateway_mode=gateway_mode), None)
+    await server._init_coordinator(app)
+
+    # Started either way: it is only a warning.
+    assert server._coordinator.started is True
+    warnings = [r for r in caplog.records if "embedded gateway" in r.message]
+    assert [r.levelname for r in warnings] == (["WARNING"] if warned else [])
 
 
 # ---- event-topic registration ----
@@ -402,7 +434,7 @@ async def test_event_topics_registration_via_server_startup(
             return {"widget": Widget, "worker": Widget}
 
     app = _load_plugins(monkeypatch, [("topics", TopicsPlugin)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     await server._init_coordinator(app)
 
     assert external_topics() == ["widget"]
@@ -420,7 +452,7 @@ async def test_failing_event_topics_refuses_startup(monkeypatch):
             raise RuntimeError("topics exploded")
 
     app = _load_plugins(monkeypatch, [("broken", Broken)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     # Continuing would leave the plugin running without cross-instance
     # enrichment: writes served by another instance would be dropped.
     with pytest.raises(RuntimeError, match="Failed to register event topics.*'broken'"):
@@ -466,7 +498,7 @@ async def test_leader_tasks_are_collected_from_static_plugins_only(monkeypatch):
             ("legacy", LegacyWithLeaderTasks),
         ],
     )
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     server._app = app
     server._start_extension_plugin_leader_tasks()
     await asyncio.sleep(0)
@@ -490,7 +522,7 @@ async def test_failing_leader_task_collection_exits_for_restart(monkeypatch):
         "gpustack.server.server.os._exit", lambda code: exited.append(code)
     )
     app = _load_plugins(monkeypatch, [("broken", Broken)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     server._app = app
     server._start_extension_plugin_leader_tasks()
 
@@ -506,7 +538,7 @@ def test_failing_static_async_tasks_collection_refuses_startup(monkeypatch):
             raise RuntimeError("task collection exploded")
 
     app = _load_plugins(monkeypatch, [("broken", Broken)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
 
     # Static-hook collection failures are uniform: no less fatal than
     # a running task dying in the main gather.
@@ -532,7 +564,7 @@ async def test_dead_leader_task_exits_for_restart(monkeypatch):
         "gpustack.server.server.os._exit", lambda code: exited.append(code)
     )
     app = _load_plugins(monkeypatch, [("dying", Dying)])
-    server = Server(SimpleNamespace(), None)
+    server = Server(SimpleNamespace(gateway_mode=GatewayModeEnum.external), None)
     server._app = app
     server._start_extension_plugin_leader_tasks()
     await asyncio.sleep(0.05)

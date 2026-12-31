@@ -1,8 +1,8 @@
+import asyncio
 from kubernetes_asyncio import client
 from kubernetes_asyncio.client import V1ObjectMeta
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
-
 
 # --- McpBridge Data Structures (Pydantic) ---
 
@@ -94,36 +94,39 @@ class McpBridge(BaseModel):
 class NetworkingHigressIoV1Api:
     def __init__(self, api_client: client.ApiClient):
         self.custom_api = client.CustomObjectsApi(api_client)
+        self.ingress_api = client.NetworkingV1Api(api_client)
 
     async def edit_mcpbridge(
         self, namespace: str, name: str, body: McpBridge
     ) -> Dict[str, Any]:
         """Edit (replace) a McpBridge resource."""
+        payload = (
+            await asyncio.to_thread(body.model_dump, by_alias=True, exclude_none=True)
+            if isinstance(body, McpBridge)
+            else body
+        )
         return await self.custom_api.replace_namespaced_custom_object(
             GROUP,
             VERSION,
             namespace,
             PLURAL,
             name,
-            (
-                body.model_dump(by_alias=True, exclude_none=True)
-                if isinstance(body, McpBridge)
-                else body
-            ),
+            payload,
         )
 
     async def create_mcpbridge(self, namespace: str, body: McpBridge) -> Dict[str, Any]:
         """Create a McpBridge resource in the given namespace."""
+        payload = (
+            await asyncio.to_thread(body.model_dump, by_alias=True, exclude_none=True)
+            if isinstance(body, McpBridge)
+            else body
+        )
         return await self.custom_api.create_namespaced_custom_object(
             GROUP,
             VERSION,
             namespace,
             PLURAL,
-            (
-                body.model_dump(by_alias=True, exclude_none=True)
-                if isinstance(body, McpBridge)
-                else body
-            ),
+            payload,
         )
 
     async def get_mcpbridge(self, namespace: str, name: str) -> Dict[str, Any]:

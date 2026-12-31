@@ -81,8 +81,14 @@ from gpustack.gateway.ext_auth import (
     ext_auth_resource_name,
     ext_auth_spec,
 )
-from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
+from gpustack.gateway.plugin_refresh import http_refresh_targets
+from gpustack.gateway.plugins import (
+    plugin_entry,
+    plugin_spec_overrides,
+    report_outdated_plugins,
+)
 from gpustack.routes.plugins import route_plugins
+from gpustack.utils.network import split_gateway_upstream
 
 logger = logging.getLogger(__name__)
 
@@ -166,10 +172,16 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
         mcp_port = mcp_registry_port
         port = cfg.get_api_port()
         if cfg.gateway_mode == GatewayModeEnum.external:
-            address = cfg.get_advertise_address()
+            if cfg.gateway_upstream_server_address:
+                domain = cfg.gateway_upstream_server_address
+            else:
+                host = cfg.get_advertise_address()
+                domain = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            names, names_port = split_gateway_upstream(domain)
+            if names:
+                registry_type, domain, mcp_port = "dns", names, names_port
         elif cfg.gateway_mode == GatewayModeEnum.embedded:
-            address = "127.0.0.1"
-        domain = f"{address}:{port}"
+            domain = f"127.0.0.1:{port}"
 
     mcp_registry_name = (
         "gpustack"
@@ -1466,21 +1478,44 @@ def validate_ai_statistics_plugin_content_types(cfg: Config):
             )
 
 
+def _preserve_matching_sha256(
+    spec_diff: Any,
+    bundled_sha256: Optional[str],
+) -> Any:
+    """Keep a verified ``spec.sha256`` across same-version restarts, and drop
+    it whenever ``spec.url`` changes or the bundled digest differs."""
+    if bundled_sha256 is None:
+        return spec_diff
+
+    def _wrapped(current_spec: Optional[WasmPluginSpec]) -> Optional[WasmPluginSpec]:
+        live_url = current_spec.url if current_spec is not None else None
+        live_sha256 = current_spec.sha256 if current_spec is not None else None
+        result = spec_diff(current_spec)
+        if result is None or current_spec is None or result.sha256 is not None:
+            return result
+        if live_url == result.url and live_sha256 == bundled_sha256:
+            return result.model_copy(update={"sha256": bundled_sha256})
+        return result
+
+    return _wrapped
+
+
 def _spec_diff_for(
     plugin_name: str,
     plugin_spec: WasmPluginSpec,
     route_plugin_diffs: Dict[str, Any],
+    bundled_sha256: Optional[str] = None,
 ) -> Any:
     """Pick the diff policy for one WasmPlugin publication. Route
     plugins carry their own; the built-ins are keyed by resource name."""
     if plugin_name == gpustack_generic_proxy_router_name:
-        return partial(generic_proxy_router_spec_diff, expected_spec=plugin_spec)
-    if plugin_name == ext_auth_resource_name:
+        diff: Any = partial(generic_proxy_router_spec_diff, expected_spec=plugin_spec)
+    elif plugin_name == ext_auth_resource_name:
         # Hybrid resource: the static base is rewritten from cfg on
         # every start, the key tables and route rules are carried
         # over from the live CR because the database owns them.
-        return partial(ext_auth_init_spec_diff, expected_spec=plugin_spec)
-    if plugin_name in route_plugin_diffs:
+        diff = partial(ext_auth_init_spec_diff, expected_spec=plugin_spec)
+    elif plugin_name in route_plugin_diffs:
         entry = route_plugin_diffs[plugin_name]
         if entry.spec_diff is not None:
             if entry.create_only:
@@ -1489,16 +1524,19 @@ def _spec_diff_for(
                     "create_only; create_only is ignored",
                     plugin_name,
                 )
-            return entry.spec_diff
-        return partial(
-            spec_replace,
-            expected_spec=plugin_spec,
-            create_only=entry.create_only,
-        )
-    create_only = plugin_name in [
-        gpustack_ai_proxy_name,
-    ]
-    return partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
+            diff = entry.spec_diff
+        else:
+            diff = partial(
+                spec_replace,
+                expected_spec=plugin_spec,
+                create_only=entry.create_only,
+            )
+    else:
+        create_only = plugin_name in [
+            gpustack_ai_proxy_name,
+        ]
+        diff = partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
+    return _preserve_matching_sha256(diff, bundled_sha256)
 
 
 def _append_route_plugin_entries(
@@ -1608,6 +1646,7 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             plugin_list.append(transformer_plugin(cfg=cfg))
             plugin_list.append(token_usage_plugin(cfg=cfg))
         route_plugin_diffs = _append_route_plugin_entries(cfg, plugin_list)
+        report_outdated_plugins(cfg, [spec for _, spec in plugin_list])
 
         async def prepare():
             api_client = k8s_client.ApiClient(
@@ -1618,9 +1657,14 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             if cfg.gateway_mode != GatewayModeEnum.incluster:
                 await ensure_gateway_timeout(cfg=cfg, api_client=api_client)
                 await ensure_ingress_resources(cfg=cfg, api_client=api_client)
+            refresh_targets = http_refresh_targets(cfg)
             for plugin_name, plugin_spec in plugin_list:
+                target = refresh_targets.get(plugin_spec.url or "")
                 spec_diff_func = _spec_diff_for(
-                    plugin_name, plugin_spec, route_plugin_diffs
+                    plugin_name,
+                    plugin_spec,
+                    route_plugin_diffs,
+                    bundled_sha256=target.sha256 if target is not None else None,
                 )
                 await ensure_wasm_plugin(
                     api=gw_client.ExtensionsHigressIoV1Api(api_client),
