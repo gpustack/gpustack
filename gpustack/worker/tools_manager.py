@@ -143,7 +143,7 @@ class ToolsManager:
         # so build the archive beside the target and move it onto the exact
         # path the caller asked for. Writing through make_archive's own name
         # left "tools.tar" at "tools.tar.gz" while the log said "tools.tar".
-        with tempfile.TemporaryDirectory(dir=target_dir or None) as tmp_dir:
+        with tempfile.TemporaryDirectory(dir=target_dir or ".") as tmp_dir:
             archive = shutil.make_archive(
                 os.path.join(tmp_dir, "tools"), "gztar", self.third_party_bin_path
             )
