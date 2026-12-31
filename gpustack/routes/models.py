@@ -193,6 +193,7 @@ from gpustack.server.controllers import (
     model_spec_digest,
     serving_model,
 )
+from gpustack.server.replicas.sleep_reconcile import is_at_rest, take_back_withdrawn
 from gpustack.server.model_revisions import (
     append_revision,
     deployment_spec,
@@ -207,6 +208,8 @@ from gpustack.server.model_revisions import (
     public_pd_plan,
     record_update,
 )
+from gpustack.server.replicas.scaling_intent import status_after_user_write
+from gpustack.server.replicas.replica_writer import ReplicaSource, write_replicas
 from gpustack.server.scaling_scheduler import compute_desired_replicas
 from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.server.lora_adapters_discovery import list_adapters_for_base
@@ -2620,6 +2623,14 @@ async def _persist_model_create(
     if org_scoped_default:
         model_in_dict["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
 
+    # A create that asks for no replicas is a stopped deployment from the start.
+    model_in_dict["scaling_status"] = status_after_user_write(
+        None,
+        previous_replicas=model_in.replicas or 1,
+        replicas=model_in.replicas,
+        schedule=model_in.scaling_schedule,
+        policy=model_in.autoscaling_policy,
+    )
     model: Model = await Model.create(session, source=model_in_dict, auto_commit=False)
     # The pre-create evaluation runs on a ModelSpec copy whose meta (this
     # contract included) never reaches the persisted row, and nothing
@@ -3602,7 +3613,14 @@ async def _persist_model_update(
         )
     ):
         patch["replicas"] = 0
-    await ModelService(session).update(existing, patch, auto_commit=False)
+    patch["scaling_status"] = status_after_user_write(
+        existing.scaling_status,
+        previous_replicas=existing.replicas,
+        replicas=patch["replicas"],
+        schedule=patch["scaling_schedule"],
+        policy=patch["autoscaling_policy"],
+    )
+    await write_replicas(ModelService(session), existing, ReplicaSource.USER, patch)
     # Same decision-API image contract as the create and PUT paths: an
     # import replaces the deployment's whole desired state, so the
     # contract is republished (or cleared) against the imported row too.
@@ -3897,6 +3915,14 @@ def _engine_command_changed(
     return False
 
 
+async def _commit_update(session: AsyncSession, model: Model, rested: bool) -> None:
+    """Commit an edit. A deployment it starts keeps the replicas that were leaving."""
+    resumed = await take_back_withdrawn(session, model, rested)
+    await session.commit()
+    if resumed:
+        await ModelInstanceService(session).invalidate_instances(resumed)
+
+
 async def save_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -3977,6 +4003,7 @@ async def save_model_update(
         }
         if validation_warnings is not None:
             runtime_options["validation_warnings"] = validation_warnings
+        rested = is_at_rest(model)
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -4013,7 +4040,7 @@ async def save_model_update(
                 )
             await _restart_after_save(session, model, saved)
         else:
-            await session.commit()
+            await _commit_update(session, model, rested)
         if audit is not None:
             audit.record("committed", resource=model)
     except HTTPException:
@@ -4625,7 +4652,18 @@ async def _apply_model_update(
 
     model_in.model_fields_set.discard("pd_plan_commit")
     previous_name, previous_loras = model.name, model.lora_list
-    await ModelService(session).update(model, model_in, auto_commit=False)
+    if user_kind != PrincipalType.SYSTEM and (
+        owner_changes or fields_set & {"replicas", "scaling_schedule"}
+    ):
+        # Server-owned, so not part of the request; saved with it below.
+        model.scaling_status = status_after_user_write(
+            model.scaling_status,
+            previous_replicas=model.replicas,
+            replicas=model_in.replicas,
+            schedule=model_in.scaling_schedule,
+            policy=model_in.autoscaling_policy,
+        )
+    await write_replicas(ModelService(session), model, ReplicaSource.USER, model_in)
     if backend_switched and model.meta:
         cleaned_meta = strip_backend_context_meta(model.meta)
         if cleaned_meta != model.meta:

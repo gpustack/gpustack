@@ -379,7 +379,7 @@ class Scheduler:
                 options = {"taking_over": True} if taking_over else {}
                 tasks = [
                     asyncio.create_task(self._evaluate(instance, **options))
-                    for instance in self._announce(pending, reset_retry=False)
+                    for instance in self._announce(pending)
                 ]
                 await asyncio.gather(*tasks)
         except Exception as e:
@@ -420,13 +420,11 @@ class Scheduler:
                     "Failed to evaluate instance %s from wake: %s", instance.id, result
                 )
 
-    def _announce(
-        self, instances: List[ModelInstance], *, reset_retry: bool = True
-    ) -> List[ModelInstance]:
+    def _announce(self, instances: List[ModelInstance]) -> List[ModelInstance]:
         """Let a ranked queue know what may follow, dropping what it has."""
         if self._policy is None:
             return instances
-        return self._queue.announce(instances, reset_retry=reset_retry)
+        return self._queue.announce(instances)
 
     async def _evaluate(
         self,
@@ -1181,6 +1179,28 @@ class Scheduler:
                     workers, allow_unscoped_sample=False
                 )
         return candidate, messages
+
+    async def _hold(
+        self,
+        session: AsyncSession,
+        model: Optional[Model],
+        instance: ModelInstance,
+        model_instances: List[ModelInstance],
+    ) -> Optional[ScheduleHolds]:
+        """What the policy withholds from ``instance``, or from its whole group
+        while that is still unplaced."""
+        if self._policy is None or model is None:
+            return None
+        placed_together = [instance]
+        if instance.group_id is not None:
+            group = [
+                i
+                for i in model_instances
+                if i.model_id == model.id and i.group_id == instance.group_id
+            ]
+            if is_group_forming(model, group):
+                placed_together = group
+        return await self._policy.hold(session, placed_together, model_instances)
 
     async def _retry_superseded(
         self, instance: ModelInstance, holds: Optional[ScheduleHolds]

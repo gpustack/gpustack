@@ -70,3 +70,19 @@ def test_the_sleep_status_is_kept_whatever_a_report_says(stored):
     report = _report(instance.state, sleep=ModelInstanceSleepStatus(), as_dict=True)
     _guard_sleep(instance, report)
     assert "sleep_status" not in report
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_sparse_metadata_preserves_sleep_state(as_dict):
+    instance = _stored(State.SLEEPING, ASLEEP)
+    fields = instance.model_dump(exclude={"state", "sleep_status"})
+    report = fields if as_dict else ModelInstanceUpdate.model_validate(fields)
+
+    _guard_sleep(instance, report)
+
+    if as_dict:
+        assert "state" not in report
+        assert "sleep_status" not in report
+    else:
+        assert "state" not in report.model_fields_set
+        assert report.sleep_status == ASLEEP

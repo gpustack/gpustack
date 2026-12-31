@@ -11,6 +11,7 @@ from sqlmodel import select
 
 from gpustack.schemas.workers import Maintenance, Worker, WorkerStateEnum
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
+from gpustack.server.replicas import engine_sleep
 from gpustack.server.cluster_load import (
     parse_raw_maintenance,
     raw_worker_maintenance_text_column,
@@ -353,6 +354,7 @@ class WorkerSyncer:
             if _set_maintenance_proxy_heartbeat(worker, check_unreachable)
         }
         state_changed_workers = self.filter_state_change_workers(all_workers)
+        engine_sleep.note_workers(all_workers)
         # Maintenance can hold state constant while endpoint reachability changes.
         changed_ids = {worker.id for worker in state_changed_workers}
         state_changed_workers.extend(

@@ -31,7 +31,7 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import delete, func, inspect as sa_inspect
+from sqlalchemy import Text, cast, delete, func, inspect as sa_inspect, or_
 from sqlalchemy.orm import defer, selectinload
 from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
@@ -122,6 +122,9 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.utils.model_instance_workers import (
+    accepts_routed_requests,
+    fills_place,
+    is_resting,
     get_model_instance_workloads,
     inference_proxy_unavailable,
     maintenance_inference_path_unavailable,
@@ -270,6 +273,28 @@ from gpustack.server.pd.runtime import (
     pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
+from gpustack.server.replicas.engine_sleep import (
+    note_refused_sleep,
+)
+from gpustack.server.pd.router_handover import (
+    _hand_over_routers,
+    _replacement_router_failed,
+    _router_creator,
+    _router_retries,
+    hands_over_routers,
+)
+from gpustack.server.replicas.replica_drain import is_replica_drain
+from gpustack.server.replicas.replica_drain_ops import (
+    _STOP_CONFIRMATION_RECHECK_SECONDS,
+    _advance_replica_drains,
+    _drain_surplus_replicas,
+    _reap_fixed_drains,
+    _remove_role_surplus,
+    _replica_drain_changed,
+    _replica_drains,
+    _role_supply,
+    _stop_deployment,
+)
 from gpustack.server.replicas.scaling_intent import displaced_replicas
 from gpustack.server.services import (
     CacheServiceInstanceService,
@@ -280,6 +305,18 @@ from gpustack.server.services import (
     ModelRouteService,
     collect_route_cache_names,
     revoke_model_access_cache,
+)
+from gpustack.server.replicas.sleep_reconcile import (
+    _record_launch_spec,
+    _settled_instances,
+    _wake_for,
+    _with_sleepers_due,
+)
+
+# Plugins import these from here.
+from gpustack.server.replicas.sleep_reconcile import (  # noqa: F401
+    is_at_rest,
+    take_back_withdrawn,
 )
 from gpustack.server.lora_model_routes import cleanup_orphan_lora_routes
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
@@ -343,7 +380,7 @@ logger = logging.getLogger(__name__)
 
 
 def _gateway_registrable_instances(
-    model: Model, instances: List[ModelInstance]
+    model: Model, instances: List[ModelInstance], *, include_draining: bool = False
 ) -> List[ModelInstance]:
     """The members whose addresses may become gateway upstreams.
 
@@ -358,14 +395,21 @@ def _gateway_registrable_instances(
     A group with no router role registers nothing here rather than falling
     back to its GPU members, for the same reason: there is no member that can
     correctly answer a whole request on its own.
+
+    A draining replica is withdrawn while it still runs, which is what lets
+    its in-flight requests finish without new ones arriving. The gateway applies
+    its routes and its upstreams separately, so the upstream itself must outlive
+    the last route that names it: ``include_draining`` keeps it until the
+    replica is stopped.
     """
     return servable_instances(
         model,
         [
             instance
             for instance in instances
-            if get_model_instance_workloads(instance) is None
-            or instance.draining_since is None
+            if fills_place(instance)
+            or (instance.role and get_model_instance_workloads(instance) is None)
+            or (include_draining and accepts_routed_requests(instance))
         ],
     )
 
@@ -386,7 +430,9 @@ async def _model_gateway_registry_inputs(session: AsyncSession, model: Model):
         session,
         fields={"model_id": model.id, "deleted_at": None},
     )
-    model_instances = _gateway_registrable_instances(model, model_instances)
+    model_instances = _gateway_registrable_instances(
+        model, model_instances, include_draining=True
+    )
     worker_by_id = None
     worker_ids = {
         worker_id
@@ -645,6 +691,7 @@ class ModelController:
         deleted_id = resolve_event_id(event)
         if event.type == EventType.DELETED and deleted_id is not None:
             pd_membership.forget(deleted_id)
+            _router_retries.forget(deleted_id)
         # Unhydrated means a delete whose row is gone (see Event), and every
         # callee below reads model fields. Leader-only controller, so nothing
         # else picks it up -- warn rather than drop it quietly.
@@ -985,6 +1032,7 @@ def _model_instance_runtime_changed(event: Event) -> bool:
         "distributed_servers",
         "restart_count",
         "draining_since",
+        "sleep_status",
         "worker_id",
         "worker_ip",
         "worker_advertise_address",
@@ -1085,6 +1133,7 @@ class ModelInstanceController:
             )
         if instance_id is not None:
             await delete_cache_by_key(instance_service.get_by_id, instance_id)
+            _replica_drains.gone(instance_id)
 
     async def _reconcile(self, event: Event):
         """
@@ -1122,7 +1171,10 @@ class ModelInstanceController:
                 if event.type == EventType.DELETED or (
                     _model_instance_runtime_changed(event)
                     and (
-                        has_model_instance_stop_barrier(model_instance)
+                        _replica_drain_changed(event)
+                        or _replica_address_changed(event)
+                        or _replacement_router_failed(event, model)
+                        or has_model_instance_stop_barrier(model_instance)
                         or await requires_group_recovery_for_model(
                             session, model_instance, model
                         )
@@ -2254,8 +2306,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     Two convergence rules live behind this one name, and the switch between
     them is `model.roles`:
 
-    - No roles: the pre-PD rule, `model.replicas` interchangeable instances.
-      `_sync_replicas_legacy` below is that code unchanged.
+    - No roles: `model.replicas` interchangeable instances, converged by
+      `_sync_replicas_legacy` below.
     - Roles: convergence is per role, because `Model.replicas` stops being a
       count and becomes a 0/1 deployment switch (the counts move to
       `roles[].replicas`). Running the legacy rule on a role-bearing model is
@@ -2271,60 +2323,33 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     )
     if not fresh_model:
         return None
-    model = fresh_model
+    model, model_id = fresh_model, fresh_model.id
     intent = _replica_sync_intent(model)
 
     if model.deleted_at is not None:
-        await ModelService(session).delete(model)
-        return None
+        deleted = await ModelService(session).delete(model)
+        # Worker confirmations wake the controller; this covers a missed one, and
+        # a Worker that is lost while it owes one.
+        return None if deleted else _STOP_CONFIRMATION_RECHECK_SECONDS
 
-    instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    instances = await _settled_instances(session, model, intent)
+    if instances is None:
+        return 0
+    await note_refused_sleep(session, model, instances)
     if model.replicas == 0:
-        # Stopping a deployment retires disconnected ownership; live Workers
-        # still confirm teardown before their instance records are released.
-        await ModelInstanceService(session).batch_delete(
-            instances, retire_unreachable=True
-        )
-        return None
+        return await _stop_deployment(session, model, intent, instances)
     managed_draining = [
         instance
         for instance in instances
         if has_model_instance_stop_barrier(instance)
         and instance.draining_since is not None
+        and not is_replica_drain(model, instance, instances)
     ]
-    if model.restarting_since is not None and (
-        managed_draining
-        # An older save may have marked ordinary members for drain.
-        or (
-            model.pd_revision_state is not None
-            and instances
-            and all(instance.draining_since is not None for instance in instances)
-        )
-    ):
-        if any(
-            instance.draining_since is None
-            or (
-                get_model_instance_workloads(instance) is not None
-                and not instance.distributed_servers.stop_requested
-                and not model_instance_workloads_stopped(instance)
-            )
-            for instance in instances
-        ):
-            await ModelService(session).stop_instances(model, instances)
-            if not await _lock_replica_sync_intent(session, model, intent):
-                return 0
-        if all(
-            model_instance_workloads_stopped(instance)
-            for instance in instances
-            if has_model_instance_stop_barrier(instance)
-        ):
-            deleted = await _release_and_delete(
-                session, instances, require_all_stopped=True
-            )
-            return 0 if len(deleted) == len(instances) else 5
-        # Worker reports normally wake the controller. Periodically read
-        # the barrier again so a missed event cannot strand a restart.
-        return 5
+    restart_due = await _continue_restart(
+        session, model, intent, instances, managed_draining
+    )
+    if restart_due is not None:
+        return restart_due
     if managed_draining:
         if any(
             instance.group_id for instance in managed_draining
@@ -2343,7 +2368,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
             return 0
 
     if model.roles:
-        return await _sync_replicas_per_role(session, model)
+        due = await _sync_replicas_per_role(session, model)
+        return await _with_sleepers_due(session, model, model_id, due)
 
     # Turning disaggregation off leaves the group's members behind, and they
     # cannot simply be handed to the role-less rule. Two reasons, and either
@@ -2370,7 +2396,55 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
         await _release_and_delete(session, orphans)
         return None
 
-    return await _sync_replicas_legacy(session, model)
+    due = await _sync_replicas_legacy(session, model)
+    return await _with_sleepers_due(session, model, model_id, due)
+
+
+async def _continue_restart(
+    session: AsyncSession,
+    model: Model,
+    intent: dict,
+    instances: List[ModelInstance],
+    managed_draining: List[ModelInstance],
+) -> Optional[float]:
+    """Take a restart one step further; returns like `sync_replicas`.
+
+    None when the deployment is not restarting behind a stop barrier.
+    """
+    if model.restarting_since is None or not (
+        managed_draining
+        # An older save may have marked ordinary members for drain.
+        or (
+            model.pd_revision_state is not None
+            and instances
+            and all(instance.draining_since is not None for instance in instances)
+        )
+    ):
+        return None
+    if any(
+        instance.draining_since is None
+        or (
+            get_model_instance_workloads(instance) is not None
+            and not instance.distributed_servers.stop_requested
+            and not model_instance_workloads_stopped(instance)
+        )
+        for instance in instances
+    ):
+        await ModelService(session).stop_instances(model, instances)
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return 0
+    if all(
+        model_instance_workloads_stopped(instance)
+        for instance in instances
+        if has_model_instance_stop_barrier(instance)
+    ):
+        deleted = await _release_and_delete(
+            session, instances, require_all_stopped=True
+        )
+        return 0 if len(deleted) == len(instances) else 5
+    # Worker reports normally wake the controller. Periodically read
+    # the barrier again so a missed event cannot strand a restart.
+    return 5
 
 
 async def _reap_managed_instances(
@@ -2400,12 +2474,27 @@ async def _reap_managed_instances(
 
 
 async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
-    """Converge ordinary replicas with event-driven task cleanup."""
+    """Converge ordinary replicas with event-driven task cleanup.
+
+    Every instance that is not draining fills one place, whatever its state. A
+    failed one is being retried where it is and an unreachable one may still
+    come back, so replacing either would add an instance on every pass that
+    finds it unhealthy. A draining one never returns to service and fills none.
+
+    Places of replicas that made room for another deployment are not filled
+    until they are released (see `displaced_replicas`).
+    """
     from gpustack.scheduler.evaluator import ordinary_replica_launch
 
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
-    if len(instances) < model.replicas:
+    supply = sum(fills_place(instance) for instance in instances)
+    wanted = max(0, model.replicas - _displaced(model))
+    woken = await _wake_for(session, model, intent, instances, wanted - supply)
+    if woken is None:
+        return 0
+    supply += woken
+    if supply < wanted:
         launch = await ordinary_replica_launch(session, model, cached=True)
         managed = (
             launch.family == BackendEnum.VLLM
@@ -2413,7 +2502,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
         ) or (launch.plan is not None and launch.plan.router is not None)
-        for _ in range(model.replicas - len(instances)):
+        for _ in range(wanted - supply):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
             instance = ModelInstanceCreate(
@@ -2450,10 +2539,15 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
             if managed:
                 instance.spec_digest = await model_spec_digest(session, model)
 
-            await ModelInstanceService(session).create(instance)
+            created = await ModelInstanceService(session).create(instance)
+            await _record_launch_spec(session, model, [created])
             logger.debug(f"Created model instance for model {model.name}")
 
-    elif len(instances) > model.replicas:
+    elif supply > model.replicas and model.autoscaling_policy is not None:
+        if not await _drain_surplus_replicas(session, model, intent):
+            return 0
+
+    elif supply > model.replicas:
         # Get instances for update lock, to avoid race condition with scheduler
         instances = await ModelInstance.all_by_field(
             session, "model_id", model.id, for_update=True
@@ -2473,7 +2567,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
             if scale_down_instance_names:
                 logger.debug(f"Deleted model instances: {scale_down_instance_names}")
 
-    return _next_drain_due(instances)
+    return await _advance_replica_drains(session, model, intent)
 
 
 # Spec fields that must NOT enter a generation's digest. Everything else on
@@ -3067,8 +3161,19 @@ async def _release_and_delete(
     return names
 
 
-async def _refresh_static_routers(session, model, generation, spec_moved):
-    """Replace static routers from the serialized per-model replica pass."""
+async def _refresh_static_routers(
+    session, model, generation, spec_moved, create_routers=None
+) -> Optional[float]:
+    """Replace static routers from the serialized per-model replica pass.
+
+    Args:
+        create_routers: Creates the given number of routers of the group with
+            the given startup peers. Given when the deployment lets a router
+            be replaced while it serves (see `hands_over_routers`).
+
+    Returns:
+        Seconds until a replacement needs another look, None when none does.
+    """
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
     from gpustack.server.pd.router_membership import (
         expected_router_peers,
@@ -3083,11 +3188,15 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     if membership_policy(model) != PDRouterMembershipUpdateEnum.RESTART:
         return
     routers = pd_membership.router_instances(generation)
-    if not routers:
+    if not routers and (create_routers is None or not generation):
         return
     include_encoder = tracks_startup_encoder(model)
     snapshot = await expected_router_peers(
-        session, model, generation, routers[0].group_id, include_encoder=include_encoder
+        session,
+        model,
+        generation,
+        generation[0].group_id,
+        include_encoder=include_encoder,
     )
     changed = []
     for router in routers:
@@ -3096,6 +3205,10 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
             model, snapshot, previous, include_encoder=include_encoder
         ):
             changed.append(router)
+    if create_routers is not None:
+        return await _hand_over_routers(
+            session, model, generation, changed, snapshot, create_routers
+        )
     if changed:
         logger.info(
             f"Rebuilding {len(changed)} router(s) of model {model.name} "
@@ -3132,7 +3245,8 @@ async def _form_model_group(
             )
     if not pending:
         return
-    await ModelInstanceService(session).batch_create(pending)
+    created = await ModelInstanceService(session).batch_create(pending)
+    await _record_launch_spec(session, model, created)
     # INFO rather than debug: a group forming is how a group also
     # re-forms. Nothing on the model row records that its members were
     # torn down and rebuilt elsewhere — not `stale`, which follows the
@@ -3315,7 +3429,7 @@ async def _sync_replicas_per_role(
     # passed is gone as far as the ratio is concerned, and leaving it in the
     # count for one more pass would make the role look satisfied and stop the
     # replacement that a re-scale-up is waiting for.
-    generation = await _reap_drained(session, generation)
+    generation = await _reap_fixed_drains(session, model, generation)
 
     # A generation the spec has moved past gets no new members.
     #
@@ -3354,16 +3468,29 @@ async def _sync_replicas_per_role(
         and await pd_revision_status(session, model) is not None
     )
 
+    # Its routers are replaced and reduced by `_hand_over_routers`.
+    handing_over = hands_over_routers(model, runtime_model)
     for role in runtime_model.roles:
-        if not await _lock_replica_sync_intent(session, model, intent):
-            return 0
         have = [i for i in generation if i.role == role.name]
-        if len(have) < role.replicas:
+        wanted = max(0, role.replicas - _displaced(model, role.name))
+        supply = await _role_supply(
+            session,
+            model,
+            intent,
+            have,
+            generation,
+            0 if spec_moved or pending_bound_plan else wanted,
+            handing_over,
+        )
+        if supply is None:
+            return 0
+        have = [i for i in have if not is_resting(i)]
+        if supply < wanted:
             if spec_moved or pending_bound_plan:
                 logger.info(
                     "Waiting for a reviewed or applied plan before replacing %s "
                     "%s member(s) of model %s in group %s.",
-                    role.replicas - len(have),
+                    wanted - supply,
                     role.name,
                     model.name,
                     group_id,
@@ -3381,31 +3508,63 @@ async def _sync_replicas_per_role(
                     backend_families=backend_families,
                     **binding,
                 )
-                for _ in range(role.replicas - len(have))
+                for _ in range(wanted - supply)
             ]
             from gpustack.server.pd.router_membership import seed_router_peer_snapshots
 
             await seed_router_peer_snapshots(
                 session, runtime_model, generation, group_id, pending
             )
-            await ModelInstanceService(session).batch_create(pending)
+            created = await ModelInstanceService(session).batch_create(pending)
+            await _record_launch_spec(session, model, created)
             logger.debug(
                 f"Created {len(pending)} {role.name} instance(s) for "
                 f"model {model.name} in group {group_id}"
             )
-        elif len(have) > role.replicas and not pending_bound_plan:
-            draining = {"expected_intent": intent} if revision_id is not None else {}
-            if not await _scale_down_role(
-                session, runtime_model, role, have, generation, **draining
+        elif (
+            len(have) > role.replicas
+            and not pending_bound_plan
+            and not (role.name == "router" and handing_over)
+        ):
+            if not await _remove_role_surplus(
+                session,
+                model,
+                runtime_model,
+                role,
+                have,
+                generation,
+                intent=intent,
+                bound=revision_id is not None,
             ):
                 return 0
 
     if not await _lock_replica_sync_intent(session, model, intent):
         return 0
-    await _refresh_static_routers(
-        session, runtime_model, generation, spec_moved or pending_bound_plan
+
+    handover_due = await _refresh_static_routers(
+        session,
+        runtime_model,
+        generation,
+        spec_moved or pending_bound_plan,
+        (
+            _router_creator(
+                session,
+                model,
+                runtime_model,
+                group_id,
+                generation_digest,
+                backend_families,
+                binding,
+            )
+            if handing_over
+            else None
+        ),
     )
-    return _next_drain_due(generation)
+    drain_due = await _advance_replica_drains(
+        session, model, intent, handing_over=handing_over
+    )
+    due = [seconds for seconds in (handover_due, drain_due) if seconds is not None]
+    return min(due) if due else None
 
 
 def _next_drain_due(instances: List[ModelInstance]) -> Optional[float]:
@@ -5546,7 +5705,7 @@ async def _router_dial(
 
 
 async def _record_static_router_membership(
-    session, model, instances, encoder_reason=None
+    session, model, instances, encoder_reason=None, *, policy_model=None
 ):
     """Keep stale startup metadata out of the deployment's RUNNING state."""
     from gpustack.server.pd.router_membership import (
@@ -5563,6 +5722,18 @@ async def _record_static_router_membership(
     ok = bool(routers)
     worker_ips = await router_worker_ips(session, model.cluster_id) if routers else {}
     include_encoder = tracks_startup_encoder(model)
+    owner_model = policy_model if policy_model is not None else model
+    handover = hands_over_routers(owner_model, model)
+    live_peers = (
+        {
+            (i.id, i.restart_count or 0)
+            for i in instances
+            if i.state == ModelInstanceStateEnum.RUNNING and i.deleted_at is None
+        }
+        if handover
+        else set()
+    )
+    stale: Optional[bool] = None
     for router in routers:
         snapshot = await expected_router_peers(
             session,
@@ -5583,9 +5754,23 @@ async def _record_static_router_membership(
             ):
                 # The existing peers still serve while pure scale-out waits.
                 continue
+            if stale is None:
+                stale = bool(await model_members_stale(session, model, instances))
+            if (
+                handover
+                and previous
+                and not stale
+                and all(
+                    (peer.get("id"), peer.get("restart_count", 0)) in live_peers
+                    for peer in previous
+                )
+            ):
+                # With allow_router_restart enabled, this router keeps serving
+                # its still-running (or draining) peers while its successor starts.
+                continue
             ok = False
             reason = MEMBERSHIP_REFRESH_REASON
-            if await model_members_stale(session, model, instances):
+            if stale:
                 reason = (
                     "router membership changed; stop the deployment, wait for "
                     "all instances to be removed, then start it to apply configuration"
@@ -5625,7 +5810,11 @@ def _with_encoder_wait(
 
 
 async def _reconcile_router_membership(
-    session: AsyncSession, model: Model, instances: List[ModelInstance]
+    session: AsyncSession,
+    model: Model,
+    instances: List[ModelInstance],
+    *,
+    policy_model: Optional[Model] = None,
 ) -> None:
     """Tell every running router of this group who its members are.
 
@@ -5693,7 +5882,11 @@ async def _reconcile_router_membership(
     policy = membership_policy(model)
     if policy == PDRouterMembershipUpdateEnum.RESTART:
         await _record_static_router_membership(
-            session, model, instances, encoder_reason=encoder_reason
+            session,
+            model,
+            instances,
+            encoder_reason=encoder_reason,
+            policy_model=policy_model,
         )
         return
     if policy == PDRouterMembershipUpdateEnum.MANUAL:
@@ -6086,11 +6279,13 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         if instance.role and draining:
             draining_by_role[instance.role] = draining_by_role.get(instance.role, 0) + 1
         if instance.state == ModelInstanceStateEnum.RUNNING:
-            # The model-level count keeps its pre-PD meaning — a plain count of
-            # RUNNING instances, router and draining members included — because
-            # `model_running_instances` publishes it and `derive_model_state`
-            # reads it for role-less models.
-            ready_replicas += 1
+            # For a group the model-level count is a plain count of RUNNING
+            # instances, router and draining members included:
+            # `model_running_instances` publishes it. For a role-less model
+            # `derive_model_state` reads it as servability, and a draining
+            # replica receives no requests.
+            if instance.role or not draining:
+                ready_replicas += 1
             # The per-role one does not: a draining member left the router's
             # member list when its window opened, so it is running without
             # being reachable. Counting it as ready is what made a role scaled
@@ -6153,7 +6348,9 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     else:
         if runtime_model.disaggregation is not None:
             await session.commit()
-        await _reconcile_router_membership(session, runtime_model, instances)
+        await _reconcile_router_membership(
+            session, runtime_model, instances, policy_model=model
+        )
 
     # The one failure a restart can fix, and only after it has persisted.
     #
@@ -6245,6 +6442,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     pending_stop = any(
         has_model_instance_stop_barrier(instance)
         and instance.draining_since is not None
+        and not is_replica_drain(model, instance, instances)
         for instance in instances
     )
     if not pending_stop and (model.replicas == 0 or state == ModelStateEnum.RUNNING):
@@ -6747,6 +6945,8 @@ async def provider_destinations(
 async def _load_model_destination_inputs(
     session: AsyncSession,
     model: Model,
+    *,
+    include_draining: bool = False,
     running_only: bool = True,
 ) -> Tuple[
     Optional[mcp_handler.McpBridgeRegistry],
@@ -6786,7 +6986,9 @@ async def _load_model_destination_inputs(
     # the registry never registered is what Envoy hangs on. Measured: a 1P1D
     # group got `34% router / 33% prefill / 33% decode`, the router answered
     # correctly and the other two thirds of requests never returned.
-    instances = _gateway_registrable_instances(model, instances)
+    instances = _gateway_registrable_instances(
+        model, instances, include_draining=include_draining
+    )
     worker_ids = [
         worker_id for instance in instances for worker_id in member_worker_ids(instance)
     ]
@@ -7244,16 +7446,29 @@ class WorkerController:
                     "cluster_id": worker.cluster_id,
                     "state": ModelInstanceStateEnum.UNREACHABLE,
                 },
+                extra_conditions=[
+                    or_(
+                        ModelInstance.worker_id == worker.id,
+                        ModelInstance.worker_name == worker.name,
+                        # The JSON column can store null independently of SQL NULL.
+                        cast(ModelInstance.distributed_servers, Text) != "null",
+                    )
+                ],
             )
-            for instance_id in [i.id for i in unreachable if is_waiting(i)]:
-                # The lock orders this event among those of other writers, so
-                # it cannot arrive after the news that the replica is back.
-                current = await ModelInstance.one_by_id(
-                    session, instance_id, for_update=True, refresh=True
-                )
+            candidate_ids = [
+                instance.id for instance in unreachable if is_waiting(instance)
+            ]
+            if not candidate_ids:
+                return
+            # Lock all the replicas in primary key order, keeping each replay
+            # ordered before any newer report about the same replica.
+            locked = await ModelInstance.all_by_ids(
+                session, candidate_ids, for_update=True, refresh=True
+            )
+            for current in locked:
                 if is_waiting(current):
                     ModelInstance.publish_unchanged(session, current)
-                await session.commit()
+            await session.commit()
 
     @staticmethod
     async def _delete_instances_of(session, worker: Worker, matched_instances) -> None:

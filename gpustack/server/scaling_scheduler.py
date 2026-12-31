@@ -6,12 +6,19 @@ from typing import Optional
 import sqlalchemy as sa
 from croniter import croniter
 from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
-from gpustack.schemas.models import Model, ScalingSchedule
+from gpustack.schemas.models import Model, ScalingSchedule, schedule_sets_floor
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.db import async_session
-from gpustack.server.services import ModelService
+from gpustack.server.replicas.replica_writer import ReplicaSource, write_replicas
+from gpustack.server.replicas.scaling_intent import (
+    held_by_user,
+    status_after_scheduled_scale,
+)
+from gpustack.server.services import ModelInstanceService, ModelService
+from gpustack.server.replicas.sleep_reconcile import is_at_rest, take_back_withdrawn
 from gpustack.utils.rollup_tz import resolve_rollup_tz
 
 logger = logging.getLogger(__name__)
@@ -143,6 +150,10 @@ class ScalingScheduler:
             schedule = model.scaling_schedule
             if not schedule or not schedule.enabled or schedule.paused:
                 continue
+            if held_by_user(model):
+                continue
+            if schedule_sets_floor(model.autoscaling_policy, schedule):
+                continue
             desired = compute_desired_replicas(schedule, now)
             if desired is None or desired == model.replicas:
                 continue
@@ -154,33 +165,65 @@ class ScalingScheduler:
         async with async_session() as session:
             service = ModelService(session)
             for model_id in to_update:
-                # Serialize with manual edits and evaluate the latest schedule
-                # while holding the lock through the replica update's commit.
-                # A transaction ends even when the latest row needs no update,
-                # so skipped rows never retain locks while the batch proceeds.
-                async with session.begin():
-                    statement = (
-                        select(Model)
-                        .where(Model.id == model_id)
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
-                    model = (await session.exec(statement)).one_or_none()
-                    if model is None or model.deleted_at is not None:
-                        continue
-                    desired = compute_desired_replicas(model.scaling_schedule, now)
-                    if desired is None or model.replicas == desired:
-                        continue
-                    previous = model.replicas
-                    await service.update(
-                        model, {"replicas": desired}, auto_commit=False
-                    )
-                # A reader can refill caches with the old row while the write
-                # is uncommitted. Evict those snapshots after the commit too.
-                await Model._invalidate_cached_all()
-                await delete_cache_by_key(service.get_by_id, model.id)
-                await delete_cache_by_key(service.get_by_name, model.name)
-                logger.info(
-                    f"Scheduled scaling: model {model.name} replicas "
-                    f"{previous} -> {desired}"
-                )
+                # The others keep to their schedules when one cannot be scaled.
+                try:
+                    await self._scale_to_schedule(session, service, model_id, now)
+                except Exception as e:
+                    logger.error(f"Failed to scale model {model_id} on schedule: {e}")
+
+    async def _scale_to_schedule(
+        self,
+        session: AsyncSession,
+        service: ModelService,
+        model_id: int,
+        now: datetime,
+    ) -> None:
+        """Give one deployment the replicas its schedule asks for by now."""
+        # Serialize with manual edits and evaluate the latest schedule
+        # while holding the lock through the replica update's commit.
+        # A transaction ends even when the latest row needs no update,
+        # so skipped rows never retain locks while the batch proceeds.
+        async with session.begin():
+            statement = (
+                select(Model)
+                .where(Model.id == model_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            model = (await session.exec(statement)).one_or_none()
+            if model is None or model.deleted_at is not None:
+                return
+            if held_by_user(model) or schedule_sets_floor(
+                model.autoscaling_policy, model.scaling_schedule
+            ):
+                return
+            desired = compute_desired_replicas(model.scaling_schedule, now)
+            if desired is None or model.replicas == desired:
+                return
+            previous = model.replicas
+            rested = is_at_rest(model)
+            if not await write_replicas(
+                service,
+                model,
+                ReplicaSource.GUARANTEE,
+                {
+                    "replicas": desired,
+                    "scaling_status": status_after_scheduled_scale(
+                        model.scaling_status, desired
+                    ),
+                },
+                now,
+            ):
+                return
+            resumed = await take_back_withdrawn(session, model, rested)
+        # A reader can refill caches with the old row while the write
+        # is uncommitted. Evict those snapshots after the commit too.
+        await Model._invalidate_cached_all()
+        await delete_cache_by_key(service.get_by_id, model.id)
+        await delete_cache_by_key(service.get_by_name, model.name)
+        if resumed:
+            await ModelInstanceService(session).invalidate_instances(resumed)
+        logger.info(
+            f"Scheduled scaling: model {model.name} replicas "
+            f"{previous} -> {desired}"
+        )

@@ -4229,9 +4229,8 @@ def test_guarded_legacy_stop_holds_claims_until_proved_and_reported(
     process = MagicMock()
     process.is_alive.return_value = blocked == 'preparer'
     s.serve._provisioning_processes[mi.id] = process
-    monkeypatch.setattr(
-        'gpustack.worker.serve_manager.terminate_multiprocessing_process', MagicMock()
-    )
+    terminate = MagicMock()
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', terminate)
     if blocked == 'terminating':
         s.runtime.append(SimpleNamespace(name=name))
         s.delete.side_effect = lambda name: None
@@ -4243,6 +4242,10 @@ def test_guarded_legacy_stop_holds_claims_until_proved_and_reported(
     assert mi.id in s.serve._assigned_ports
     if blocked != 'server':
         s.client.model_instances.confirm_stop.assert_not_called()
+    if blocked == 'preparer':
+        terminate.assert_called_once_with(process)
+        process.join.assert_called_once_with(timeout=0)
+        assert s.serve._provisioning_processes[mi.id] is process
     s.runtime.clear()
     process.is_alive.return_value = False
     s.get.side_effect = lambda name: None
@@ -5469,6 +5472,70 @@ def test_parent_uncertain_late_failure_uses_existing_handoff_fence(smg):
     assert s.instance.id not in s.serve._error_model_instances
 
 
+@pytest.mark.parametrize(
+    'instance_state',
+    [
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.INITIALIZING,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.STARTING,
+    ],
+)
+def test_legacy_stop_ends_preparation_and_releases_local_state(
+    managed, monkeypatch, instance_state
+):
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    s = managed
+    mi = s.instance
+    mi.state = instance_state
+    mi.draining_since = datetime.now(timezone.utc)
+    mi.distributed_servers.workloads = None
+    mi.distributed_servers.orchestration_mode = "legacy"
+    guard = mi.distributed_servers.legacy_stop = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=mi.restart_count,
+        worker_ids=[s.serve._worker_id],
+        worker_principal_ids={s.serve._worker_id: 10},
+    )
+    process = MagicMock()
+    process.is_alive.return_value = True
+    s.serve._provisioning_processes[mi.id] = process
+    s.serve._assigned_ports[mi.id] = {40000}
+    persistence = MagicMock(workload_name=None)
+    s.serve._log_persistence[mi.id] = persistence
+    monkeypatch.setattr(
+        s.serve,
+        '_stop_container_log_persistence',
+        ServeManager._stop_container_log_persistence.__get__(s.serve),
+    )
+    monkeypatch.setattr(serve_manager.psutil, 'process_iter', lambda *_: [])
+
+    def terminate(process):
+        process.is_alive.return_value = False
+
+    stop = MagicMock(side_effect=terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', stop)
+
+    def confirm(*, id, report):
+        assert not process.is_alive()
+        process.join.assert_called_once_with(timeout=0)
+        assert report.token == guard.token
+        guard.confirmed_worker_ids = [s.serve._worker_id]
+
+    s.client.model_instances.confirm_stop.side_effect = confirm
+    assert s.serve._stop_legacy_guarded_model_instance(mi, delete_logs=True)
+    stop.assert_called_once_with(process)
+    s.client.model_instances.confirm_stop.assert_called_once()
+    s.delete.assert_not_called()
+    persistence.stop.assert_called_once_with(mi.id, 2.0)
+    assert mi.id not in s.serve._provisioning_processes
+    assert mi.id not in s.serve._assigned_ports
+    assert mi.id not in s.serve._log_persistence
+    assert mi.id not in s.serve._memory_waits
+    assert mi.id not in s.serve._model_instance_by_instance_id
+
+
 def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
     managed, monkeypatch
 ):
@@ -5492,7 +5559,8 @@ def test_legacy_stop_reaps_owned_zombie_before_orphan_identity_scan(
         'gpustack.worker.serve_manager.psutil.pid_exists', lambda pid: not reaped
     )
     terminate = MagicMock()
-    monkeypatch.setattr('gpustack.worker.serve_manager.terminate_process', terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_process', terminate)
+    monkeypatch.setattr(serve_manager, 'terminate_multiprocessing_process', terminate)
     s.serve._legacy_stop_other_workloads_known = MagicMock(return_value=True)
 
     assert s.serve._legacy_stop_runtime_absent(mi, {'legacy-router'}) is True

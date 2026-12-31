@@ -192,6 +192,11 @@ def test_loader_collects_static_hooks_without_instantiating(monkeypatch):
     assert StaticPlugin.calls == ["migrate", "setup"]
 
 
+def test_a_plugin_without_a_gate_need_not_fit(monkeypatch, caplog):
+    _load_plugins(monkeypatch, [("any", StaticPlugin)])
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
 def test_loader_keeps_legacy_instance_path(monkeypatch):
     _reset_marks()
     monkeypatch.setattr(

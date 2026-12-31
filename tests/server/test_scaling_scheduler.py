@@ -16,8 +16,10 @@ from gpustack.schemas.models import (
     BackendEnum,
     Model,
     ModelCreate,
+    ScalingRunIntentEnum,
     ScalingSchedule,
     ScalingScheduleRule,
+    ScalingStatus,
     SourceEnum,
 )
 from gpustack.routes.models import (
@@ -393,7 +395,12 @@ async def test_tick_locks_and_rechecks_latest_schedule(
             invalidation.assert_not_awaited()
     else:
         service.update.assert_awaited_once_with(
-            latest, {"replicas": expected}, auto_commit=False
+            latest,
+            {
+                "replicas": expected,
+                "scaling_status": ScalingStatus(run_intent=ScalingRunIntentEnum.ACTIVE),
+            },
+            auto_commit=False,
         )
         cache_invalidations[0].assert_awaited_once()
         assert cache_invalidations[1].await_count == 2
@@ -455,6 +462,50 @@ async def test_tick_query_skips_models_without_a_schedule():
 
 
 @pytest.mark.asyncio
+async def test_tick_goes_on_after_a_deployment_that_cannot_be_scaled(
+    monkeypatch, cache_invalidations
+):
+    schedule = _schedule(baseline_replicas=1, rules=[_rule("0 0 * * *", 24 * HOUR, 2)])
+    models = [
+        Model(
+            id=i,
+            name=f"scheduled-{i}",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="a/b",
+            replicas=0,
+            scaling_schedule=schedule,
+        )
+        for i in (1, 2)
+    ]
+    pending = iter(models)
+
+    async def execute(statement):
+        return MagicMock(one_or_none=MagicMock(return_value=next(pending)))
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    write_session = MagicMock(exec=AsyncMock(side_effect=execute))
+    write_session.begin.side_effect = transaction
+    sessions = iter([MagicMock(), write_session])
+
+    @asynccontextmanager
+    async def session():
+        yield next(sessions)
+
+    service = MagicMock()
+    service.update = AsyncMock(side_effect=[RuntimeError("cannot be written"), None])
+    monkeypatch.setattr(scaling_scheduler, "async_session", session)
+    monkeypatch.setattr(Model, "all_by_fields", AsyncMock(return_value=models))
+    monkeypatch.setattr(scaling_scheduler, "ModelService", lambda s: service)
+
+    await scaling_scheduler.ScalingScheduler()._sync_scheduled_replicas()
+
+    assert [c.args[0].id for c in service.update.await_args_list] == [1, 2]
+
+
+@pytest.mark.asyncio
 async def test_tick_reuses_session_and_finishes_each_transaction(
     monkeypatch, cache_invalidations
 ):
@@ -493,7 +544,7 @@ async def test_tick_reuses_session_and_finishes_each_transaction(
 
     async def update(model, patch, *, auto_commit):
         assert auto_commit is False
-        assert patch == {"replicas": 2}
+        assert patch["replicas"] == 2
         assert model.id in (1, 3)
         events.append("update")
 
