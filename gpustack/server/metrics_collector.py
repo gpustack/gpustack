@@ -2131,14 +2131,15 @@ def _resolve_reported_api_key(
     custom value may be recreated as a new row beside it. A report naming the
     key by id gets exactly that row, live or tombstone. One without an id (an
     older plugin) gets the live row; with none left, the tombstone with the
-    latest ``deleted_at``, and the lowest id breaks a tie. The tombstone
-    deleted last is the key that was live most recently, which is the one a
-    report still in flight came from: the same value can be deleted under
-    one Org, recreated under another and deleted again before the flush, and
-    the oldest tombstone would bill the second Org's usage to the first.
-    Sorting by id first and taking ``max`` by ``deleted_at`` keeps the first
-    of equal timestamps, so the choice is the same on every flush rather than
-    whichever row the database happened to return last.
+    latest ``deleted_at``, and the highest id breaks a tie: MySQL keeps the
+    column in whole seconds, so two deletes in one second tie, and the
+    higher id is the key created later. The tombstone deleted last is the
+    key that was live most recently, which is the one a report still in
+    flight came from: the same value can be deleted under one Org, recreated
+    under another and deleted again before the flush, and the oldest
+    tombstone would bill the second Org's usage to the first. Taking ``max``
+    over both makes the choice the same on every flush rather than whichever
+    row the database happened to return last.
 
     ``None`` when the report names no key, or when the row its id points to
     is gone: a tombstone purged past its retention, or a key deleted before
@@ -2155,10 +2156,8 @@ def _resolve_reported_api_key(
     live = sorted((r for r in rows if r.deleted_at is None), key=lambda r: r.id)
     if live:
         return live[0]
-    tombstones = sorted(
-        (r for r in rows if r.deleted_at is not None), key=lambda r: r.id
-    )
-    return max(tombstones, key=lambda r: r.deleted_at, default=None)
+    tombstones = [r for r in rows if r.deleted_at is not None]
+    return max(tombstones, key=lambda r: (r.deleted_at, r.id), default=None)
 
 
 def _build_metric_snapshot(

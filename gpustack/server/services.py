@@ -846,21 +846,18 @@ class DeletedApiKeyService:
     its identity being kept for the usage reports still in flight, nor left
     with a tombstone while it is still there.
 
-    Every ``DELETE`` names rows a plain read has just found, by primary key.
-    Under InnoDB's REPEATABLE READ a ``DELETE`` that matches nothing takes a
-    gap lock, and the tombstone ``INSERT`` of a concurrent delete then waits
-    on it. The UI's batch delete sends one request per key in parallel, so a
-    delete that removed nothing before inserting could deadlock against its
-    neighbours, and MySQL would abort it with the key still live. A plain
-    read takes no lock, and a ``DELETE`` by primary key on a row that is
-    there locks that row alone.
+    Every ``DELETE`` names one row a plain read has just found, by primary
+    key, and the ids go in ascending order. Under InnoDB's REPEATABLE READ a
+    ``DELETE`` that matches nothing takes a gap lock, and a multi-row
+    ``IN (...)`` over a large share of the table is planned as a scan that
+    locks every row it passes, tombstones other transactions have not
+    committed yet included; the tombstone ``INSERT`` of a concurrent delete
+    then waits on those locks. The UI's batch delete sends one request per
+    key in parallel, so either could deadlock it, and MySQL would abort the
+    request with the key still live. A plain read takes no lock, a single-id
+    equality is an index lookup that locks that row alone, and one order
+    keeps two deletes of overlapping rows from waiting on each other.
     """
-
-    # ``purge`` reads the expired ids before deleting them. A database that
-    # has not deleted a key for a while hands it everything that aged past
-    # the retention at once, so the ids go to the ``DELETE`` in batches
-    # rather than as one statement's worth of bind parameters.
-    _DELETE_BATCH = 500
 
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -917,13 +914,11 @@ class DeletedApiKeyService:
         return await self._delete(expired)
 
     async def _delete(self, ids: List[int]) -> int:
-        """``DELETE`` by primary key over ``ids`` in batches; nothing when empty."""
+        """``DELETE`` one id per statement, in ascending order; nothing when empty."""
         deleted = 0
-        for start in range(0, len(ids), self._DELETE_BATCH):
+        for id in sorted(ids):
             result = await self.session.exec(
-                delete(DeletedApiKey).where(
-                    DeletedApiKey.id.in_(ids[start : start + self._DELETE_BATCH])
-                )
+                delete(DeletedApiKey).where(DeletedApiKey.id == id)
             )
             deleted += int(result.rowcount or 0)
         return deleted

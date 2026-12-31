@@ -6,9 +6,11 @@ past their retention on every write. ``UserService.delete`` records the keys
 the database cascade is about to take -- the user's own, and the ones that
 name the user's principal as owner -- before the delete commits.
 
-Every ``DELETE`` on the table names rows a plain read found, by primary key:
-under InnoDB's REPEATABLE READ a ``DELETE`` that matches nothing takes a gap
-lock, and the tombstone ``INSERT`` of a concurrent delete then waits on it.
+Every ``DELETE`` on the table names one row a plain read found, by primary
+key, in ascending id order: under InnoDB's REPEATABLE READ a ``DELETE`` that
+matches nothing takes a gap lock, a multi-row ``IN (...)`` over most of the
+table is a scan that locks every row it passes, and the tombstone ``INSERT``
+of a concurrent delete then waits on those locks.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -101,11 +103,12 @@ def _identity(row):
 
 
 def _statements(session):
-    """The SQL statements the session's connection runs from here on."""
+    """The SQL statements the session's connection runs from here on, each
+    with its parameters."""
     statements = []
 
     def _capture(connection, cursor, statement, parameters, context, executemany):
-        statements.append(" ".join(statement.split()))
+        statements.append((" ".join(statement.split()), parameters))
 
     event.listen(session.get_bind(), "before_cursor_execute", _capture)
     return statements
@@ -113,7 +116,9 @@ def _statements(session):
 
 def _deletes_on(statements):
     return [
-        s for s in statements if s.upper().startswith("DELETE FROM DELETED_API_KEYS")
+        (statement, parameters)
+        for statement, parameters in statements
+        if statement.upper().startswith("DELETE FROM DELETED_API_KEYS")
     ]
 
 
@@ -197,9 +202,10 @@ async def test_the_deletes_that_do_run_name_rows_by_primary_key_only(session):
     await session.commit()
 
     deletes = _deletes_on(statements)
-    assert deletes
-    for statement in deletes:
-        assert "deleted_api_keys.id IN" in statement
+    assert [parameters[0] for _, parameters in deletes] == [key.id, key.id + 1000]
+    for statement, _ in deletes:
+        assert "deleted_api_keys.id = ?" in statement
+        assert " IN " not in statement
         assert "deleted_at" not in statement
     rows = {row.id: row for row in await _tombstones(session)}
     assert set(rows) == {key.id}
@@ -207,14 +213,15 @@ async def test_the_deletes_that_do_run_name_rows_by_primary_key_only(session):
 
 
 @pytest.mark.asyncio
-async def test_a_backlog_of_expired_tombstones_is_deleted_in_batches(
-    session, monkeypatch
+async def test_a_backlog_of_expired_tombstones_is_deleted_one_id_per_statement(
+    session,
 ):
     """Everything that aged past the retention while no key was deleted goes
-    in one purge, so the ids reach the ``DELETE`` in batches rather than as
-    one statement's worth of bind parameters."""
-    monkeypatch.setattr(DeletedApiKeyService, "_DELETE_BATCH", 2)
-    for id in range(1, 6):
+    in one purge. Each id gets its own ``DELETE``, an index equality, and the
+    ids go in ascending order so two purges of overlapping rows lock them
+    the same way round; a multi-row ``IN (...)`` over most of the table is
+    planned as a scan on MySQL, and the scan locks the rows it passes."""
+    for id in (5, 3, 1, 4, 2):
         await _tombstone(
             session,
             id=id,
@@ -225,7 +232,11 @@ async def test_a_backlog_of_expired_tombstones_is_deleted_in_batches(
 
     assert await DeletedApiKeyService(session).purge() == 5
 
-    assert len(_deletes_on(statements)) == 3
+    deletes = _deletes_on(statements)
+    assert len(deletes) == 5
+    assert [parameters[0] for _, parameters in deletes] == [1, 2, 3, 4, 5]
+    for statement, _ in deletes:
+        assert "deleted_api_keys.id = ?" in statement
     assert await _tombstones(session) == []
 
 

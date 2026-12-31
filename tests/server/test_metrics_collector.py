@@ -202,7 +202,9 @@ def test_resolver_without_an_id_takes_the_tombstone_deleted_last():
     """With no live row left, the tombstone with the latest ``deleted_at`` is
     the key that was live most recently -- the one a report still in flight
     came from -- whichever id it has and whichever order the rows arrive in.
-    The id breaks a tie only between rows deleted at the same instant."""
+    The id breaks a tie only between rows deleted at the same instant, and
+    MySQL keeps the column in whole seconds, so the higher id -- the key
+    created later -- is the one taken."""
     deleted_first = datetime(2026, 9, 11, 12, 0, 1)
     deleted_last = datetime(2026, 9, 11, 12, 5, 0)
     metric = ModelUsageMetrics(model="m", access_key="ak")
@@ -221,7 +223,9 @@ def test_resolver_without_an_id_takes_the_tombstone_deleted_last():
 
     same_instant = _api_key(44, id=9, deleted_at=deleted_last)
     newer = higher_id_deleted_last[1]
-    assert _resolve_reported_api_key(metric, {"ak": [same_instant, newer]}) is newer
+    assert (
+        _resolve_reported_api_key(metric, {"ak": [same_instant, newer]}) is same_instant
+    )
 
 
 def test_consumer_org_header_is_ignored_when_the_report_names_a_key():
