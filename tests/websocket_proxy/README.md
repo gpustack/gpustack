@@ -44,12 +44,12 @@ Tests the proxy over WebSocket tunnel functionality with pytest:
 - Performance targets: Average < 500ms
 
 #### TestProxyThroughput
-- `test_small_payload_throughput`: Tests with 512B payload
-  - 100 requests, 10 concurrent
-  - Target: >= 1.0 MB/s
-- `test_large_payload_throughput`: Tests with 8KB payload
-  - 50 requests, 5 concurrent
-  - Target: >= 0.5 MB/s
+- `test_small_payload_throughput`: Tests with 512B request/response payload
+  - 50 requests in batches of 5 concurrent requests
+  - Median batch throughput target: >= 0.01 MB/s
+- `test_medium_payload_throughput`: Tests with 4KB request/response payload
+  - 50 requests in batches of 5 concurrent requests
+  - Median batch throughput target: >= 0.1 MB/s
 
 #### TestProxyLatency
 - `test_latency_distribution` measures latency through the WebSocket tunnel.
