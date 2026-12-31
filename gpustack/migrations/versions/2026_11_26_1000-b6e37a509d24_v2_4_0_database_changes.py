@@ -1499,29 +1499,17 @@ def _upgrade_video_operation_enum() -> None:
     conn = op.get_bind()
     dialect_name = getattr(getattr(conn, 'dialect', None), 'name', None)
     if dialect_name == 'postgresql':
-        # Read the labels from the catalog as plain names. enum_range() returns
-        # enum values, and PostgreSQL 16 and earlier reject a value added by a
-        # transaction that has not committed yet, which is the case for
-        # AUDIO_TRANSCRIPTION when every revision runs in one transaction on an
-        # empty database.
-        existing = [
-            row[0]
-            for row in conn.execute(
-                sa.text(
-                    "SELECT enumlabel FROM pg_enum "
-                    "WHERE enumtypid = 'operationenum'::regtype"
-                )
-            ).fetchall()
-        ]
-        if _VIDEO_OPERATION_ENUM_VALUE not in existing:
-            # PostgreSQL / openGauss forbid ALTER TYPE ... ADD VALUE inside an
-            # open transaction block.
-            with op.get_context().autocommit_block():
-                conn.execute(
-                    sa.text(
-                        f"ALTER TYPE operationenum ADD VALUE '{_VIDEO_OPERATION_ENUM_VALUE}'"
-                    )
-                )
+        # Do not list the existing labels with enum_range(): PostgreSQL 16 and
+        # earlier reject enum values added by a transaction that has not committed
+        # yet, and on an empty database every revision runs in one transaction.
+        # ADD VALUE is allowed inside that transaction, so no commit is needed
+        # here; the new value just cannot be used until the transaction commits.
+        conn.execute(
+            sa.text(
+                "ALTER TYPE operationenum "
+                f"ADD VALUE IF NOT EXISTS '{_VIDEO_OPERATION_ENUM_VALUE}'"
+            )
+        )
     elif dialect_name == 'mysql':
         # Widen model_usages.operation (varchar(16) on MySQL) to varchar(32) so
         # AUDIO_TRANSCRIPTION (19 chars) fits without MySQL error 1406.

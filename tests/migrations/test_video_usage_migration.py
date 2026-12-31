@@ -1,5 +1,4 @@
 import importlib.util
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -102,76 +101,28 @@ def test_media_columns_and_ledger_table_created(migration, dialect):
     assert "ix_video_usage_jobs_status_created_at" in video_indexes
 
 
-def test_postgresql_enum_upgrade_uses_autocommit_and_is_idempotent(
-    migration, monkeypatch
-):
+def test_postgresql_enum_upgrade_stays_in_the_migration_transaction(migration):
+    """The label is added without reading enum values or committing midway.
+
+    PostgreSQL 16 and earlier raise when a query produces an enum value whose
+    label is uncommitted, and a commit would release transaction-scoped locks
+    and leave a failed upgrade half applied.
+    """
     conn = MagicMock()
     conn.dialect.name = "postgresql"
-    conn.execute.return_value.fetchall.return_value = [("IMAGE_GENERATION",)]
     migration.op.get_bind.return_value = conn
-    migration.op.get_context.return_value.autocommit_block.return_value = nullcontext()
 
     migration.upgrade()
 
-    executed_sql = [str(c.args[0]) for c in conn.execute.call_args_list]
-    assert any(
-        "ALTER TYPE operationenum ADD VALUE 'VIDEO_GENERATION'" in sql
-        for sql in executed_sql
-    )
-    migration.op.get_context.return_value.autocommit_block.assert_called_once()
-
-    # Re-run when label already exists: no second ALTER TYPE.
-    conn.reset_mock()
-    conn.execute.return_value.fetchall.return_value = [
-        ("IMAGE_GENERATION",),
-        ("VIDEO_GENERATION",),
+    enum_sql = [
+        str(c.args[0])
+        for c in conn.execute.call_args_list
+        if "operationenum" in str(c.args[0])
     ]
-    migration._upgrade_video_operation_enum()
-    executed_sql = [str(c.args[0]) for c in conn.execute.call_args_list]
-    assert not any("ALTER TYPE" in sql for sql in executed_sql)
-
-
-@pytest.mark.parametrize(
-    "labels, expect_add",
-    [
-        (["CHAT_COMPLETION", "AUDIO_TRANSCRIPTION"], True),
-        (["CHAT_COMPLETION", "AUDIO_TRANSCRIPTION", "VIDEO_GENERATION"], False),
-    ],
-)
-def test_postgresql_enum_upgrade_with_uncommitted_labels(migration, labels, expect_add):
-    """Labels added earlier in the open transaction can be listed.
-
-    PostgreSQL 16 and earlier raise when a query produces an enum value whose
-    label is uncommitted, as enum_range() does; the label names in pg_enum stay
-    readable.
-    """
-    executed_sql = []
-
-    def execute(stmt, params=None):
-        sql = str(stmt)
-        executed_sql.append(sql)
-        if "enum_range" in sql or "enum_first" in sql or "enum_last" in sql:
-            raise RuntimeError(
-                'unsafe use of new value "AUDIO_TRANSCRIPTION" '
-                'of enum type operationenum'
-            )
-        result = MagicMock()
-        if "pg_enum" in sql:
-            result.fetchall.return_value = [(label,) for label in labels]
-        return result
-
-    conn = MagicMock()
-    conn.dialect.name = "postgresql"
-    conn.execute.side_effect = execute
-    migration.op.get_bind.return_value = conn
-    migration.op.get_context.return_value.autocommit_block.return_value = nullcontext()
-
-    migration._upgrade_video_operation_enum()
-
-    added = [sql for sql in executed_sql if "ALTER TYPE" in sql]
-    assert added == (
-        ["ALTER TYPE operationenum ADD VALUE 'VIDEO_GENERATION'"] if expect_add else []
-    )
+    assert enum_sql == [
+        "ALTER TYPE operationenum ADD VALUE IF NOT EXISTS 'VIDEO_GENERATION'"
+    ]
+    migration.op.get_context.return_value.autocommit_block.assert_not_called()
 
 
 def test_mysql_enum_upgrade_and_downgrade(migration, monkeypatch):
