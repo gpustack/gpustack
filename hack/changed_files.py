@@ -27,7 +27,19 @@ SPECIAL_TEST_MAP = {
         "tests/routes/test_tenant_isolation_invariants.py",
         "tests/routes/test_tenant_isolation_matrix.py",
     ],
-    "gpustack/routes": ["tests/routes", "tests/routers"],
+    "gpustack/routes": [
+        "tests/routes",
+        "tests/routers",
+        "tests/server/test_scale_perf_invariants.py",
+    ],
+    "gpustack/scheduler": [
+        "tests/scheduler",
+        "tests/server/test_scale_perf_invariants.py",
+    ],
+    "gpustack/exporter": [
+        "tests/exporter",
+        "tests/server/test_scale_perf_invariants.py",
+    ],
     "gpustack/codegen": ["tests/client/test_codegen_freshness.py"],
     "gpustack/client": ["tests/client"],
     "gpustack/migrations": ["tests/migrations"],
