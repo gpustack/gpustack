@@ -170,3 +170,15 @@ def test_convert_without_saving_emits_no_legacy_deprecation_warnings(
         and ("parse_obj" in str(w.message) or "from_orm" in str(w.message))
     ]
     assert legacy == []
+
+
+@pytest.mark.parametrize("model_cls", [Model, ModelProvider])
+@pytest.mark.parametrize("source", [None, "invalid", 123])
+@pytest.mark.parametrize("update", [None, {"name": "ignored"}])
+def test_convert_without_saving_returns_none_for_unsupported_source(
+    model_cls, source, update
+):
+    """Unsupported source types return None without raising UnboundLocalError."""
+    original_update = copy.deepcopy(update)
+    assert model_cls.convert_without_saving(source, update=update) is None
+    assert update == original_update
