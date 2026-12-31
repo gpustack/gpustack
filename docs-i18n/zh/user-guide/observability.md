@@ -79,14 +79,14 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` 代理模式的 Worker 只能通过服务端正向代理（默认端口 `30079`）访问，该代理会对中继的每个请求进行认证。要抓取这些 Worker 的指标，请添加一个把 GPUStack API 密钥（在 UI 中创建并原样复制——生成的密钥形如 `gpustack_<access_key>_<secret_key>`）作为代理跳凭证的抓取作业：
+   `tunnel` 代理模式的 Worker 只能通过服务端正向代理（默认端口 `30079`）访问，该代理会对中继的每个请求进行认证。要抓取这些 Worker 的指标，请添加一个把集群注册令牌作为代理跳凭证的抓取作业。在 UI 中添加 Worker 时，所示命令中包含该令牌。请妥善保管，因为它也可用于将 Worker 加入集群。在 UI 中创建的 API 密钥会被拒绝（401）。使用默认的内嵌网关时，该端口只接受来自 Server 容器内部的连接：
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -125,6 +125,10 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 估算保留块的空间时，用每秒写入的 Trace 数乘以每条 Trace 对应的平均磁盘块字节数，再乘以保留秒数。以演算为例，假设每秒 10 个请求、100% 采样、每个采样请求产生一条 Trace，且每条 Trace 对应的磁盘块平均占 1,000 字节。每天约产生 864 MB 的块，七天约 6.05 GB。若假设再预留 50%，总量约为 9.1 GB。请在有代表性的负载下测量每条 Trace 对应的块字节数，以及 WAL、压缩合并和待删除块的峰值占用，据此确定所需容量和余量。
 
 部署详情的 `Request Tracing` 标签页默认查近 24 小时，首批最多显示 20 条匹配的平台请求。组织所有者和平台管理员可以查看其有权访问的模型的链路。可指定时间范围，按实例、HTTP 状态或最小请求耗时筛选。要定位某次请求，请粘贴完整的 `X-GPUStack-Request-Id`。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+
+检查 `GET /v2/models/{id}/request-traces/capabilities`。查询要求 `tracing_enabled` 和 `trace_query_configured` 均为 `true`。前者为假时检查追踪上报；仅后者为假时检查 Server 的 Tempo 查询客户端和 HTTP 端点（`GPUSTACK_TRACE_QUERY_URL` 或 Helm 的 `tracing.queryURL`）。仅配置 OTLP 接收端无法查询。
+
+使用[企业版资源池](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces)时，依次检查 `pool.queue_wait`（等卡）、`pool.drain_previous`（等待上个模型的在途请求结束）和 `pool.model_switch`（启动下个模型）。若切换耗时最长，将实例启动日志与池内切换记录对照。未配置追踪查询时，有权限的用户仍可查看切换记录。
 
 点击**加载更多**可按相同条件追加查询。每次点击只搜索一次。结果为样本，请求密集时可能无法展示全部记录。发生 fallback 时，两个模型下可能各有一条记录。收到 HTTP 200 后断开的流式请求可以同时匹配 **2xx** 和**已断开**。打开请求详情可查看最终结果、重试过程和已采集的 Router、Prefill 及 Decode 阶段。直接访问实例的调用不会出现在列表中。
 

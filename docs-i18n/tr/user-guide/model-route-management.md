@@ -41,6 +41,7 @@ Notlar:
 - Ağırlıklar ve politikalar birbirini dışlar: ya her hedefin ağırlığı olmalı ya da hiçbirinin olmamalıdır. Karma yapılandırma rotayı kullanılamaz yapar; tüm hedeflerin ağırlığını 0'dan büyük veya hepsini 0 olarak ayarlayın.
 - Yedek hedefler hiçbir zaman aday sayılmaz; mod belirlenirken ağırlıkları yok sayılır.
 - Mod, canlı örnek durumunu değil, yapılandırmanın şeklini açıklar; tüm ağırlıklı bir rota, örnekleri kapalıyken `Target Weight` kalır.
+- `gpustack-higress-plugins >= v0.6.0` kullanan ağırlıklı rotalarda bir hedef `max_running_requests` sınırına ulaştığında, fazla istekler hemen reddedilmek yerine kapasitesi boş olan eş bir hedefe taşar.
 
 ### Politika Eklentileri { #policy-plugins }
 
@@ -94,7 +95,7 @@ Adlar rota işlenirken çözülür: rotanın tanımlamadığı bir adı listeley
 
 Bir gönderim yönlendirilebilir bir durum koduyla başarısız olduğunda istek rotaya yeniden girer ve LB eklentisi onu **başka bir** adaya yönlendirir. Bunu iki bütçe sınırlar, katman başına bir tane:
 
-- `plugins.lb.max_reselections`: isteğin başka bir **ana katman** adayına kaç kez yönlendirilebileceği. Ayarlanmadıysa uyarlanabilir varsayılan geçerlidir: yedekleme katmanı **olmayan** bir rotada yönlendirilebilir hatalarda ana havuz boşaltılır — küme başına bir yeniden seçim — böylece geçici bir arıza (örneği Envoy'da kümesi oluşmadan yapıya kaydeden bir ölçekleme, dağıtım ortasında ölen bir uç nokta) sağlıklı bir eş tarafından emilir; yedekleme katmanı **olan** bir rotada ayarlanmamış 0 demektir: ilk hata doğrudan o katmana gider, kurulumun istediği de budur.
+- `plugins.lb.max_reselections`: isteğin başka bir **ana katman** adayına kaç kez yönlendirilebileceği. Tüm adaylar GPUStack tarafından yönetiliyorsa ve rotada yedekleme katmanı yoksa, ayar belirtilmediğinde istek ana katmandaki her kümeye en çok bir kez yönlendirilir ve en fazla 100 yeniden seçim yapılır. Rotada bir yedekleme katmanı veya harici sağlayıcı adayı varsa varsayılan değer 0'dır.
 - `plugins.lb.fallback_max_reselections`: ilk hedeften sonra başka bir **yedekleme katmanı** adayına kaç kez yönlendirilebileceği. Ayarlanmamış 0 olarak işlenir: yedekleme katmanının ilk hedefi tüm denemedir.
 
 Bunlar yeniden seçim sayar, yeniden deneme saymaz: aynı kümeye istek hiçbir zaman iki kez gönderilmez, dolayısıyla üç kümeli bir havuz bütçeden bağımsız olarak üç denemede durur. Açık bir `max_reselections: 0`, yedekleme katmanı olmayan rotalarda bile ana katman yeniden seçimini kapatır — ilk hata istemciye (veya yedekleme katmanına) ulaşır. İki bütçe bağımsız sayılır: ana bütçenin tükenmesi bir yedek hedefe ulaşılıp ulaşılmayacağını belirlemez. İkisi de tükendiğinde LB eklentisi ek yönlendirme yapmadan `no_candidate` 503 yanıtını anında verir.
