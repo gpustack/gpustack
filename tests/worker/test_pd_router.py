@@ -950,16 +950,20 @@ def test_a_role_image_survives_the_catalogs():
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "mode,image_name,health_path",
     [
-        "vllm-nixl",
-        "vllm-mooncake",
-        "vllm-ascend-mooncake",
-        "sglang-nixl",
-        "sglang-mooncake",
+        ("vllm-nixl", "upstream/router:compatible", "/health"),
+        ("vllm-mooncake", "upstream/router:compatible", "/health"),
+        ("vllm-ascend-mooncake", "upstream/router:compatible", "/health"),
+        ("sglang-nixl", "upstream/router:compatible", "/readyz"),
+        ("sglang-mooncake", "upstream/router:compatible", "/readyz"),
+        ("sglang-nixl", "mirror/runner:cuda12.8-sglang0.5.23", "/health"),
+        ("sglang-mooncake", "mirror/runner:cuda12.8-sglang0.5.23", "/health"),
     ],
 )
-def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
+def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(
+    mode, image_name, health_path
+):
     from gpustack.schemas.models import (
         BackendEnum,
         DisaggregationSpec,
@@ -977,7 +981,7 @@ def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
     router = RoleSpec(
         name="router",
         backend=BackendEnum.CUSTOM,
-        image_name="upstream/router:compatible",
+        image_name=image_name,
     )
     model = _pd_model(router)
     model.backend = "SGLang" if mode.startswith("sglang-") else "vLLM"
@@ -1004,9 +1008,15 @@ def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
         variables=VARIABLES,
     )
     assert launch.image_name == router.image_name
-    assert "--prefill http://10.0.0.11:41001" in launch.run_command
-    assert "--decode http://10.0.0.12:42001" in launch.run_command
-    assert managed_router_health_path(model, "router") == "/health"
+    if health_path == "/readyz":
+        assert launch.run_command.startswith("sgl-router ")
+        assert "--worker-urls http://10.0.0.11:41001 http://10.0.0.12:42001" in (
+            launch.run_command
+        )
+    else:
+        assert "--prefill http://10.0.0.11:41001" in launch.run_command
+        assert "--decode http://10.0.0.12:42001" in launch.run_command
+    assert managed_router_health_path(model, "router") == health_path
     assert (
         membership_update_policy(model, pd_mode_for_model(model))
         == pd_mode_for_model(model).router.membership_update
@@ -1020,7 +1030,7 @@ def test_image_only_custom_router_uses_runtime_peers_and_keeps_management(mode):
         peers=peers,
         variables=VARIABLES,
     )
-    assert "--decode http://10.0.0.13:43001" in replacement.run_command
+    assert "http://10.0.0.13:43001" in replacement.run_command
     assert "10.0.0.12:42001" not in replacement.run_command
 
 

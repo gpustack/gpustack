@@ -187,6 +187,7 @@ def _pd_runner_image_spec(model, role: Optional[str]):
         or not spec.disaggregation
         or getattr(model, "_frozen_pd_mode", None) is not None
         or spec.image_name
+        or (spec.backend_version or "").strip()
     ):
         return spec
 

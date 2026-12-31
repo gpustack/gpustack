@@ -1650,20 +1650,50 @@ def test_native_sgl_router_scrapes_api_and_unifies_only_inference_intake():
     assert 'worker' not in raw['sgl_router_worker_inflight_requests'].samples[0].labels
 
 
-def test_native_pd_router_maps_only_router_metrics_on_its_api_port():
+@pytest.mark.parametrize(
+    'backend,version,image,mode,stale_port',
+    [
+        pytest.param('sgl-router', '0.1.0', None, None, None, id='explicit-router'),
+        pytest.param(
+            'SGLang', '1.0.0', None, 'sglang-mooncake', None, id='plan-less-runner'
+        ),
+        pytest.param(
+            'Custom',
+            None,
+            'mirror.example.com/team/runner:cuda13.0-sglang1.0.0',
+            'sglang-nixl',
+            42000,
+            id='plan-less-custom-image-with-stale-port',
+        ),
+    ],
+)
+def test_native_pd_router_maps_only_router_metrics_on_its_api_port(
+    backend, version, image, mode, stale_port
+):
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
     from tests.utils.model import make_model
 
     instance = _managed_instance(
         role='router',
-        backend='sgl-router',
-        backend_version='0.1.0',
+        backend=backend,
+        backend_version=version,
         api_detected_backend_version=None,
         port=41000,
-        ports=[41000],
+        ports=[41000, stale_port] if stale_port else [41000],
+        named_ports={'prometheus': {'base': stale_port}} if stale_port else {},
     )
-    aggregator, _ = _source_aggregator(
-        instance, worker_id=1, model=make_model(backend='SGLang')
+    model = make_model(
+        backend='SGLang' if backend == 'sgl-router' else backend,
+        backend_version=version if mode else None,
+        image_name=image,
+        disaggregation=DisaggregationSpec(mode=mode) if mode else None,
+        roles=(
+            [RoleSpec(name=role) for role in ('prefill', 'decode', 'router')]
+            if mode
+            else None
+        ),
     )
+    aggregator, _ = _source_aggregator(instance, worker_id=1, model=model)
     payload = _families(
         '# TYPE sgl_router_requests_total counter\n'
         'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n'
@@ -1702,7 +1732,7 @@ def test_native_pd_router_maps_only_router_metrics_on_its_api_port():
     (intake,) = unified['gpustack:pd_router_requests'].samples
     assert (intake.labels['endpoint'], intake.value) == ('chat', 7)
     assert intake.labels['role'] == intake.labels['exposition_scope'] == 'router'
-    assert intake.labels['runtime'] == 'SGLang'
+    assert intake.labels['runtime'] == model.backend
     for name, value in [('worker_health', 0), ('worker_requests_active', 4)]:
         (sample,) = unified[f'gpustack:pd_router_{name}'].samples
         assert sample.labels['worker'] == 'http://10.0.0.1:40000'
@@ -1716,6 +1746,66 @@ def test_native_pd_router_maps_only_router_metrics_on_its_api_port():
     assert all(
         s.labels['native_model_id'] == 'native' for s in unified[duration].samples
     )
+
+
+@pytest.mark.parametrize(
+    'version,command,revision',
+    [
+        pytest.param('0.5.23', None, None, id='legacy-runner'),
+        pytest.param('1.0.0', 'my-gateway', None, id='authored-router'),
+        pytest.param('1.0.0', None, 11, id='bound-gateway'),
+    ],
+)
+def test_pd_router_gateway_scrapes_keep_their_existing_mapping(
+    version, command, revision
+):
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role='router',
+        backend='SGLang Model Gateway' if revision is not None else 'SGLang',
+        backend_version=version,
+        api_detected_backend_version=None,
+        port=41000,
+        ports=[41000, 42000],
+        named_ports={'prometheus': {'base': 42000}},
+        pd_revision_id=revision,
+    )
+    model = make_model(
+        backend='SGLang',
+        backend_version=version,
+        disaggregation=DisaggregationSpec(mode='sglang-mooncake'),
+        roles=[
+            RoleSpec(name='prefill'),
+            RoleSpec(name='decode'),
+            RoleSpec(name='router', run_command=command),
+        ],
+    )
+    aggregator, client = _source_aggregator(instance, worker_id=1, model=model)
+    client.model_instances.get_pd_execution_config = Mock(
+        return_value=SimpleNamespace(
+            plan=SimpleNamespace(
+                roles={'prefill': SimpleNamespace(backend_family='SGLang')}
+            )
+        )
+    )
+    payload = _families(
+        '# TYPE smg_router_requests_total counter\nsmg_router_requests_total 3\n'
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:42000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator.aggregate()
+
+    fetch.assert_called_once_with({'10.0.0.1:42000'})
+    raw, unified = aggregator._cache['raw'], aggregator._cache['unified']
+    assert raw['sgl_router_requests'].samples[0].value == 7
+    (intake,) = unified['gpustack:pd_router_requests'].samples
+    assert intake.value == 3
+    assert 'exposition_scope' not in intake.labels
 
 
 @pytest.mark.parametrize('domain', ['sgl-router', 'SGLang'])

@@ -183,6 +183,22 @@ def _planless_router_server(model):
         ),
         (
             {'backend_version': '0.5.23', 'roles': {'router': {'backend': 'SGLang'}}},
+            'gpustack/runner:cuda13.0-sglang1.0.0',
+            '/readyz',
+        ),
+        (
+            {
+                'image_name': 'gpustack/runner:cuda12.8-sglang0.5.23',
+                'roles': {'router': {'backend': 'SGLang', 'backend_version': '1.0.0'}},
+            },
+            'gpustack/runner:cuda13.0-sglang1.0.0',
+            '/readyz',
+        ),
+        (
+            {
+                'image_name': 'gpustack/runner:cuda13.0-sglang1.0.0',
+                'roles': {'router': {'backend': 'SGLang', 'backend_version': '0.5.23'}},
+            },
             'gpustack/runner:cuda13.0-sglang0.5.23',
             '/health',
         ),
@@ -258,6 +274,24 @@ def test_native_sglang_router_preflight_reports_unavailable_peers(monkeypatch):
         InferenceServer._apply_managed_router(server, server._model)
 
     server._update_model_instance.assert_not_called()
+
+
+@pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+def test_sglang_router_role_command_skips_native_preflight(monkeypatch, mode):
+    command = 'custom-router --listen=31003'
+    model = _planless_model(
+        mode, backend_version='1.0.0', roles={'router': {'run_command': command}}
+    )
+    server = _planless_router_server(model)
+    probe = Mock()
+    monkeypatch.setattr(
+        'gpustack.worker.sglang_pd_router.validate_sglang_peer_readiness', probe
+    )
+
+    launch = InferenceServer._apply_managed_router(server, server._model)
+
+    assert launch.run_command == command
+    probe.assert_not_called()
 
 
 def test_native_sglang_router_render_reports_missing_peers():

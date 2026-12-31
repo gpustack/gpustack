@@ -1504,6 +1504,7 @@ def test_catalog_declares_membership_update_policy(name, policy):
 _SGLANG_MODES = [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL]
 _LEGACY_RUNNER = "gpustack/runner:cuda12.8-sglang0.5.23"
 _NATIVE_RUNNER = "gpustack/runner:cuda13.0-sglang1.0.0"
+_OPAQUE_RUNNER = "registry.example.com/custom-sglang:latest"
 _DIGEST = "@sha256:" + "a" * 64
 
 
@@ -1551,6 +1552,18 @@ def _assert_sglang_router(router, legacy):
         pytest.param({"backend_version": "1.0.0"}, "1.0.0", False, id="1.0"),
         pytest.param({"backend_version": "0.5.23"}, "0.5.23", True, id="0.5"),
         pytest.param(
+            {"backend_version": "1.0.0rc1"}, "1.0.0rc1", False, id="native-rc"
+        ),
+        pytest.param(
+            {"backend_version": "1.0.0-rc1"}, "1.0.0-rc1", False, id="native-rc-alias"
+        ),
+        pytest.param(
+            {"backend_version": "1.0.0.dev0"}, "1.0.0.dev0", False, id="native-dev"
+        ),
+        pytest.param(
+            {"backend_version": "0.5.23rc1"}, "0.5.23rc1", True, id="legacy-rc"
+        ),
+        pytest.param(
             {"backend_version": "0.5.23-patched-custom"},
             "0.5.23-patched-custom",
             True,
@@ -1575,24 +1588,42 @@ def _assert_sglang_router(router, legacy):
             id="mirrored-runner",
         ),
         pytest.param(
-            {"image_name": "registry.example.com/custom-sglang:latest"},
+            {"image_name": _OPAQUE_RUNNER},
             None,
             False,
             id="opaque-image",
         ),
         pytest.param(
             {
-                "image_name": _NATIVE_RUNNER,
-                "roles": [
-                    RoleSpec(
-                        name="router",
-                        backend_version="0.5.23",
-                        image_name="registry.example.com/custom-sglang:legacy",
-                    )
-                ],
+                "image_name": _OPAQUE_RUNNER,
+                "roles": [RoleSpec(name="prefill", backend_version="0.5.23")],
             },
-            "0.5.23",
-            True,
+            None,
+            False,
+            id="opaque-image-over-engine-version",
+        ),
+        pytest.param(
+            {
+                "image_name": _OPAQUE_RUNNER,
+                "roles": [RoleSpec(name="prefill", image_name=_LEGACY_RUNNER)],
+            },
+            None,
+            False,
+            id="opaque-image-over-engine-image",
+        ),
+        pytest.param(
+            {"image_name": "gpustack/runner:cuda13.0-vllm0.11.0"},
+            None,
+            False,
+            id="other-service-image",
+        ),
+        pytest.param(
+            {
+                "image_name": _LEGACY_RUNNER,
+                "roles": [RoleSpec(name="router", image_name=_OPAQUE_RUNNER)],
+            },
+            None,
+            False,
             id="opaque-router-overrides-model-image",
         ),
         pytest.param(
@@ -1669,6 +1700,44 @@ def test_sglang_planless_router_selection_with_disaggregation_dict(version, lega
 
 
 @pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+@pytest.mark.parametrize(
+    "model_fields,router_version,prefill_version,version",
+    [
+        ({"image_name": _LEGACY_RUNNER}, "1.0.0", None, "1.0.0"),
+        ({"image_name": _NATIVE_RUNNER}, "0.5.23", None, "0.5.23"),
+        ({"backend_version": "0.5.23"}, None, None, None),
+        ({"image_name": _LEGACY_RUNNER}, None, "1.0.0", "1.0.0"),
+    ],
+)
+def test_sglang_independent_router_version_selection(
+    mode_name, model_fields, router_version, prefill_version, version
+):
+    from gpustack.validation.pd.roles import validate_roles
+
+    model = _sglang_model(
+        mode_name,
+        **model_fields,
+        roles=[
+            RoleSpec(name="prefill", backend_version=prefill_version),
+            RoleSpec(name="decode"),
+            RoleSpec(
+                name="router",
+                backend=BackendEnum.SGLANG.value,
+                backend_version=router_version,
+            ),
+        ],
+    )
+    validate_roles(model)
+
+    projected = role_effective_model(model, "router")
+    assert projected.image_name is None
+    assert projected.backend_version == router_version
+    assert pd_model_backend_selection(model) == (version, None)
+    assert pd_model_backend_selection(projected) == (version, None)
+    _assert_sglang_router(pd_mode_for_model(model).router, legacy=version == "0.5.23")
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
 @pytest.mark.parametrize("role_name", ["router", "prefill"])
 def test_sglang_router_selection_preserves_deployment_version_after_role_projection(
     mode_name, role_name
@@ -1677,7 +1746,7 @@ def test_sglang_router_selection_preserves_deployment_version_after_role_project
         mode_name,
         backend_version="0.5.23",
         roles=[
-            RoleSpec(name="router", backend=BackendEnum.SGLANG.value),
+            RoleSpec(name="router"),
             RoleSpec(name="prefill", backend_version="1.0.0"),
         ],
     )

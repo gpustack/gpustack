@@ -975,21 +975,19 @@ _LEADING_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)+)")
 
 
 def _normalize_router_version(version_str: str) -> str:
-    """Match custom version keys such as 0.5.23-patched-custom by release."""
+    """Match prereleases and custom version keys by their base release."""
     value = version_str.strip()
     if value.lower().endswith("-custom"):
         value = value[:-7]
     try:
-        Version(value)
+        return Version(value).base_version
     except InvalidVersion:
         match = _LEADING_VERSION_RE.match(value)
-        if match:
-            return match.group(1)
-    return value
+        return match.group(1) if match else value
 
 
 def _runner_image_version(image: str) -> Optional[str]:
-    """Extract the engine version from a stock or mirrored runner tag."""
+    """Extract the SGLang version from a stock or mirrored runner tag."""
     from gpustack_runner import DockerImage, parse_image
 
     image_ref = image.split("@", 1)[0]
@@ -1001,7 +999,7 @@ def _runner_image_version(image: str) -> Optional[str]:
                 parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
     except ValueError:
         return None
-    if parsed is not None and parsed.service_version:
+    if parsed is not None and parsed.service == "sglang" and parsed.service_version:
         return str(parsed.service_version)
     return None
 
@@ -1026,11 +1024,11 @@ def _first_pd_declared_version(*objects: Any) -> Optional[str]:
 
 
 def pd_model_backend_selection(model: Any) -> Tuple[Optional[str], Optional[str]]:
-    """Return the router's engine version and the image it came from, if any.
+    """Return the router's SGLang version and the image it came from, if any.
 
-    The router role's image inherits from the model. If that image has an
-    opaque tag, use declared versions and skip the engine roles' images.
-    Router and model version pins take precedence over engine role settings.
+    An independent router backend owns its image and version. An inheriting
+    router can also use model-level launch settings. Engine role settings
+    provide a fallback when the router has neither an image nor a version.
     """
     selection = getattr(model, "_pd_router_backend_selection", None)
     if selection is not None:
@@ -1040,19 +1038,23 @@ def pd_model_backend_selection(model: Any) -> Tuple[Optional[str], Optional[str]
         for role in getattr(model, "roles", None) or []
     }
     router = roles.get("router")
+    inherited_model = (
+        None if _non_empty_str(getattr(router, "backend", None)) else model
+    )
     image = _non_empty_str(getattr(router, "image_name", None)) or _non_empty_str(
-        getattr(model, "image_name", None)
+        getattr(inherited_model, "image_name", None)
     )
     if image and (version := _runner_image_version(image)):
         return version, image
-    if version := _first_pd_declared_version(router, model):
+    if version := _first_pd_declared_version(router, inherited_model):
         return version, None
+    if image:
+        return None, None
 
     engines = (roles.get("prefill"), roles.get("decode"))
-    if not image:
-        version, engine_image = _first_pd_image_version(*engines)
-        if version is not None:
-            return version, engine_image
+    version, engine_image = _first_pd_image_version(*engines)
+    if version is not None:
+        return version, engine_image
     return _first_pd_declared_version(*engines), None
 
 

@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from types import SimpleNamespace
 from typing import Callable, Iterator, Tuple
@@ -51,6 +51,9 @@ from gpustack.schemas.models import (
     is_image_or_video_model,
     role_effective_model,
 )
+from gpustack.schemas.pd_modes import PDPeerStyleEnum
+from gpustack.server.pd.mode_catalog import pd_mode_for_model
+from gpustack.utils.pd_router_launch import resolve_router_launch
 import logging
 import uuid
 from typing import Optional
@@ -154,12 +157,28 @@ _SGL_ROUTER_INFERENCE_ENDPOINTS = {
 }
 
 
-def _instance_mapping_domain(instance: ModelInstance, family: str, config: dict) -> str:
+def _instance_mapping_domain(
+    instance: ModelInstance, model: Optional[Model], family: str, config: dict
+) -> str:
     # Custom configs without a standalone Router mapping use the Engine family.
     if (
-        instance.role == "router"
-        and instance.backend == "sgl-router"
-        and get_runtime_metrics_config(config, "sgl-router") is not None
+        instance.role != "router"
+        or get_runtime_metrics_config(config, "sgl-router") is None
+    ):
+        return family
+    if instance.backend == "sgl-router":
+        return "sgl-router"
+    # A bound Router's executable belongs to its revision. The live model can
+    # describe a different deployment while that revision is still serving.
+    if model is None or getattr(instance, "pd_revision_id", None) is not None:
+        return family
+    mode = pd_mode_for_model(model)
+    router = mode.router if mode else None
+    if (
+        router
+        and router.peers
+        and router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+        and not resolve_router_launch(model).command
     ):
         return "sgl-router"
     return family
@@ -329,7 +348,7 @@ class RuntimeMetricsAggregator:
                     metrics,
                     base_labels,
                     _instance_mapping_domain(
-                        mi, current.runtime_family, metrics_config
+                        mi, m, current.runtime_family, metrics_config
                     ),
                     runtime_version,
                     unified_metrics,
@@ -557,7 +576,7 @@ class RuntimeMetricsAggregator:
                     f"Cannot identify metrics engine for instance {mi.id}: {exc}",
                 )
                 continue
-            domain = _instance_mapping_domain(mi, runtime_family, metrics_config)
+            domain = _instance_mapping_domain(mi, model, runtime_family, metrics_config)
             if self._should_skip_endpoint(
                 effective, domain, metrics_config, model_instance=mi
             ):
@@ -565,6 +584,10 @@ class RuntimeMetricsAggregator:
                 continue
 
             for source in sources:
+                if domain == "sgl-router" and source.kind == "legacy":
+                    # The native Router publishes on the API listener. A reused
+                    # allocation can still carry the gateway's named metrics port.
+                    source = replace(source, metrics_port=source.api_port)
                 conductor_identity = ()
                 if source.kind == 'kv_conductor':
                     if mi.worker_ip != self._worker.ip or not kv_conductor_host(

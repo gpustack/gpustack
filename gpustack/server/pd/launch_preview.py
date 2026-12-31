@@ -24,6 +24,7 @@ from gpustack.schemas.models import (
     is_omni_model,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan, PDResolvedRole
+from gpustack.schemas.pd_modes import PDPeerStyleEnum
 from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
@@ -579,7 +580,15 @@ def _build_router_preview(
     if router_spec is not None and router_spec.adapter == "motor_v1":
         return [*prefix, *cleaned_backend_args]
 
-    overridden = suppressed | _normalized_flag_set(backend_tokens)
+    backend_flags = _normalized_flag_set(backend_tokens)
+    overridden = suppressed | backend_flags
+    if (
+        router_spec is not None
+        and router_spec.peers is not None
+        and router_spec.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+        and "--tokenizer-path" in backend_flags
+    ):
+        overridden.add("--no-tokenizer")
     run_args = (
         _clean_argument_groups(
             _split_command_template(resolved.run_command, variables),

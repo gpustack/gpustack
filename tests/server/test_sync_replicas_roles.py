@@ -1610,13 +1610,29 @@ async def test_static_scale_down_refreshes_router_without_reaping_draining_peer(
 
 
 @pytest.mark.asyncio
-async def test_static_router_replacement_converges_with_seeded_peers():
-    model, members = await _static_group()
+@pytest.mark.parametrize("mode", ["vllm-mooncake", "sglang-mooncake", "sglang-nixl"])
+async def test_static_router_replacement_converges_with_seeded_peers(mode):
+    model, members = await _static_group(mode)
+    if mode.startswith("sglang-"):
+        model.backend = BackendEnum.SGLANG
+        model.backend_version = "1.0.0"
+    assert model.pd_revision_state is None
+    assert all(member.pd_revision_id is None for member in members)
+
+    expected = members[-1].router_peer_snapshot
+    result = await _run(model, members)
+    assert not result.created
+    assert not result.deleted
+
     members[-1].router_peer_snapshot = None
     result = await _run(model, members)
     assert [i.role for i in result.deleted] == ["router"]
     result = await _run(model, members[:-1])
-    replacement = ModelInstance(id=10, **result.created[0].model_dump())
+    [created] = result.created
+    assert created.role == "router"
+    assert created.router_peer_snapshot == expected
+
+    replacement = ModelInstance(id=10, **created.model_dump())
     replacement.state = ModelInstanceStateEnum.RUNNING
     replacement.created_at = members[0].created_at
     replacement.worker_id, replacement.worker_ip, replacement.port = 1, "10.0.0.1", 8010
