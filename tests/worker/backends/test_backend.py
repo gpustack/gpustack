@@ -9519,3 +9519,145 @@ def test_sglang_worker_rechecks_resolved_version_with_server_mode(config, caplog
         backend._model_instance.scheduler_validation_result = decision
         with pytest.raises(ValueError, match="0.5.22"):
             backend._start()
+
+
+@pytest.mark.parametrize(
+    "backend, version, devices, params, distributed, disabled, expected",
+    [
+        ("vllm", "0.35.0", ["cann"], [], False, False, True),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann", "cann"],
+            ["--tensor-parallel-size=2"],
+            False,
+            False,
+            True,
+        ),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann", "cann"],
+            ["--pipeline-parallel-size=2"],
+            False,
+            False,
+            True,
+        ),
+        ("vllm", "0.35.0", ["cann", "cann"], [], True, False, False),
+        (
+            "vllm",
+            "0.35.0",
+            ["cann"],
+            ["--additional-config.weight_nz_mode=1"],
+            False,
+            False,
+            False,
+        ),
+        ("vllm", "0.35.0", ["cann"], [], False, True, False),
+        ("sglang", "0.5.22", ["cann"], [], False, False, False),
+        ("vllm", "0.35.0", ["rocm"], [], False, False, False),
+        ("vllm", "0.35.0", ["cuda"], [], False, False, True),
+    ],
+)
+def test_standard_native_sleep_supports_ascend_vllm(
+    backend, version, devices, params, distributed, disabled, expected
+):
+    from gpustack.schemas.autoscaling import AutoscalingPolicy, AutoscalingSleep
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    backend_class = VLLMServer if backend == "vllm" else SGLangServer
+    engine = object.__new__(backend_class)
+    engine._model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        backend=BackendEnum.VLLM if backend == "vllm" else BackendEnum.SGLANG,
+        backend_version=version,
+        backend_parameters=params,
+        autoscaling_policy=AutoscalingPolicy(
+            enabled=True, sleep=AutoscalingSleep(enabled=True)
+        ),
+    )
+    engine._model_instance = new_model_instance(
+        1,
+        "m-1",
+        1,
+        worker_id=1,
+        gpu_indexes=list(range(len(devices))),
+        computed_resource_claim=ComputedResourceClaim(native_sleep_disabled=disabled),
+    )
+    if distributed:
+        engine._model_instance.distributed_servers = DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=2)]
+        )
+    engine._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(type=kind) for kind in devices
+    ]
+    assert engine._enable_native_sleep() is expected
+
+
+@pytest.mark.parametrize(
+    "mirrored,container", [(False, False), (True, True), (False, True)]
+)
+def test_ascend_compile_cache_persists_compatible_paths_and_mounts(
+    tmp_path,
+    monkeypatch,
+    mirrored,
+    container,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", mirrored
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base._in_container", lambda: container
+    )
+    backend = object.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._model_path = None
+    backend._model = types.SimpleNamespace(volume_mounts=None)
+    backend._pd_injection = lambda: None
+    backend._get_selected_gpu_devices = lambda: []
+    env = {}
+    backend._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+    backend._set_ascend_env(env)
+    targets = {
+        "VLLM_CACHE_ROOT": "vllm",
+        "TRITON_CACHE_DIR": "triton",
+        "ASCEND_CACHE_PATH": "ascend",
+        "TORCHAIR_CACHE_HOME": "torchair",
+    }
+    paths = {str(tmp_path / name) for name in targets.values()}
+    for key, name in targets.items():
+        assert env[key] == str(tmp_path / name)
+        assert (tmp_path / name).is_dir()
+    mounts = {item.path for item in backend._get_configured_mounts()}
+    assert mounts == (set() if mirrored or container else paths)
+
+
+def test_ascend_compile_cache_respects_overrides_and_checks_each_directory(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/worker/triton")
+    backend = object.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._get_selected_gpu_devices = lambda: []
+    checked = []
+
+    def writable(path, uid, gid):
+        checked.append((path, uid, gid))
+        return not path.endswith("/torchair")
+
+    monkeypatch.setattr("gpustack.worker.backends.base.writable_by", writable)
+    env = {
+        "ASCEND_CACHE_PATH": "/engine/ascend",
+        "GPUSTACK_MODEL_RUNTIME_UID": "101",
+        "GPUSTACK_MODEL_RUNTIME_GID": "102",
+    }
+    backend._set_ascend_env(env)
+    assert env["TRITON_CACHE_DIR"] == "/worker/triton"
+    assert env["ASCEND_CACHE_PATH"] == "/engine/ascend"
+    assert "TORCHAIR_CACHE_HOME" not in env
+    assert checked == [(str(tmp_path / "torchair"), 101, 102)]
+    assert not (tmp_path / "triton").exists()
+    assert not (tmp_path / "ascend").exists()

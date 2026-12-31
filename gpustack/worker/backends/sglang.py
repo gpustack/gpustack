@@ -69,6 +69,16 @@ from gpustack.utils.sglang_port_layout import (
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.compile_cache import SGLANG_CACHE_SUBDIRECTORY
+from gpustack.worker.engine_sleep import has_host_memory_for, weights_size
+from gpustack.utils.engine_sleep import (
+    SGLANG_ENABLE_SLEEP,
+    SGLANG_KEEP_WEIGHTS,
+    has_comparable_answers,
+    reads_weights_twice,
+    sglang_requires_sleep_admin_key,
+    sglang_sleep_keys,
+    sleeps_in_pool,
+)
 from gpustack.worker.backends.base import (
     InferenceServer,
     cal_distributed_parallelism_arguments,
@@ -890,6 +900,9 @@ class SGLangServer(InferenceServer):
             arguments.extend(
                 self._get_observability_arguments(user_backend_parameters, env)
             )
+            arguments.extend(
+                self._get_sleep_arguments(env, [*arguments, *user_backend_parameters])
+            )
         arguments.extend(user_backend_parameters)
 
         # Match the served model name to the deployment name used in API requests.
@@ -924,6 +937,53 @@ class SGLangServer(InferenceServer):
         )
 
         return arguments, injected
+
+    def _get_sleep_arguments(
+        self, env: Dict[str, str], launch_args: Optional[List[str]] = None
+    ) -> List[str]:
+        """Start the engine so that it can sleep, where the deployment wants that.
+
+        It also has to be told now whether its weights will go to host memory.
+        Where the deployment leaves that open they do, if they fit there today.
+        """
+        if not self._enable_native_sleep():
+            return []
+        model, instance = self._model, self._model_instance
+        tokenized = launch_args is not None
+        args = launch_args if tokenized else model.backend_parameters or []
+        version = get_engine_version(model)
+        _, admin = sglang_sleep_keys(args, env, version, tokenized=tokenized)
+        if sglang_requires_sleep_admin_key(version) and not admin:
+            self._native_sleep_enabled = False
+            logger.warning(
+                "Model instance %s cannot use SGLang Sleep without an administrator key",
+                instance.name,
+            )
+            return []
+        if sleeps_in_pool(instance):
+            # Others wait for the GPU, so nothing is read from disk again.
+            return [SGLANG_ENABLE_SLEEP, SGLANG_KEEP_WEIGHTS]
+        # The weights come back from disk only where a wrong result shows.
+        served = (
+            find_last_parameter(
+                args, ["served-model-name", "served_model_name"], tokenized=tokenized
+            )
+            or instance.model_name
+        )
+        model_path = (
+            find_last_parameter(args, ["model-path", "model"], tokenized=tokenized)
+            or self._model_path
+        )
+        reloads = (
+            served == model_path
+            and reads_weights_twice(model, instance)
+            and has_comparable_answers(model)
+        )
+        keeps = not reloads or (
+            model.autoscaling_policy.sleep.level != "L2"
+            and has_host_memory_for(weights_size(instance))
+        )
+        return [SGLANG_ENABLE_SLEEP] + ([SGLANG_KEEP_WEIGHTS] if keeps else [])
 
     def _get_observability_arguments(
         self, user_args: List[str], env: Dict[str, str]

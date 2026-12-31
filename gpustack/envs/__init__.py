@@ -486,13 +486,6 @@ SCHEDULER_GROUP_CANDIDATE_LIMIT = int(
 SCHEDULER_DRAIN_WINDOW_SECONDS = int(
     os.getenv("GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS", 60)
 )
-# How long an engine that is to go to sleep, and could refuse requests from then on,
-# still answers them after it was withdrawn. The gateway follows a withdrawal within
-# about a second and sends requests to the engine until then. 0 has it refuse them
-# at once.
-SLEEP_HOLD_DELAY_SECONDS = max(
-    0.0, float(os.getenv("GPUSTACK_SLEEP_HOLD_DELAY_SECONDS", 1.5))
-)
 # How long the successor of a static PD router may take to come up before it is
 # given up. A router loads no weights; what takes long is pulling its image, and
 # the default leaves room for a first pull.

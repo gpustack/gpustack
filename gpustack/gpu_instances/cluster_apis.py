@@ -4,7 +4,7 @@ import http
 import logging
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Dict, Optional, Set
 
 from kubernetes_asyncio import client, watch
 
@@ -809,6 +809,21 @@ class ClusterOps:
         which the worker's own inventory does not carry.
         """
         return await self._list(_DEVICES, resource_version)
+
+    async def list_node_resources(self) -> Dict[str, Set[str]]:
+        """The names of the resources each node has for Pods, by node.
+
+        A resource counts even while all of it is in use or none of it is healthy.
+        """
+        nodes = await client.CoreV1Api(self.api_client).list_node()
+        return {
+            node.metadata.name: {
+                name
+                for name, quantity in (node.status.capacity or {}).items()
+                if quantity != "0"
+            }
+            for node in nodes.items
+        }
 
     #
     # Instance Types Flavor Operations
