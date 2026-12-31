@@ -2081,3 +2081,56 @@ def test_external_recovery_leaves_unreachable_recovery_on_existing_path(
     assert state.health.call_count == 2
     assert state.instance.state == ModelInstanceStateEnum.RUNNING
     assert state.instance.state_message == ""
+
+
+def test_a_running_report_never_writes_an_empty_port_list_from_a_lagging_cache():
+    """The RUNNING report writes back the whole instance; a watch cache that
+    has not yet seen the Worker's own port report must not clear the port the
+    readiness probe just reached."""
+    import threading
+
+    from gpustack.schemas.models import ModelInstancePublic
+
+    now = datetime.now(timezone.utc)
+
+    def replica(**fields):
+        return ModelInstancePublic(
+            id=121,
+            name='b2-67qes',
+            model_id=28,
+            model_name='b2',
+            source='huggingface',
+            huggingface_repo_id='org/m',
+            cluster_id=1,
+            worker_id=1,
+            restart_count=0,
+            state=ModelInstanceStateEnum.STARTING,
+            created_at=now,
+            updated_at=now,
+            **fields,
+        )
+
+    probed = replica(port=51008, ports=[51008])
+    lagging = replica(port=None, ports=[])
+    client = MagicMock()
+    client.get.side_effect = lambda id, use_cache=True: (
+        lagging if use_cache else probed
+    )
+    client.update.side_effect = lambda id, model_update: model_update
+    manager = SimpleNamespace(
+        _clientset=SimpleNamespace(model_instances=client),
+        _model_instance_by_instance_id={},
+        _refresh_after_readiness_conflict=threading.Event(),
+    )
+
+    written = serve_manager.ServeManager._update_model_instance(
+        manager,
+        121,
+        readiness_observation=probed,
+        state=ModelInstanceStateEnum.RUNNING,
+        state_message="",
+    )
+
+    assert written.state == ModelInstanceStateEnum.RUNNING
+    assert written.port == 51008
+    assert written.ports == [51008]

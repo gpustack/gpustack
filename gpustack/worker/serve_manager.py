@@ -35,10 +35,17 @@ from gpustack_runtime.deployer import (
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack import envs
-from gpustack.api.exceptions import HTTPException, NotFoundException
+from gpustack.api.exceptions import (
+    HTTPException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.config.config import Config
 from gpustack.config import registration
-from gpustack.utils.task import watch_reconnect_delay
+from gpustack.utils.task import (
+    PLACEMENT_RECONNECT_MAX_SECONDS,
+    watch_reconnect_delay,
+)
 from gpustack.logging import (
     log_export_configured,
     RedirectStdoutStderr,
@@ -535,6 +542,19 @@ def _same_readiness_assignment(observed, current) -> bool:
     )
 
 
+def _same_readiness_endpoint(observed, current) -> bool:
+    """Whether ``current`` still names the port readiness was probed on.
+
+    The RUNNING report writes back the whole instance it starts from. A watch
+    cache that has not yet seen the Worker's own port report would write an
+    empty port list over it: the replica turns RUNNING with nowhere to send
+    requests.
+    """
+    return observed.port == current.port and list(observed.ports or []) == list(
+        current.ports or []
+    )
+
+
 def _model_lifecycle(method, *, blocking: bool = True):
     @wraps(method)
     def serialized(self, *args, **kwargs):
@@ -632,6 +652,8 @@ class ServeManager(ContainerLogPersister):
         self._clientset_getter = clientset_getter
 
         self._provisioning_processes = {}
+        # The generation each launch process above was started for.
+        self._launched_generations: Dict[int, Tuple[str, int]] = {}
         self._log_persistence = {}
         # None records local cleanup completed before an automatic stop ACK.
         self._legacy_stop_names: Dict[Tuple[int, str], Optional[Set[str]]] = {}
@@ -2545,7 +2567,9 @@ class ServeManager(ContainerLogPersister):
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(watch_reconnect_delay())
+                await asyncio.sleep(
+                    watch_reconnect_delay(max_seconds=PLACEMENT_RECONNECT_MAX_SECONDS)
+                )
 
     async def watch_model_instances(self):
         """
@@ -4317,6 +4341,21 @@ class ServeManager(ContainerLogPersister):
             self._start_model_instance(mi)
             logger.trace(f"CREATED event: started created model instance {mi.name}.")
 
+    def _launched_here(self, mi: ModelInstance) -> bool:
+        """Whether this Worker launched this generation and it is still there."""
+        if get_model_instance_workloads(mi) is not None:
+            return False
+        if self._launched_generations.get(mi.id) != (mi.name, mi.restart_count or 0):
+            return False
+        process = self._provisioning_processes.get(mi.id)
+        if process is not None and process.is_alive():
+            return True
+        try:
+            return get_workload(mi.name) is not None
+        except Exception:
+            # Unknown is not proof of a launch: start it as before.
+            return False
+
     @_model_lifecycle
     def _track_router_assignment(self, mi: ModelInstance) -> bool:
         with self._model_instance_start_lock:
@@ -5984,20 +6023,23 @@ class ServeManager(ContainerLogPersister):
             ):
                 self._start_model_instance(mi)
             return
-        if mi.role == RoleNameEnum.ROUTER.value:
-            try:
-                current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
-            except NotFoundException:
-                return
-            if (
-                current.worker_id != self._worker_id
-                or not _same_readiness_assignment(mi, current)
-                or mi.name != current.name
-                or current.state != ModelInstanceStateEnum.SCHEDULED
-                or current.draining_since is not None
-                or model_instance_legacy_stop(current) is not None
-            ):
-                return
+        # Placing a replica takes several writes, each an UPDATED event still
+        # showing it SCHEDULED, and some are handled only after this Worker
+        # launched it. Only the Server's current row says whether it is still
+        # waiting to be started; acting on the event throws the launch away.
+        try:
+            current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+        except NotFoundException:
+            return
+        if (
+            current.worker_id != self._worker_id
+            or not _same_readiness_assignment(mi, current)
+            or mi.name != current.name
+            or current.state != ModelInstanceStateEnum.SCHEDULED
+            or current.draining_since is not None
+            or model_instance_legacy_stop(current) is not None
+        ):
+            return
         self._stop_model_instance(mi, clear_restart_backoff=False)
         self._start_model_instance(mi)
 
@@ -6140,11 +6182,15 @@ class ServeManager(ContainerLogPersister):
             if readiness_observation is not None:
                 # Keep the report in the generation that supplied the probe
                 # target. A cached GET can be either ahead of or behind it.
-                if not _same_readiness_assignment(readiness_observation, mi_public):
+                if not _same_readiness_assignment(
+                    readiness_observation, mi_public
+                ) or not _same_readiness_endpoint(readiness_observation, mi_public):
                     mi_public = self._clientset.model_instances.get(
                         id=id, use_cache=False
                     )
-                    if not _same_readiness_assignment(readiness_observation, mi_public):
+                    if not _same_readiness_assignment(
+                        readiness_observation, mi_public
+                    ) or not _same_readiness_endpoint(readiness_observation, mi_public):
                         self._refresh_after_readiness_conflict.set()
                         raise RuntimeError(
                             "Instance assignment changed during readiness check"
@@ -6593,7 +6639,18 @@ class ServeManager(ContainerLogPersister):
             or worker_id is not None
             or (local is not None and get_model_instance_workloads(local) is not None)
         ):
-            instance = self._clientset.model_instances.get_cached(model_instance_id)
+            try:
+                instance = self._clientset.model_instances.get_cached(model_instance_id)
+            except ServiceUnavailableException:
+                # The watch is reconnecting -- a Server restarted, or this
+                # Worker is stopping. A single-container replica this Worker
+                # launched still answers on the port it holds, so it keeps
+                # serving from the Worker's own record. A managed group's
+                # generation and members can move without this Worker, so
+                # its requests wait for the watch.
+                if local is None or get_model_instance_workloads(local) is not None:
+                    raise
+                instance = local
         if instance is None:
             return None
         if get_model_instance_workloads(instance) is None and not instance.ports:
