@@ -228,3 +228,22 @@ async def test_a_run_command_that_sets_its_own_lora_paths_is_accepted(monkeypatc
     )
 
     await model_routes.validate_model_in(None, model, cluster_id=1)
+
+
+def test_an_image_model_is_left_alone():
+    # It launches through _build_command_args_for_diffusion, which emits no
+    # --lora-paths, so no entry reaches the engine.
+    model = _model("qwen3", ["a=b"], categories=["image"])
+    normalize_lora_list(model)
+
+    validate_sglang_lora_names(model, backend_family=BackendEnum.SGLANG)
+
+
+@pytest.mark.asyncio
+async def test_an_image_model_through_the_route_is_accepted(monkeypatch):
+    from gpustack.routes import models as model_routes
+
+    _route_harness(monkeypatch)
+    model = _model("qwen3", ["a=b"], categories=["image"])
+
+    await model_routes.validate_model_in(None, model, cluster_id=1)

@@ -1500,9 +1500,14 @@ def validate_sglang_lora_names(
     a stored adapter is caught when a later edit makes the deployment SGLang or
     starts it. Two cases are left alone: a deployment that sets its own
     ``--lora-paths``, where GPUStack renders no entry of its own, and a request
-    that only stops an unchanged deployment.
+    that only stops an unchanged deployment, and an image or video model,
+    which launches without --lora-paths.
     """
     if backend_family != BackendEnum.SGLANG or stopping_only:
+        return
+    # An image or video model launches through _build_command_args_for_diffusion,
+    # which emits no --lora-paths at all, so no entry reaches the engine.
+    if is_image_or_video_model(effective):
         return
     lora_list = getattr(effective, "lora_list", None)
     if not lora_list:
