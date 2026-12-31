@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     )
     from gpustack.server.replicas.cold_start import ColdStartGate
     from gpustack.server.coordinator import Coordinator
+    from gpustack.server.edge_auth import EdgeAuthFamily
     from gpustack.utils.s6_services import S6Service
     from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -416,6 +417,21 @@ class Plugin:
         not say.
         """
         return 0
+
+    @classmethod
+    def edge_auth_families(cls, ctx: "PluginContext") -> List["EdgeAuthFamily"]:
+        """Declare edge-authenticated route families owned by this plugin.
+
+        Each :class:`~gpustack.server.edge_auth.EdgeAuthFamily` names the
+        route-name prefixes (and optional fallback path matchers) that
+        ``/token-auth`` dispatches to the plugin's resource parser and
+        ``authorize`` callback, along with the gateway-side rule-group and
+        watch specifications consumed by the gateway auth reconciler.
+
+        Static shape only: a legacy instance's same-named method is not
+        dispatched to. Default: no families.
+        """
+        return []
 
     @classmethod
     def setup_start_cmd(cls, parser) -> None:
