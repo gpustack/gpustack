@@ -10,6 +10,7 @@ from sqlmodel import select
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     ForbiddenException,
+    HTTPException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -427,6 +428,8 @@ async def delete_user(session: SessionDep, id: int):
     # principal row to clean up.
     try:
         await user_service.delete(user)
+    except HTTPException:
+        raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete user: {e}")
 
