@@ -1211,10 +1211,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             if update:
                 for k, v in update.items():
                     setattr(obj, k, v)
-        elif isinstance(source, SQLModel):
-            obj = cls.from_orm(source, update=update)
-        elif isinstance(source, dict):
-            obj = cls.parse_obj(source, update=update)
+        elif isinstance(source, (SQLModel, dict)):
+            obj = cls.model_validate(source, update=update)
         return obj
 
     async def _refresh_related_objects(self, session: AsyncSession):
