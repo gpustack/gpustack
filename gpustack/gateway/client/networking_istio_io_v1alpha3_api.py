@@ -577,54 +577,6 @@ def get_route_wasm_disable_envoyfilter(
     )
 
 
-def get_api_cluster_buffer_envoyfilter(
-    name: str,
-    namespace: str,
-    cluster_names: List[str],
-    buffer_limit_bytes: int,
-    labels: Optional[Dict[str, str]] = None,
-) -> EnvoyFilter:
-    """Build the EnvoyFilter that bounds ``per_connection_buffer_limit_bytes``
-    on the GPUStack API upstream cluster(s).
-
-    ``higress-config`` sets ``upstream.connectionBufferLimits`` to 10 MiB
-    globally for large inference streams. Bounding the control-plane API
-    cluster(s) separately prevents slow watch clients from amplifying Envoy
-    memory across tens of thousands of long-lived watch connections while
-    leaving inference clusters untouched.
-    """
-    if not cluster_names:
-        raise ValueError("cluster_names must not be empty")
-    if buffer_limit_bytes <= 0:
-        raise ValueError("buffer_limit_bytes must be positive")
-    return EnvoyFilter(
-        metadata={
-            "name": name,
-            "namespace": namespace,
-            "labels": labels or {},
-        },
-        spec=EnvoyFilterSpec(
-            # Run after Higress's priority-0 global upstream.connectionBufferLimits
-            # patch (10 MiB) so the narrower API cluster limit deterministically wins.
-            priority=10,
-            configPatches=[
-                EnvoyConfigPatchObject(
-                    applyTo=ApplyToStringEnum.CLUSTER,
-                    match=EnvoyConfigObjectMatch(
-                        context=MatchContextEnum.GATEWAY,
-                        cluster=ClusterMatch(name=cluster_name),
-                    ),
-                    patch=Patch(
-                        operation=OperationStringEnum.MERGE,
-                        value={"per_connection_buffer_limit_bytes": buffer_limit_bytes},
-                    ),
-                )
-                for cluster_name in cluster_names
-            ],
-        ),
-    )
-
-
 def configure_higress_access_log_context(
     mesh: dict,
     defaults: dict,

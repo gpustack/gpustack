@@ -513,7 +513,6 @@ class TestEnsure:
             "ensure_ingress_resources",
             "ensure_wasm_plugin",
             "ensure_watch_isolation_resources",
-            "ensure_api_cluster_buffer_envoyfilter",
         ):
             monkeypatch.setattr(gateway, name, AsyncMock())
         monkeypatch.setattr(gateway, "get_async_k8s_config", lambda cfg: None)
@@ -537,10 +536,6 @@ class TestEnsure:
         assert "gpustack-model-mapper" in published or "gpustack-lb" in published
         assert "transformer" not in published and "ai-statistics" not in published
         assert gateway.ensure_watch_isolation_resources.await_args.kwargs["cfg"] is cfg
-        assert (
-            gateway.ensure_api_cluster_buffer_envoyfilter.await_args.kwargs["cfg"]
-            is cfg
-        )
 
     @pytest.mark.asyncio
     async def test_creates_the_ingress_and_the_filter_next_to_the_anchor(self, apis):
