@@ -268,7 +268,7 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_uses_one_revision_after_monitoring():
+def test_v24_uses_one_bundle_after_monitoring():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
@@ -294,6 +294,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         []
     )
     monkeypatch.setattr(migration, "op", op)
+    monkeypatch.setattr(migration, "sql_enum", MagicMock())
     monkeypatch.setattr(migration, "table_exists", lambda table: True)
     monkeypatch.setattr(migration, "index_exists", lambda table, name: True)
     monkeypatch.setattr(
@@ -340,6 +341,11 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("model_usage_details_archive", "media_height"): "INTEGER",
         ("model_usage_details_archive", "output_duration_ms"): "BIGINT",
         ("model_usage_details_archive", "input_duration_ms"): "BIGINT",
+        ("models", "autoscaling_policy"): "JSON",
+        ("models", "scaling_status"): "JSON",
+        ("models", "resource_pool_id"): "VARCHAR(64)",
+        ("model_instances", "boot_id"): "VARCHAR(64)",
+        ("model_instances", "sleep_status"): "JSON",
     }
     usage_columns = {
         (table, column)
@@ -442,7 +448,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 ],
             )
         command.stamp(config, "f8c4a291bd65")
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
 
         with engine.begin() as connection:
             models = sa.Table("models", sa.MetaData(), autoload_with=connection)
@@ -476,7 +482,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 for ix in inspector.get_indexes("router_override_entries")
             )
 
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
         with engine.connect() as connection:
             assert connection.execute(states).scalars().all() == [
                 current_state,
@@ -528,7 +534,7 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         # The bundle runs from the previous release's head: the tables are
         # already there, and it must only add what they lack.
         command.stamp(config, "f8c4a291bd65")
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
 
         with engine.connect() as connection:
             inspector = sa.inspect(connection)

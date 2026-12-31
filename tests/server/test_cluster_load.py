@@ -464,7 +464,10 @@ async def test_populate_clusters_load_uses_load_only_and_computes_allocation():
 
 
 @pytest.mark.asyncio
-async def test_populate_clusters_summary_and_load_matches_orm_path():
+@pytest.mark.parametrize("asleep, allocated_gib", [(False, 50), (True, 4)])
+async def test_populate_clusters_summary_and_load_matches_orm_path(
+    asleep, allocated_gib
+):
     """Raw projection populates exact counts and live load without hydrating
     ``cluster_workers`` or ``cluster_models`` relationships."""
     from datetime import datetime, timezone
@@ -473,11 +476,17 @@ async def test_populate_clusters_summary_and_load_matches_orm_path():
     from sqlmodel import SQLModel
     from sqlmodel.ext.asyncio.session import AsyncSession
 
+    from gpustack.schemas.autoscaling import (
+        ModelInstanceSleepStatus,
+        SleepPhaseEnum,
+        SleepReasonEnum,
+    )
     from gpustack.schemas.clusters import ClusterProvider, ClusterStateEnum
     from gpustack.schemas.models import (
         ComputedResourceClaim,
         Model,
         ModelInstance,
+        ModelInstanceStateEnum,
         SourceEnum,
     )
     from gpustack.schemas.principals import Principal, PrincipalType
@@ -651,9 +660,24 @@ async def test_populate_clusters_summary_and_load_matches_orm_path():
             await session.refresh(w1)
             await session.refresh(model)
 
+            sleep_status = (
+                ModelInstanceSleepStatus(
+                    phase=SleepPhaseEnum.ASLEEP,
+                    reason=SleepReasonEnum.POOL,
+                    residual_vram_bytes=allocated_gib * gib,
+                )
+                if asleep
+                else None
+            )
             session.add(
                 ModelInstance(
                     name="mi1",
+                    state=(
+                        ModelInstanceStateEnum.SLEEPING
+                        if asleep
+                        else ModelInstanceStateEnum.RUNNING
+                    ),
+                    sleep_status=sleep_status,
                     source=SourceEnum.HUGGING_FACE,
                     model_id=model.id,
                     model_name=model.name,
@@ -691,8 +715,8 @@ async def test_populate_clusters_summary_and_load_matches_orm_path():
             assert gpu_c.load.gpu_utilization == 80.0
             assert gpu_c.load.vram_utilization == 50.0
             assert gpu_c.load.vram_total == 100 * gib
-            assert gpu_c.load.vram_allocated == 50 * gib
-            assert gpu_c.load.vram_allocation_rate == 50.0
+            assert gpu_c.load.vram_allocated == allocated_gib * gib
+            assert gpu_c.load.vram_allocation_rate == float(allocated_gib)
 
             assert cpu_c.workers == 2
             assert cpu_c.ready_workers == 2

@@ -141,6 +141,12 @@ Bundles the pre-release schema changes for v2.4.0:
     on a principal or Org deletion must not reach them. Indexed on
     ``access_key``, which is how the flush loads them beside the live rows.
 
+18. Autoscaling, sleep mode, and resource pool columns:
+    ``models.autoscaling_policy``, ``models.scaling_status``,
+    ``models.resource_pool_id``, ``model_instances.boot_id``,
+    ``model_instances.sleep_status``, and the ``SLEEPING`` value on
+    ``modelinstancestateenum``. All columns are nullable with no backfill.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -270,6 +276,25 @@ _RUNNER_LEGACY_COLUMNS = (
     ('bundles', 'router_entrypoints', _JSON),
 )
 _ROUTER_NULLABLE_STRING_COLUMNS = ('variant',)
+
+_AUTOSCALING_COLUMNS = ('autoscaling_policy', 'scaling_status')
+_POOL_COLUMNS = (
+    ('models', 'resource_pool_id'),
+    ('model_instances', 'boot_id'),
+)
+_INSTANCE_STATES = sa.Enum(
+    'INITIALIZING',
+    'PENDING',
+    'STARTING',
+    'RUNNING',
+    'SCHEDULED',
+    'ERROR',
+    'DOWNLOADING',
+    'ANALYZING',
+    'UNREACHABLE',
+    'SLEEPING',
+    name='modelinstancestateenum',
+)
 
 # Rows are carried over in batches, so a large table does not have to be
 # read into memory at once.
@@ -512,6 +537,9 @@ def upgrade() -> None:
     _upgrade_metrics_config()
     _upgrade_deleted_api_keys()
     _create_system_settings()
+    _upgrade_autoscaling_columns()
+    _upgrade_instance_sleep()
+    _upgrade_resource_pool_columns()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -781,6 +809,9 @@ def _drop_system_settings() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_resource_pool_columns()
+    _downgrade_instance_sleep()
+    _downgrade_autoscaling_columns()
     _drop_system_settings()
     _downgrade_deleted_api_keys()
     _downgrade_metrics_config()
@@ -1656,3 +1687,89 @@ def _downgrade_video_usage_schema() -> None:
         op.drop_table('video_usage_jobs')
 
     _downgrade_video_operation_enum()
+
+
+def _upgrade_autoscaling_columns() -> None:
+    for name in _AUTOSCALING_COLUMNS:
+        if table_exists('models') and not column_exists('models', name):
+            op.add_column('models', sa.Column(name, _JSON, nullable=True))
+
+
+def _downgrade_autoscaling_columns() -> None:
+    for name in reversed(_AUTOSCALING_COLUMNS):
+        if table_exists('models') and column_exists('models', name):
+            op.drop_column('models', name)
+
+
+def _postgres_instance_states(conn) -> set:
+    """The labels of the enum that the unqualified name stands for.
+
+    Several schemas of one database may each have a type of that name.
+    """
+    # Read from the catalog: enum_range() counts as a use of every value, which
+    # PostgreSQL refuses for one added earlier in the same transaction.
+    rows = conn.execute(
+        sa.text(
+            'SELECT e.enumlabel FROM pg_enum e '
+            'JOIN pg_type t ON t.oid = e.enumtypid '
+            "WHERE t.typname = 'modelinstancestateenum' "
+            'AND pg_type_is_visible(t.oid)'
+        )
+    )
+    return {row[0] for row in rows}
+
+
+def _upgrade_instance_sleep() -> None:
+    if not table_exists('model_instances'):
+        return
+    conn = op.get_bind()
+    dialect = getattr(getattr(conn, 'dialect', None), 'name', None)
+    is_known = (
+        dialect == 'postgresql'
+        and 'SLEEPING' in _postgres_instance_states(conn)
+    )
+    if (
+        dialect in ('postgresql', 'mysql')
+        and not is_known
+        and column_exists('model_instances', 'state')
+    ):
+        sql_enum.add_enum_values(
+            {'model_instances': 'state'}, _INSTANCE_STATES, 'SLEEPING'
+        )
+    if not column_exists('model_instances', 'sleep_status'):
+        op.add_column(
+            'model_instances', sa.Column('sleep_status', sa.JSON(), nullable=True)
+        )
+
+
+def _downgrade_instance_sleep() -> None:
+    if not table_exists('model_instances'):
+        return
+    if column_exists('model_instances', 'sleep_status'):
+        op.drop_column('model_instances', 'sleep_status')
+    conn = op.get_bind()
+    dialect = getattr(getattr(conn, 'dialect', None), 'name', None)
+    if (
+        dialect == 'postgresql'
+        and 'SLEEPING' not in _postgres_instance_states(conn)
+    ):
+        # PostgreSQL refuses to compare the column with a label it does not know.
+        return
+    if dialect in ('postgresql', 'mysql', 'sqlite') and column_exists(
+        'model_instances', 'state'
+    ):
+        sql_enum.remove_enum_values(
+            {'model_instances': ('state', 'ERROR')}, _INSTANCE_STATES, 'SLEEPING'
+        )
+
+
+def _upgrade_resource_pool_columns() -> None:
+    for table, column in _POOL_COLUMNS:
+        if table_exists(table) and not column_exists(table, column):
+            op.add_column(table, sa.Column(column, sa.String(64), nullable=True))
+
+
+def _downgrade_resource_pool_columns() -> None:
+    for table, column in reversed(_POOL_COLUMNS):
+        if table_exists(table) and column_exists(table, column):
+            op.drop_column(table, column)

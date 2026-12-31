@@ -57,7 +57,6 @@ from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
 
-
 _IMMUTABLE_EVENT_TYPES = (
     type(None),
     int,
@@ -199,6 +198,11 @@ def checkpoint_pending_events(
 def discard_uncommitted_events(
     session: Session, transaction: SessionTransaction
 ) -> None:
+    for obj, key, had_value, old_value in session.info.pop("_preserved_updated_at", ()):
+        if had_value:
+            set_committed_value(obj, key, old_value)
+        else:
+            obj.__dict__.pop(key, None)
     if transaction.parent is None:
         session.info.pop("pending_events", None)
         session.info.pop("pending_event_savepoints", None)
@@ -219,6 +223,9 @@ def discard_uncommitted_events(
 
 @sa_event.listens_for(Session, "after_flush_postexec")
 def snapshot_pending_events(session: Session, flush_context) -> None:
+    for obj, key, had_value, old_value in session.info.pop("_preserved_updated_at", ()):
+        if had_value:
+            set_committed_value(obj, key, old_value)
     for event in session.info.get("pending_events", []):
         if event.needs_snapshot:
             event.snapshot()
@@ -232,12 +239,46 @@ def _has_loaded_relationships(obj: Any) -> bool:
     return any(rel.key in state.dict for rel in state.mapper.relationships)
 
 
+def _preserve_updated_at_for_dirty(
+    session: Session, dirty_objs: List[Any]
+) -> set[Tuple[int, str]]:
+    """Keep the database ``updated_at`` via SQL self-assignment for status-only writes.
+
+    Using the table column expression (``updated_at = <table>.updated_at``) both
+    suppresses the Python-side ``onupdate`` hook and prevents an unlocked reader
+    with a stale in-memory timestamp from reverting a newer committed value.
+    """
+    preserved: List[Tuple[Any, str, bool, Any]] = []
+    for obj in dirty_objs:
+        should_preserve = getattr(obj, "_should_preserve_updated_at", None)
+        if should_preserve is None:
+            continue
+        state = inspect(obj, raiseerr=False)
+        if not isinstance(state, InstanceState):
+            continue
+        updated_at_key = getattr(obj, "__updated_at_name__", "updated_at")
+        table = getattr(obj, "__table__", None)
+        if table is None or updated_at_key not in table.c:
+            continue
+        if state.attrs[updated_at_key].history.has_changes():
+            continue
+        if should_preserve(state):
+            had_value = updated_at_key in state.dict
+            old_value = state.dict.get(updated_at_key)
+            setattr(obj, updated_at_key, table.c[updated_at_key])
+            preserved.append((obj, updated_at_key, had_value, old_value))
+    if preserved:
+        session.info["_preserved_updated_at"] = preserved
+    return {(id(obj), key) for obj, key, _, _ in preserved}
+
+
 @sa_event.listens_for(Session, "before_flush")
 def find_history(session: Session, flush_context, instances):
+    dirty_objs = [obj for obj in session.dirty if instances is None or obj in instances]
+    preserved_keys = _preserve_updated_at_for_dirty(session, dirty_objs)
     events: List[CommitEvent] = session.info.get("pending_events", [])
     if len(events) == 0:
         return
-    dirty_objs = [obj for obj in session.dirty if instances is None or obj in instances]
     dirty_obj_ids = {id(obj) for obj in dirty_objs}
     changed_ids = dirty_obj_ids | {id(obj) for obj in (*session.new, *session.deleted)}
     for event in events:
@@ -260,6 +301,8 @@ def find_history(session: Session, flush_context, instances):
             relationship_keys & state.dict.keys()
         )
         for key in keys_to_check:
+            if (obj_id, key) in preserved_keys:
+                continue
             hist = get_history(obj, key)
             if hist.has_changes():
                 if key in relationship_keys:
