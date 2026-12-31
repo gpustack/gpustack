@@ -2,6 +2,7 @@ import json
 import re
 import random
 import asyncio
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Coroutine, List, Optional, Tuple, Union, Dict
 import aiohttp
@@ -1136,7 +1137,9 @@ def _replace_form_field(form_data: aiohttp.FormData, name: str, value: str) -> N
     # aiohttp.FormData has no public field removal API and serializes `_fields`
     # on `__call__()`, so replace matching entries in place before adding.
     form_data._fields[:] = [
-        field for field in form_data._fields if field[0].get("name") != name
+        field
+        for field in form_data._fields
+        if not (isinstance(field[0], Mapping) and field[0].get("name") == name)
     ]
     form_data.add_field(name, value)
 

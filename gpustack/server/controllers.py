@@ -6595,6 +6595,16 @@ def _servable_running_instances(
     return servable_instances(model, running)
 
 
+def _lora_suffix(lora_name: Optional[str], known_bases: Iterable[str]) -> str:
+    if not lora_name:
+        return ""
+    for base in sorted(known_bases, key=len, reverse=True):
+        prefix = f"{base}:"
+        if lora_name.startswith(prefix):
+            return lora_name[len(prefix) :].strip()
+    return lora_name.strip()
+
+
 def model_served_names(
     model: Model,
     instances: Optional[Sequence[ModelInstance]] = None,
@@ -6607,9 +6617,9 @@ def model_served_names(
     non-deleted routable servable RUNNING instances exist (including draining
     replicas finishing in-flight traffic), base names come from those
     traffic-serving instances (falling back to ``model.name`` only for an
-    instance with an empty ``model_name``) so a renamed ``model.name`` is not
-    identity-mapped past ``*`` while every running engine still serves its
-    launch-time name. Configured LoRA suffixes under both running base names
+    instance with an empty or unset ``model_name``) so a renamed ``model.name``
+    is not identity-mapped past ``*`` while every running engine still serves
+    its launch-time name. Configured LoRA suffixes under both running base names
     and ``model.name`` are included alongside ``mounted_loras`` so requests
     for an unmounted adapter pass through to the engine (404) instead of
     silently falling through ``*`` to the base model.
@@ -6620,19 +6630,20 @@ def model_served_names(
         if running
         else {model.name}
     )
+    known_bases = base_names | {model.name}
     names: Set[str] = set(base_names)
     lora_entries = normalized_lora_list(model)
     lora_suffixes = [
         suffix
         for entry in lora_entries
-        if (suffix := entry.lora_name.rsplit(":", 1)[-1].strip())
+        if (suffix := _lora_suffix(entry.lora_name, known_bases))
     ]
-    for base_name in base_names | {model.name}:
+    for base_name in known_bases:
         names.update(lora_route_name_for(base_name, suffix) for suffix in lora_suffixes)
     for instance in running:
         for mounted in instance.mounted_loras or ():
-            if mounted.lora_name:
-                names.add(mounted.lora_name)
+            if mounted_name := (mounted.lora_name or "").strip():
+                names.add(mounted_name)
     return names
 
 

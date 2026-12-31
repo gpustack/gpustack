@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +10,7 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
 from gpustack.schemas.models import (
     LoraListEntry,
+    ModelInstance,
     ModelInstanceStateEnum,
     RoleNameEnum,
     RoleSpec,
@@ -103,6 +104,14 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
         )
         return {registry.get_service_name() for _, _, registry in destinations}
 
+    instance_patch = (
+        nullcontext()
+        if isinstance(ModelInstance.all_by_field, AsyncMock)
+        else patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[]),
+        )
+    )
     with (
         patch(
             "gpustack.server.controllers.Model.one_by_id",
@@ -112,10 +121,7 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
             "gpustack.server.controllers.ModelRouteTarget.all_by_field",
             AsyncMock(return_value=targets),
         ),
-        patch(
-            "gpustack.server.controllers.ModelInstance.all_by_field",
-            AsyncMock(return_value=[]),
-        ),
+        instance_patch,
         patch(
             "gpustack.server.controllers.calculate_model_ai_proxy_services",
             fake_services,

@@ -444,6 +444,24 @@ def test_model_served_names_includes_live_instance_and_mounted_loras():
         "old-name:legacy-lora",
     }
 
+    colon_model = _model(
+        "new-name",
+        lora_list=[LoraListEntry(lora_name="my:lora")],
+    )
+    colon_inst = _instance(
+        5,
+        "old-name",
+        state=ModelInstanceStateEnum.RUNNING,
+        mounted_loras=[LoraListEntry(lora_name="   ")],
+    )
+    assert controllers.model_served_names(colon_model, [colon_inst]) == {
+        "old-name",
+        "old-name:my:lora",
+        "new-name:my:lora",
+    }
+    assert controllers._lora_suffix(None, {"old-name", "new-name"}) == ""
+    assert controllers._lora_suffix("", {"old-name", "new-name"}) == ""
+
 
 def test_model_ai_proxy_base_name_falls_back_when_no_uniform_running_name():
     model = _model("new-name")

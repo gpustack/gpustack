@@ -364,9 +364,9 @@ async def render_route(
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
-        # already carries its own upstream name, and the wildcard keeps
-        # the mapping total when the caller's model name is unknown to
-        # this target.
+        # already carries its own upstream name, and the wildcard picks the
+        # lexicographically first non-empty candidate name as a deterministic
+        # tie-break across DB row order when the caller's model name is unknown.
         model_mappers[str(target.id)] = {
             "*": min((name for _, name, _ in registries if name), default="")
         }
