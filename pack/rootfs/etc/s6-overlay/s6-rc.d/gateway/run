@@ -66,6 +66,10 @@ if [ "${GPUSTACK_USAGE_INGEST_ENABLED}" = "true" ]; then
 fi
 echo "[INFO] Starting Envoy $(($(date +%s) - GATEWAY_WAIT_START))s after the wait began."
 
+# s6-supervise launches run with cwd set to the service directory; preserve
+# it before cd / so runGatewayWithDrain can query s6-svstat on exit.
+# shellcheck disable=SC2034
+GATEWAY_SERVICE_DIR="$PWD"
 cd /
 
 set +e

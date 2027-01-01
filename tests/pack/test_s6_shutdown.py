@@ -4,6 +4,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -527,27 +528,46 @@ def test_trace_ingest_backoff_only_on_restart(tmp_path, wanted, expected):
     assert ("delay=" in result.stdout) == (wanted == "true")
 
 
-def _run_base_sh_handler(
-    tmp_path: Path,
-    *,
-    handler: str,
-    service: str,
-    exit_code: int,
-    exit_signal: int,
-    wanted_up: str,
-    initial_container_exit_code: int | None = 0,
-) -> tuple[subprocess.CompletedProcess[str], str | None, bool]:
+def _create_s6_bin_stubs(
+    tmp_path: Path, wanted_up: str, *, service_dir: Path | None = None
+) -> tuple[Path, Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
 
     svstat = bin_dir / "s6-svstat"
-    svstat.write_text(f"#!/bin/sh\necho {wanted_up}\n", encoding="utf-8")
+    if service_dir is None:
+        svstat_body = f"#!/bin/sh\necho {wanted_up}\n"
+    else:
+        resolved = service_dir.resolve()
+        svstat_body = (
+            "#!/bin/sh\n"
+            '[ "$#" -eq 3 ] && [ "$1" = "-o" ] && [ "$2" = "wantedup" ] '
+            f'&& [ "$(cd "$3" 2>/dev/null && pwd -P)" = \'{resolved}\' ] '
+            "|| exit 1\n"
+            f"echo {wanted_up}\n"
+        )
+    svstat.write_text(svstat_body, encoding="utf-8")
     svstat.chmod(svstat.stat().st_mode | stat.S_IXUSR)
 
     halt_marker = tmp_path / "halt_called"
     halt_bin = bin_dir / "halt"
     halt_bin.write_text(f"#!/bin/sh\ntouch '{halt_marker}'\n", encoding="utf-8")
     halt_bin.chmod(halt_bin.stat().st_mode | stat.S_IXUSR)
+
+    return bin_dir, halt_bin, halt_marker
+
+
+def _run_base_sh_handler(
+    tmp_path: Path,
+    *,
+    handler: str,
+    service: str,
+    exit_code: int | str,
+    exit_signal: int | str,
+    wanted_up: str,
+    initial_container_exit_code: int | None = 0,
+) -> tuple[subprocess.CompletedProcess[str], str | None, bool]:
+    bin_dir, halt_bin, halt_marker = _create_s6_bin_stubs(tmp_path, wanted_up)
 
     exit_code_file = tmp_path / "exitcode"
     if initial_container_exit_code is not None:
@@ -688,3 +708,322 @@ def test_handle_optional_service_exit_during_shutdown(
     assert not halt_called
     assert expected_stderr in result.stderr
     assert "will be restarted" not in result.stderr
+
+
+def _write_s6_stubs(
+    tmp_path: Path, wanted_up: str, *, service_dir: Path | None = None
+) -> tuple[Path, Path, Path, Path, dict[str, str], dict[str, str]]:
+    bin_dir, halt_bin, halt_marker = _create_s6_bin_stubs(
+        tmp_path, wanted_up, service_dir=service_dir
+    )
+
+    finish_bin_dir = tmp_path / "finish_bin"
+    finish_bin_dir.mkdir(exist_ok=True)
+    sleep_log = tmp_path / "sleep.log"
+    sleep_stub = finish_bin_dir / "sleep"
+    sleep_stub.write_text(
+        f"#!/bin/sh\necho \"$*\" >> '{sleep_log}'\n", encoding="utf-8"
+    )
+    sleep_stub.chmod(sleep_stub.stat().st_mode | stat.S_IXUSR)
+
+    finish_script = tmp_path / "gateway-finish"
+    raw_finish = (S6_RC_DIR / "gateway" / "finish").read_text(encoding="utf-8")
+    finish_script.write_text(
+        raw_finish.replace("/etc/s6-overlay/scripts", str(BASE_SH.parent)),
+        encoding="utf-8",
+    )
+    finish_script.chmod(finish_script.stat().st_mode | stat.S_IXUSR)
+
+    run_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+        "S6_HALT_BIN": str(halt_bin),
+    }
+    if service_dir is not None:
+        run_env["GATEWAY_SERVICE_DIR"] = str(service_dir)
+    finish_env = {
+        **run_env,
+        "PATH": f"{finish_bin_dir}:{run_env['PATH']}",
+    }
+    return bin_dir, finish_script, halt_marker, sleep_log, run_env, finish_env
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("wanted_up", "expected_rc", "expect_warning"),
+    [
+        ("true", 1, True),
+        ("false", 0, False),
+    ],
+)
+def test_run_gateway_with_drain_handles_unexpected_zero_exit(
+    tmp_path, wanted_up, expected_rc, expect_warning
+):
+    """An unexpected zero exit without a shutdown signal becomes non-zero when
+    wantedup is true, stays zero during teardown even after cd /, and never
+    invokes drain."""
+    run_text = (S6_RC_DIR / "gateway" / "run").read_text(encoding="utf-8")
+    assert run_text.index('GATEWAY_SERVICE_DIR="$PWD"') < run_text.index("\ncd /\n")
+
+    service_dir = tmp_path / "svc"
+    service_dir.mkdir()
+    other_cwd = tmp_path / "slash"
+    other_cwd.mkdir()
+    bin_dir, halt_bin, _ = _create_s6_bin_stubs(
+        tmp_path, wanted_up, service_dir=service_dir
+    )
+    curl_log = tmp_path / "curl.log"
+
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        f"#!/bin/sh\necho \"$*\" >> '{curl_log}'\n",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+
+    pilot_stub = bin_dir / "fake-pilot-agent"
+    pilot_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pilot_stub.chmod(pilot_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+        "S6_HALT_BIN": str(halt_bin),
+        "GATEWAY_SERVICE_DIR": str(service_dir),
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && runGatewayWithDrain 15000 "{pilot_stub}"',
+        ],
+        cwd=other_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+    assert result.returncode == expected_rc
+    assert ("without a shutdown signal" in result.stderr) is expect_warning
+    assert not curl_log.exists()
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("pilot_body", "expected_rc"),
+    [
+        ("#!/bin/sh\nexit 2\n", 2),
+        ("#!/bin/sh\nkill -9 $$\n", 137),
+    ],
+)
+def test_run_gateway_with_drain_preserves_unexpected_failure_codes(
+    tmp_path, pilot_body, expected_rc
+):
+    """Non-zero and signal-killed proxy exits propagate unchanged."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pilot_stub = bin_dir / "fake-pilot-agent"
+    pilot_stub.write_text(pilot_body, encoding="utf-8")
+    pilot_stub.chmod(pilot_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && runGatewayWithDrain 15000 "{pilot_stub}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+    assert result.returncode == expected_rc
+    assert "without a shutdown signal" not in result.stderr
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("wanted_up", "exit_code", "exit_signal", "expected_rc", "expect_restart"),
+    [
+        ("true", 1, 0, 0, True),
+        ("true", 137, 0, 0, True),
+        ("true", 256, 9, 0, True),
+        ("true", 1, 15, 0, True),
+        ("true", 256, 15, 125, False),
+        ("true", 0, 0, 125, False),
+        ("true", "", "", 125, False),
+        ("false", 0, 0, 125, False),
+        ("false", "", "", 125, False),
+        ("false", 256, 9, 125, False),
+        ("false", 1, 0, 125, False),
+    ],
+)
+def test_gateway_finish_exit_policy(
+    tmp_path, wanted_up, exit_code, exit_signal, expected_rc, expect_restart
+):
+    """The gateway finish script backs off and asks s6 to restart on
+    unexpected failures, skips restart and backoff on clean or teardown exits,
+    and never halts the container."""
+    assert bool((S6_RC_DIR / "gateway" / "finish").stat().st_mode & stat.S_IXUSR)
+
+    service_dir = tmp_path / "svc"
+    service_dir.mkdir()
+    _, finish_script, halt_marker, sleep_log, _, finish_env = _write_s6_stubs(
+        tmp_path, wanted_up, service_dir=service_dir
+    )
+
+    result = subprocess.run(
+        ["bash", str(finish_script), str(exit_code), str(exit_signal)],
+        cwd=service_dir,
+        env=finish_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+    assert result.returncode == expected_rc, result.stderr
+    assert not halt_marker.exists()
+    assert ("will be restarted" in result.stderr) is expect_restart
+    if expect_restart:
+        assert sleep_log.read_text(encoding="utf-8").splitlines() == ["2"]
+    else:
+        assert not sleep_log.exists()
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    (
+        "send_sigterm",
+        "wanted_up",
+        "expected_run_rc",
+        "expected_finish_rc",
+        "expect_restart",
+    ),
+    [
+        (False, "true", 1, 0, True),
+        (False, "false", 0, 125, False),
+        (True, "false", 0, 125, False),
+        (True, "true", 0, 125, False),
+    ],
+)
+def test_gateway_run_to_finish_restart_and_shutdown_contract(
+    tmp_path,
+    send_sigterm,
+    wanted_up,
+    expected_run_rc,
+    expected_finish_rc,
+    expect_restart,
+):
+    """Chaining runGatewayWithDrain into gateway/finish restarts on an
+    unexpected zero exit and suppresses restart on SIGTERM shutdown."""
+    service_dir = tmp_path / "svc"
+    service_dir.mkdir()
+    other_cwd = tmp_path / "slash"
+    other_cwd.mkdir()
+    bin_dir, finish_script, halt_marker, sleep_log, run_env, finish_env = (
+        _write_s6_stubs(tmp_path, wanted_up, service_dir=service_dir)
+    )
+    ready_file = tmp_path / "ready"
+
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+
+    pilot_stub = bin_dir / "fake-pilot-agent"
+    if send_sigterm:
+        pilot_stub.write_text(
+            "#!/bin/bash\n"
+            "trap 'exit 0' TERM\n"
+            f"touch '{ready_file}'\n"
+            "while true; do sleep 0.05; done\n",
+            encoding="utf-8",
+        )
+    else:
+        pilot_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pilot_stub.chmod(pilot_stub.stat().st_mode | stat.S_IXUSR)
+
+    proc = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f'set -e; source "{BASE_SH}"; set +e; '
+            f'runGatewayWithDrain 15000 "{pilot_stub}"; exit $?',
+        ],
+        cwd=other_cwd,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        if send_sigterm:
+            for _ in range(100):
+                if ready_file.exists():
+                    break
+                time.sleep(0.05)
+            assert ready_file.exists(), "fake pilot-agent did not start"
+            proc.terminate()
+        _, run_stderr = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == expected_run_rc, run_stderr
+
+    finish = subprocess.run(
+        ["bash", str(finish_script), str(proc.returncode), "0"],
+        cwd=service_dir,
+        env=finish_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+
+    assert finish.returncode == expected_finish_rc, finish.stderr
+    assert not halt_marker.exists()
+    assert ("will be restarted" in finish.stderr) is expect_restart
+    if expect_restart:
+        assert sleep_log.read_text(encoding="utf-8").splitlines() == ["2"]
+    else:
+        assert not sleep_log.exists()
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("exit_code", "exit_signal", "expected_rc", "expected_stderr"),
+    [
+        ("", "", 125, "(code: 0, signal: 0)"),
+        (256, "", 0, "exited by signal 0"),
+    ],
+)
+def test_handle_optional_service_exit_defaults_empty_args(
+    tmp_path, exit_code, exit_signal, expected_rc, expected_stderr
+):
+    """Empty exit code or signal arguments default to 0 in log messages and
+    exit policy."""
+    result, _, halt_called = _run_base_sh_handler(
+        tmp_path,
+        handler="handleOptionalServiceExit",
+        service="gateway",
+        exit_code=exit_code,
+        exit_signal=exit_signal,
+        wanted_up="true",
+    )
+
+    assert result.returncode == expected_rc
+    assert not halt_called
+    assert expected_stderr in result.stderr
