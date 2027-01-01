@@ -79,14 +79,14 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` 代理模式的 Worker 只能通过服务端正向代理（默认端口 `30079`）访问，该代理会对中继的每个请求进行认证。要抓取这些 Worker 的指标，请添加一个把 GPUStack API 密钥（在 UI 中创建并原样复制——生成的密钥形如 `gpustack_<access_key>_<secret_key>`）作为代理跳凭证的抓取作业：
+   `tunnel` 代理模式的 Worker 只能通过服务端正向代理（默认端口 `30079`）访问，该代理会对中继的每个请求进行认证。要抓取这些 Worker 的指标，请添加一个把集群注册令牌作为代理跳凭证的抓取作业。在 UI 中添加 Worker 时，所示命令中包含该令牌。请妥善保管，因为它也可用于将 Worker 加入集群。在 UI 中创建的 API 密钥会被拒绝（401）。使用默认的内嵌网关时，该端口只接受来自 Server 容器内部的连接：
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -124,9 +124,15 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 估算保留块的空间时，用每秒写入的 Trace 数乘以每条 Trace 对应的平均磁盘块字节数，再乘以保留秒数。以演算为例，假设每秒 10 个请求、100% 采样、每个采样请求产生一条 Trace，且每条 Trace 对应的磁盘块平均占 1,000 字节。每天约产生 864 MB 的块，七天约 6.05 GB。若假设再预留 50%，总量约为 9.1 GB。请在有代表性的负载下测量每条 Trace 对应的块字节数，以及 WAL、压缩合并和待删除块的峰值占用，据此确定所需容量和余量。
 
-部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。每个目标均指向同一模型的路由所返回的 503 响应会在此处显示为错误，且不包含引擎指标。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+部署详情的 `Request Tracing` 标签页默认查近 24 小时，首批最多显示 20 条匹配的平台请求。组织所有者和平台管理员可以查看其有权访问的模型的链路。可指定时间范围，按实例、HTTP 状态或最小请求耗时筛选。要定位某次请求，请粘贴完整的 `X-GPUStack-Request-Id`。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
 
-默认的**平台请求**范围按模型入口展示记录。发生 fallback 时，两个模型下可能各有一条记录。选择 **Router 调用**或**引擎调用**可查看各次下游调用，包括独立的 Prefill 和 Decode 执行。平台请求和 Router 调用支持按 HTTP 状态筛选。流式请求收到 HTTP 200 后断开，可同时命中 **2xx** 和**已断开**。打开详情可查看最终结果、重试和引擎耗时。
+检查 `GET /v2/models/{id}/request-traces/capabilities`。查询要求 `tracing_enabled` 和 `trace_query_configured` 均为 `true`。前者为假时检查追踪上报；仅后者为假时检查 Server 的 Tempo 查询客户端和 HTTP 端点（`GPUSTACK_TRACE_QUERY_URL` 或 Helm 的 `tracing.queryURL`）。仅配置 OTLP 接收端无法查询。
+
+使用[企业版资源池](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces)时，依次检查 `pool.queue_wait`（等卡）、`pool.drain_previous`（等待上个模型的在途请求结束）和 `pool.model_switch`（启动下个模型）。若切换耗时最长，将实例启动日志与池内切换记录对照。未配置追踪查询时，有权限的用户仍可查看切换记录。
+
+点击**加载更多**可按相同条件追加查询。每次点击只搜索一次。结果为样本，请求密集时可能无法展示全部记录。发生 fallback 时，两个模型下可能各有一条记录。收到 HTTP 200 后断开的流式请求可以同时匹配 **2xx** 和**已断开**。打开请求详情可查看最终结果、重试过程和已采集的 Router、Prefill 及 Decode 阶段。直接访问实例的调用不会出现在列表中。
+
+接口 `GET /v2/models/{id}/request-traces` 支持 `q`（精确匹配平台请求 ID）、`window` 或 `start` 和 `end`（Unix 秒）、`instance_id`（平台入口实例）、`http_status`、`min_duration_ms` 和 `page_size`（1–200）。如返回 `next_query`，保留筛选条件，用其中的参数替换 `window` 继续查询。相邻批次可能重叠，按 `trace_id` 和 `entry_span_id` 组合去重。`truncated` 为真表示结果不完整，可能是跳过了请求密集的时段，或 Tempo 未完成全部查询任务。如果 Tempo 报告查询未完成且没有匹配结果，接口会返回 HTTP 503，调用方可重试。
 
 使用外部 Tempo 时，每套 GPUStack 必须使用独立的 Tempo 实例或租户。若多套 GPUStack 共用一个 Tempo 集群，请将每套 GPUStack 的写入端点和查询端点都路由到各自的专属租户。模型 ID 仅在本套 GPUStack 内唯一，共享租户可能导致用户看到另一套 GPUStack 中相同模型 ID 的请求。
 
@@ -136,11 +142,19 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 要关闭单个部署的引擎和托管 PD Router 的自动追踪，请在该部署的**高级配置 → 环境变量**中设置 `GPUSTACK_DISABLE_ENGINE_TRACING=1`，然后重启实例。网关和 Worker 的追踪继续遵循全局设置。移除变量后，下次启动将恢复自动追踪。
 
-托管引擎使用实例专属凭据访问 Worker 本地追踪代理。使用内置 Tempo 时，Worker 经已认证的 Server API 转发，Server 校验工作负载归属。Tempo 写入要求双向 TLS，客户端凭据仅供平台组件使用。对外推理入口生成新的 trace ID，不继承调用方提供的追踪上下文。
+托管引擎使用实例专属凭据访问 Worker 本地追踪代理。使用内置 Tempo 时，内置网关和 Helm Ingress 会把 `POST /v2/traces/otlp` 转交给独立进程 `trace-ingest`。它查询数据库，校验 Worker 凭证和实例归属，然后将通过校验的追踪数据转发给 Tempo。Higress 自身的追踪数据仍直接发往 Tempo。Tempo 写入要求双向 TLS，客户端凭据仅供平台组件使用。对外推理入口生成新的 trace ID，不继承调用方提供的追踪上下文。
+
+接收进程最多同时处理 16 批上报，最多使用 4 个数据库连接。并发已满或上报超过 4 秒时，接收进程和主 API 都会返回 HTTP 503。接收进程还将多个请求共用的 Worker 凭证查询限制在 2 秒内。可在内部接收端口（默认 `30082`）单独请求 `GET /healthz`，检查进程是否可用。该检查不代表数据已写入 Tempo，Server API 有独立的健康检查。
 
 如果 Worker 在注册时获得新的 API key，请重启通过该 Worker 本地代理上报 trace 的模型实例，使它们获得新的追踪凭据。普通 Worker 重启沿用同一个 API key 时，现有追踪凭据仍然有效。
 
-外部接收端的认证和网络隔离由运维方负责。必须阻止工作负载容器绕过认证入口直接写入共享接收端；可访问但无认证的接收端不提供租户隔离。平台凭据和 Worker 数据目录不可向工作负载容器开放；拥有宿主机级权限的容器需要独立的可信 Worker。切换到外部接收端或禁用追踪时，内置 Tempo 会停止。
+外部接收端的认证和网络隔离由运维方负责。必须阻止工作负载容器绕过认证入口直接写入共享接收端；可访问但无认证的接收端不提供租户隔离。平台凭据和 Worker 数据目录不可向工作负载容器开放；拥有宿主机级权限的容器需要独立的可信 Worker。在部署时配置追踪直连外部接收端或禁用追踪，都会停止内置 Tempo。
+
+平台管理员可在**设置 > 可观测性**中分别启用追踪导出和日志导出，两项均为**实验性功能**。首次使用前，Docker 部署需设置 `GPUSTACK_MANAGED_TRACE_EXPORT=true` 或 `GPUSTACK_MANAGED_LOG_EXPORT=true`，再重建 Server 容器。Helm 部署需在 Server 所在的 release 中启用 `tracing.managedExport` 或 `logging.managedExport` 并执行升级。托管追踪保留内置 Tempo，另向外部接收端发送一份追踪数据。同一信号不能同时配置直连目标。日志采集需要相应的日志源读取权限。
+
+如需采集独立 Docker Worker 的日志，还需在该 Worker 上设置 `GPUSTACK_MANAGED_LOG_EXPORT=true`。Worker 连接 Server 时必须使用证书可验证的 HTTPS 地址。外部采集器凭据只在 Server 上配置。仅含 Worker 的 Helm release 继续使用自己的日志目标。
+
+分别填写 OTLP/gRPC 追踪地址（`host:port`）和完整的 OTLP/HTTP 日志 URL。保存 `Authorization` 需要[系统设置加密密钥（自动生成或由 `GPUSTACK_SYSTEM_SETTINGS_KEY` 指定）](../environment-variables.md#authentication-security)，追踪需启用 TLS，日志需使用 HTTPS。可选测试会从 Server 发送一条样本，不会保存配置。测试成功表示接收端已接受该样本。Server 会在保存后的几秒内加载新配置。导出涵盖所有组织。过载或接收端故障可能导致部分数据丢失，请在接收端核对实际投递情况。
 
 ### 配置 Docker { #configure-docker }
 
@@ -149,6 +163,8 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 3. 将 `<collector-host>` 替换为这些容器可访问的名称或地址。用 `docker run -e` 传入环境变量，或在 Compose 文件的 `environment` 中设置，再重新创建容器。
 
 Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和块存放在 `<data_dir>/tempo` 下，查询和 OTLP 写入默认均仅监听回环地址（`127.0.0.1`）。独立的 Docker Worker 会自动通过 Server 已认证的追踪写入 API 转发本机 Worker 和引擎的 Span，无需对外暴露 `4317` 端口。Trace 文件的生命周期随 Server 数据卷。若要调整块保留时间，请在 Server 上设置 `GPUSTACK_BUILTIN_TEMPO_RETENTION`，然后重新创建容器。
+
+如果同一套 GPUStack 部署中的多个 Docker Server 副本通过负载均衡对外提供服务，请在各副本上配置 `GPUSTACK_TRACE_OTLP_ENDPOINT` 和 `GPUSTACK_TRACE_QUERY_URL`，让所有副本共用同一个外部 Tempo 实例或租户。若各副本使用独立的内置 Tempo，不同副本返回的列表可能不一致，列表中的部分 Trace 也可能无法打开详情。
 
 修改 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` 不会关闭双向 TLS。Worker 使用 Server API，不接收 Tempo 客户端证书。若 Tempo 配置准备失败，容器启动会报错退出。
 
@@ -171,7 +187,7 @@ Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
-Worker 和引擎通过已认证的 Server 写入 API 上报。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
+同一 release 中的 Worker 默认通过 Server 内部服务的专用端口上报。远程 Worker 使用 Ingress 地址时，向该地址的 `POST /v2/traces/otlp` 上报。Ingress 将这条路径转发给同一个接收进程。接收进程先校验 Worker 凭证和认证策略，再分配上传名额。接收端口（默认 `30082`）只需在内部网络开放。直连 API 端口的请求仍由主进程处理。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
 
 对于 GitOps 部署，在 Server release 所在命名空间创建 Secret，并将名称设为 `tracing.tempo.queryTLSSecretName`。Secret 应包含 `ca.crt`、`server.crt`、`server.key`、`client.crt` 和 `client.key`。服务端证书必须覆盖 `<release>-tempo.<namespace>.svc.<cluster-domain>`。更新服务端和客户端证书时使用同一个 CA。创建新 Secret 并更新 Helm values 中的名称，使 Tempo 和 Server Pod 使用新证书完成更新。 还需包含 `tls.crt` 和 `tls.key`，内容分别与 `client.crt` 和 `client.key` 相同，供 Higress 通过 SDS 获取。升级后重启现有模型实例，以配置实例专属追踪凭据。
 
@@ -243,7 +259,9 @@ logging:
 - **控制面健康状态**（`GET /v2/system/health`、`inspect_system_health` 工具）：返回数据库探测延迟、Event Bus 订阅者队列饱和度、异常 Worker 与模型实例，以及日志导出、日志查询、链路追踪和追踪查询的配置状态。无需配置日志查询后端即可使用。
 - **导出系统日志**（`GET /v2/system/logs`、`query_system_logs` 工具）：通过有界的结构化过滤条件查询 Loki 中已导出的日志（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress` 或 `gpustack.engine`；最低日志级别 `severity`（`ERROR`、`WARNING` 或 `INFO`）；`request_id`；`trace_id`；`worker_id`；`model_id`；`model_instance_id`；`keyword`；时间窗口最长 24 小时，默认 `15m`；`limit` 最多 100 条）。返回诊断文本中识别到的凭据会被自动脱敏。
 
-若要启用 `/v2/system/logs` 与 `query_system_logs`，请在 GPUStack Server 上配置 Loki 基础 URL：
+要通过 `/v2/system/logs` 或 `query_system_logs` 搜索已有日志，请在**设置 > 可观测性 > Loki 查询**中单独配置 Loki 基础 URL。可选的 `Authorization` 请求头要求使用 HTTPS，查询凭据与日志导出凭据相互独立。更换 URL 时，须重新填写或清除查询凭据。测试不会保存配置，没有匹配结果也算查询成功。设置页允许使用私有网段的目标地址，但会拦截回环地址和元数据服务地址。
+
+也可以在部署时配置查询。显式指定以下任一参数后，设置页中的整个 Loki 查询组将只读。
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki HTTP(S) 基础 URL（例如 `https://loki.example.com:3100`）。
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`：可选，用于需要认证的 HTTPS Loki 端点的 `Authorization` 请求头值。
@@ -371,8 +389,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster | Info | 集群信息（ID、名称、提供商）。 |
 | gpustack:cluster_status | Gauge | 集群状态（包含 state 标签）。 |
 | gpustack:model | Info | 模型信息（ID、名称、运行时、来源、类别）。 |
-| gpustack:model_desired_instances | Gauge | 期望的模型实例数量。 |
-| gpustack:model_running_instances | Gauge | 运行中的模型实例数量。 |
+| gpustack:model_desired_instances | Gauge | 各角色的期望实例数之和，部署停止时为 0。 |
+| gpustack:model_running_instances | Gauge | 运行中的实例数，包括路由实例和正在排空请求的实例。 |
+| gpustack:model_unready_instances | Gauge | 各角色的就绪实例缺口之和。某一角色多出的实例不会抵消其他角色的缺口。 |
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |

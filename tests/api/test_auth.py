@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import re
 import ssl
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -16,12 +17,15 @@ from gpustack.api.exceptions import register_handlers
 from gpustack.api.auth import (
     GATEWAY_AUTH_TOKEN_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
+    ProxyAuthContext,
     SESSION_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
+    authenticate_proxy_request_headers,
     authenticate_request,
     authorize_login,
     client_ip_getter,
     get_current_user,
+    resolve_proxy_request_auth,
     worker_auth,
 )
 from gpustack.api.exceptions import (
@@ -38,6 +42,7 @@ from gpustack.security import JWTManager, LEGACY_TOKEN_ACCESS_KEY, generate_secr
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.routes import auth as auth_route
 from gpustack.routes.auth import oidc_callback
+from gpustack.websocket_proxy.proxy_server import _filter_headers
 
 
 class DummyWorkerConfig:
@@ -1096,6 +1101,31 @@ async def test_worker_auth_accepts_x_api_key():
 
 
 @pytest.mark.asyncio
+async def test_worker_auth_rejects_registration_token_and_empty_expected_token():
+    request = type("Request", (), {})()
+    request.headers = {}
+    request.app = type("App", (), {})()
+    request.app.state = type("State", (), {})()
+    request.app.state.token = "worker-token"
+    request.app.state.config = DummyWorkerConfig()
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(
+            request=request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials="registration-token"
+            ),
+        )
+
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="registration-token")
+
+    request.app.state.token = ""
+    with pytest.raises(UnauthorizedException):
+        await worker_auth(request=request, x_api_key="worker-token")
+
+
+@pytest.mark.asyncio
 async def test_worker_auth_rejects_missing_credentials():
     request = type("Request", (), {})()
     request.headers = {"X-Higress-Llm-Model": "claude-sonnet"}
@@ -1283,7 +1313,14 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
     from gpustack.schemas.users import AuthProviderEnum
 
     existing_oidc_user = type(
-        "User", (), {"is_active": True, "source": AuthProviderEnum.OIDC}
+        "User",
+        (),
+        {
+            "id": 1,
+            "name": "user@example.com",
+            "is_active": True,
+            "source": AuthProviderEnum.OIDC,
+        },
     )()
     monkeypatch.setattr(
         "gpustack.routes.auth.User.first_by_fields",
@@ -1406,14 +1443,14 @@ def test_provider_gate_allows_only_matching_active_provider():
         request = MagicMock()
         # The matching provider passes.
         request.app.state.server_config.external_auth_type = guarded
-        assert gate(request) is None
+        assert gate(request, (None, request.app.state.server_config)) is None
         # Every other provider (and the unconfigured None) is rejected.
         for other in (None, *all_providers):
             if other == guarded:
                 continue
             request.app.state.server_config.external_auth_type = other
             with pytest.raises(BadRequestException):
-                gate(request)
+                gate(request, (None, request.app.state.server_config))
 
 
 def _sso_test_client(external_auth_type) -> TestClient:
@@ -1424,6 +1461,10 @@ def _sso_test_client(external_auth_type) -> TestClient:
     register_handlers(app)
     app.include_router(auth_route.router, prefix="/auth")
     app.state.server_config = SimpleNamespace(external_auth_type=external_auth_type)
+    app.dependency_overrides[auth_route._auth_snapshot] = lambda: (
+        None,
+        app.state.server_config,
+    )
     return TestClient(app)
 
 
@@ -2502,7 +2543,7 @@ def _auth_hook_session(monkeypatch):
 def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, status):
     from gpustack.server.db import get_session
 
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     calls = []
 
@@ -2572,7 +2613,7 @@ async def test_login_skips_policy_without_app():
 async def test_sso_checks_policy_before_group_sync_and_session(
     monkeypatch, caplog, provider, policy_error
 ):
-    user = SimpleNamespace(name="alice", is_active=True)
+    user = SimpleNamespace(id=1, name="alice", is_active=True)
     session = object()
     seen = []
 
@@ -2637,7 +2678,7 @@ async def test_sso_checks_policy_before_group_sync_and_session(
     assert seen == [(user, session, None)]
     if policy_error is None:
         assert sync.await_count == (0 if provider == "cas" else 1)
-        issue.assert_called_once_with(username=user.name)
+        issue.assert_called_once_with(username=user.name, user_id=user.id)
         assert response.headers["location"] == "/"
         assert any(
             cookie.startswith(f"{SESSION_COOKIE_NAME}=test-session;")
@@ -2799,7 +2840,7 @@ async def test_on_authenticated_rejection_refuses_the_request(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_on_authenticated_crash_fails_closed(monkeypatch):
+async def test_on_authenticated_crash_fails_closed(monkeypatch, caplog):
     _auth_hook_session(monkeypatch)
 
     class CrashingPlugin(Plugin):
@@ -2822,6 +2863,8 @@ async def test_on_authenticated_crash_fails_closed(monkeypatch):
 
     with pytest.raises(InternalServerErrorException):
         await authenticate_request(request, x_api_key="sk_hook")
+    assert re.search(r"RuntimeError.*test_auth\.py:\d+", caplog.text)
+    assert "policy engine exploded" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -3122,8 +3165,6 @@ def _proxy_api_key_lookup(monkeypatch, principal):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_accepts_gateway_token_in_authorization(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3136,8 +3177,6 @@ async def test_proxy_auth_accepts_gateway_token_in_authorization(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_accepts_gateway_token_in_proxy_authorization(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3153,8 +3192,6 @@ async def test_proxy_auth_reads_the_hop_credential_first(monkeypatch):
     # Proxy-Authorization is the credential for the proxy hop; when it is
     # present it is the only token considered, even if Authorization holds
     # a valid gateway token.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3179,8 +3216,6 @@ async def test_proxy_auth_consumes_gateway_token_even_on_api_key_hop(monkeypatch
     # The API key in Proxy-Authorization authenticates the hop, but a
     # gateway token sitting in Authorization must still be consumed
     # before the proxy forwards the request to the target.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     principal = SimpleNamespace(id=1, kind=PrincipalType.SYSTEM)
     _proxy_api_key_lookup(monkeypatch, principal)
@@ -3197,8 +3232,6 @@ async def test_proxy_auth_consumes_gateway_token_even_on_api_key_hop(monkeypatch
 @pytest.mark.parametrize("kind", list(PrincipalType))
 @pytest.mark.parametrize("header", ["Proxy-Authorization", "Authorization"])
 async def test_proxy_auth_requires_system_api_keys(monkeypatch, kind, header):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     principal = SimpleNamespace(id=1, kind=kind)
     _proxy_api_key_lookup(monkeypatch, principal)
@@ -3218,8 +3251,6 @@ async def test_proxy_auth_rejects_non_ascii_token_without_raising(monkeypatch):
     # compare_digest rejects str arguments with non-ASCII characters, and
     # a client-supplied header can carry them; the outcome must be a
     # plain rejection, not a TypeError surfacing as a 500.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3233,9 +3264,6 @@ async def test_gateway_token_never_reaches_the_proxied_target(monkeypatch):
     # End to end over the proxy's own header filter: after a successful
     # gateway-token authentication nothing credential-shaped survives in
     # the headers the proxy would forward.
-    from gpustack.api.auth import authenticate_proxy_request_headers
-    from gpustack.websocket_proxy.proxy_server import _filter_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3250,8 +3278,6 @@ async def test_gateway_token_never_reaches_the_proxied_target(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_proxy_auth_rejects_unknown_bearer_token(monkeypatch):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     _proxy_api_key_lookup(monkeypatch, None)
 
@@ -3272,8 +3298,6 @@ async def test_proxy_auth_rejects_unknown_bearer_token(monkeypatch):
 async def test_proxy_auth_rejects_missing_or_non_bearer_credentials(
     monkeypatch, headers
 ):
-    from gpustack.api.auth import authenticate_proxy_request_headers
-
     _proxy_token_config(monkeypatch)
     lookup = AsyncMock(return_value=object())
     monkeypatch.setattr(
@@ -3282,6 +3306,29 @@ async def test_proxy_auth_rejects_missing_or_non_bearer_credentials(
 
     assert not await authenticate_proxy_request_headers(headers)
     lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", list(PrincipalType))
+async def test_resolve_proxy_request_auth_returns_structured_identity(
+    monkeypatch, kind
+):
+    _proxy_token_config(monkeypatch)
+    principal = SimpleNamespace(id=7, kind=kind)
+    _proxy_api_key_lookup(monkeypatch, principal)
+
+    gateway_ctx = await resolve_proxy_request_auth(
+        {"Authorization": f"Bearer {_PROXY_GATEWAY_TOKEN}"}
+    )
+    assert gateway_ctx == ProxyAuthContext(is_gateway=True, principal=None)
+
+    principal_ctx = await resolve_proxy_request_auth(
+        {"Proxy-Authorization": "Bearer access:secret"}
+    )
+    if kind == PrincipalType.SYSTEM:
+        assert principal_ctx == ProxyAuthContext(is_gateway=False, principal=principal)
+    else:
+        assert principal_ctx is None
 
 
 @pytest.mark.asyncio

@@ -612,7 +612,8 @@ async def test_enqueue_pending_instances_closes_session_before_evaluate(monkeypa
     monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
     monkeypatch.setattr(ModelInstance, "all", AsyncMock(return_value=[inst]))
     sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
-    sched._should_schedule = lambda row: True
+    sched._policy = None
+    sched._should_schedule = lambda row, **_: True
     sched._evaluate = fake_evaluate
 
     await sched._enqueue_pending_instances()
@@ -1223,7 +1224,9 @@ async def test_bound_non_router_retry_stays_eligible_after_vram_conflict(monkeyp
         )
 
     monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
-    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[w1, w2]))
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_fields", AsyncMock(return_value=[w1, w2])
+    )
     monkeypatch.setattr(
         scheduler.Worker,
         "all_by_ids",

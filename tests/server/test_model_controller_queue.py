@@ -713,6 +713,7 @@ def _freeze_service_clock(
 
 @pytest.fixture
 def managed_recovery(monkeypatch):
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", AsyncMock(return_value=None))
     model = Model(
         id=1,
         name="m",
@@ -918,7 +919,7 @@ async def test_legacy_failure_events_persist_stop_confirmations_and_next_round(
             await ModelInstanceService(session).create(source)
 
         instance_events = bus.subscribe('modelinstance', source='test')
-        model_events = bus.subscribe('model', source='test')
+        model_events = bus.subscribe('model_reconcile', source='test')
         async with session_factory() as session:
             current = await ModelInstance.one_by_id(session, instance.id)
             if failed_worker == 1:
@@ -1872,26 +1873,39 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
         'download_progress',
         'model_config_snapshot',
     )
+    initializing_early_return = initializing and not guarded_legacy
+    identity_changed = changed_field in (
+        None,
+        'distributed_servers',
+        'worker_id',
+        'worker_ip',
+        'worker_advertise_address',
+        'port',
+        'ports',
+    )
     assert publish.await_count == int(runtime_changed)
     if runtime_changed:
         topic, event = publish.call_args.args
-        assert topic == "model"
+        assert topic == "model_reconcile"
         assert event.data.id == ctx.model.id
         assert event.type == EventType.UPDATED
-    assert ensure_files.await_count == int(initializing and not guarded_legacy)
-    # The runtime-change wake applies to every orchestration shape: a
-    # legacy-guarded instance carries no workloads, but its identity or
-    # readiness change still rewrites the route's member set. Only the
-    # INITIALIZING early return (taken when no legacy stop is set) skips
-    # the notification.
-    assert notify.await_count == int(
-        runtime_changed and not (initializing and not guarded_legacy)
+    assert ensure_files.await_count == int(initializing_early_return)
+    # Route updates always flow through ModelController via
+    # MODEL_RECONCILE_TOPIC rather than calling notify_model_route_target
+    # directly. During the INITIALIZING early return, identity field changes
+    # enqueue ai-proxy sync without waiting for STARTING.
+    assert notify.await_count == 0
+    expected_ai_proxy = (
+        identity_changed if initializing_early_return else runtime_changed
     )
-    assert notify_ai_proxy.await_count == int(
-        runtime_changed and not (initializing and not guarded_legacy)
-    )
-    if runtime_changed and not (initializing and not guarded_legacy):
+    assert notify_ai_proxy.await_count == int(expected_ai_proxy)
+    if expected_ai_proxy:
         assert notify_ai_proxy.await_args.args[1] == {ctx.model.id}
+        if not initializing_early_return:
+            assert (
+                "instance_endpoints"
+                in notify_ai_proxy.await_args.kwargs["changed_fields"]
+            )
 
 
 @pytest.mark.asyncio
@@ -2036,8 +2050,8 @@ def db_loaded_engine_model():
 async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
     db_loaded_engine_model, monkeypatch
 ):
+    from gpustack.scheduler import evaluator
     from gpustack.server import controllers
-    from gpustack.utils import model_instance_workers
 
     model = db_loaded_engine_model("vendor-sglang")
     catalog = AsyncMock(
@@ -2057,8 +2071,8 @@ async def test_replica_sync_resolves_family_on_loaded_row_without_parameters(
     monkeypatch.setattr(
         controllers, "get_draft_model_source", AsyncMock(return_value=None)
     )
-    probe = MagicMock(wraps=model_instance_workers.sglang_smg_mode)
-    monkeypatch.setattr(controllers, "sglang_smg_mode", probe)
+    probe = MagicMock(wraps=evaluator.sglang_routing_plan)
+    monkeypatch.setattr(evaluator, "sglang_routing_plan", probe)
     create = AsyncMock()
     monkeypatch.setattr(ModelInstanceService, "create", create)
 
@@ -2523,11 +2537,13 @@ async def test_smg_failure_and_recovery_preserve_healthy_engine_generation(
     smg_recovery,
 ):
     ctx = smg_recovery
+    ctx.instance.distributed_servers.smg_create_attempt = 0
     engines = [w.model_dump() for w in ctx.instance.distributed_servers.workloads[:2]]
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
     smg = ctx.instance.distributed_servers.workloads[-1]
     assert ctx.instance.state == ModelInstanceStateEnum.STARTING
     assert smg.component.stop_requested
+    assert ctx.instance.distributed_servers.smg_create_attempt == 0
     assert 'SMG' in ctx.instance.state_message
     smg.state = ModelInstanceWorkloadStateEnum.STOPPED
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
@@ -2535,6 +2551,7 @@ async def test_smg_failure_and_recovery_preserve_healthy_engine_generation(
     smg = ctx.instance.distributed_servers.workloads[-1]
     assert smg.name == 'mi-r0-smg-a1'
     assert smg.component.attempt == 1
+    assert ctx.instance.distributed_servers.smg_create_attempt is None
     assert not smg.component.stop_requested
     assert smg.component.api_port == 40001
     assert smg.component.metrics_port == 40002
@@ -2751,6 +2768,7 @@ async def test_smg_unconfirmed_stop_does_not_republish_unchanged_state(smg_recov
 @pytest.mark.parametrize('pending', ['running', 'unknown', 'stopped'])
 async def test_engine_generation_restart_waits_for_smg_stop(smg_recovery, pending):
     ctx = smg_recovery
+    ctx.instance.distributed_servers.smg_create_attempt = 0
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     for workload in ctx.instance.distributed_servers.workloads[:2]:
         workload.state = ModelInstanceWorkloadStateEnum.STOPPED
@@ -2762,6 +2780,7 @@ async def test_engine_generation_restart_waits_for_smg_stop(smg_recovery, pendin
     assert ctx.instance.restart_count == int(pending == 'stopped')
     if pending == 'stopped':
         assert ctx.instance.distributed_servers.workloads == []
+        assert ctx.instance.distributed_servers.smg_create_attempt is None
     else:
         assert len(ctx.instance.distributed_servers.workloads) == 3
 
@@ -3441,7 +3460,9 @@ async def test_ep_only_switches_to_single_entry_only_after_all_tasks_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('edited', [None, 'primary', 'draft', 'remove_draft', 'lora'])
+@pytest.mark.parametrize(
+    'edited', [None, 'respelled', 'primary', 'draft', 'remove_draft', 'lora']
+)
 async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     managed_recovery, monkeypatch, edited
 ):
@@ -3520,6 +3541,11 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         ctx.model.source = SourceEnum.LOCAL_PATH
         ctx.model.local_path = '/models/primary-B'
         ctx.model.huggingface_repo_id = None
+    elif edited == 'respelled':
+        # A form fills in what it shows beside a switch that is off.
+        ctx.model.speculative_config = SpeculativeConfig(
+            draft_model='/models/draft-A', num_draft_tokens=4
+        )
     elif edited == 'draft':
         ctx.model.speculative_config = SpeculativeConfig(draft_model='/models/draft-B')
     elif edited == 'remove_draft':
@@ -3543,7 +3569,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.spec_digest == await controllers.model_spec_digest(
         ctx.session, ctx.model
     )
-    if not edited:
+    if edited in (None, 'respelled'):
         assert ctx.instance.scheduler_validation_result == decision
         assert ctx.instance.model_files == old_files
         assert ctx.instance.resolved_path == '/models/primary-A'
@@ -3592,10 +3618,12 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         assert ctx.instance.draft_model_source.local_path == (
             '/models/draft-B' if edited == 'draft' else '/models/draft-A'
         )
+    ctx.instance.cluster_id = 1
     primary_files = [
         ModelFile(
             id=wid + 4,
             worker_id=wid,
+            cluster_id=1,
             source=ctx.model.source,
             huggingface_repo_id=ctx.model.huggingface_repo_id,
             local_path=ctx.model.local_path,
@@ -3610,6 +3638,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
             ModelFile(
                 id=wid + 6,
                 worker_id=wid,
+                cluster_id=1,
                 source='local_path',
                 local_path=draft_source.local_path,
                 state='ready',
@@ -3646,6 +3675,11 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     ctx.instance.state = ModelInstanceStateEnum.INITIALIZING
     monkeypatch.setattr(
         controllers, '_build_mounted_loras_payload', AsyncMock(return_value=([], []))
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None), 2: (1, None)}),
     )
     assert await controllers._promote_to_starting_if_complete(ctx.session, ctx.instance)
     assert ctx.instance.resolved_path == primary_files[0].resolved_paths[0]
@@ -3699,6 +3733,7 @@ async def test_recovery_serializes_with_inflight_file_preparation(
     ctx.model.backend = 'vLLM'
     ctx.model.backend_parameters = ['--data-parallel-external-lb', '--tp=1', '--dp=2']
     current = ctx.instance
+    current.cluster_id = 1
     current.source = ctx.model.source
     current.huggingface_repo_id = ctx.model.huggingface_repo_id
     current.spec_digest = await controllers.model_spec_digest(ctx.session, ctx.model)
@@ -3709,6 +3744,7 @@ async def test_recovery_serializes_with_inflight_file_preparation(
         ModelFile(
             id=wid,
             worker_id=wid,
+            cluster_id=1,
             source=current.source,
             huggingface_repo_id=current.huggingface_repo_id,
             state='ready',
@@ -3760,6 +3796,11 @@ async def test_recovery_serializes_with_inflight_file_preparation(
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=ctx.model))
     monkeypatch.setattr(
         'gpustack.server.services.Worker.one_by_id', AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        controllers,
+        '_get_worker_tenant_scopes',
+        AsyncMock(return_value={1: (1, None), 2: (1, None)}),
     )
     monkeypatch.setattr(
         controllers.ModelFileService,
@@ -3897,3 +3938,99 @@ async def test_sync_model_status_rolls_back_lock_when_intent_changes(monkeypatch
     assert updated is False
     session.rollback.assert_awaited_once_with()
     update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+async def test_managed_restart_rebinds_sglang_command_ranks(
+    smg_recovery, monkeypatch, ranks
+):
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.models import SGLangRoutingPlan
+
+    ctx = smg_recovery
+    ctx.model.backend = ctx.instance.backend = BackendEnum.SGLANG
+    ctx.model.backend_version = "release-custom"
+    ctx.instance.computed_resource_claim.ram = 3 << 30
+    servers = ctx.instance.distributed_servers
+    servers.sglang_routing_plan = SGLangRoutingPlan(
+        ranks=2, attention=True, router="native"
+    )
+    for workload in servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "image_name": "gpustack/runner:cuda13.0-sglang1.0.0",
+                    "run_command": f"--attn-dp-size={ranks}",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[definition, None])
+    )
+    source, _ = await ctx.service._managed_restart(ctx.instance, servers.workloads)
+    updated = source["distributed_servers"]
+    if ranks == 1:
+        assert updated.workloads is None and updated.sglang_routing_plan is None
+        assert source["computed_resource_claim"].ram == 1 << 30
+    else:
+        assert updated.workloads == []
+        assert updated.sglang_routing_plan.ranks == ranks
+        assert "computed_resource_claim" not in source
+    for field in ("port", "ports", "named_ports"):
+        if ranks == 2:
+            assert field not in source
+        else:
+            assert source[field] is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_sglang_restart_preserves_stopped_generation(
+    smg_recovery, monkeypatch
+):
+    from gpustack.schemas.inference_backend import VersionConfigDict
+    from gpustack.schemas.models import SGLangRoutingPlan
+
+    ctx = smg_recovery
+    ctx.model.backend = ctx.instance.backend = BackendEnum.SGLANG
+    ctx.model.backend_version = "release-custom"
+    ctx.instance.state = ModelInstanceStateEnum.ERROR
+    ctx.instance.computed_resource_claim.ram = 3 << 30
+    servers = ctx.instance.distributed_servers
+    servers.sglang_routing_plan = SGLangRoutingPlan(
+        ranks=2, attention=True, router="native"
+    )
+    for workload in servers.workloads:
+        workload.state = ModelInstanceWorkloadStateEnum.STOPPED
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "image_name": "gpustack/runner:cuda13.0-sglang1.0.0",
+                    "run_command": "--attn-dp-size=bad",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "one_by_fields", AsyncMock(side_effect=[definition, None] * 2)
+    )
+    before = ctx.instance.model_dump(exclude={"state_message"})
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert "--attn-dp-size requires a positive integer" in ctx.instance.state_message
+    assert ctx.instance.model_dump(exclude={"state_message"}) == before
+
+    definition.version_configs.root["release-custom"].run_command = "--attn-dp-size=2"
+    await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
+    assert ctx.instance.restart_count == 1
+    assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
+    assert (
+        ctx.instance.distributed_servers.sglang_routing_plan
+        == servers.sglang_routing_plan
+    )
+    assert ctx.instance.computed_resource_claim.ram == 3 << 30

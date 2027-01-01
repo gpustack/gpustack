@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +262,9 @@ def build_topology(
     """
     ordered = order_layers([s for s in specs if s.layer != NODE_LAYER])
     root = TopologyNode(layer=ROOT_LAYER, name=ROOT_LAYER)
+    # Keyed by (id(parent), layer, name) for O(1) child lookup instead of
+    # O(N^2) linear scans when thousands of workers share a parent node.
+    children_index: Dict[Tuple[int, str, str], TopologyNode] = {}
 
     for worker in workers:
         worker_id = getattr(worker, "id", None)
@@ -274,20 +277,35 @@ def build_topology(
             name, matched = _domain_of(labels, spec)
             if name is None:
                 name = UNCLASSIFIED
-            parent = _child(parent, spec.layer, name, matched)
+            parent = _child(parent, spec.layer, name, matched, children_index)
 
         # The leaf is the worker itself, keyed by name rather than by any
         # label: this is the layer that must never collapse.
         leaf_name = getattr(worker, "name", None) or str(worker_id)
-        leaf = _child(parent, NODE_LAYER, leaf_name, None)
+        leaf = _child(parent, NODE_LAYER, leaf_name, None, children_index)
         leaf.worker_ids.append(worker_id)
 
     return root
 
 
 def _child(
-    parent: TopologyNode, layer: str, name: str, matched_label_key: Optional[str]
+    parent: TopologyNode,
+    layer: str,
+    name: str,
+    matched_label_key: Optional[str],
+    children_index: Optional[Dict[Tuple[int, str, str], TopologyNode]] = None,
 ) -> TopologyNode:
+    if children_index is not None:
+        key = (id(parent), layer, name)
+        existing = children_index.get(key)
+        if existing is not None:
+            return existing
+        node = TopologyNode(
+            layer=layer, name=name, parent=parent, matched_label_key=matched_label_key
+        )
+        parent.children.append(node)
+        children_index[key] = node
+        return node
     for existing in parent.children:
         if existing.layer == layer and existing.name == name:
             return existing

@@ -270,6 +270,103 @@ def test_unsupported_family_does_not_drop_the_endpoint():
     assert "gpustack:num_requests_running" in unified
 
 
+def _metrics_config_aggregator(response_get):
+    http_client = Mock()
+    http_client.get = response_get
+    clientset = SimpleNamespace(
+        base_url="http://server",
+        http_client=Mock(get_httpx_client=Mock(return_value=http_client)),
+    )
+    return (
+        RuntimeMetricsAggregator(
+            cache={}, worker_id_getter=lambda: 1, clientset=clientset
+        ),
+        http_client.get,
+    )
+
+
+@pytest.mark.parametrize("failure", ["503", "network"])
+def test_metrics_config_keeps_last_config_on_transient_failure(monkeypatch, failure):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    current = {"runtime_mapping": {"vllm": {"source": "cached"}}}
+    response = Mock(status_code=200)
+    response.json.return_value = current
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 1
+
+    aggregator._metrics_config_cache.clear()
+    if failure == "503":
+        get.return_value = Mock(status_code=503)
+    else:
+        get.side_effect = OSError("connection refused")
+
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 2
+
+    now[0] += rma._METRICS_CONFIG_RETRY_BACKOFF_SECONDS - 1
+    assert aggregator._get_metrics_config() == current
+    assert get.call_count == 2
+
+    now[0] += 2
+    refreshed = {"runtime_mapping": {"vllm": {"source": "fresh"}}}
+    refreshed_response = Mock(status_code=200)
+    refreshed_response.json.return_value = refreshed
+    get.side_effect = None
+    get.return_value = refreshed_response
+
+    assert aggregator._get_metrics_config() == refreshed
+    assert get.call_count == 3
+
+
+def test_metrics_config_uses_builtin_without_cache_or_on_404(monkeypatch):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    builtin = get_builtin_metrics_config()
+    response = Mock(status_code=503)
+    response.json.return_value = {}
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 1
+    now[0] += 1
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 1
+
+    now[0] += rma._METRICS_CONFIG_RETRY_BACKOFF_SECONDS
+    custom = {"runtime_mapping": {"vllm": {"source": "online"}}}
+    response = Mock(status_code=200)
+    response.json.return_value = custom
+    get.return_value = response
+    assert aggregator._get_metrics_config() == custom
+    assert get.call_count == 2
+
+    aggregator._metrics_config_cache.clear()
+    get.return_value = Mock(status_code=404)
+    assert aggregator._get_metrics_config() == builtin
+    assert get.call_count == 3
+
+
+def test_metrics_config_empty_response_uses_builtin(caplog):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    response = Mock(status_code=200)
+    response.json.return_value = {}
+    aggregator, get = _metrics_config_aggregator(Mock(return_value=response))
+
+    with caplog.at_level(logging.WARNING, logger=rma.__name__):
+        assert aggregator._get_metrics_config() == get_builtin_metrics_config()
+
+    assert get.call_count == 1
+    assert "empty" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Cache lifecycle: metrics of a model instance that is gone must stop being
 # exported. The worker cache is shared with ``MetricExporter``, which re-exports
@@ -1551,6 +1648,102 @@ def test_native_sgl_router_scrapes_api_and_unifies_only_inference_intake():
     assert active.labels['exposition_scope'] == 'router'
     assert 'endpoint_dp_rank' not in active.labels
     assert 'worker' not in raw['sgl_router_worker_inflight_requests'].samples[0].labels
+
+
+def test_native_pd_router_maps_only_router_metrics_on_its_api_port():
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role='router',
+        backend='sgl-router',
+        backend_version='0.1.0',
+        api_detected_backend_version=None,
+        port=41000,
+        ports=[41000],
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    payload = _families(
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n'
+        'sgl_router_requests_total{route="/readyz",method="GET"} 30\n'
+        'sgl_router_requests_total{route="/metrics",method="GET"} 11\n'
+        '# TYPE sgl_router_worker_requests_total counter\n'
+        'sgl_router_worker_requests_total{mode="prefill",outcome="success"} 7\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 4\n'
+        '# TYPE sgl_router_worker_health gauge\n'
+        'sgl_router_worker_health{worker_url="http://10.0.0.1:40000"} 0\n'
+        '# TYPE sgl_router_request_duration_seconds histogram\n'
+        'sgl_router_request_duration_seconds_bucket{model_id="native",le="+Inf"} 7\n'
+        'sgl_router_request_duration_seconds_count{model_id="native"} 7\n'
+        'sgl_router_request_duration_seconds_sum{model_id="native"} 1.5\n'
+        '# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs 2\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator._metrics_client.fetch_runtime_versions = Mock()
+    aggregator.aggregate()
+
+    fetch.assert_called_once_with({'10.0.0.1:41000'})
+    aggregator._metrics_client.fetch_runtime_versions.assert_not_called()
+    raw, unified = aggregator._cache['raw'], aggregator._cache['unified']
+    assert len(raw['sgl_router_requests'].samples) == 3
+    assert 'sgl_router_worker_requests' in raw
+    assert set(unified) == {
+        'gpustack:runtime_metrics_scrape_status',
+        'gpustack:pd_router_requests',
+        'gpustack:pd_router_worker_requests_active',
+        'gpustack:pd_router_worker_health',
+        'gpustack:pd_router_request_duration_seconds',
+    }
+    (intake,) = unified['gpustack:pd_router_requests'].samples
+    assert (intake.labels['endpoint'], intake.value) == ('chat', 7)
+    assert intake.labels['role'] == intake.labels['exposition_scope'] == 'router'
+    assert intake.labels['runtime'] == 'SGLang'
+    for name, value in [('worker_health', 0), ('worker_requests_active', 4)]:
+        (sample,) = unified[f'gpustack:pd_router_{name}'].samples
+        assert sample.labels['worker'] == 'http://10.0.0.1:40000'
+        assert sample.value == value
+    duration = 'gpustack:pd_router_request_duration_seconds'
+    assert {s.name: s.value for s in unified[duration].samples} == {
+        f'{duration}_bucket': 7,
+        f'{duration}_count': 7,
+        f'{duration}_sum': 1.5,
+    }
+    assert all(
+        s.labels['native_model_id'] == 'native' for s in unified[duration].samples
+    )
+
+
+@pytest.mark.parametrize('domain', ['sgl-router', 'SGLang'])
+def test_native_pd_router_uses_custom_mapping_for_discovery_and_export(domain):
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role='router', backend='sgl-router', port=41000, ports=[41000]
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    name = 'gpustack:pd_router_worker_health'
+    config = aggregator._metrics_config_cache['config']
+    config['runtime_mapping'] = {domain: {'*': {'sgl_router_worker_health': name}}}
+    payload = _families(
+        '# TYPE sgl_router_worker_health gauge\n'
+        'sgl_router_worker_health{worker_url="http://10.0.0.1:40000"} 1\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator.aggregate()
+
+    fetch.assert_called_once_with({'10.0.0.1:41000'})
+    (sample,) = aggregator._cache['unified'][name].samples
+    assert sample.value == 1
+    assert sample.labels['runtime'] == 'SGLang'
 
 
 def test_legacy_pd_mapping_and_engine_metrics_keep_their_domain():

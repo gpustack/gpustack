@@ -35,6 +35,7 @@ from gpustack.routes.worker import (
     proxy,
     filesystem,
     cluster_proxy,
+    model_instances,
     port_reservations,
 )
 from gpustack.routes.token import worker_auth
@@ -48,6 +49,8 @@ from gpustack.utils.network import (
 from gpustack.client import ClientSet
 from gpustack.logging import set_worker_log_identity, setup_logging, uvicorn_log_config
 from gpustack_runtime.deployer import list_workloads
+from gpustack.observability.alloy import docker_worker_logs
+from gpustack.observability.managed_export import worker_log_proxy
 from gpustack.observability.trace_proxy import (
     TRACE_TOKEN_HEADER,
     LocalOTLPTraceProxy,
@@ -168,6 +171,17 @@ class Worker:
             on_identity_update=self._on_worker_identity_update,
         )
 
+        port_reservations = WorkerPortReservations()
+        self._cache_provider_manager = CacheProviderManager(self.clientset)
+        self._cache_service_manager = CacheServiceManager(
+            worker_id_getter=self.worker_id,
+            worker_ip_getter=self.worker_ip,
+            clientset_getter=self.clientset,
+            cfg=self._config,
+            provider_catalog=self._cache_provider_manager,
+            port_reservations=port_reservations,
+        )
+
         self._exporter = MetricExporter(
             cfg=cfg,
             collector=self._status_collector,
@@ -177,9 +191,11 @@ class Worker:
             clientset_getter=self.clientset,
             cache=self._runtime_metrics_cache,
             worker_uuid_getter=self.worker_uuid,
+            cache_service_metrics_target_getter=(
+                self._cache_service_manager.get_metrics_scrape_target
+            ),
         )
 
-        port_reservations = WorkerPortReservations()
         self._serve_manager = ServeManager(
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
@@ -193,19 +209,11 @@ class Worker:
             cfg=self._config,
         )
 
-        self._cache_provider_manager = CacheProviderManager(self.clientset)
-        self._cache_service_manager = CacheServiceManager(
-            worker_id_getter=self.worker_id,
-            worker_ip_getter=self.worker_ip,
-            clientset_getter=self.clientset,
-            cfg=self._config,
-            provider_catalog=self._cache_provider_manager,
-            port_reservations=port_reservations,
-        )
-
         self._workload_cleaner = WorkloadCleaner(
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
+            worker_uuid_getter=self.worker_uuid,
+            is_tracked=self._serve_manager.is_tracked,
         )
         self._trace_proxy: Optional[LocalOTLPTraceProxy] = None
         self._trace_proxy_lock = Lock()
@@ -292,7 +300,7 @@ class Worker:
             return
         try:
             proxy = LocalOTLPTraceProxy(
-                server_url=self._config.get_server_url(),
+                server_url=self._config.get_worker_trace_url(),
                 headers=self._clientset.headers,
                 upstream_endpoint=(
                     self._config.trace_otlp_endpoint
@@ -445,6 +453,9 @@ class Worker:
                 self._workload_cleaner.cleanup_orphan_workloads, 120, 15
             )
             run_periodically_in_thread(
+                self._workload_cleaner.cleanup_departed_pool_replicas, 10, 5
+            )
+            run_periodically_in_thread(
                 self._benchmark_manager.sync_benchmark_state, 3, 15
             )
             run_periodically_in_thread(
@@ -454,7 +465,8 @@ class Worker:
             # what those loops launch and probe.
             run_periodically_in_thread(self._cache_provider_manager.sync, 60)
 
-            self._create_async_task(self._serve_manager.watch_models())
+            # Models referenced by locally assigned instances are fetched on demand
+            # and cached per worker by ServeManager and RuntimeMetricsAggregator.
             self._create_async_task(self._serve_manager.watch_model_instances_event())
             self._create_async_task(self._serve_manager.watch_model_instances())
             self._create_async_task(self._benchmark_manager.watch_benchmarks_event())
@@ -542,6 +554,10 @@ class Worker:
             app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
             try:
                 async with AsyncExitStack() as stack:
+                    if docker_worker_logs(self._config):
+                        await stack.enter_async_context(
+                            worker_log_proxy(self._config, self._clientset)
+                        )
                     app.state.inference_tracer = None
                     local_endpoint = self._config._local_trace_proxy_endpoint
                     await self._set_api_tracer(app, stack)
@@ -581,6 +597,7 @@ class Worker:
         app.state.get_instance_endpoint_by_model_instance_id = (
             self._serve_manager.get_instance_endpoint_by_model_instance_id
         )
+        app.state.is_instance_asleep = self._serve_manager.is_instance_asleep
         app.state.record_successful_inference = (
             self._serve_manager.record_successful_inference
         )
@@ -607,6 +624,7 @@ class Worker:
         app.include_router(filesystem.router)
         app.include_router(cluster_proxy.router)
         app.include_router(port_reservations.router)
+        app.include_router(model_instances.router)
         app.add_api_route(
             path="/token-auth",
             endpoint=worker_auth,

@@ -29,6 +29,8 @@ from typing import (
 import yaml
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
+from gpustack.utils.yaml_error import describe_yaml_error
+
 from .models import (
     Model,
     ModelCreate,
@@ -37,6 +39,7 @@ from .models import (
     PDPlanCommit,
     ScalingSchedule,
     default_backend,
+    schedule_sets_floor,
 )
 from .pd_mode_resolution import PDDeploymentResolution
 from .source import unknown_keys
@@ -45,6 +48,8 @@ from .source import unknown_keys
 # export and re-derived on import, so a document never carries them.
 # ``cluster_id`` among them: the document says which cluster a deployment
 # belongs to by name, under ``cluster_name``, and the route resolves it.
+# ``resource_pool_id`` names GPUs of one cluster by an id only its install knows:
+# an overwrite leaves the deployment in its pool, a new one starts outside.
 SERVER_MANAGED_FIELDS = frozenset(
     {
         "id",
@@ -54,6 +59,7 @@ SERVER_MANAGED_FIELDS = frozenset(
         "ready_replicas",
         "meta",
         "cluster_id",
+        "resource_pool_id",
         "owner_principal_id",
         "access_policy",
         "revision_history_limit",
@@ -184,8 +190,13 @@ def deployment_entry(
     data = model.model_dump(mode="json")
     if not model.backend:
         data["backend"] = default_backend(model).value
-    if model.scaling_schedule and model.scaling_schedule.enabled:
-        data["replicas"] = model.scaling_schedule.baseline_replicas
+    schedule = model.scaling_schedule
+    if (
+        schedule
+        and schedule.enabled
+        and not schedule_sets_floor(model.autoscaling_policy, schedule)
+    ):
+        data["replicas"] = schedule.baseline_replicas
     return _entry_projection(
         data,
         model.name,
@@ -521,8 +532,8 @@ def load_deployments(text: str) -> List[LoadedEntry]:
     """
     try:
         documents = list(yaml.safe_load_all(text))
-    except yaml.YAMLError as e:
-        raise ValueError(f"the document is not valid YAML: {e}")
+    except Exception as e:
+        raise ValueError(f"the document is not valid YAML: {describe_yaml_error(e)}")
     raw_entries = _document_entries(documents)
 
     loaded: List[LoadedEntry] = []

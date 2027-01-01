@@ -1269,7 +1269,7 @@ model_sets:
     - mit
   release_date: "2026-06-16"
   specs:
-    # NVIDIA Hopper+ (SGLang, FP8 + DP-attention + DeepEP + FP8 KV cache)
+    # NVIDIA Hopper+ (SGLang, FP8 + DeepEP + FP8 KV cache)
     - mode: throughput
       quantization: FP8
       gpu_filters:
@@ -1279,7 +1279,6 @@ model_sets:
       model_scope_model_id: ZhipuAI/GLM-5.2-FP8
       backend: SGLang
       backend_parameters:
-        - --enable-dp-attention
         - --context-length=65536
         - --mem-fraction-static=0.85
         - --moe-a2a-backend=deepep
@@ -1506,7 +1505,6 @@ model_sets:
       model_scope_model_id: deepseek-ai/DeepSeek-R1-0528
       backend: SGLang
       backend_parameters:
-        - --enable-dp-attention
         - --context-length=32768
     - mode: standard
       quantization: FP8
@@ -1677,7 +1675,6 @@ model_sets:
       backend_parameters:
         - --speculative-num-steps=1
         - --speculative-num-draft-tokens=2
-        - --enable-dp-attention
         - --reasoning-parser=deepseek-v4
         - --tool-call-parser=deepseekv4
         - --trust-remote-code
@@ -1830,7 +1827,6 @@ model_sets:
       backend_parameters:
         - --speculative-num-steps=1
         - --speculative-num-draft-tokens=2
-        - --enable-dp-attention
         - --reasoning-parser=deepseek-v4
         - --tool-call-parser=deepseekv4
         - --trust-remote-code
@@ -2924,6 +2920,7 @@ model_sets:
       backend: vLLM
       backend_parameters:
         - '--hf_overrides={"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+        - --chat-template={data_dir}/chat_templates/qwen3_reranker.jinja
 - name: Qwen3-Reranker-4B
   description: Qwen3-Reranker is a multilingual text reranking model series optimized for retrieval, clustering, classification, and bitext mining. It supports 100+ languages, with flexible vector dimensions and instruction tuning.
   home: https://qwenlm.github.io
@@ -2946,6 +2943,7 @@ model_sets:
       backend: vLLM
       backend_parameters:
         - '--hf_overrides={"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+        - --chat-template={data_dir}/chat_templates/qwen3_reranker.jinja
 - name: Qwen3-Reranker-8B
   description: Qwen3-Reranker is a multilingual text reranking model series optimized for retrieval, clustering, classification, and bitext mining. It supports 100+ languages, with flexible vector dimensions and instruction tuning.
   home: https://qwenlm.github.io
@@ -2968,6 +2966,7 @@ model_sets:
       backend: vLLM
       backend_parameters:
         - '--hf_overrides={"architectures":["Qwen3ForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+        - --chat-template={data_dir}/chat_templates/qwen3_reranker.jinja
 - name: Qwen3-VL-Reranker-2B
   description: Qwen3-VL-Reranker is a multimodal text reranking model series optimized for multimodal retrieval, clustering, classification, and bitext mining. It consistently outperforms the base embedding model and baseline rerankers.
   home: https://qwenlm.github.io
@@ -2991,6 +2990,7 @@ model_sets:
       backend: vLLM
       backend_parameters:
         - '--hf_overrides={"architectures":["Qwen3VLForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+        - --chat-template={data_dir}/chat_templates/qwen3_vl_reranker.jinja
 - name: Qwen3-VL-Reranker-8B
   description: Qwen3-VL-Reranker is a multimodal text reranking model series optimized for multimodal retrieval, clustering, classification, and bitext mining. It consistently outperforms the base embedding model and baseline rerankers, with the 8B model showing particularly strong results.
   home: https://qwenlm.github.io
@@ -3014,6 +3014,7 @@ model_sets:
       backend: vLLM
       backend_parameters:
         - '--hf_overrides={"architectures":["Qwen3VLForSequenceClassification"],"classifier_from_token":["no","yes"],"is_original_qwen3_reranker":true}'
+        - --chat-template={data_dir}/chat_templates/qwen3_vl_reranker.jinja
 - name: BGE-Reranker-V2-M3
   description: BGE-Reranker-V2-M3 is a reranker model from BAAI.
   home: https://bge-model.com

@@ -4,16 +4,19 @@ import logging
 import random
 import string
 import asyncio
+import time
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
+from itertools import product
 from typing import (
     AsyncIterator,
     Mapping,
     Any,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     NamedTuple,
@@ -28,15 +31,16 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import func, inspect as sa_inspect
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy import Text, cast, delete, func, inspect as sa_inspect, or_
+from sqlalchemy.orm import defer, selectinload
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 from gpustack.server.cache_service_resources import load_resource_view
 from gpustack.server.cluster_load import (
     load_cluster_summary_counts as _load_cluster_summary_counts,
     load_worker_pool_counts as _load_worker_pool_counts,
     populate_cluster_summary_counts,
+    session_dialect_name,
 )
 from gpustack.server.cluster_load import (  # noqa: F401
     raw_gpu_device_count as _raw_gpu_device_count,
@@ -93,6 +97,7 @@ from gpustack.schemas.models import (
     Model,
     RequestPriorityModeEnum,
     ROLE_BACKEND_FIELDS,
+    SWITCHED_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
     ModelInstanceStateEnum,
@@ -112,16 +117,20 @@ from gpustack.schemas.models import (
     member_worker_ids,
     role_effective_model,
     shared_cache_service_ids_by_role,
+    switched_role_settings,
+    switched_settings,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.utils.model_instance_workers import (
+    accepts_routed_requests,
+    fills_place,
+    is_resting,
     get_model_instance_workloads,
     inference_proxy_unavailable,
     maintenance_inference_path_unavailable,
     managed_worker_observed_ready,
     managed_workload_serving_apis,
     model_instance_endpoints,
-    sglang_smg_mode,
     has_model_instance_stop_barrier,
     requires_model_instance_stop_barrier,
     model_instance_legacy_stop,
@@ -132,8 +141,8 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
-    resolve_backend_family_name,
 )
+from gpustack.utils.url_security import URLSecurityError, validate_host_address
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
@@ -169,6 +178,7 @@ from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
+from gpustack.utils.device_pools import POOL_WAITS
 from gpustack.validation.scheduler import (
     EngineValidation,
     skip_legacy_pairing,
@@ -241,6 +251,7 @@ from gpustack.server.catalog_recipes import (
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.server.sources.core import gather_and_merge, sha256_of
 from gpustack.server.bus import (
+    MODEL_RECONCILE_TOPIC,
     Event,
     EventType,
     changed_scalar,
@@ -253,6 +264,7 @@ from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack import envs
 from gpustack.server.db import async_session
+from gpustack.server.settings.container_registry import effective_registry
 from gpustack.server.model_revisions import pd_revision_status
 from gpustack.server.pd.runtime import (
     bound_member_may_launch,
@@ -262,6 +274,30 @@ from gpustack.server.pd.runtime import (
     pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
+from gpustack.server.replicas import cold_start
+from gpustack.server.replicas.engine_sleep import (
+    note_refused_sleep,
+)
+from gpustack.server.pd.router_handover import (
+    _hand_over_routers,
+    _replacement_router_failed,
+    _router_creator,
+    _router_retries,
+    hands_over_routers,
+)
+from gpustack.server.replicas.replica_drain import is_replica_drain
+from gpustack.server.replicas.replica_drain_ops import (
+    _STOP_CONFIRMATION_RECHECK_SECONDS,
+    _advance_replica_drains,
+    _drain_surplus_replicas,
+    _reap_fixed_drains,
+    _remove_role_surplus,
+    _replica_drain_changed,
+    _replica_drains,
+    _role_supply,
+    _stop_deployment,
+)
+from gpustack.server.replicas.scaling_intent import displaced_replicas
 from gpustack.server.services import (
     CacheServiceInstanceService,
     ModelFileService,
@@ -271,6 +307,18 @@ from gpustack.server.services import (
     ModelRouteService,
     collect_route_cache_names,
     revoke_model_access_cache,
+)
+from gpustack.server.replicas.sleep_reconcile import (
+    _record_launch_spec,
+    _settled_instances,
+    _wake_for,
+    _with_sleepers_due,
+)
+
+# Plugins import these from here.
+from gpustack.server.replicas.sleep_reconcile import (  # noqa: F401
+    is_at_rest,
+    take_back_withdrawn,
 )
 from gpustack.server.lora_model_routes import cleanup_orphan_lora_routes
 from gpustack.utils.model_instance_workers import get_model_instance_worker_match
@@ -334,7 +382,7 @@ logger = logging.getLogger(__name__)
 
 
 def _gateway_registrable_instances(
-    model: Model, instances: List[ModelInstance]
+    model: Model, instances: List[ModelInstance], *, include_draining: bool = False
 ) -> List[ModelInstance]:
     """The members whose addresses may become gateway upstreams.
 
@@ -349,14 +397,21 @@ def _gateway_registrable_instances(
     A group with no router role registers nothing here rather than falling
     back to its GPU members, for the same reason: there is no member that can
     correctly answer a whole request on its own.
+
+    A draining replica is withdrawn while it still runs, which is what lets
+    its in-flight requests finish without new ones arriving. The gateway applies
+    its routes and its upstreams separately, so the upstream itself must outlive
+    the last route that names it: ``include_draining`` keeps it until the
+    replica is stopped.
     """
     return servable_instances(
         model,
         [
             instance
             for instance in instances
-            if get_model_instance_workloads(instance) is None
-            or instance.draining_since is None
+            if fills_place(instance)
+            or (instance.role and get_model_instance_workloads(instance) is None)
+            or (include_draining and accepts_routed_requests(instance))
         ],
     )
 
@@ -377,7 +432,9 @@ async def _model_gateway_registry_inputs(session: AsyncSession, model: Model):
         session,
         fields={"model_id": model.id, "deleted_at": None},
     )
-    model_instances = _gateway_registrable_instances(model, model_instances)
+    model_instances = _gateway_registrable_instances(
+        model, model_instances, include_draining=True
+    )
     worker_by_id = None
     worker_ids = {
         worker_id
@@ -391,6 +448,7 @@ async def _model_gateway_registry_inputs(session: AsyncSession, model: Model):
             extra_conditions=[
                 Worker.id.in_(worker_ids),
             ],
+            options=[defer(Worker.status)],
         )
         worker_by_id = {worker.id: worker for worker in workers}
 
@@ -451,6 +509,10 @@ class ModelController:
         # (the startup replay delivers one CREATED per surviving row)
         # re-notifies once.
         self._decision_entry_cache: Dict[int, Optional[Dict[str, Any]]] = {}
+        # The last ai-proxy entry digest synced to the gateway per model.
+        # Skipping unchanged specs avoids re-reading and validating the full
+        # shared WasmPlugin CR on every model/replica state transition.
+        self._ai_proxy_cache: Dict[int, str] = {}
 
     @staticmethod
     def _merge_events(existing: WorkEvent, incoming: WorkEvent) -> WorkEvent:
@@ -526,7 +588,10 @@ class ModelController:
 
         self._dispatch_task = asyncio.create_task(self._dispatch())
         try:
-            async for event in Model.subscribe(source="model_controller"):
+            async for event in Model.subscribe(
+                source="model_controller",
+                extra_topics=(MODEL_RECONCILE_TOPIC,),
+            ):
                 if event.type == EventType.HEARTBEAT:
                     continue
                 model_id = resolve_event_id(event)
@@ -591,18 +656,40 @@ class ModelController:
             namespace=self._config.gateway_namespace,
             cluster_id=model.cluster_id,
             workers=worker_by_id,
+            extra_registries=(
+                [cold_start.entry_registry(model.id, self._config)]
+                if cold_start.prepares(model)
+                else None
+            ),
         )
 
     async def _sync_model_gateway(self, session, model, event):
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
-        await notify_model_route_target(session=session, model=model, event=event)
         await sync_categories_and_meta(session, model, event)
-        await self._ensure_model_mcp_bridge(
-            session,
-            event_type,
-            model,
-        )
-        await self._sync_model_ai_proxy(session, model)
+        # Additive credentials and upstreams first, then the routes that may
+        # start to name a new replica: a route applied ahead of its upstream
+        # answers 503 (cluster_not_found), ahead of its credential 401.
+        # Preserving existing services before notifying routes prevents a
+        # scale-down or .static <-> .dns switch from stripping credentials
+        # while routes still reference the old service; the exact pass
+        # afterwards prunes retired services. A failed write still lets the
+        # routes move, so a replica that went away is withdrawn from them
+        # whatever happened to the rest.
+        try:
+            if event_type != EventType.DELETED:
+                await self._sync_model_ai_proxy(
+                    session,
+                    model.id,
+                    preserve_existing_services=True,
+                )
+            await self._ensure_model_mcp_bridge(
+                session,
+                event_type,
+                model,
+            )
+        finally:
+            await notify_model_route_target(session=session, model=model, event=event)
+        await self._sync_model_ai_proxy(session, model.id)
         await self._sync_decision_catalogue(session, model, event)
 
     async def _reconcile(self, event: Event):
@@ -621,6 +708,7 @@ class ModelController:
         deleted_id = resolve_event_id(event)
         if event.type == EventType.DELETED and deleted_id is not None:
             pd_membership.forget(deleted_id)
+            _router_retries.forget(deleted_id)
         # Unhydrated means a delete whose row is gone (see Event), and every
         # callee below reads model fields. Leader-only controller, so nothing
         # else picks it up -- warn rather than drop it quietly.
@@ -636,12 +724,14 @@ class ModelController:
             # retires a deleted decision model's entry without rebuilding
             # anything from the surviving rows. Failure re-raises out of
             # the reconcile, which the work queue retries.
+            # The credential entry in ai-proxy goes by the id as well.
             if (
                 event.type == EventType.DELETED
                 and deleted_id is not None
                 and not self._disable_gateway
             ):
                 async with async_session() as session:
+                    await self._sync_model_ai_proxy(session, deleted_id)
                     await self._sync_decision_entry(
                         session, deleted_id, f"id {deleted_id}"
                     )
@@ -795,7 +885,13 @@ class ModelController:
                 delays.append(due)
         return min(delays) if delays else None
 
-    async def _sync_model_ai_proxy(self, session: AsyncSession, model: Model):
+    async def _sync_model_ai_proxy(
+        self,
+        session: AsyncSession,
+        model_id: int,
+        *,
+        preserve_existing_services: bool = False,
+    ):
         """The Model controller owns the ai-proxy CR: the entry's content
         is a pure function of the deployment, and instance changes arrive
         here as model events (ready-replica sync). Route CRUD enqueues the
@@ -807,7 +903,9 @@ class ModelController:
             cfg=self._config,
             session=session,
             extensions_api=self._higress_extension_api,
-            model_id=model.id,
+            model_id=model_id,
+            synced_cache=self._ai_proxy_cache,
+            preserve_existing_services=preserve_existing_services,
         )
 
     def _affects_decision_catalogue(self, model: Model, event: Event) -> bool:
@@ -958,6 +1056,7 @@ def _model_instance_runtime_changed(event: Event) -> bool:
         "distributed_servers",
         "restart_count",
         "draining_since",
+        "sleep_status",
         "worker_id",
         "worker_ip",
         "worker_advertise_address",
@@ -972,10 +1071,56 @@ def _model_instance_runtime_changed(event: Event) -> bool:
     )
 
 
+def _replica_address_changed(event: Event) -> bool:
+    """Whether a single-worker replica got a new address or port.
+
+    The Model pass registers the replica's upstream and its ai-proxy
+    credential as soon as it has an address, which happens while it is still
+    starting. Waiting for its RUNNING count to move would leave both to be
+    written at the same moment the route starts to name the replica, and the
+    gateway applies the three in no fixed order.
+    """
+    instance = event.data
+    return (
+        event.type == EventType.UPDATED
+        and get_model_instance_workloads(instance) is None
+        and bool(
+            {"port", "worker_id", "worker_ip", "worker_advertise_address"}.intersection(
+                event.changed_fields or {}
+            )
+        )
+    )
+
+
+def _instance_identity_changed(event: Event) -> bool:
+    """Whether an initializing instance gained or changed gateway identity."""
+    if event.type == EventType.CREATED:
+        instance = event.data
+        return (
+            get_model_instance_workloads(instance) is not None
+            or getattr(instance, "worker_id", None) is not None
+            or bool(getattr(instance, "worker_ip", None))
+            or bool(getattr(instance, "worker_advertise_address", None))
+        )
+    if event.type != EventType.UPDATED:
+        return False
+    identity_fields = {
+        "worker_id",
+        "worker_ip",
+        "worker_advertise_address",
+        "port",
+        "ports",
+        "distributed_servers",
+    }
+    return not event.changed_fields or bool(
+        identity_fields.intersection(event.changed_fields)
+    )
+
+
 async def _notify_model_instance_endpoints(
     session: AsyncSession, model: Model, event: Event
 ) -> None:
-    """Wake the ai-proxy rule and the route on instance identity changes.
+    """Wake ModelController on instance identity or readiness changes.
 
     Covers the swaps ``ready_replicas`` cannot see: a rolling replacement
     keeps the count constant while the member address changes. Applies to
@@ -983,10 +1128,9 @@ async def _notify_model_instance_endpoints(
     here left ordinary scale-outs dependent on the replica-count edge
     alone.
 
-    The ai-proxy rebuild is published first: the Model controller owns that
-    CR, and a replica can enter STARTING with its ports allocated while the
-    model's aggregate status is unchanged, so nothing else would wake the
-    rule before the route exposes the new service.
+    Routing the notification through ``MODEL_RECONCILE_TOPIC`` keeps
+    ``ModelController`` as the single writer that updates additive ai-proxy
+    credentials and McpBridge upstreams before notifying route targets.
 
     UPDATED only: the subscription replays a CREATED event per existing
     instance at startup, and that burst needs no per-target fan-out --
@@ -994,15 +1138,10 @@ async def _notify_model_instance_endpoints(
     """
     if event.type != EventType.UPDATED or not _model_instance_runtime_changed(event):
         return
-    await notify_model_ai_proxy_change(session, {model.id})
-    await notify_model_route_target(
-        session=session,
-        model=model,
-        event=Event(
-            type=EventType.UPDATED,
-            data=model,
-            changed_fields={"instance_endpoints": (None, resolve_event_id(event))},
-        ),
+    await notify_model_ai_proxy_change(
+        session,
+        {model.id},
+        changed_fields={"instance_endpoints": (None, resolve_event_id(event))},
     )
 
 
@@ -1037,6 +1176,7 @@ class ModelInstanceController:
             )
         if instance_id is not None:
             await delete_cache_by_key(instance_service.get_by_id, instance_id)
+            _replica_drains.gone(instance_id)
 
     async def _reconcile(self, event: Event):
         """
@@ -1071,10 +1211,21 @@ class ModelInstanceController:
                     return
                 model_deleting = model.deleted_at is not None
 
+                initializing_early_return = (
+                    event.type != EventType.DELETED
+                    and model_instance.state == ModelInstanceStateEnum.INITIALIZING
+                    and model_instance_legacy_stop(model_instance) is None
+                )
                 if event.type == EventType.DELETED or (
                     _model_instance_runtime_changed(event)
                     and (
-                        has_model_instance_stop_barrier(model_instance)
+                        _replica_drain_changed(event)
+                        or (
+                            not initializing_early_return
+                            and _replica_address_changed(event)
+                        )
+                        or _replacement_router_failed(event, model)
+                        or has_model_instance_stop_barrier(model_instance)
                         or await requires_group_recovery_for_model(
                             session, model_instance, model
                         )
@@ -1087,15 +1238,13 @@ class ModelInstanceController:
                         copied_model = model.model_copy(deep=True)
                         asyncio.create_task(
                             event_bus.publish(
-                                Model.__name__.lower(),
+                                MODEL_RECONCILE_TOPIC,
                                 Event(type=EventType.UPDATED, data=copied_model),
                             )
                         )
-                if (
-                    event.type != EventType.DELETED
-                    and model_instance.state == ModelInstanceStateEnum.INITIALIZING
-                    and model_instance_legacy_stop(model_instance) is None
-                ):
+                if initializing_early_return:
+                    if not model_deleting and _instance_identity_changed(event):
+                        await notify_model_ai_proxy_change(session, {model.id})
                     await ensure_instance_model_file(session, model_instance)
                     return
 
@@ -1107,13 +1256,13 @@ class ModelInstanceController:
                     and "state" in (event.changed_fields or {})
                     and model_instance.state != ModelInstanceStateEnum.RUNNING
                 )
-                any_lora_route_deleted = False
+                lora_routes_changed = False
                 if should_cleanup_lora_routes:
-                    any_lora_route_deleted = await cleanup_orphan_lora_routes(
+                    lora_routes_changed = await cleanup_orphan_lora_routes(
                         session, model
                     )
 
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     # Committed on its own: the status pass may dial routers
                     # and ends its read transaction before doing so.
                     await session.commit()
@@ -1123,7 +1272,7 @@ class ModelInstanceController:
                 if model is None:
                     return
                 await _notify_model_instance_endpoints(session, model, event)
-                if any_lora_route_deleted:
+                if lora_routes_changed:
                     await revoke_model_access_cache(session=session)
         except Exception as e:
             logger.error(
@@ -2137,10 +2286,21 @@ class CacheServiceController:
 
 
 def _replica_sync_intent(model: Model) -> dict:
-    return model.model_dump(
+    intent = model.model_dump(
         include=(set(ModelBase.model_fields) - {'ready_replicas'})
         | {'deleted_at', 'restarting_since', 'pd_revision_state'}
     )
+    # A replica that makes room while a pass is under way must not be replaced
+    # by that pass.
+    intent['displaced'] = [
+        _displaced(model, role)
+        for role in [None, *(role.name for role in model.roles or [])]
+    ]
+    return intent
+
+
+def _displaced(model: Model, role: Optional[str] = None) -> int:
+    return displaced_replicas(model.autoscaling_policy, model.scaling_status, role)
 
 
 def _is_expired(obj: Any) -> bool:
@@ -2195,8 +2355,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     Two convergence rules live behind this one name, and the switch between
     them is `model.roles`:
 
-    - No roles: the pre-PD rule, `model.replicas` interchangeable instances.
-      `_sync_replicas_legacy` below is that code unchanged.
+    - No roles: `model.replicas` interchangeable instances, converged by
+      `_sync_replicas_legacy` below.
     - Roles: convergence is per role, because `Model.replicas` stops being a
       count and becomes a 0/1 deployment switch (the counts move to
       `roles[].replicas`). Running the legacy rule on a role-bearing model is
@@ -2212,60 +2372,33 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
     )
     if not fresh_model:
         return None
-    model = fresh_model
+    model, model_id = fresh_model, fresh_model.id
     intent = _replica_sync_intent(model)
 
     if model.deleted_at is not None:
-        await ModelService(session).delete(model)
-        return None
+        deleted = await ModelService(session).delete(model)
+        # Worker confirmations wake the controller; this covers a missed one, and
+        # a Worker that is lost while it owes one.
+        return None if deleted else _STOP_CONFIRMATION_RECHECK_SECONDS
 
-    instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    instances = await _settled_instances(session, model, intent)
+    if instances is None:
+        return 0
+    await note_refused_sleep(session, model, instances)
     if model.replicas == 0:
-        # Stopping a deployment retires disconnected ownership; live Workers
-        # still confirm teardown before their instance records are released.
-        await ModelInstanceService(session).batch_delete(
-            instances, retire_unreachable=True
-        )
-        return None
+        return await _stop_deployment(session, model, intent, instances)
     managed_draining = [
         instance
         for instance in instances
         if has_model_instance_stop_barrier(instance)
         and instance.draining_since is not None
+        and not is_replica_drain(model, instance, instances)
     ]
-    if model.restarting_since is not None and (
-        managed_draining
-        # An older save may have marked ordinary members for drain.
-        or (
-            model.pd_revision_state is not None
-            and instances
-            and all(instance.draining_since is not None for instance in instances)
-        )
-    ):
-        if any(
-            instance.draining_since is None
-            or (
-                get_model_instance_workloads(instance) is not None
-                and not instance.distributed_servers.stop_requested
-                and not model_instance_workloads_stopped(instance)
-            )
-            for instance in instances
-        ):
-            await ModelService(session).stop_instances(model, instances)
-            if not await _lock_replica_sync_intent(session, model, intent):
-                return 0
-        if all(
-            model_instance_workloads_stopped(instance)
-            for instance in instances
-            if has_model_instance_stop_barrier(instance)
-        ):
-            deleted = await _release_and_delete(
-                session, instances, require_all_stopped=True
-            )
-            return 0 if len(deleted) == len(instances) else 5
-        # Worker reports normally wake the controller. Periodically read
-        # the barrier again so a missed event cannot strand a restart.
-        return 5
+    restart_due = await _continue_restart(
+        session, model, intent, instances, managed_draining
+    )
+    if restart_due is not None:
+        return restart_due
     if managed_draining:
         if any(
             instance.group_id for instance in managed_draining
@@ -2284,7 +2417,8 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
             return 0
 
     if model.roles:
-        return await _sync_replicas_per_role(session, model)
+        due = await _sync_replicas_per_role(session, model)
+        return await _with_sleepers_due(session, model, model_id, due)
 
     # Turning disaggregation off leaves the group's members behind, and they
     # cannot simply be handed to the role-less rule. Two reasons, and either
@@ -2311,7 +2445,55 @@ async def sync_replicas(session: AsyncSession, model: Model) -> Optional[float]:
         await _release_and_delete(session, orphans)
         return None
 
-    return await _sync_replicas_legacy(session, model)
+    due = await _sync_replicas_legacy(session, model)
+    return await _with_sleepers_due(session, model, model_id, due)
+
+
+async def _continue_restart(
+    session: AsyncSession,
+    model: Model,
+    intent: dict,
+    instances: List[ModelInstance],
+    managed_draining: List[ModelInstance],
+) -> Optional[float]:
+    """Take a restart one step further; returns like `sync_replicas`.
+
+    None when the deployment is not restarting behind a stop barrier.
+    """
+    if model.restarting_since is None or not (
+        managed_draining
+        # An older save may have marked ordinary members for drain.
+        or (
+            model.pd_revision_state is not None
+            and instances
+            and all(instance.draining_since is not None for instance in instances)
+        )
+    ):
+        return None
+    if any(
+        instance.draining_since is None
+        or (
+            get_model_instance_workloads(instance) is not None
+            and not instance.distributed_servers.stop_requested
+            and not model_instance_workloads_stopped(instance)
+        )
+        for instance in instances
+    ):
+        await ModelService(session).stop_instances(model, instances)
+        if not await _lock_replica_sync_intent(session, model, intent):
+            return 0
+    if all(
+        model_instance_workloads_stopped(instance)
+        for instance in instances
+        if has_model_instance_stop_barrier(instance)
+    ):
+        deleted = await _release_and_delete(
+            session, instances, require_all_stopped=True
+        )
+        return 0 if len(deleted) == len(instances) else 5
+    # Worker reports normally wake the controller. Periodically read
+    # the barrier again so a missed event cannot strand a restart.
+    return 5
 
 
 async def _reap_managed_instances(
@@ -2341,21 +2523,35 @@ async def _reap_managed_instances(
 
 
 async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional[float]:
-    """Converge ordinary replicas with event-driven task cleanup."""
+    """Converge ordinary replicas with event-driven task cleanup.
+
+    Every instance that is not draining fills one place, whatever its state. A
+    failed one is being retried where it is and an unreachable one may still
+    come back, so replacing either would add an instance on every pass that
+    finds it unhealthy. A draining one never returns to service and fills none.
+
+    Places of replicas that made room for another deployment are not filled
+    until they are released (see `displaced_replicas`).
+    """
+    from gpustack.scheduler.evaluator import ordinary_replica_launch
 
     intent = _replica_sync_intent(model)
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
-    if len(instances) < model.replicas:
-        family = await resolve_backend_family_name(
-            session, get_backend(model), model.owner_principal_id
-        )
+    supply = sum(fills_place(instance) for instance in instances)
+    wanted = max(0, model.replicas - _displaced(model))
+    woken = await _wake_for(session, model, intent, instances, wanted - supply)
+    if woken is None:
+        return 0
+    supply += woken
+    if supply < wanted:
+        launch = await ordinary_replica_launch(session, model, cached=True)
         managed = (
-            family == BackendEnum.VLLM
+            launch.family == BackendEnum.VLLM
             and not manual_dp_enabled(model.env)
             and vllm_lb_mode(model.backend_parameters)
             in ("external", "multi_port_external", "hybrid")
-        ) or sglang_smg_mode(model, backend_family=family)
-        for _ in range(model.replicas - len(instances)):
+        ) or (launch.plan is not None and launch.plan.router is not None)
+        for _ in range(wanted - supply):
             if not await _lock_replica_sync_intent(session, model, intent):
                 return 0
             instance = ModelInstanceCreate(
@@ -2368,7 +2564,12 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 model_scope_model_id=model.model_scope_model_id,
                 model_scope_file_path=model.model_scope_file_path,
                 local_path=model.local_path,
-                state=ModelInstanceStateEnum.PENDING,
+                state=(
+                    ModelInstanceStateEnum.ERROR
+                    if launch.error
+                    else ModelInstanceStateEnum.PENDING
+                ),
+                state_message=launch.error,
                 cluster_id=model.cluster_id,
                 # Inherit the parent Model's tenant binding — the schema
                 # default of platform_principal_id() would otherwise
@@ -2379,14 +2580,23 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
                 backend_version=model.backend_version,
             )
 
+            if managed or launch.plan is not None:
+                instance.distributed_servers = DistributedServers(
+                    workloads=[] if managed else None,
+                    sglang_routing_plan=launch.plan,
+                )
             if managed:
-                instance.distributed_servers = DistributedServers(workloads=[])
                 instance.spec_digest = await model_spec_digest(session, model)
 
-            await ModelInstanceService(session).create(instance)
+            created = await ModelInstanceService(session).create(instance)
+            await _record_launch_spec(session, model, [created])
             logger.debug(f"Created model instance for model {model.name}")
 
-    elif len(instances) > model.replicas:
+    elif supply > model.replicas and model.autoscaling_policy is not None:
+        if not await _drain_surplus_replicas(session, model, intent):
+            return 0
+
+    elif supply > model.replicas:
         # Get instances for update lock, to avoid race condition with scheduler
         instances = await ModelInstance.all_by_field(
             session, "model_id", model.id, for_update=True
@@ -2406,7 +2616,7 @@ async def _sync_replicas_legacy(session: AsyncSession, model: Model) -> Optional
             if scale_down_instance_names:
                 logger.debug(f"Deleted model instances: {scale_down_instance_names}")
 
-    return _next_drain_due(instances)
+    return await _advance_replica_drains(session, model, intent)
 
 
 # Spec fields that must NOT enter a generation's digest. Everything else on
@@ -2433,6 +2643,8 @@ _DIGEST_EXCLUDED_SPEC_FIELDS = frozenset(
         "replicas",
         "ready_replicas",
         "scaling_schedule",
+        "autoscaling_policy",
+        "resource_pool_id",
         # Supervisor behaviour and routing, not container shape.
         "restart_on_error",
         "generic_proxy",
@@ -2579,12 +2791,108 @@ async def model_spec_digest(
     the key so a model rewritten mid-pass recomputes; it can only cost an
     extra computation, never return a stale one.
     """
-    memo: Dict[Any, str] = session.info.setdefault("model_spec_digests", {})
+    current, _ = await _spec_digests(session, model, backend_version)
+    return current
+
+
+async def matches_model_spec(
+    session: AsyncSession,
+    model: Model,
+    recorded: Optional[str],
+    backend_version: Optional[str] = _UNSET,
+) -> bool:
+    """Whether `recorded` is a digest of what `model` starts now.
+
+    Use this rather than comparing with `model_spec_digest`. Digests recorded by
+    Servers that told a feature that is off from one that is not set stay on
+    running members, and none of those members needs a restart for it.
+    """
+    current, former = await _spec_digests(session, model, backend_version)
+    return recorded == current or recorded in former
+
+
+async def _spec_digests(
+    session: AsyncSession, model: Model, backend_version: Optional[str]
+) -> Tuple[str, FrozenSet[str]]:
+    """The digest of `model`, and those it may have been recorded under."""
+    memo: Dict[Any, Tuple[str, FrozenSet[str]]] = session.info.setdefault(
+        "model_spec_digests", {}
+    )
     memo_key = (model.id, model.updated_at, backend_version)
     cached = memo.get(memo_key)
     if cached is not None:
         return cached
 
+    written = await _spec_payload(session, model, backend_version)
+    payload = {**written, **_switched_payload(written)}
+    current = _payload_digest(payload)
+    former = {
+        _payload_digest({**written, "roles": roles, **dict(zip(SWITCHED_FIELDS, own))})
+        for roles in (written["roles"], payload["roles"])
+        for own in product(
+            *(
+                (written[field], payload[field], *_former_spellings(field, payload))
+                for field in SWITCHED_FIELDS
+            )
+        )
+    }
+    memo[memo_key] = current, frozenset(former - {current})
+    return memo[memo_key]
+
+
+# How a deployment form writes a feature nobody has touched. A digest cannot be
+# read back, so members recorded with these are recognized by trying them.
+_UNTOUCHED_SPELLINGS: Dict[str, Tuple[Dict[str, Any], ...]] = {
+    "extended_kv_cache": ({"enabled": False, "mode": "local", "ram_ratio": 1.2},),
+    "speculative_config": (
+        {"enabled": False},
+        {
+            "enabled": False,
+            "num_draft_tokens": 4,
+            "ngram_min_match_length": 1,
+            "ngram_max_match_length": 10,
+        },
+    ),
+}
+
+
+def _former_spellings(
+    field: str, payload: Mapping[str, Any]
+) -> Tuple[Dict[str, Any], ...]:
+    return _UNTOUCHED_SPELLINGS[field] if payload[field] is None else ()
+
+
+def _switched_payload(written: Mapping[str, Any]) -> Dict[str, Any]:
+    """The part of a digest's payload that depends on features with a switch.
+
+    Equal for every way to write the same engine. What is not set stays out of
+    a role and None in the deployment, as in digests recorded without this.
+    """
+    roles = []
+    for role in written["roles"] or []:
+        role = dict(role)
+        for field in SWITCHED_FIELDS:
+            own = switched_role_settings(field, role.pop(field, None), written[field])
+            if own is not None:
+                role[field] = own
+        roles.append(role)
+    return {
+        "roles": roles or None,
+        **{
+            field: switched_settings(field, written[field]) for field in SWITCHED_FIELDS
+        },
+    }
+
+
+def _payload_digest(payload: Mapping[str, Any]) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return f"sha1:{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
+
+
+async def _spec_payload(
+    session: AsyncSession, model: Model, backend_version: Optional[str]
+) -> Dict[str, Any]:
+    """What a digest is made of, with every value as it is written."""
     payload: Dict[str, Any] = {}
     independent_backends = bool(model.roles) and all(
         role.backend for role in model.roles
@@ -2630,11 +2938,7 @@ async def model_spec_digest(
         payload[field] = value
 
     payload["_instance_types"] = await _instance_type_snapshots(session, model)
-
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    digest = f"sha1:{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
-    memo[memo_key] = digest
-    return digest
+    return payload
 
 
 async def model_members_stale(
@@ -2696,17 +3000,14 @@ async def model_members_stale(
     if not digested:
         return None
 
-    current = await model_spec_digest(session, model)
-    if all(i.spec_digest == current for i in digested):
-        return False
-
-    unpinned = await model_spec_digest(session, model, backend_version=None)
     recorded = model.backend_version
 
-    def is_current(instance: ModelInstance) -> bool:
-        if instance.spec_digest == current:
+    async def is_current(instance: ModelInstance) -> bool:
+        if await matches_model_spec(session, model, instance.spec_digest):
             return True
-        if instance.spec_digest != unpinned or recorded is None:
+        if recorded is None or not await matches_model_spec(
+            session, model, instance.spec_digest, backend_version=None
+        ):
             return False
         if instance.backend_version is not None:
             return instance.backend_version == recorded
@@ -2725,7 +3026,10 @@ async def model_members_stale(
             ModelInstanceStateEnum.ERROR,
         )
 
-    return not all(is_current(i) for i in digested)
+    for instance in digested:
+        if not await is_current(instance):
+            return True
+    return False
 
 
 def _generation_group_id(model: Model, digest: str) -> str:
@@ -2906,8 +3210,19 @@ async def _release_and_delete(
     return names
 
 
-async def _refresh_static_routers(session, model, generation, spec_moved):
-    """Replace static routers from the serialized per-model replica pass."""
+async def _refresh_static_routers(
+    session, model, generation, spec_moved, create_routers=None
+) -> Optional[float]:
+    """Replace static routers from the serialized per-model replica pass.
+
+    Args:
+        create_routers: Creates the given number of routers of the group with
+            the given startup peers. Given when the deployment lets a router
+            be replaced while it serves (see `hands_over_routers`).
+
+    Returns:
+        Seconds until a replacement needs another look, None when none does.
+    """
     from gpustack.schemas.pd_modes import PDRouterMembershipUpdateEnum
     from gpustack.server.pd.router_membership import (
         expected_router_peers,
@@ -2922,11 +3237,15 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
     if membership_policy(model) != PDRouterMembershipUpdateEnum.RESTART:
         return
     routers = pd_membership.router_instances(generation)
-    if not routers:
+    if not routers and (create_routers is None or not generation):
         return
     include_encoder = tracks_startup_encoder(model)
     snapshot = await expected_router_peers(
-        session, model, generation, routers[0].group_id, include_encoder=include_encoder
+        session,
+        model,
+        generation,
+        generation[0].group_id,
+        include_encoder=include_encoder,
     )
     changed = []
     for router in routers:
@@ -2935,6 +3254,10 @@ async def _refresh_static_routers(session, model, generation, spec_moved):
             model, snapshot, previous, include_encoder=include_encoder
         ):
             changed.append(router)
+    if create_routers is not None:
+        return await _hand_over_routers(
+            session, model, generation, changed, snapshot, create_routers
+        )
     if changed:
         logger.info(
             f"Rebuilding {len(changed)} router(s) of model {model.name} "
@@ -2971,7 +3294,8 @@ async def _form_model_group(
             )
     if not pending:
         return
-    await ModelInstanceService(session).batch_create(pending)
+    created = await ModelInstanceService(session).batch_create(pending)
+    await _record_launch_spec(session, model, created)
     # INFO rather than debug: a group forming is how a group also
     # re-forms. Nothing on the model row records that its members were
     # torn down and rebuilt elsewhere — not `stale`, which follows the
@@ -3154,7 +3478,7 @@ async def _sync_replicas_per_role(
     # passed is gone as far as the ratio is concerned, and leaving it in the
     # count for one more pass would make the role look satisfied and stop the
     # replacement that a re-scale-up is waiting for.
-    generation = await _reap_drained(session, generation)
+    generation = await _reap_fixed_drains(session, model, generation)
 
     # A generation the spec has moved past gets no new members.
     #
@@ -3193,16 +3517,29 @@ async def _sync_replicas_per_role(
         and await pd_revision_status(session, model) is not None
     )
 
+    # Its routers are replaced and reduced by `_hand_over_routers`.
+    handing_over = hands_over_routers(model, runtime_model)
     for role in runtime_model.roles:
-        if not await _lock_replica_sync_intent(session, model, intent):
-            return 0
         have = [i for i in generation if i.role == role.name]
-        if len(have) < role.replicas:
+        wanted = max(0, role.replicas - _displaced(model, role.name))
+        supply = await _role_supply(
+            session,
+            model,
+            intent,
+            have,
+            generation,
+            0 if spec_moved or pending_bound_plan else wanted,
+            handing_over,
+        )
+        if supply is None:
+            return 0
+        have = [i for i in have if not is_resting(i)]
+        if supply < wanted:
             if spec_moved or pending_bound_plan:
                 logger.info(
                     "Waiting for a reviewed or applied plan before replacing %s "
                     "%s member(s) of model %s in group %s.",
-                    role.replicas - len(have),
+                    wanted - supply,
                     role.name,
                     model.name,
                     group_id,
@@ -3220,31 +3557,63 @@ async def _sync_replicas_per_role(
                     backend_families=backend_families,
                     **binding,
                 )
-                for _ in range(role.replicas - len(have))
+                for _ in range(wanted - supply)
             ]
             from gpustack.server.pd.router_membership import seed_router_peer_snapshots
 
             await seed_router_peer_snapshots(
                 session, runtime_model, generation, group_id, pending
             )
-            await ModelInstanceService(session).batch_create(pending)
+            created = await ModelInstanceService(session).batch_create(pending)
+            await _record_launch_spec(session, model, created)
             logger.debug(
                 f"Created {len(pending)} {role.name} instance(s) for "
                 f"model {model.name} in group {group_id}"
             )
-        elif len(have) > role.replicas and not pending_bound_plan:
-            draining = {"expected_intent": intent} if revision_id is not None else {}
-            if not await _scale_down_role(
-                session, runtime_model, role, have, generation, **draining
+        elif (
+            len(have) > role.replicas
+            and not pending_bound_plan
+            and not (role.name == "router" and handing_over)
+        ):
+            if not await _remove_role_surplus(
+                session,
+                model,
+                runtime_model,
+                role,
+                have,
+                generation,
+                intent=intent,
+                bound=revision_id is not None,
             ):
                 return 0
 
     if not await _lock_replica_sync_intent(session, model, intent):
         return 0
-    await _refresh_static_routers(
-        session, runtime_model, generation, spec_moved or pending_bound_plan
+
+    handover_due = await _refresh_static_routers(
+        session,
+        runtime_model,
+        generation,
+        spec_moved or pending_bound_plan,
+        (
+            _router_creator(
+                session,
+                model,
+                runtime_model,
+                group_id,
+                generation_digest,
+                backend_families,
+                binding,
+            )
+            if handing_over
+            else None
+        ),
     )
-    return _next_drain_due(generation)
+    drain_due = await _advance_replica_drains(
+        session, model, intent, handing_over=handing_over
+    )
+    due = [seconds for seconds in (handover_due, drain_due) if seconds is not None]
+    return min(due) if due else None
 
 
 def _next_drain_due(instances: List[ModelInstance]) -> Optional[float]:
@@ -3536,6 +3905,33 @@ async def distribute_models_to_user(
         await asyncio.gather(*tasks)
 
 
+def _lora_model_files_complete(
+    instance: ModelInstance,
+    model: Optional[Model],
+    existing: Sequence[ModelFile],
+    primary_files: Sequence[ModelFile],
+    worker_ids: Sequence[int],
+) -> bool:
+    """Return True when every valid configured LoRA has a linked file on every required worker."""
+    entries = normalized_lora_list(model) if model else []
+    if not entries:
+        return True
+    lora_files = [file for file in existing if file.is_lora]
+    for entry in entries:
+        try:
+            lora_src = _instance_lora_source(entry, instance, primary_files)
+        except ValueError:
+            continue
+        matched_worker_ids = {
+            file.worker_id
+            for file in lora_files
+            if file.model_source_index == lora_src.model_source_index
+        }
+        if not all(wid in matched_worker_ids for wid in worker_ids):
+            return False
+    return True
+
+
 def _instance_model_files_complete(
     instance: ModelInstance, model: Optional[Model]
 ) -> bool:
@@ -3545,11 +3941,12 @@ def _instance_model_files_complete(
         return False
 
     existing = instance.model_files or []
-    # Re-enter acquisition to retry failed downloads and repair self-marked
-    # local base files, even when the instance already links every file.
+    # Re-enter acquisition to retry failed downloads, repair self-marked local
+    # base files, or drop files that do not belong to the instance's cluster.
     if any(
         file.state == ModelFileStateEnum.ERROR
         or _is_self_marked_local_base(file, instance)
+        or not _model_file_matches_instance_cluster(instance, file)
         for file in existing
     ):
         return False
@@ -3561,15 +3958,19 @@ def _instance_model_files_complete(
     if not all(wid in primary_worker_ids for wid in worker_ids):
         return False
 
-    # LoRA files: each LoRA entry × each worker should have a file
-    expected_lora_count = len(normalized_lora_list(model)) if model else 0
-    if len(existing) - len(primary_files) < expected_lora_count * len(worker_ids):
+    if not _lora_model_files_complete(
+        instance, model, existing, primary_files, worker_ids
+    ):
         return False
 
     # Draft model files
     if instance.draft_model_source:
         draft_files = instance.draft_model_files or []
-        if any(f.state == ModelFileStateEnum.ERROR for f in draft_files):
+        if any(
+            f.state == ModelFileStateEnum.ERROR
+            or not _model_file_matches_instance_cluster(instance, f)
+            for f in draft_files
+        ):
             return False
         draft_worker_ids = {f.worker_id for f in draft_files}
         if not all(wid in draft_worker_ids for wid in worker_ids):
@@ -3595,6 +3996,81 @@ async def _link_instance_primary_model_files(
                     model_instance_id=instance_id, model_file_id=f.id
                 )
             )
+
+
+async def _prune_invalid_instance_file_links(
+    session: AsyncSession, instance: ModelInstance
+) -> bool:
+    """Remove instance-to-file link rows whose ModelFile is outside the instance's cluster.
+
+    Also clears persisted resolved paths if they are not backed by the remaining
+    valid files and updates the in-memory relationship collections without
+    triggering duplicate ORM link deletes. Returns True if any links were pruned.
+    """
+    pruned = False
+    existing_primary = list(instance.model_files or [])
+    invalid_primary_ids = [
+        f.id
+        for f in existing_primary
+        if f.id is not None and not _model_file_matches_instance_cluster(instance, f)
+    ]
+    if invalid_primary_ids:
+        await session.exec(
+            delete(ModelInstanceModelFileLink).where(
+                ModelInstanceModelFileLink.model_instance_id == instance.id,
+                ModelInstanceModelFileLink.model_file_id.in_(invalid_primary_ids),
+            )
+        )
+        valid_primary = [
+            f
+            for f in existing_primary
+            if _model_file_matches_instance_cluster(instance, f)
+        ]
+        set_committed_value(instance, "model_files", valid_primary)
+        valid_primary_paths = {
+            path
+            for f in valid_primary
+            if _is_primary_instance_model_file(f, instance)
+            for path in f.resolved_paths or []
+            if path and not is_mmproj_file(path)
+        }
+        if instance.resolved_path and instance.resolved_path not in valid_primary_paths:
+            instance.resolved_path = None
+        pruned = True
+
+    existing_draft = list(instance.draft_model_files or [])
+    invalid_draft_ids = [
+        f.id
+        for f in existing_draft
+        if f.id is not None and not _model_file_matches_instance_cluster(instance, f)
+    ]
+    if invalid_draft_ids:
+        await session.exec(
+            delete(ModelInstanceDraftModelFileLink).where(
+                ModelInstanceDraftModelFileLink.model_instance_id == instance.id,
+                ModelInstanceDraftModelFileLink.model_file_id.in_(invalid_draft_ids),
+            )
+        )
+        valid_draft = [
+            f
+            for f in existing_draft
+            if _model_file_matches_instance_cluster(instance, f)
+        ]
+        set_committed_value(instance, "draft_model_files", valid_draft)
+        valid_draft_paths = {
+            path
+            for f in valid_draft
+            for path in f.resolved_paths or []
+            if path and not is_mmproj_file(path)
+        }
+        if (
+            instance.draft_model_resolved_path
+            and instance.draft_model_resolved_path not in valid_draft_paths
+        ):
+            instance.draft_model_resolved_path = None
+        pruned = True
+
+    return pruned
 
 
 async def _link_instance_draft_model_files(
@@ -3724,6 +4200,7 @@ async def get_or_create_lora_model_files_for_instance(
             _lora_file_matches_base_model(file, instance, primary_files)
             for file in existing_list
             if file.worker_id in worker_ids
+            and _model_file_matches_instance_cluster(instance, file)
         ):
             logger.warning(
                 "Skip LoRA %r for instance %s: resolves to the base model path",
@@ -3732,7 +4209,24 @@ async def get_or_create_lora_model_files_for_instance(
             )
             continue
         for worker_id in worker_ids:
-            file = next((f for f in existing_list if f.worker_id == worker_id), None)
+            if not _worker_matches_instance_cluster(instance, worker_scopes, worker_id):
+                logger.warning(
+                    "Skipping LoRA model file for instance %s on worker %s: "
+                    "worker is missing or outside cluster %s",
+                    instance.name,
+                    worker_id,
+                    instance.cluster_id,
+                )
+                continue
+            file = next(
+                (
+                    f
+                    for f in existing_list
+                    if f.worker_id == worker_id
+                    and _model_file_matches_instance_cluster(instance, f)
+                ),
+                None,
+            )
             if file:
                 if not file.is_lora or file.base_model != base_desc:
                     file.is_lora = True
@@ -3764,7 +4258,104 @@ async def get_or_create_lora_model_files_for_instance(
     return out
 
 
-async def ensure_instance_model_file(session: AsyncSession, instance: ModelInstance):
+async def _required_workers_match_instance_cluster(
+    session: AsyncSession,
+    instance: ModelInstance,
+    *,
+    tokenizer_only: bool,
+) -> bool:
+    """Return True only when every required download worker is active in ``instance.cluster_id``."""
+    required_worker_ids = (
+        [instance.worker_id]
+        if tokenizer_only and instance.worker_id is not None
+        else _get_worker_ids_for_file_download(instance)
+    )
+    if (
+        instance.cluster_id is None
+        or instance.worker_id is None
+        or not required_worker_ids
+    ):
+        logger.warning(
+            "Aborting model file synchronization for instance %s: "
+            "assigned workers %s are missing or outside cluster %s",
+            instance.name,
+            required_worker_ids,
+            instance.cluster_id,
+        )
+        return False
+    required_worker_scopes = await _get_worker_tenant_scopes(
+        session, required_worker_ids
+    )
+    if any(
+        not _worker_matches_instance_cluster(instance, required_worker_scopes, wid)
+        for wid in required_worker_ids
+    ):
+        logger.warning(
+            "Aborting model file synchronization for instance %s: "
+            "assigned workers %s are missing or outside cluster %s",
+            instance.name,
+            required_worker_ids,
+            instance.cluster_id,
+        )
+        return False
+    return True
+
+
+async def _reset_errored_model_files(
+    session: AsyncSession,
+    files: Sequence[ModelFile],
+) -> List[str]:
+    retry_model_files: List[str] = []
+    for model_file in files:
+        if model_file.state == ModelFileStateEnum.ERROR:
+            retry_model_files.append(model_file.readable_source)
+            model_file.state = ModelFileStateEnum.DOWNLOADING
+            model_file.download_progress = 0
+            model_file.state_message = ""
+            await model_file.update(session, auto_commit=False)
+    return retry_model_files
+
+
+async def _prepare_instance_file_profile(
+    session: AsyncSession,
+    instance: ModelInstance,
+    worker: Optional[Worker],
+) -> Tuple[Optional[Model], Optional[bool]]:
+    """Validate worker cluster membership and handle PD direct-start roles.
+
+    Returns ``(model, tokenizer_only)`` when file acquisition should proceed,
+    or ``(None, None)`` when aborted or promoted directly to STARTING.
+    """
+    if not await _required_workers_match_instance_cluster(
+        session, instance, tokenizer_only=True
+    ):
+        return None, None
+
+    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
+        instance.state = ModelInstanceStateEnum.STARTING
+        await ModelInstanceService(session).update(instance)
+        return None, None
+
+    model = await Model.one_by_id(session, instance.model_id)
+    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    if tokenizer_only is None:
+        return None, None
+
+    if not tokenizer_only and len(_get_worker_ids_for_file_download(instance)) > 1:
+        if not await _required_workers_match_instance_cluster(
+            session, instance, tokenizer_only=False
+        ):
+            return None, None
+
+    return model, tokenizer_only
+
+
+async def ensure_instance_model_file(
+    session: AsyncSession,
+    instance: ModelInstance,
+    *,
+    force_acquire: bool = False,
+):
     """
     Synchronize the model file of the model instance.
     """
@@ -3800,23 +4391,22 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     ):
         return
 
-    if instance.role == "kv-conductor" and instance.pd_revision_id is not None:
-        instance.state = ModelInstanceStateEnum.STARTING
-        await ModelInstanceService(session).update(instance)
-        return
-
-    model = await Model.one_by_id(session, instance.model_id)
-    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    model, tokenizer_only = await _prepare_instance_file_profile(
+        session, instance, worker
+    )
     if tokenizer_only is None:
         return
 
     # Early-return: skip expensive get_or_create queries when all files are ready
-    if not tokenizer_only and _instance_model_files_complete(instance, model):
+    if (
+        not force_acquire
+        and not tokenizer_only
+        and _instance_model_files_complete(instance, model)
+    ):
         all_files = list(instance.model_files) + list(instance.draft_model_files)
         await sync_instance_files_state(session, instance, all_files)
         return
 
-    retry_model_files = []
     if tokenizer_only:
         model_files = await get_or_create_model_files_for_instance(
             session, instance, tokenizer_only=True
@@ -3840,20 +4430,15 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
             session, instance, model, model_files
         )
 
-    for model_file in model_files + draft_model_files + lora_model_files:
-        if model_file.state == ModelFileStateEnum.ERROR:
-            # Retry the download
-            retry_model_files.append(model_file.readable_source)
-
-            model_file.state = ModelFileStateEnum.DOWNLOADING
-            model_file.download_progress = 0
-            model_file.state_message = ""
-            await model_file.update(session, auto_commit=False)
+    retry_model_files = await _reset_errored_model_files(
+        session, model_files + draft_model_files + lora_model_files
+    )
 
     await _link_instance_primary_model_files(
         session, instance.id, model_files + lora_model_files
     )
     await _link_instance_draft_model_files(session, instance.id, draft_model_files)
+    await _prune_invalid_instance_file_links(session, instance)
     # Commit file creation, retry resets, and instance <--> file links in one
     # transaction.  ModelFile events are published by the after_commit hook,
     # so ModelFileController._reconcile will only see these files after the
@@ -3979,6 +4564,15 @@ async def get_or_create_model_files_for_instance(
     worker_scopes = await _get_worker_tenant_scopes(session, missing_worker_ids)
     # Create model files for the missing worker IDs.
     for worker_id in missing_worker_ids:
+        if not _worker_matches_instance_cluster(instance, worker_scopes, worker_id):
+            logger.warning(
+                "Skipping model file creation for instance %s on worker %s: "
+                "worker is missing or outside cluster %s",
+                instance.name,
+                worker_id,
+                instance.cluster_id,
+            )
+            continue
         cluster_id, owner_principal_id = worker_scopes.get(worker_id, (None, None))
         model_file = ModelFile(
             source=model_source.source,
@@ -4039,13 +4633,17 @@ async def get_model_files_for_instance(
             model_file
             for model_file in model_files
             if model_file.worker_id == worker_id
+            and _model_file_matches_instance_cluster(instance, model_file)
         ]
 
     model_files = await ModelFileService(session).get_by_source_index(
         model_source.model_source_index
     )
     model_files = [
-        model_file for model_file in model_files if model_file.worker_id in worker_ids
+        model_file
+        for model_file in model_files
+        if model_file.worker_id in worker_ids
+        and _model_file_matches_instance_cluster(instance, model_file)
     ]
 
     if model_source.source == SourceEnum.LOCAL_PATH and model_source.local_path:
@@ -4057,6 +4655,7 @@ async def get_model_files_for_instance(
             model_file
             for model_file in local_path_model_files
             if model_file.worker_id in worker_ids
+            and _model_file_matches_instance_cluster(instance, model_file)
         ]
         existing_worker_ids = {mf.worker_id for mf in model_files}
         additional_files = [
@@ -4256,6 +4855,8 @@ def derive_route_target_state(
         return (
             TargetStateEnum.ACTIVE
             if is_model_servable(model)
+            # A backup is asked because something failed, and has to be ready.
+            or (cold_start.covers(model) and not target.fallback_status_codes)
             else TargetStateEnum.UNAVAILABLE
         )
     return TargetStateEnum.UNAVAILABLE
@@ -4499,7 +5100,17 @@ async def _gather_unmet(
         return False
 
     cluster = await Cluster.one_by_id(session, model.cluster_id)
-    workers = await Worker.all_by_field(session, "cluster_id", model.cluster_id)
+    if session_dialect_name(session) is not None:
+        from gpustack.scheduler.scheduler import _load_topology_workers
+
+        light_workers = await Worker.all_by_fields(
+            session,
+            fields={"cluster_id": model.cluster_id},
+            options=[defer(Worker.status)],
+        )
+        workers = await _load_topology_workers(session, light_workers, {})
+    else:
+        workers = await Worker.all_by_field(session, "cluster_id", model.cluster_id)
     try:
         view = build_view(getattr(cluster, "topology", None), workers)
     except Exception:
@@ -5042,15 +5653,38 @@ def derive_model_state(
     return ModelStateEnum.RUNNING, None
 
 
+def _validated_dial_target(
+    host: Optional[str],
+    proxy: Optional[str],
+    token: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    if not host:
+        return None, None, None
+    try:
+        validate_host_address(
+            host,
+            field_name="worker address",
+            block_metadata=True,
+            block_private=False,
+            block_loopback=True,
+            block_unspecified=True,
+            block_multicast=True,
+        )
+    except URLSecurityError:
+        logger.warning("Refusing to dial disallowed router host: %r", host)
+        return None, None, None
+    return host, proxy, token
+
+
 def _dial_for_worker(
     worker: Optional[Worker], fallback: Optional[str]
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if worker is None:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     proxy = worker.get_proxy_address()
     if proxy:
-        return fallback, proxy, worker.token
-    return worker.get_dial_address() or fallback, None, None
+        return _validated_dial_target(fallback, proxy, worker.token)
+    return _validated_dial_target(worker.get_dial_address() or fallback, None, None)
 
 
 async def _load_workers_by_id(
@@ -5106,7 +5740,7 @@ async def _router_dial(
     """
     fallback = router_instance.worker_ip
     if not router_instance.worker_id:
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     if workers_by_id is not None:
         return _dial_for_worker(workers_by_id.get(router_instance.worker_id), fallback)
     try:
@@ -5117,12 +5751,12 @@ async def _router_dial(
             router_instance.worker_id,
             e,
         )
-        return fallback, None, None
+        return _validated_dial_target(fallback, None, None)
     return _dial_for_worker(worker, fallback)
 
 
 async def _record_static_router_membership(
-    session, model, instances, encoder_reason=None
+    session, model, instances, encoder_reason=None, *, policy_model=None
 ):
     """Keep stale startup metadata out of the deployment's RUNNING state."""
     from gpustack.server.pd.router_membership import (
@@ -5139,6 +5773,18 @@ async def _record_static_router_membership(
     ok = bool(routers)
     worker_ips = await router_worker_ips(session, model.cluster_id) if routers else {}
     include_encoder = tracks_startup_encoder(model)
+    owner_model = policy_model if policy_model is not None else model
+    handover = hands_over_routers(owner_model, model)
+    live_peers = (
+        {
+            (i.id, i.restart_count or 0)
+            for i in instances
+            if i.state == ModelInstanceStateEnum.RUNNING and i.deleted_at is None
+        }
+        if handover
+        else set()
+    )
+    stale: Optional[bool] = None
     for router in routers:
         snapshot = await expected_router_peers(
             session,
@@ -5159,9 +5805,23 @@ async def _record_static_router_membership(
             ):
                 # The existing peers still serve while pure scale-out waits.
                 continue
+            if stale is None:
+                stale = bool(await model_members_stale(session, model, instances))
+            if (
+                handover
+                and previous
+                and not stale
+                and all(
+                    (peer.get("id"), peer.get("restart_count", 0)) in live_peers
+                    for peer in previous
+                )
+            ):
+                # With allow_router_restart enabled, this router keeps serving
+                # its still-running (or draining) peers while its successor starts.
+                continue
             ok = False
             reason = MEMBERSHIP_REFRESH_REASON
-            if await model_members_stale(session, model, instances):
+            if stale:
                 reason = (
                     "router membership changed; stop the deployment, wait for "
                     "all instances to be removed, then start it to apply configuration"
@@ -5201,7 +5861,11 @@ def _with_encoder_wait(
 
 
 async def _reconcile_router_membership(
-    session: AsyncSession, model: Model, instances: List[ModelInstance]
+    session: AsyncSession,
+    model: Model,
+    instances: List[ModelInstance],
+    *,
+    policy_model: Optional[Model] = None,
 ) -> None:
     """Tell every running router of this group who its members are.
 
@@ -5269,7 +5933,11 @@ async def _reconcile_router_membership(
     policy = membership_policy(model)
     if policy == PDRouterMembershipUpdateEnum.RESTART:
         await _record_static_router_membership(
-            session, model, instances, encoder_reason=encoder_reason
+            session,
+            model,
+            instances,
+            encoder_reason=encoder_reason,
+            policy_model=policy_model,
         )
         return
     if policy == PDRouterMembershipUpdateEnum.MANUAL:
@@ -5662,11 +6330,13 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         if instance.role and draining:
             draining_by_role[instance.role] = draining_by_role.get(instance.role, 0) + 1
         if instance.state == ModelInstanceStateEnum.RUNNING:
-            # The model-level count keeps its pre-PD meaning — a plain count of
-            # RUNNING instances, router and draining members included — because
-            # `model_running_instances` publishes it and `derive_model_state`
-            # reads it for role-less models.
-            ready_replicas += 1
+            # For a group the model-level count is a plain count of RUNNING
+            # instances, router and draining members included:
+            # `model_running_instances` publishes it. For a role-less model
+            # `derive_model_state` reads it as servability, and a draining
+            # replica receives no requests.
+            if instance.role or not draining:
+                ready_replicas += 1
             # The per-role one does not: a draining member left the router's
             # member list when its window opened, so it is running without
             # being reachable. Counting it as ready is what made a role scaled
@@ -5729,7 +6399,9 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     else:
         if runtime_model.disaggregation is not None:
             await session.commit()
-        await _reconcile_router_membership(session, runtime_model, instances)
+        await _reconcile_router_membership(
+            session, runtime_model, instances, policy_model=model
+        )
 
     # The one failure a restart can fix, and only after it has persisted.
     #
@@ -5821,6 +6493,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
     pending_stop = any(
         has_model_instance_stop_barrier(instance)
         and instance.draining_since is not None
+        and not is_replica_drain(model, instance, instances)
         for instance in instances
     )
     if not pending_stop and (model.replicas == 0 or state == ModelStateEnum.RUNNING):
@@ -5943,11 +6616,16 @@ def model_served_names(model: Model) -> Set[str]:
     return names
 
 
+_AI_PROXY_DIGEST_SECONDS = 300
+
+
 async def sync_model_ai_proxy(
     cfg: Config,
     session: AsyncSession,
     extensions_api: ExtensionsHigressIoV1Api,
     model_id: int,
+    synced_cache: Optional[Dict[int, str]] = None,
+    preserve_existing_services: bool = False,
 ) -> None:
     """Reconcile ONE deployment's ai-proxy entry.
 
@@ -6027,6 +6705,28 @@ async def sync_model_ai_proxy(
     expected_providers, expected_match_rules = mcp_handler.model_ai_proxy_plugin_spec(
         groups=[group] if group is not None else [],
     )
+    is_gone = model is None or model.deleted_at is not None
+    digest: Optional[str] = None
+    if synced_cache is not None:
+        digest = json.dumps(
+            {
+                # Someone else may change the plugin as well, so a write is only
+                # relied on for a while.
+                "period": int(time.monotonic() // _AI_PROXY_DIGEST_SECONDS),
+                "providers": expected_providers,
+                "rules": [
+                    r.model_dump(exclude_none=True) if hasattr(r, "model_dump") else r
+                    for r in expected_match_rules
+                ],
+            },
+            sort_keys=True,
+        )
+        if synced_cache.get(model_id) == digest:
+            if is_gone:
+                synced_cache.pop(model_id)
+            return
+        # What the gateway holds is unknown until the write went through.
+        synced_cache.pop(model_id, None)
     await mcp_handler.ensure_wasm_plugin(
         api=extensions_api,
         name=mcp_handler.gpustack_ai_proxy_name,
@@ -6037,8 +6737,15 @@ async def sync_model_ai_proxy(
             expected_match_rules=expected_match_rules,
             owned_provider_ids=owned_provider_ids,
             cfg=cfg,
+            preserve_existing_services=preserve_existing_services,
         ),
     )
+    # Nothing is remembered of a deployment that is gone: its id could come back
+    # with a restored database, and the entries would pile up. Additive passes
+    # also leave the cache unset because they may preserve retired services that
+    # the exact pass afterwards still needs to prune.
+    if digest is not None and not is_gone and not preserve_existing_services:
+        synced_cache[model_id] = digest
 
 
 async def sync_gateway(
@@ -6049,6 +6756,7 @@ async def sync_gateway(
     networking_api: k8s_client.NetworkingV1Api,
     extensions_api: ExtensionsHigressIoV1Api,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
+    schedule_reconcile: Optional[Callable[[int, float], None]] = None,
 ):
     event_type = event.type
     model_route_from_db = await ModelRoute.one_by_id(
@@ -6082,6 +6790,23 @@ async def sync_gateway(
         getattr(route_owner, "id", None) == platform_principal_id(),
     )
     ingress_name = mcp_handler.model_route_ingress_name(model_route.id)
+    # The backups count too: the LB rule may pick one that the ingress leaves out.
+    retry_elsewhere = cold_start.may_ask_another_server(
+        cfg, destinations + fallback_destinations
+    )
+    if destinations and event_type != EventType.DELETED:
+        # The ingress is what makes the gateway build a replica's cluster;
+        # it has to name a new replica before the LB rule written below can.
+        from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
+
+        await mcp_handler.add_model_ingress_destinations(
+            ingress_name=ingress_name,
+            namespace=cfg.get_namespace(),
+            destinations=destinations,
+            networking_api=networking_api,
+            only_if=partial(route_lb_enabled, cfg, session, model_route),
+            retry_elsewhere=retry_elsewhere,
+        )
     # One collector across every route plugin: the flush after dispatch turns
     # all their declarations into a single read-modify-write per shared CR.
     # The mapper's fallback rules and the fallback ingress/filter are the
@@ -6105,6 +6830,7 @@ async def sync_gateway(
         networking_api=networking_api,
         included_generic_route=False,
         included_proxy_route=model_route.generic_proxy,
+        retry_elsewhere=retry_elsewhere,
     )
     # Order by direction: when the ingress is going away (route deleted, or
     # no usable destination left), remove it BEFORE the plugins strip the LB
@@ -6131,6 +6857,7 @@ async def sync_gateway(
             effective_name=effective_name,
             fallback_destinations=fallback_destinations,
             destinations=destinations,
+            schedule_reconcile=schedule_reconcile,
         )
     )
     if not ingress_teardown:
@@ -6190,6 +6917,9 @@ async def calculate_destinations(
         Tuple[int, int, mcp_handler.DestinationTupleList]
     ] = []
     targets = await ModelRouteTarget.all_by_field(session, "route_id", model_route.id)
+    if await cold_start.withholds_route(session, targets):
+        return [], []
+    rendered: List[Tuple[ModelRouteTarget, mcp_handler.DestinationTupleList]] = []
     for target in targets:
         if target.state != TargetStateEnum.ACTIVE:
             continue
@@ -6210,10 +6940,14 @@ async def calculate_destinations(
         if to_extend is None or len(to_extend) == 0:
             # no valid destination found
             continue
-        is_fallback_target = (
-            target.fallback_status_codes is not None
-            and len(target.fallback_status_codes) > 0
-        )
+        rendered.append((target, to_extend))
+    main = [item for item in rendered if not item[0].fallback_status_codes]
+    chosen = cold_start.choose_targets(main)
+    for item in rendered:
+        target, to_extend = item
+        is_fallback_target = bool(target.fallback_status_codes)
+        if not is_fallback_target and item not in chosen:
+            continue
         count = sum([count for count, _, _ in to_extend])
         # A fallback target is the fallback tier, not a share of normal
         # traffic. Its registries belong to the fallback ingress only: the
@@ -6291,12 +7025,21 @@ async def provider_destinations(
 async def _load_model_destination_inputs(
     session: AsyncSession,
     model: Model,
+    *,
+    include_draining: bool = False,
     running_only: bool = True,
 ) -> Tuple[
     Optional[mcp_handler.McpBridgeRegistry],
     List[ModelInstance],
     Dict[int, Worker],
 ]:
+    """The inputs a deployment's gateway destinations are built from.
+
+    ``running_only=False`` also returns replicas that have an address but are
+    not RUNNING (starting, asleep, unreachable): the ones a route may name
+    next. Managed replicas publish their endpoints only once
+    RUNNING either way (see ``model_instance_endpoints``).
+    """
     cluster_registry = await get_cluster_registry(session, model.cluster_id)
     if cluster_registry is not None:
         return cluster_registry, [], {}
@@ -6314,16 +7057,27 @@ async def _load_model_destination_inputs(
         and (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
         and (
             get_model_instance_workloads(instance) is not None
-            or (instance.worker_ip and instance.port is not None)
+            or (
+                instance.worker_ip and instance.port is not None
+                if running_only
+                else (
+                    instance.worker_id is not None
+                    or bool(instance.worker_ip)
+                    or bool(instance.worker_advertise_address)
+                )
+            )
         )
     ]
-    # Same narrowing as the registry side in `_ensure_model_mcp_bridge`. The
-    # registry decides which addresses *exist* as upstreams; this annotation
-    # decides how traffic is *split* across them, and a weight naming a member
-    # the registry never registered is what Envoy hangs on. Measured: a 1P1D
-    # group got `34% router / 33% prefill / 33% decode`, the router answered
-    # correctly and the other two thirds of requests never returned.
-    instances = _gateway_registrable_instances(model, instances)
+    # Same narrowing as the registry side in `_ensure_model_mcp_bridge` for
+    # live routing. For ai-proxy (`running_only=False`), keep all servable
+    # instances — including draining ones — until deleted so upstream
+    # credentials outlive every in-flight or transitioning route reference.
+    if running_only:
+        instances = _gateway_registrable_instances(
+            model, instances, include_draining=include_draining
+        )
+    else:
+        instances = servable_instances(model, instances)
     worker_ids = [
         worker_id for instance in instances for worker_id in member_worker_ids(instance)
     ]
@@ -6335,6 +7089,7 @@ async def _load_model_destination_inputs(
                 "deleted_at": None,
             },
             extra_conditions=[Worker.id.in_(worker_ids)],
+            options=[defer(Worker.status)],
         )
         if worker_ids
         else []
@@ -6347,25 +7102,28 @@ async def calculate_model_ai_proxy_services(
     model: Model,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
-    deployment's upstream credentials, including starting or recovering
-    instances that already have a resolvable registry and RUNNING instances on
-    TUNNEL workers whose tunnel address is not yet populated.
+    deployment's upstream credentials, including instances on maintenance or
+    disconnected TUNNEL workers, draining instances until deleted, and
+    starting or initializing instances as soon as their worker identity is set.
+
+    The gateway applies this rule, the replica's upstream and the route that
+    picks it as separate pieces of configuration, in no fixed order. Were the
+    credential added only when the replica turns RUNNING -- the moment the
+    route starts to name it -- or stripped during transient outages, a request
+    could reach the replica carrying the caller's own key, and the Worker or
+    tunnel proxy would answer 401/403.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
-        session, model, running_only=False
+        session, model, include_draining=True, running_only=False
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}
-    destinations = mcp_handler.model_instances_registry_list(
+    service_names = mcp_handler.model_instances_ai_proxy_service_names(
         instances,
         workers,
-        downstream_model_name=model.name,
     )
-    service_names = {registry.get_service_name() for _, _, registry in destinations}
-    service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
-    service_names.update(
-        mcp_handler.prospective_model_instance_service_names(instances, workers)
-    )
+    if cold_start.prepares(model):
+        service_names.add(cold_start.entry_registry(model.id).get_service_name())
     return service_names
 
 
@@ -6380,6 +7138,8 @@ async def calculate_model_destinations(
     LoRA module name reach vLLM intact.
     """
     downstream_model_name = overridden_model_name or model.name
+    if cold_start.covers(model):
+        return [(1, downstream_model_name, cold_start.entry_registry(model.id))]
     # The model name rides the destination tuple and is expressed on the
     # mapper/lb CR (candidate.modelName, modelMappers) — never as a
     # distinct service name. Every name a deployment serves, LoRA
@@ -6398,35 +7158,225 @@ async def calculate_model_destinations(
     )
 
 
+WORKER_UNREACHABLE_MESSAGE = "Worker is unreachable from the server"
+# A replica on its way to RUNNING, whose progress only its Worker reports.
+_COMING_UP_STATES = (
+    ModelInstanceStateEnum.SCHEDULED,
+    ModelInstanceStateEnum.INITIALIZING,
+    ModelInstanceStateEnum.DOWNLOADING,
+    ModelInstanceStateEnum.STARTING,
+)
+
+
+async def _worker_still_unreachable(session, worker: Worker) -> bool:
+    """False only when the Worker an unreachable event names is back.
+
+    Each instance update commits and releases the row, so it is read again
+    before every write. A row that is gone or moved leaves the event to apply.
+    """
+    current = await Worker.one_by_id(session, worker.id, for_update=True, refresh=True)
+    if not isinstance(current, Worker) or current.deleted_at is not None:
+        return True
+    return current.unreachable or current.state in (
+        WorkerStateEnum.UNREACHABLE,
+        WorkerStateEnum.NOT_READY,
+    )
+
+
 class WorkerController:
+    _PARENT_NOTIFY_DEBOUNCE_SECONDS = 1.0
+    _PARENT_NOTIFY_MAX_RETRIES = 3
+
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
+        self._parent_notify_debounce_seconds = self._PARENT_NOTIFY_DEBOUNCE_SECONDS
+        self._pending_pool_ids: Set[int] = set()
+        self._pending_cluster_ids: Set[int] = set()
+        self._parent_notify_failures: Dict[Tuple[str, int], int] = {}
+        self._parent_notify_task: Optional[asyncio.Task] = None
+
+    def _schedule_parent_notify(
+        self, pool_id: Optional[int], cluster_id: Optional[int]
+    ) -> None:
+        if pool_id is not None:
+            self._pending_pool_ids.add(pool_id)
+            self._parent_notify_failures.pop(("pool", pool_id), None)
+        if cluster_id is not None:
+            self._pending_cluster_ids.add(cluster_id)
+            self._parent_notify_failures.pop(("cluster", cluster_id), None)
+        if not self._pending_pool_ids and not self._pending_cluster_ids:
+            return
+        if self._parent_notify_task is None or self._parent_notify_task.done():
+            self._parent_notify_task = asyncio.create_task(
+                self._flush_parent_notifications()
+            )
+
+    async def _flush_single_parent(
+        self,
+        kind: str,
+        parent_id: int,
+        pending_ids: Set[int],
+        publish_fn: Callable[[AsyncSession, int], Awaitable[None]],
+    ) -> int:
+        key = (kind, parent_id)
+        try:
+            async with async_session() as session:
+                await publish_fn(session, parent_id)
+            self._parent_notify_failures.pop(key, None)
+            return 0
+        except Exception as e:
+            attempts = self._parent_notify_failures.get(key, 0) + 1
+            if attempts <= self._PARENT_NOTIFY_MAX_RETRIES:
+                self._parent_notify_failures[key] = attempts
+                pending_ids.add(parent_id)
+                logger.error(
+                    f"Failed to flush {kind} {parent_id} notification "
+                    f"(attempt {attempts}/{self._PARENT_NOTIFY_MAX_RETRIES}): {e}"
+                )
+                return attempts
+            self._parent_notify_failures.pop(key, None)
+            logger.error(
+                f"Dropping {kind} {parent_id} notification after "
+                f"{self._PARENT_NOTIFY_MAX_RETRIES} failed retries: {e}"
+            )
+            return 0
+
+    async def _flush_parent_notifications(self) -> None:
+        retry_backoff = 0.0
+        try:
+            while self._pending_pool_ids or self._pending_cluster_ids:
+                delay = max(self._parent_notify_debounce_seconds, retry_backoff)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                pool_ids = sorted(self._pending_pool_ids)
+                cluster_ids = sorted(self._pending_cluster_ids)
+                self._pending_pool_ids.clear()
+                self._pending_cluster_ids.clear()
+                if not pool_ids and not cluster_ids:
+                    retry_backoff = 0.0
+                    continue
+                max_failed_attempt = 0
+                for pool_id in pool_ids:
+                    attempt = await self._flush_single_parent(
+                        "pool",
+                        pool_id,
+                        self._pending_pool_ids,
+                        self._publish_worker_pool_update,
+                    )
+                    if attempt > max_failed_attempt:
+                        max_failed_attempt = attempt
+                for cluster_id in cluster_ids:
+                    attempt = await self._flush_single_parent(
+                        "cluster",
+                        cluster_id,
+                        self._pending_cluster_ids,
+                        self._publish_cluster_update,
+                    )
+                    if attempt > max_failed_attempt:
+                        max_failed_attempt = attempt
+                if max_failed_attempt > 0:
+                    base = self._parent_notify_debounce_seconds
+                    retry_backoff = min(5.0, base * (2**max_failed_attempt))
+                else:
+                    retry_backoff = 0.0
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._parent_notify_task = None
+
+    @staticmethod
+    async def _publish_worker_pool_update(
+        session: AsyncSession, worker_pool_id: int
+    ) -> None:
+        worker_pool = await WorkerPool.one_by_id(session, worker_pool_id)
+        if worker_pool is None:
+            return
+        pool_workers, pool_ready = await _load_worker_pool_counts(
+            session, worker_pool_id
+        )
+        copied_pool = WorkerPool(
+            **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
+            workers=pool_workers,
+            ready_workers=pool_ready,
+        )
+        await event_bus.publish(
+            copied_pool.__class__.__name__.lower(),
+            Event(
+                type=EventType.UPDATED,
+                data=copied_pool,
+            ),
+        )
+
+    @staticmethod
+    async def _publish_cluster_update(session: AsyncSession, cluster_id: int) -> None:
+        cluster = await Cluster.one_by_id(session, cluster_id)
+        if cluster is None:
+            return
+        (
+            cluster_workers,
+            cluster_ready,
+            cluster_gpus,
+            cluster_models,
+        ) = await _load_cluster_summary_counts(session, cluster_id, use_cache=False)
+        copied_cluster = Cluster(
+            **cluster.model_dump(
+                exclude={"workers", "ready_workers", "gpus", "models"}
+            ),
+            workers=cluster_workers,
+            ready_workers=cluster_ready,
+            gpus=cluster_gpus,
+            models=cluster_models,
+        )
+        await event_bus.publish(
+            copied_cluster.__class__.__name__.lower(),
+            Event(
+                type=EventType.UPDATED,
+                data=copied_cluster,
+            ),
+        )
+
+    @classmethod
+    async def _publish_parent_updates(
+        cls, session: AsyncSession, worker: Worker
+    ) -> None:
+        if worker.worker_pool_id is not None:
+            await cls._publish_worker_pool_update(session, worker.worker_pool_id)
+        if worker.cluster_id is not None:
+            await cls._publish_cluster_update(session, worker.cluster_id)
 
     async def start(self):
         """
         Start the controller.
         """
-
-        async for event in Worker.subscribe(source="worker_controller"):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            # All three handlers below branch on worker fields (state,
-            # cluster_id, name), none of which survive an unhydrated payload
-            # (see Event). Guarding once keeps one the first handler cannot
-            # read from costing the other two as well.
-            if not isinstance(event.data, Worker):
-                logger.warning(
-                    f"Worker {resolve_event_id(event)} {event.type} not "
-                    f"reconciled: the event carries only an id and the row is "
-                    f"gone"
-                )
-                continue
-            try:
-                await self._reconcile(event)
-                await self._provisioning._reconcile(event)
-                await self._notify_relatives(event)
-            except Exception as e:
-                logger.error(f"Failed to reconcile worker: {e}")
+        try:
+            async for event in Worker.subscribe(source="worker_controller"):
+                if event.type == EventType.HEARTBEAT:
+                    continue
+                # All three handlers below branch on worker fields (state,
+                # cluster_id, name), none of which survive an unhydrated payload
+                # (see Event). Guarding once keeps one the first handler cannot
+                # read from costing the other two as well.
+                if not isinstance(event.data, Worker):
+                    logger.warning(
+                        f"Worker {resolve_event_id(event)} {event.type} not "
+                        f"reconciled: the event carries only an id and the row is "
+                        f"gone"
+                    )
+                    continue
+                try:
+                    await self._reconcile(event)
+                    await self._announce_unreachable_instances(event)
+                    await self._provisioning._reconcile(event)
+                    await self._notify_relatives(event, defer_parents=True)
+                except Exception as e:
+                    logger.error(f"Failed to reconcile worker: {e}")
+        finally:
+            if (
+                self._parent_notify_task is not None
+                and not self._parent_notify_task.done()
+            ):
+                self._parent_notify_task.cancel()
+                await asyncio.gather(self._parent_notify_task, return_exceptions=True)
 
     def _reconcile_needs(
         self, event: Event, worker: Worker
@@ -6523,24 +7473,106 @@ class WorkerController:
                                 instance.restart_count or 0,
                                 allow_restart=False,
                             )
-                    elif reconcile_legacy:
+                    elif reconcile_legacy or (
+                        match.is_main_worker
+                        and instance.state in _COMING_UP_STATES
+                        and instance.state_message == WORKER_UNREACHABLE_MESSAGE
+                    ):
                         matched_instances.append((instance, match))
             if not matched_instances:
                 return
-
-            if event.type == EventType.DELETED:
-                instance_names = await ModelInstanceService(session).batch_delete(
-                    [instance for instance, _ in matched_instances]
+            if not (
+                reconcile_legacy or unavailable or maintenance or legacy_unreachable
+            ):
+                await self._clear_unreachable_messages(
+                    session, [instance for instance, _ in matched_instances]
                 )
-                if instance_names:
-                    logger.info(
-                        f"Delete instance {', '.join(instance_names)} "
-                        f"since worker {worker.name} is deleted"
-                    )
+                return
+            if event.type == EventType.DELETED:
+                await self._delete_instances_of(session, worker, matched_instances)
                 return
 
             await self.update_impacted_instance_states_to_unreachable(
                 session, matched_instances, worker
+            )
+
+    @staticmethod
+    async def _announce_unreachable_instances(event: Event) -> None:
+        """Send out the replicas still unreachable on a Worker that is back.
+
+        Only the Worker can tell whether they serve, and it looks at those that
+        its copy of them does not call running. That copy follows the events,
+        so one lost on the way would leave a replica unreachable for good. The
+        rows are not changed: the Worker's report is what brings a replica
+        back, under the checks every report passes.
+
+        A new leader is told of every Worker as it starts, which covers one
+        that returned while nobody led.
+        """
+        worker = event.data
+        if (
+            event.type not in (EventType.CREATED, EventType.UPDATED)
+            or worker.unreachable
+            or worker.state not in (WorkerStateEnum.READY, WorkerStateEnum.MAINTENANCE)
+            or (
+                event.type == EventType.UPDATED
+                and not event_changed(event, "state", "unreachable")
+            )
+        ):
+            return
+
+        def is_waiting(instance: Optional[ModelInstance]) -> bool:
+            return (
+                instance is not None
+                and instance.state == ModelInstanceStateEnum.UNREACHABLE
+                and model_instance_legacy_stop(instance) is None
+                # The Worker reads these from the Server on every pass.
+                and get_model_instance_workloads(instance) is None
+                and get_model_instance_worker_match(
+                    instance, worker_name=worker.name, worker_id=worker.id
+                ).matched
+            )
+
+        async with async_session() as session:
+            unreachable = await ModelInstance.all_by_fields(
+                session,
+                {
+                    "cluster_id": worker.cluster_id,
+                    "state": ModelInstanceStateEnum.UNREACHABLE,
+                },
+                extra_conditions=[
+                    or_(
+                        ModelInstance.worker_id == worker.id,
+                        ModelInstance.worker_name == worker.name,
+                        # The JSON column can store null independently of SQL NULL.
+                        cast(ModelInstance.distributed_servers, Text) != "null",
+                    )
+                ],
+            )
+            candidate_ids = [
+                instance.id for instance in unreachable if is_waiting(instance)
+            ]
+            if not candidate_ids:
+                return
+            # Lock all the replicas in primary key order, keeping each replay
+            # ordered before any newer report about the same replica.
+            locked = await ModelInstance.all_by_ids(
+                session, candidate_ids, for_update=True, refresh=True
+            )
+            for current in locked:
+                if is_waiting(current):
+                    ModelInstance.publish_unchanged(session, current)
+            await session.commit()
+
+    @staticmethod
+    async def _delete_instances_of(session, worker: Worker, matched_instances) -> None:
+        instance_names = await ModelInstanceService(session).batch_delete(
+            [instance for instance, _ in matched_instances]
+        )
+        if instance_names:
+            logger.info(
+                f"Delete instance {', '.join(instance_names)} "
+                f"since worker {worker.name} is deleted"
             )
 
     @staticmethod
@@ -6696,6 +7728,21 @@ class WorkerController:
         )
         await _sync_cache_instances_worker_states(session, instances, [worker])
 
+    @staticmethod
+    async def _clear_unreachable_messages(
+        session: AsyncSession, instances: List[ModelInstance]
+    ) -> None:
+        """Take back the note left on replicas still coming up on a Worker
+        that was unreachable, now that it is back."""
+        for instance in instances:
+            if (
+                instance.state in _COMING_UP_STATES
+                and instance.state_message == WORKER_UNREACHABLE_MESSAGE
+            ):
+                await ModelInstanceService(session).update(
+                    instance, {"state_message": ""}
+                )
+
     async def update_impacted_instance_states_to_unreachable(
         self,
         session,
@@ -6737,6 +7784,11 @@ class WorkerController:
                     or get_model_instance_workloads(instance) is not None
                 ):
                     continue
+            elif not await _worker_still_unreachable(session, worker):
+                # Events queue up behind a busy controller: one handled after
+                # its Worker reconnected would mark replicas that serve again
+                # unreachable, and nothing reports them back as running.
+                break
             patch = {}
             distributed_servers_changed = False
             if (
@@ -6744,7 +7796,17 @@ class WorkerController:
                 and instance.state == ModelInstanceStateEnum.RUNNING
             ):
                 patch["state"] = ModelInstanceStateEnum.UNREACHABLE
-                patch["state_message"] = "Worker is unreachable from the server"
+                patch["state_message"] = WORKER_UNREACHABLE_MESSAGE
+                instance_names.add(instance.name)
+            elif (
+                match.is_main_worker
+                and not maintenance
+                and instance.state in _COMING_UP_STATES
+                and instance.state_message != WORKER_UNREACHABLE_MESSAGE
+            ):
+                # Its state is the last its Worker reported and stays; the
+                # message says why it does not move.
+                patch["state_message"] = WORKER_UNREACHABLE_MESSAGE
                 instance_names.add(instance.name)
 
             for index in match.subordinate_worker_indexes:
@@ -6779,7 +7841,7 @@ class WorkerController:
                 f"since worker {worker_name} is unreachable from the server"
             )
 
-    async def _notify_relatives(self, event: Event):
+    async def _notify_relatives(self, event: Event, *, defer_parents: bool = False):
         if event.type not in (EventType.UPDATED, EventType.DELETED):
             return
         worker: Worker = event.data
@@ -6824,56 +7886,13 @@ class WorkerController:
 
         if not should_notify_parents and not should_notify_children:
             return
+        if should_notify_parents and defer_parents:
+            self._schedule_parent_notify(worker.worker_pool_id, worker.cluster_id)
+            if not should_notify_children:
+                return
         async with async_session() as session:
-            if should_notify_parents and worker.worker_pool_id is not None:
-                worker_pool = await WorkerPool.one_by_id(
-                    session,
-                    worker.worker_pool_id,
-                )
-                if worker_pool is not None:
-                    pool_workers, pool_ready = await _load_worker_pool_counts(
-                        session, worker.worker_pool_id
-                    )
-                    copied_pool = WorkerPool(
-                        **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
-                        workers=pool_workers,
-                        ready_workers=pool_ready,
-                    )
-                    await event_bus.publish(
-                        copied_pool.__class__.__name__.lower(),
-                        Event(
-                            type=EventType.UPDATED,
-                            data=copied_pool,
-                        ),
-                    )
-            if should_notify_parents and worker.cluster_id is not None:
-                cluster = await Cluster.one_by_id(
-                    session,
-                    worker.cluster_id,
-                )
-                if cluster is not None:
-                    (
-                        cluster_workers,
-                        cluster_ready,
-                        cluster_gpus,
-                        cluster_models,
-                    ) = await _load_cluster_summary_counts(session, worker.cluster_id)
-                    copied_cluster = Cluster(
-                        **cluster.model_dump(
-                            exclude={"workers", "ready_workers", "gpus", "models"}
-                        ),
-                        workers=cluster_workers,
-                        ready_workers=cluster_ready,
-                        gpus=cluster_gpus,
-                        models=cluster_models,
-                    )
-                    await event_bus.publish(
-                        copied_cluster.__class__.__name__.lower(),
-                        Event(
-                            type=EventType.UPDATED,
-                            data=copied_cluster,
-                        ),
-                    )
+            if should_notify_parents and not defer_parents:
+                await self._publish_parent_updates(session, worker)
 
             if should_notify_children:
                 instances = await ModelInstance.all_by_fields(
@@ -6895,18 +7914,13 @@ class WorkerController:
                     if model_ids
                     else []
                 )
-                # The worker's proxy change is not a column on Model, so it
-                # is carried to ``notify_model_route_target`` as a synthetic
-                # ``worker_*`` field. The notification is made directly here
-                # rather than riding the fanned-out model event: the
-                # coordinator drops ``changed_fields`` on the wire, so a
-                # consumer that received the model event cross-instance
-                # would re-diff an unchanged Model row, find nothing, and
-                # never rebuild the route -- which matters because the
-                # model's destinations are computed from the tunnel
-                # address, and a tunnel that recovers after
-                # ``ready_replicas`` has already settled has no other
-                # trigger left.
+                # The worker's proxy or availability change is not a column on
+                # Model, so it is carried on ``MODEL_RECONCILE_TOPIC`` as a
+                # synthetic ``worker_*`` field. Routing through ModelController
+                # ensures additive ai-proxy credentials and McpBridge upstreams
+                # are reconciled before route targets learn of the change; on
+                # cross-instance stateless delivery the event arrives bare,
+                # which ``notify_model_route_target`` also treats as eligible.
                 worker_changed_fields = {}
                 if maintenance_path:
                     worker_changed_fields["worker_inference_path"] = (
@@ -6924,28 +7938,13 @@ class WorkerController:
                 for model in models:
                     copied_model = Model(**model.model_dump())
                     await event_bus.publish(
-                        copied_model.__class__.__name__.lower(),
+                        MODEL_RECONCILE_TOPIC,
                         Event(
                             type=EventType.UPDATED,
                             data=copied_model,
+                            changed_fields=worker_changed_fields,
                         ),
                     )
-                    # The direct notification carries the synthetic
-                    # ``worker_*`` fields, which the bare model event
-                    # above cannot; without them (a plain state or
-                    # unreachable flip) the bare event already reaches
-                    # the route through the Model controller, so a
-                    # direct call here would only double the reconciles.
-                    if worker_changed_fields:
-                        await notify_model_route_target(
-                            session=session,
-                            model=copied_model,
-                            event=Event(
-                                type=EventType.UPDATED,
-                                data=copied_model,
-                                changed_fields=worker_changed_fields,
-                            ),
-                        )
 
 
 class InferenceBackendController:
@@ -7442,6 +8441,16 @@ async def sync_instance_files_state(
             for linked in instance.model_files + instance.draft_model_files
         ):
             continue
+        if not _model_file_matches_instance_cluster(instance, file):
+            logger.warning(
+                "Skipping model file %s state sync for instance %s: "
+                "file cluster %s does not match instance cluster %s",
+                file.id,
+                instance.name,
+                file.cluster_id,
+                instance.cluster_id,
+            )
+            continue
         if file.worker_id == instance.worker_id:
             is_draft_model = _is_draft_model_file(file, instance)
             if is_draft_model:
@@ -7569,16 +8578,29 @@ async def _promote_to_starting_if_complete(
     Returns True if promoted."""
     if not _download_completed(instance):
         return False
-    # Promotion is the single choke point into STARTING, so backfill the paths
-    # here: the subordinate path never sets them and concurrent events may carry
-    # a None snapshot, which crashes the worker on Path(None).
-    if not instance.resolved_path:
+    tokenizer_only = any(file.tokenizer_only for file in instance.model_files or [])
+    if not await _required_workers_match_instance_cluster(
+        session, instance, tokenizer_only=tokenizer_only
+    ):
+        return False
+    # Promotion is the single choke point into STARTING, so ensure the resolved
+    # paths always come from the current validated model files: the subordinate
+    # path never sets them, concurrent events may carry a None snapshot, and
+    # pruned cross-cluster links can leave stale paths behind.
+    primary_files = [
+        file
+        for file in instance.model_files or []
+        if _is_primary_instance_model_file(file, instance)
+    ]
+    valid_primary_paths = {
+        path
+        for file in primary_files
+        for path in file.resolved_paths or []
+        if path and not is_mmproj_file(path)
+    }
+    if not instance.resolved_path or instance.resolved_path not in valid_primary_paths:
         instance.resolved_path = _first_resolved_path(
-            [
-                file
-                for file in instance.model_files or []
-                if _is_primary_instance_model_file(file, instance)
-            ],
+            primary_files,
             preferred_cached_path=(
                 instance.local_path
                 if instance.source == SourceEnum.LOCAL_PATH
@@ -7586,17 +8608,44 @@ async def _promote_to_starting_if_complete(
             ),
         )
     lora_skipped = []
-    if not any(file.tokenizer_only for file in instance.model_files or []):
-        if instance.draft_model_source and not instance.draft_model_resolved_path:
-            instance.draft_model_resolved_path = _first_resolved_path(
-                instance.draft_model_files
-            )
+    if not tokenizer_only:
+        if instance.draft_model_source:
+            valid_draft_paths = {
+                path
+                for file in instance.draft_model_files or []
+                for path in file.resolved_paths or []
+                if path and not is_mmproj_file(path)
+            }
+            if (
+                not instance.draft_model_resolved_path
+                or instance.draft_model_resolved_path not in valid_draft_paths
+            ):
+                instance.draft_model_resolved_path = _first_resolved_path(
+                    instance.draft_model_files
+                )
         mounted, lora_skipped = await _build_mounted_loras_payload(session, instance)
         if mounted is not None:
             instance.mounted_loras = mounted
     instance.state = ModelInstanceStateEnum.STARTING
-    instance.state_message = "; ".join(lora_skipped) if lora_skipped else ""
+    if lora_skipped:
+        instance.state_message = "; ".join(lora_skipped)
+    elif not _waits_for_pool_gpu(instance):
+        instance.state_message = ""
     return True
+
+
+def _waits_for_pool_gpu(instance: ModelInstance) -> bool:
+    """Whether a replica says that its Pod waits for the GPU of its pool.
+
+    Each Pod that is refused is followed by another start, and the wait goes on.
+    Whoever sees a Pod run, or fail for another reason, takes the message back.
+    """
+    claim = instance.computed_resource_claim
+    return (
+        claim is not None
+        and claim.device_pool is not None
+        and instance.state_message in POOL_WAITS
+    )
 
 
 def _sync_main_worker_downloading(
@@ -7698,11 +8747,33 @@ async def sync_main_worker_model_file_state(
     instance = await ModelInstance.one_by_id_with_model_files(session, instance.id)
     if not instance or instance.state == ModelInstanceStateEnum.ERROR:
         return
+    if not _model_file_matches_instance_cluster(instance, file):
+        logger.warning(
+            "Skipping main worker model file %s state sync for instance %s: "
+            "file cluster %s does not match instance cluster %s",
+            file.id,
+            instance.name,
+            file.cluster_id,
+            instance.cluster_id,
+        )
+        return
 
     logger.trace(
         f"Syncing model file {file.id} with model instance {instance.id}, file state: {file.state}, "
         f"progress: {file.download_progress}, message: {file.state_message}, instance state: {instance.state}"
     )
+
+    if (
+        file.state != ModelFileStateEnum.ERROR
+        and instance.worker_id is not None
+        and instance.state
+        in (ModelInstanceStateEnum.INITIALIZING, ModelInstanceStateEnum.DOWNLOADING)
+        and await _prune_invalid_instance_file_links(session, instance)
+    ):
+        instance.state = ModelInstanceStateEnum.INITIALIZING
+        await ModelInstanceService(session).update(instance)
+        await ensure_instance_model_file(session, instance, force_acquire=True)
+        return
 
     need_update = False
     if file.state == ModelFileStateEnum.DOWNLOADING:
@@ -7779,6 +8850,16 @@ async def sync_distributed_model_file_state(
         instance = await ModelInstance.one_by_id_with_model_files(session, instance.id)
     if not instance or instance.state == ModelInstanceStateEnum.ERROR:
         return
+    if not _model_file_matches_instance_cluster(instance, file):
+        logger.warning(
+            "Skipping distributed model file %s state sync for instance %s: "
+            "file cluster %s does not match instance cluster %s",
+            file.id,
+            instance.name,
+            file.cluster_id,
+            instance.cluster_id,
+        )
+        return
 
     if (
         not instance.distributed_servers
@@ -7801,6 +8882,18 @@ async def sync_distributed_model_file_state(
         f"Syncing distributed model file {file.id} with model instance {instance.name}, file state: {file.state}, "
         f"progress: {file.download_progress}, message: {file.state_message}, instance state: {instance.state}"
     )
+
+    if (
+        file.state == ModelFileStateEnum.READY
+        and instance.worker_id is not None
+        and instance.state
+        in (ModelInstanceStateEnum.INITIALIZING, ModelInstanceStateEnum.DOWNLOADING)
+        and await _prune_invalid_instance_file_links(session, instance)
+    ):
+        instance.state = ModelInstanceStateEnum.INITIALIZING
+        await ModelInstanceService(session).update(instance)
+        await ensure_instance_model_file(session, instance, force_acquire=True)
+        return
 
     if await _sync_subordinate_worker(session, instance, subordinate, file):
         flag_modified(instance, "distributed_servers")
@@ -7827,7 +8920,11 @@ async def _build_mounted_loras_payload(
         return [], []
     out: List[LoraListEntry] = []
     skipped: List[str] = []
-    files = instance.model_files or []
+    files = [
+        file
+        for file in instance.model_files or []
+        if _model_file_matches_instance_cluster(instance, file)
+    ]
     primary_files = [
         file for file in files if _is_primary_instance_model_file(file, instance)
     ]
@@ -7871,33 +8968,59 @@ async def _build_mounted_loras_payload(
 
 
 def _download_completed(instance: Optional[ModelInstance]) -> bool:
-    """True when every ModelFile (primary, LoRA, draft) is READY. Pure check over
-    an already-loaded instance — the caller owns the single eager load."""
-    if instance is None:
+    """True when every required ModelFile (primary, LoRA, draft) is READY and
+    belongs to ``instance.cluster_id``. Pure check over an already-loaded
+    instance — the caller owns the single eager load."""
+    if instance is None or instance.worker_id is None:
         return False
 
-    if not instance.model_files and not instance.draft_model_source:
+    model_files = instance.model_files or []
+    if not model_files and not instance.draft_model_source:
         return False
 
-    if any(file.tokenizer_only for file in instance.model_files or []):
-        return all(
-            file.tokenizer_only
-            and file.state == ModelFileStateEnum.READY
-            and file.resolved_paths
-            for file in instance.model_files
+    if any(file.tokenizer_only for file in model_files):
+        return (
+            instance.worker_id is not None
+            and any(file.worker_id == instance.worker_id for file in model_files)
+            and all(
+                file.tokenizer_only
+                and file.state == ModelFileStateEnum.READY
+                and file.resolved_paths
+                and _model_file_matches_instance_cluster(instance, file)
+                for file in model_files
+            )
         )
 
-    for model_file in instance.model_files or []:
-        if model_file.state != ModelFileStateEnum.READY:
+    required_worker_ids = _get_worker_ids_for_file_download(instance)
+    if not required_worker_ids:
+        return False
+
+    for model_file in model_files:
+        if model_file.state != ModelFileStateEnum.READY or not (
+            _model_file_matches_instance_cluster(instance, model_file)
+        ):
             return False
+
+    primary_worker_ids = {
+        model_file.worker_id
+        for model_file in model_files
+        if _is_primary_instance_model_file(model_file, instance)
+    }
+    if not all(wid in primary_worker_ids for wid in required_worker_ids):
+        return False
 
     if instance.draft_model_source:
         draft_files = instance.draft_model_files or []
         if not draft_files:
             return False
         for draft_file in draft_files:
-            if draft_file.state != ModelFileStateEnum.READY:
+            if draft_file.state != ModelFileStateEnum.READY or not (
+                _model_file_matches_instance_cluster(instance, draft_file)
+            ):
                 return False
+        draft_worker_ids = {draft_file.worker_id for draft_file in draft_files}
+        if not all(wid in draft_worker_ids for wid in required_worker_ids):
+            return False
 
     # Subordinate files are in instance.model_files (checked above) — the single
     # source of truth. The old subordinate_workers progress check raced with the
@@ -7913,8 +9036,10 @@ def _get_worker_ids_for_file_download(
     responsible for downloading the model files,
     including the main worker and distributed workers.
     """
+    if instance.worker_id is None:
+        return []
 
-    worker_ids = [instance.worker_id] if instance.worker_id else []
+    worker_ids = [instance.worker_id]
 
     if (
         instance.distributed_servers
@@ -7927,6 +9052,31 @@ def _get_worker_ids_for_file_download(
         ]
 
     return worker_ids
+
+
+def _worker_matches_instance_cluster(
+    instance: ModelInstance,
+    worker_scopes: Dict[int, Tuple[Optional[int], Optional[int]]],
+    worker_id: int,
+) -> bool:
+    """Return True only when ``worker_id`` is an active worker in ``instance.cluster_id``."""
+    if instance.cluster_id is None:
+        return False
+    scope = worker_scopes.get(worker_id)
+    if scope is None:
+        return False
+    worker_cluster_id, _ = scope
+    return worker_cluster_id == instance.cluster_id
+
+
+def _model_file_matches_instance_cluster(
+    instance: ModelInstance,
+    model_file: ModelFile,
+) -> bool:
+    """Require both instance and model file to belong to the same non-NULL cluster."""
+    if instance.cluster_id is None or model_file.cluster_id is None:
+        return False
+    return model_file.cluster_id == instance.cluster_id
 
 
 async def _get_worker_tenant_scopes(
@@ -7943,7 +9093,9 @@ async def _get_worker_tenant_scopes(
         return scopes
     workers = await Worker.all_by_fields(
         session,
+        {"deleted_at": None},
         extra_conditions=[Worker.id.in_(unique_worker_ids)],
+        options=[defer(Worker.status)],
     )
     for worker in workers:
         scopes[worker.id] = (
@@ -8160,6 +9312,7 @@ class WorkerProvisioningController:
             image_name=get_cluster_image_name(
                 worker.cluster.worker_config,
                 worker.cluster.system_default_container_registry,
+                effective_registry,
             ),
             os_image=worker.worker_pool.os_image,
             secret_configs=secret_configs,
@@ -8509,6 +9662,8 @@ class ClusterController:
         """
         if self._cfg.gateway_mode == GatewayModeEnum.disabled:
             return
+        if event.type not in (EventType.CREATED, EventType.DELETED):
+            return
         # This runs on DELETED too -- cleaning up after a deleted cluster is
         # the point -- and the id is all it needs, so an id-only payload
         # (see Event) serves it just as well as a hydrated row.
@@ -8535,16 +9690,20 @@ class ClusterController:
 
 
 async def notify_model_ai_proxy_change(
-    session: AsyncSession, model_ids: "Set[int]"
+    session: AsyncSession,
+    model_ids: "Set[int]",
+    *,
+    changed_fields: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> None:
-    """Enqueue the models whose ai-proxy reference set may have changed.
+    """Enqueue the models whose ai-proxy reference set or runtime endpoints
+    may have changed.
 
     Route CRUD does not write the ai-proxy CR — the Model controller owns
     it — so when a target appears or disappears (route create/update/
-    delete, target add/remove, a state flip through the ACTIVE gate), the
-    affected models are enqueued here and rebuilt from their full
-    reference set. Deleted models need no event: their own delete event
-    strips the entry.
+    delete, target add/remove, a state flip through the ACTIVE gate), or
+    when an instance's runtime identity changes, the affected models are
+    enqueued here and reconciled in gateway order. Deleted models need no
+    event: their own delete event strips the entry.
     """
     for model_id in model_ids:
         if model_id is None:
@@ -8554,8 +9713,12 @@ async def notify_model_ai_proxy_change(
             continue
         copied = Model.model_validate(model.model_dump())
         await event_bus.publish(
-            Model.__name__.lower(),
-            Event(type=EventType.UPDATED, data=copied),
+            MODEL_RECONCILE_TOPIC,
+            Event(
+                type=EventType.UPDATED,
+                data=copied,
+                changed_fields=dict(changed_fields) if changed_fields else {},
+            ),
         )
 
 
@@ -8602,6 +9765,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "worker_inference_path",
             "instance_endpoints",
         ]
+        if cold_start.gate_installed():
+            # Whether requests go to the cold-start entry hangs on both.
+            related_fields += ["autoscaling_policy", "scaling_status"]
         for field in related_fields:
             if field in event.changed_fields:
                 should_notify = True
@@ -9272,11 +10438,7 @@ class ModelRouteTargetController:
             # `resolve_route_targets` are all defined off this target state,
             # so they follow from here. The route's weight / fallback / alias
             # mechanics are untouched.
-            target_state = (
-                TargetStateEnum.ACTIVE
-                if is_model_servable(model)
-                else TargetStateEnum.UNAVAILABLE
-            )
+            target_state = derive_route_target_state(target, model)
         if target.state != target_state:
             target.state = target_state
             await target.update(session=session, auto_commit=True)
@@ -9284,29 +10446,34 @@ class ModelRouteTargetController:
     async def _update_orphan_route(
         self, session: AsyncSession, target: ModelRouteTarget, event: Event
     ) -> bool:
-        """
-        Update the orphan route if the target is deleted or has no associated model.
-        If the target model is not deleted, transfer model_route to a non model-created model.
-        """
-
-        if event.type != EventType.DELETED:
+        """Release an orphaned route and return whether to notify its parents."""
+        if event.type != EventType.DELETED or target.model_id is None:
             return True
-        if target.model_id is None:
-            return True
-        model = await Model.one_by_id(session, target.model_id)
-        if not model or model.deleted_at is not None:
-            return True
-        # If the model is not deleted, transfer the model route to a non model-created model route to avoid service disruption.
-        # The model route will be automatically deleted by the controller after the target is deleted.
-        orphan_route = await ModelRoute.one_by_id(session=session, id=target.route_id)
+        # Route writers lock the parent before editing its targets. Check the
+        # committed bindings under that lock, including targets not yet ready.
+        orphan_route = await ModelRoute.one_by_id(
+            session, target.route_id, for_update=True
+        )
         if (
             not orphan_route
             or orphan_route.deleted_at is not None
             or orphan_route.created_model_id is None
         ):
-            # The route is already deleted or not created by model, no need to transfer.
-            # returns true to trigger parent notification and state sync to update the route state if needed.
             return True
+        if await ModelRouteTarget.exist_by_fields(
+            session,
+            {
+                "route_id": orphan_route.id,
+                "model_id": orphan_route.created_model_id,
+                "deleted_at": None,
+            },
+        ):
+            return True
+
+        model = await Model.one_by_id(session, target.model_id)
+        if not model or model.deleted_at is not None:
+            return True
+        # A manual detachment must keep the route available to other deployments.
         try:
             route_service = ModelRouteService(session=session)
             await route_service.update(
@@ -9336,6 +10503,11 @@ class ModelRouteTargetController:
             )
             return
         async with async_session() as session:
+            # Lock before any snapshot reads so the binding check also sees
+            # concurrent target edits on databases using repeatable read.
+            should_notify_parents = await self._update_orphan_route(
+                session, target, event
+            )
             # Cover cascade create/delete that bypass ModelRouteService.
             # UPDATED is skipped — it cannot change the resolved target set.
             if event.type in (EventType.CREATED, EventType.DELETED):
@@ -9357,9 +10529,6 @@ class ModelRouteTargetController:
                             route_service.get_model_auth_info_by_name, name
                         )
 
-            should_notify_parents = await self._update_orphan_route(
-                session, target, event
-            )
             if should_notify_parents:
                 await self._notify_parents(session, target, event)
             await self._sync_state(session, target, event)
@@ -9375,11 +10544,93 @@ class ModelRouteController:
         self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         self._networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None
         self._resync_task: Optional[asyncio.Task] = None
+        self._delayed_reconcile_tasks: Dict[int, Tuple[float, asyncio.Task]] = {}
+        self._active_delayed_reconcile_tasks: Set[asyncio.Task] = set()
         # One reconcile at a time: the resync task and the subscription
         # loop below both drive ``_reconcile``, whose diff-gated writes
         # are read-compare-write on the shared gateway CRs. Interleaving
         # two passes lets a stale comparison clobber a fresher write.
         self._reconcile_lock = asyncio.Lock()
+
+    def _cancel_delayed_reconcile(self, route_id: int) -> None:
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        if not tasks:
+            return
+        entry = tasks.pop(route_id, None)
+        if entry is not None:
+            entry[1].cancel()
+
+    def _schedule_route_reconcile(self, route_id: int, delay_seconds: float) -> None:
+        """Schedule a single follow-up reconcile for ``route_id`` after
+        ``delay_seconds`` without blocking the active reconcile loop."""
+        delay = max(0.0, delay_seconds)
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        if tasks is None:
+            tasks = {}
+            self._delayed_reconcile_tasks = tasks
+        active = getattr(self, "_active_delayed_reconcile_tasks", None)
+        if active is None:
+            active = set()
+            self._active_delayed_reconcile_tasks = active
+        loop = asyncio.get_running_loop()
+        fire_at = loop.time() + delay
+        existing = tasks.get(route_id)
+        if existing is not None:
+            existing_fire_at, existing_task = existing
+            if not existing_task.done() and existing_fire_at <= fire_at:
+                return
+            existing_task.cancel()
+
+        async def _run_delayed() -> None:
+            current_task = asyncio.current_task()
+            try:
+                await asyncio.sleep(delay)
+                # Clear the pending slot before reconciling so a follow-up
+                # schedule from inside _reconcile (e.g. timer wake-up slightly
+                # before the wall-clock deadline) can arm a fresh timer.
+                current = tasks.get(route_id)
+                if current is not None and current[1] is current_task:
+                    tasks.pop(route_id, None)
+                async with self._reconcile_lock:
+                    async with async_session() as session:
+                        route = await ModelRoute.one_by_id(session, route_id)
+                    if route is None or route.deleted_at is not None:
+                        return
+                    await self._reconcile(Event(type=EventType.UPDATED, data=route))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "Delayed gateway route reconcile failed for route %s: %s",
+                    route_id,
+                    e,
+                )
+            finally:
+                current = tasks.get(route_id)
+                if current is not None and current[1] is current_task:
+                    tasks.pop(route_id, None)
+
+        task = asyncio.create_task(_run_delayed())
+        tasks[route_id] = (fire_at, task)
+        active.add(task)
+        # Done callbacks run even when a task is cancelled before its first
+        # step, so cancelled tasks never leak in the active set.
+        task.add_done_callback(active.discard)
+
+    async def _cancel_all_delayed_reconciles(self) -> None:
+        tasks = getattr(self, "_delayed_reconcile_tasks", None)
+        active = getattr(self, "_active_delayed_reconcile_tasks", None)
+        pending: Set[asyncio.Task] = set()
+        if tasks:
+            pending.update(task for _, task in tasks.values())
+            tasks.clear()
+        if active:
+            pending.update(active)
+            active.clear()
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def start(self):
         if not self._disable_gateway:
@@ -9407,6 +10658,8 @@ class ModelRouteController:
             if self._resync_task is not None:
                 self._resync_task.cancel()
                 await asyncio.gather(self._resync_task, return_exceptions=True)
+                self._resync_task = None
+            await self._cancel_all_delayed_reconciles()
 
     async def _resync_loop(self):
         interval = GATEWAY_ROUTE_RESYNC_INTERVAL_SECONDS
@@ -9596,6 +10849,10 @@ class ModelRouteController:
         """
         Reconcile the model route.
         """
+        if event.type == EventType.DELETED:
+            deleted_route_id = resolve_event_id(event)
+            if deleted_route_id is not None:
+                self._cancel_delayed_reconcile(deleted_route_id)
         model_route: ModelRoute = event.data
         if not model_route:
             return
@@ -9627,5 +10884,6 @@ class ModelRouteController:
                     extensions_api=self._higress_extension_api,
                     model_route=model_route,
                     istio_networking_api=self._networking_istio_api,
+                    schedule_reconcile=self._schedule_route_reconcile,
                 )
             await distribute_models_to_user(session, model_route, event)

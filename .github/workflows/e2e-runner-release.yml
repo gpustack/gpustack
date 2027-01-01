@@ -1,0 +1,337 @@
+name: E2E Runner Release Validation
+
+# Triggers: active on merge for both workflow_dispatch (manual dispatch
+# requires repository write access) and repository_dispatch (event type
+# runner-release, sent with a repository-scoped token). Wiring the
+# runner-repo pack notification is separate. Its lack of a pull_request
+# trigger alone is NOT fork protection: pull_request jobs run workflow
+# files from the PR and could be edited to target GPU runner labels.
+#
+# Runner registration prerequisites on this public repository:
+#   - Register self-hosted GPU runners in a runner group restricted to
+#     this workflow (selected workflows allowlist) so other workflows
+#     cannot dispatch jobs onto them.
+#   - Require approval for all external contributors' workflow runs in
+#     Actions settings before fork pull request jobs may run.
+#
+# Prerequisites per self-hosted GPU machine (exactly one runner of this
+# workflow per physical box, label matching e2e/release_hardware.yaml):
+#   - Docker with the route's container runtime (nvidia/rocm/ascend)
+#   - The accelerator's CLI (nvidia-smi / npu-smi / rocm-smi)
+#   - Python 3.11+ and network access for uv sync
+#   - Free disk >= route.min_free_gb on the cache/data filesystem
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Engine: vllm, sglang or mindie"
+        required: true
+      engine_version:
+        description: "Catalog service_version"
+        required: true
+      accelerator:
+        description: "cuda, rocm or cann"
+        required: true
+      accelerator_version:
+        description: "Catalog backend_version"
+        required: true
+      accelerator_variant:
+        description: "CANN variant (910b, a3, ...); usually empty"
+        required: false
+        default: ""
+      platform:
+        description: "Execution platform"
+        required: false
+        default: linux/amd64
+      gpustack_image:
+        description: "GPUStack server image"
+        required: false
+        default: gpustack/gpustack:dev
+      selection:
+        description: "pytest -m expression"
+        required: false
+        default: ""
+      runner_package_version:
+        description: "Candidate gpustack-runner version; empty uses the lockfile"
+        required: false
+        default: ""
+      catalog_sha256:
+        description: "Candidate catalog canonical SHA256 (required with a candidate)"
+        required: false
+        default: ""
+  repository_dispatch:
+    types: [runner-release]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_VERSION: ${{ inputs.runner_package_version || github.event.client_payload.runner_package_version || '' }}
+  CATALOG_SHA256: ${{ inputs.catalog_sha256 || github.event.client_payload.catalog_sha256 || '' }}
+  GPUSTACK_IMAGE: ${{ inputs.gpustack_image || github.event.client_payload.gpustack_image || 'gpustack/gpustack:dev' }}
+  CHECKOUT_REF: ${{ github.event.client_payload.ref || github.ref }}
+  # Manual mode without a candidate plans exactly the requested target.
+  MANUAL_TARGET: ${{ inputs.engine != '' && format('engine={0},engine_version={1},accelerator={2},accelerator_version={3}', inputs.engine, inputs.engine_version, inputs.accelerator, inputs.accelerator_version) || '' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Keep uv off interpreters inherited from the machine; self-hosted
+      # runners can carry an unreadable system conda prefix.
+      UV_PYTHON_PREFERENCE: only-managed
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      verifiable: ${{ steps.plan.outputs.verifiable }}
+      gaps: ${{ steps.plan.outputs.gaps }}
+    steps:
+      - name: Drop the inherited conda environment
+        run: |
+          # The runner service can export a conda prefix the CI user cannot
+          # read; uv inspects $CONDA_PREFIX unconditionally and aborts
+          # before reaching the project. An empty value reads as unset.
+          echo "CONDA_PREFIX=" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          # The default cache dir lives under RUNNER_TEMP and is wiped
+          # between jobs; tool_cache persists across runs.
+          cache-local-path: ${{ runner.tool_cache }}/uv-cache
+      - name: Export the baseline catalog
+        run: |
+          uv sync --locked
+          uv run python -m e2e.utils.catalog_plan export --out "$RUNNER_TEMP/baseline.json"
+      - name: Install the candidate runner package
+        if: env.CANDIDATE_VERSION != ''
+        run: uv pip install "gpustack-runner==${CANDIDATE_VERSION}"
+      - name: Verify the candidate catalog hash
+        if: env.CATALOG_SHA256 != ''
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import os
+          import sys
+          from e2e.utils.catalog_plan import catalog_sha256, packaged_catalog
+          actual = catalog_sha256(packaged_catalog())
+          expected = os.environ["CATALOG_SHA256"]
+          if actual != expected:
+              print(f"catalog hash mismatch: expected {expected}, packaged {actual}")
+              sys.exit(1)
+          EOF
+      - name: Plan the validation matrix
+        id: plan
+        run: |
+          ARGS=(--hardware e2e/release_hardware.yaml --out "$RUNNER_TEMP/plan.json" --candidate packaged)
+          if [ -n "$MANUAL_TARGET" ]; then
+            ARGS+=(--target "$MANUAL_TARGET")
+            if [ -n "$INPUT_ACCELERATOR_VARIANT" ]; then
+              ARGS[-1]="${ARGS[-1]},accelerator_variant=${INPUT_ACCELERATOR_VARIANT}"
+            fi
+            ARGS[-1]="${ARGS[-1]},platform=${INPUT_PLATFORM}"
+          else
+            ARGS+=(--baseline "$RUNNER_TEMP/baseline.json" --candidate packaged)
+          fi
+          uv run --no-sync python -m e2e.utils.catalog_plan plan "${ARGS[@]}"
+          echo "matrix=$(jq -c '.matrix' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "verifiable=$(jq -r '.verifiable' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          echo "gaps=$(jq -c '.gaps' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/plan.json"
+        env:
+          INPUT_ACCELERATOR_VARIANT: ${{ inputs.accelerator_variant || '' }}
+          INPUT_PLATFORM: ${{ inputs.platform || 'linux/amd64' }}
+      - name: Fail when nothing is verifiable
+        if: steps.plan.outputs.verifiable != 'true'
+        run: |
+          echo "Plan produced no verifiable coordinate; see the plan document above."
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/plan.json
+
+  validate:
+    needs: plan
+    strategy:
+      fail-fast: false
+      # max-parallel is matrix-wide: it also serializes legs pinned to
+      # different machines. That is deliberate — without it, three or more
+      # same-run legs on one machine would fill the per-label concurrency
+      # group's pending queue (depth one), and a newer pending leg would
+      # cancel an older pending one instead of waiting for it.
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner_label }}
+    timeout-minutes: 360
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.runner_label }}
+      cancel-in-progress: false
+    env:
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.run_key }}
+      # The runner service inherits a conda prefix owned by another user
+      # that the CI account cannot read; only-managed keeps uv on
+      # interpreters it downloads itself.
+      UV_PYTHON_PREFERENCE: only-managed
+      # Matrix and dispatch values are free-text inputs that originate
+      # the matrix; they reach the shell through the environment only.
+      # Direct interpolation into run: scripts would let a crafted
+      # dispatch value break out of the quoting on the GPU runner.
+      TARGET_ENGINE: ${{ matrix.engine }}
+      TARGET_ENGINE_VERSION: ${{ matrix.engine_version }}
+      TARGET_ACCELERATOR: ${{ matrix.accelerator }}
+      TARGET_ACCELERATOR_VERSION: ${{ matrix.accelerator_version }}
+      INPUT_ACCELERATOR_VARIANT: ${{ matrix.accelerator_variant || '' }}
+      INPUT_SELECTION: ${{ inputs.selection || '' }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+      ROUTE_GPU_TYPE: ${{ matrix.route_gpu_type }}
+      ROUTE_DOCKER_RUNTIME: ${{ matrix.route_docker_runtime }}
+      ROUTE_CACHE_DIR: ${{ matrix.route_cache_dir }}
+      ROUTE_DATA_DIR: ${{ matrix.route_data_dir }}
+      ROUTE_COMPUTE_CAPABILITY: ${{ matrix.route_compute_capability }}
+    steps:
+      - name: Drop the inherited conda environment
+        run: |
+          # The runner service exports a conda prefix the CI user cannot
+          # read; uv inspects $CONDA_PREFIX unconditionally and aborts
+          # before reaching the project. An empty value reads as unset.
+          echo "CONDA_PREFIX=" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          # The default cache dir lives under RUNNER_TEMP and is wiped
+          # between jobs; tool_cache persists across runs.
+          cache-local-path: ${{ runner.tool_cache }}/uv-cache
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/plan
+      - name: Sync the environment and install the candidate
+        run: |
+          uv sync --locked
+          if [ -n "$CANDIDATE_VERSION" ]; then
+            uv pip install "gpustack-runner==${CANDIDATE_VERSION}"
+          fi
+      - name: Re-verify the candidate catalog hash
+        if: env.CATALOG_SHA256 != ''
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import os
+          import sys
+          from e2e.utils.catalog_plan import catalog_sha256, packaged_catalog
+          if catalog_sha256(packaged_catalog()) != os.environ["CATALOG_SHA256"]:
+              sys.exit(1)
+          EOF
+      - name: Export the candidate catalog for injection
+        run: |
+          uv run --no-sync python -m e2e.utils.catalog_plan export \
+            --out "$RUNNER_TEMP/candidate-runners.json"
+      - name: Generate the run config from the hardware route
+        env:
+          ARTIFACTS_DIR: ${{ runner.temp }}/artifacts
+        run: |
+          echo "ARTIFACTS_DIR=$ARTIFACTS_DIR" >> "$GITHUB_ENV"
+          sed -e "s|__GPU_TYPE__|${ROUTE_GPU_TYPE}|" \
+              -e "s|__DOCKER_RUNTIME__|${ROUTE_DOCKER_RUNTIME}|" \
+              -e "s|__CACHE_DIR__|${ROUTE_CACHE_DIR}|" \
+              -e "s|__DATA_DIR__|${ROUTE_DATA_DIR}|" \
+              -e "s|__ARTIFACTS_DIR__|${ARTIFACTS_DIR}|" \
+              e2e/config-release-ci.yaml.example > e2e/config-release-ci.yaml
+          test -s e2e/config-release-ci.yaml
+          mkdir -p "${ROUTE_CACHE_DIR}" "${ROUTE_DATA_DIR}"
+      - name: Preflight the machine
+        run: |
+          docker info
+          case "$TARGET_ACCELERATOR" in
+            cuda) nvidia-smi -L ;;
+            cann) npu-smi info ;;
+            rocm) rocm-smi --showproductname ;;
+          esac
+          df -h "$ROUTE_CACHE_DIR"
+      - name: Run the release validation
+        run: |
+          CATALOG_ARGS=()
+          if [ -n "$CATALOG_SHA256" ]; then
+            CATALOG_ARGS=(--runner-catalog-file "$RUNNER_TEMP/candidate-runners.json" \
+                          --runner-catalog-sha256 "$CATALOG_SHA256")
+          fi
+          TARGET_CC=()
+          if [ -n "$ROUTE_COMPUTE_CAPABILITY" ] && [ "$TARGET_ACCELERATOR" = "cuda" ]; then
+            TARGET_CC=(--target-compute-capability "$ROUTE_COMPUTE_CAPABILITY")
+          fi
+          TARGET_VARIANT=()
+          if [ -n "$INPUT_ACCELERATOR_VARIANT" ]; then
+            TARGET_VARIANT=(--target-accelerator-variant "$INPUT_ACCELERATOR_VARIANT")
+          fi
+          SELECTION="$INPUT_SELECTION"
+          if [ -z "$SELECTION" ]; then SELECTION="runner_release and $TARGET_ENGINE"; fi
+          uv run --no-sync pytest -c e2e/pytest.ini e2e/tests \
+            --release-validation --test-mode deploy \
+            --run-id "$RUN_ID" \
+            --e2e-config e2e/config-release-ci.yaml \
+            --target-engine "$TARGET_ENGINE" \
+            --target-engine-version "$TARGET_ENGINE_VERSION" \
+            --target-accelerator "$TARGET_ACCELERATOR" \
+            --target-accelerator-version "$TARGET_ACCELERATOR_VERSION" \
+            --target-platform "$TARGET_PLATFORM" \
+            --gpustack-image "$GPUSTACK_IMAGE" \
+            "${TARGET_VARIANT[@]}" "${TARGET_CC[@]}" "${CATALOG_ARGS[@]}" \
+            --alluredir "$RUNNER_TEMP/allure-results" \
+            -m "$SELECTION"
+      - name: Render the verdict summary
+        if: always()
+        run: |
+          uv run --no-sync python -m e2e.utils.release_summary "$ARTIFACTS_DIR" \
+            >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/diagnostics"
+          { docker ps -a; df -h; nvidia-smi || npu-smi info || rocm-smi || true; } \
+            > "$RUNNER_TEMP/diagnostics/host.txt" 2>&1 || true
+      - name: Upload the run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ env.RUN_ID }}
+          path: |
+            ${{ env.ARTIFACTS_DIR }}
+            ${{ runner.temp }}/plan
+            ${{ runner.temp }}/diagnostics
+            ${{ runner.temp }}/allure-results
+          if-no-files-found: warn
+      - name: Clean up the run
+        if: always()
+        run: |
+          docker ps -aq --filter "name=gpustack-e2e-${RUN_ID}" | xargs -r docker rm -f
+          # Instance pod names carry the model name, which embeds the full
+          # run id but is truncated to a k8s-style length limit with a
+          # random suffix; only the workflow run number survives intact,
+          # so filter on that prefix to catch the truncated variants.
+          docker ps -aq --filter "name=e2e-release-${GITHUB_RUN_ID}" | xargs -r docker rm -f
+          rm -rf "${ROUTE_DATA_DIR}/${RUN_ID}" || true
+
+  aggregate:
+    needs: [plan, validate]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Require every planned coordinate to have passed
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          GAPS: ${{ needs.plan.outputs.gaps }}
+        run: |
+          echo "validate result: $VALIDATE_RESULT"
+          if [ -n "$GAPS" ] && [ "$GAPS" != "[]" ]; then
+            echo "Planned coordinates without a validation leg (NO_HARDWARE or INCONCLUSIVE):"
+            echo "$GAPS"
+          fi
+          if [ "$PLAN_RESULT" != "success" ] \
+             || [ "$VALIDATE_RESULT" != "success" ] \
+             || { [ -n "$GAPS" ] && [ "$GAPS" != "[]" ]; }; then
+            echo "The release validation did not pass on every planned coordinate."
+            exit 1
+          fi

@@ -60,8 +60,9 @@ rules:
      the bundled higress-core sub-chart always deploys in the release
      namespace, so the env above pins the release namespace there. */ -}}
 {{- $externalGatewayNamespace := "" }}
-{{- if and (not (index .Values "higress-core" "enabled")) .Values.gateway.namespace }}
-{{- $externalGatewayNamespace = .Values.gateway.namespace }}
+{{- $gateway := .Values.gateway | default dict }}
+{{- if and (not (index .Values "higress-core" "enabled")) $gateway.namespace }}
+{{- $externalGatewayNamespace = $gateway.namespace }}
 {{- end }}
 {{- if ne $externalGatewayNamespace "" }}
 ---

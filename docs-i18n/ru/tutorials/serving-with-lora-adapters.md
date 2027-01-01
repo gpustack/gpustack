@@ -126,6 +126,10 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 GPUStack автоматически вводит эти параметры; обычно вам не нужно повторять их под `Backend Parameters`. Отменяйте значения по умолчанию (например, повышение `maxLoraRank`), добавляя флаг под `Advanced` → `Backend Parameters`.
 
+!!! note
+
+    В vLLM параметр `--lora-modules` в разделе `Backend Parameters` полностью заменяет список из раздела `LoRA Adapters`. Включите в новый список все адаптеры, которые должны быть доступны для запросов. GPUStack не задаёт значения `--max-loras` и `--max-lora-rank`, если вы не указали их явно. В [vLLM 0.35.0](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/#max-lora-rank) максимальный ранг по умолчанию равен 16. Если ранг хотя бы одного адаптера выше 16, явно задайте для `--max-lora-rank` поддерживаемое vLLM значение не ниже наибольшего ранга среди всех адаптеров.
+
 Полную информацию и ограничения см. в официальной документации каждого бэкэнда:
 
 - vLLM: [Адаптеры LoRA](https://docs.vllm.ai/en/stable/features/lora/)

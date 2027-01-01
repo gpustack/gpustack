@@ -29,6 +29,16 @@ USAGE_METRIC_LAST_ACTIVE = "last_active"
 # tiers without the server baking one tiering scheme in.
 USAGE_METRIC_IMAGE_COUNT = "image_count"
 USAGE_METRIC_IMAGE_PIXELS = "image_pixels"
+# Video generation units. ``video_seconds`` is converted from the underlying
+# ``output_duration_ms`` sum (total generated duration across all clips).
+USAGE_METRIC_VIDEO_COUNT = "video_count"
+USAGE_METRIC_VIDEO_SECONDS = "video_seconds"
+USAGE_METRIC_VIDEO_UNKNOWN_DURATION_REQUESTS = "video_unknown_duration_requests"
+# Audio units. ``audio_characters`` sums TTS input text characters;
+# ``audio_seconds`` is converted from the underlying ``input_duration_ms`` sum.
+USAGE_METRIC_AUDIO_CHARACTERS = "audio_characters"
+USAGE_METRIC_AUDIO_SECONDS = "audio_seconds"
+USAGE_METRIC_AUDIO_UNKNOWN_DURATION_REQUESTS = "audio_unknown_duration_requests"
 USAGE_METRIC_DATE = "date"
 
 USAGE_GROUP_BY_DATE = "date"
@@ -39,6 +49,7 @@ USAGE_GROUP_BY_ROUTE = "route"
 # API-key owner Org). Reserved for the platform-wide "All" view (admin
 # in cross-org context); enforced in the route handler.
 USAGE_GROUP_BY_ORGANIZATION = "organization"
+USAGE_GROUP_BY_OPERATION = "operation"
 
 USAGE_GRANULARITY_DAY = "day"
 USAGE_GRANULARITY_WEEK = "week"
@@ -69,6 +80,7 @@ USAGE_GROUP_BYS = {
     USAGE_GROUP_BY_API_KEY,
     USAGE_GROUP_BY_ROUTE,
     USAGE_GROUP_BY_ORGANIZATION,
+    USAGE_GROUP_BY_OPERATION,
 }
 USAGE_GRANULARITIES = {
     USAGE_GRANULARITY_DAY,
@@ -88,12 +100,17 @@ USAGE_SORTABLE_FIELDS = {
     USAGE_METRIC_DATE,
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
+    USAGE_METRIC_VIDEO_COUNT,
+    USAGE_METRIC_VIDEO_SECONDS,
+    USAGE_METRIC_AUDIO_CHARACTERS,
+    USAGE_METRIC_AUDIO_SECONDS,
 }
 
 
 class UsageOption(BaseModel):
     key: str
     label: str
+    domain: Optional[str] = None
 
 
 class UsageIdentityValue(BaseModel):
@@ -194,6 +211,16 @@ class UsageFilterRequest(BaseModel):
     # e.g. ``image_generation`` for a media view). Empty means every
     # operation, including pre-upgrade rows that carry no operation.
     operations: List[OperationEnum] = Field(default_factory=list)
+    # Exclude these inference operations while retaining rows with
+    # ``operation IS NULL`` (pre-upgrade legacy rows). Used by the Tokens view
+    # to exclude media operations without dropping historical token usage.
+    exclude_operations: List[OperationEnum] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_operation_filters(self):
+        if self.operations and self.exclude_operations:
+            raise ValueError("operations and exclude_operations cannot both be set")
+        return self
 
 
 def usage_date_range_error(
@@ -326,6 +353,12 @@ class UsageSummary(BaseModel):
     models_called: int = 0
     image_count: int = 0
     image_pixels: int = 0
+    video_count: int = 0
+    video_seconds: float = 0.0
+    video_unknown_duration_requests: int = 0
+    audio_characters: int = 0
+    audio_seconds: float = 0.0
+    audio_unknown_duration_requests: int = 0
 
 
 class UsageBreakdownDimension(BaseModel):
@@ -340,12 +373,19 @@ class UsageBreakdownDateDimension(BaseModel):
     deleted: bool = False
 
 
+class UsageBreakdownOperationDimension(BaseModel):
+    value: Optional[str] = None
+    label: str
+    deleted: bool = False
+
+
 class UsageBreakdownItem(BaseModel):
     date: Optional[UsageBreakdownDateDimension] = None
     user: Optional[UsageBreakdownDimension] = None
     api_key: Optional[UsageBreakdownDimension] = None
     route: Optional[UsageBreakdownDimension] = None
     organization: Optional[UsageBreakdownDimension] = None
+    operation: Optional[UsageBreakdownOperationDimension] = None
     input_tokens: int = 0
     output_tokens: int = 0
     input_cached_tokens: int = 0
@@ -354,6 +394,12 @@ class UsageBreakdownItem(BaseModel):
     avg_tokens_per_request: float = 0
     image_count: int = 0
     image_pixels: int = 0
+    video_count: int = 0
+    video_seconds: float = 0.0
+    video_unknown_duration_requests: int = 0
+    audio_characters: int = 0
+    audio_seconds: float = 0.0
+    audio_unknown_duration_requests: int = 0
     models_called: Optional[int] = None
     api_keys_used: Optional[int] = None
     last_active: Optional[Date] = None

@@ -49,8 +49,9 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` value | `docker.io`                            | GPUStack 拉取系统镜像和推理镜像的默认容器镜像仓库。<br/>所有 GPUStack 业务镜像应放在 `gpustack` 命名空间下；如果需要多级命名空间，应将 `gpustack` 保留为最后一级，例如 `awesome.com/amazing-group/amazing-subgroup/gpustack`。然后将此参数（或 Server/Worker 的 `system_default_container_registry` 配置键，或 `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` 环境变量）设置为父路径，例如 `awesome.com/amazing-group/amazing-subgroup`。<br/>如需将默认的 GPUStack Worker、Runner 和 Runtime 镜像迁移到其他命名空间，请设置 Server/Worker 的 `container_namespace` 配置键；`--image-repo` 和 `--benchmark-image-repo` 用于覆盖特定镜像仓库。 |
 | `--container-namespace` value               | (empty)                                | GPUStack Worker、Runner、Runtime、Benchmark 和 Cache Service 镜像的默认命名空间。也可通过 `container_namespace` 配置键或 `GPUSTACK_CONTAINER_NAMESPACE` 环境变量设置。 |
 | `--image-repo` value                        | `gpustack/gpustack`                    | 覆盖 GPUStack 容器的默认镜像仓库。值中不要包含标签，GPUStack 会自动追加版本标签。<br/>如果镜像 `gpustack/gpustack:<tag>` 位于 `gpustack` 命名空间之外，例如 `awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`，请先将 `--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup` 指向包含父命名空间的镜像仓库，再将此参数（或 Server/Worker 的 `image_repo` 配置键，或 `GPUSTACK_IMAGE_REPO` 环境变量）设置为 `gpustack-ai/gpustack`。 |
-| `--gateway-mode` value                      | `auto`                                 | 网关运行模式。可选值：embedded、in-cluster、external、disabled 或 auto（默认）。                                           |
+| `--gateway-mode` value                      | `auto`                                 | 网关运行模式。可选值：embedded、incluster、external、disabled 或 auto（默认）。                                           |
 | `--gateway-kubeconfig` value                | (empty)                                | 网关使用的 kubeconfig 文件路径。仅对 external gateway-mode 有效。                                                       |
+| `--gateway-upstream-server-address` value            | (empty)                                | 外部网关为 `gpustack` 上游和冷启动入口上游访问 GPUStack Server 时使用的 `host:port` 地址，以逗号分隔（例如 `10.0.0.10:8080,10.0.0.11:8080`）。可以全部使用 IP 地址，也可以全部使用端口相同的完整 DNS 域名（例如 `lb.internal:8080`）。未设置时默认为 `<advertise-address>:<api-port>`。使用 `--gateway-mode=external` 运行多个 Server 时必填。 |
 | `--gateway-namespace` value                 | `higress-system`                       | 网关组件部署所在的命名空间。                                                                                |
 | `--trusted-proxy-cidrs` value               | (empty)                                | 部署在网关前面的代理的 CIDR 网段(可重复指定多个)。客户端 IP 解析会从右侧遍历 `X-Forwarded-For` 并穿过这些代理;未设置时,仅使用网关自身观测到的地址,客户端提供的转发头无法伪造源地址。仅当前置代理自身会追加 `X-Forwarded-For` 时才应配置对应网段。 |
 | `--service-discovery-name` value            | (empty)                                | DNS 中的服务发现服务名称。仅在使用服务发现部署到 Kubernetes 时有效。                     |
@@ -58,6 +59,12 @@ gpustack start [OPTIONS]
 | `--disable-tracing` | `False` | 禁用 GPUStack 管理的追踪上报和内置 Tempo。 |
 | `--trace-otlp-endpoint` value | (empty) | 将 Trace 上报到外部接收端的 OTLP/gRPC `host:port`。配置后替代内置 Tempo。 |
 | `--log-otlp-endpoint` value | (empty) | 启用结构化日志采集和上报的完整 OTLP/HTTP 日志 URL，例如 `http://<collector-host>:4318/v1/logs`。 |
+
+!!! note "外部 Higress 网关"
+
+    - 请勿让两套 GPUStack 实例共用同一个外部 Higress 网关。虽然 `gpustack-upstreams` 路径已按命名空间隔离，但 `McpBridge`、模型入口名和 `WasmPlugin` CR 仍在网关层面共享。
+    - 请安装 Higress 的 `EnvoyFilter` CRD，并授权 GPUStack 在网关命名空间管理 `EnvoyFilter` 资源。GPUStack 在发布网关路由和插件前会确认内部请求头过滤器已配置。
+    - `gpustack-internal-headers` `EnvoyFilter` 作用于整个网关监听器，因此与 GPUStack 共用外部 Higress 网关的其他路由将不再收到来自私网 IP 请求的 `x-envoy-internal`。
 
 ### Server 选项 { #server-options }
 
@@ -71,6 +78,7 @@ gpustack start [OPTIONS]
 | `--database-port` value                          | `5432`                                           | 内置 PostgreSQL 数据库端口。                                                                                                                                                                                                                                                                                                    |
 | `--metrics-port` value                           | `10161`                                          | Server 指标暴露端口。                                                                                                                                                                                                                                                                                                                |
 | `--disable-metrics`                              | `False`                                          | 禁用 Server 指标。                                                                                                                                                                                                                                                                                                                       |
+| `--trace-ingest-port` 值                          | `30082`                                          | trace-ingest 接收已认证 Worker 上报追踪数据的内部 HTTP 端口。 |
 | `--disable-worker`                               | (empty)                                          | (DEPRECATED) 禁用 GPUStack Server 的内置 Worker。新安装默认不包含内置 Worker，如有需要，可通过 '--enable-worker' 启用。若两个参数均未设置，为保持向后兼容，v2.0.1 之前的旧安装默认启用内置 Worker。 |
 | `--enable-worker`                                | `False`                                          | 启用 GPUStack Server 的内置 Worker。                                                                                                                                                                                                                                                                                           |
 | `--bootstrap-password` value                     | Auto-generated.                                  | 默认管理员用户的初始密码。                                                                                                                                                                                                                                                                                                  |
@@ -91,7 +99,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | 允许跨源请求携带 cookie 和凭据。                                                                                                                                                                                                                                                                                       |
 | `--allow-origins` value                          | `["*"]`                                          | 允许跨源请求的来源。多个来源需多次指定此参数。示例：`--allow-origins https://example.com --allow-origins https://api.example.com`                                                                                                                                                       |
 | `--allow-methods` value                          | `["GET", "POST"]`                                | 允许跨源请求的 HTTP 方法。多个方法需多次指定此参数。示例：`--allow-methods GET --allow-methods POST`                                                                                                                                                                                      |
-| `--allow-headers` value                          | `["Authorization", "Content-Type", "X-API-Key"]` | 允许跨源请求的 HTTP 请求头。多个请求头需多次指定此参数。示例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type`                                                                                                                                  |
+| `--allow-headers` value                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | 允许跨源请求的 HTTP 请求头。多个请求头需多次指定此参数。示例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type`                                                                                                                                  |
 | `--oidc-issuer` value                            | (empty)                                          | OpenID Connect 签发者 URL。                                                                                                                                                                                                                                                                                                                    |
 | `--oidc-client-id` value                         | (empty)                                          | OpenID Connect 客户端 ID。                                                                                                                                                                                                                                                                                                                     |
 | `--oidc-client-secret` value                     | (empty)                                          | OpenID Connect 客户端密钥。                                                                                                                                                                                                                                                                                                                 |
@@ -110,8 +118,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` value                    | (empty)                                          | SAML 身份提供方单点注销端点 URL。                                                                                                                                                                                                                                                                                            |
 | `--saml-sp-slo-url` value                        | (empty)                                          | SAML 服务提供方单点注销服务回调 URL（例如 `<server-url>/auth/saml/logout/callback`）。                                                                                                                                                                                                                                    |
 | `--saml-security` value                          | (empty)                                          | JSON 格式的 SAML 安全设置。                                                                                                                                                                                                                                                                                                        |
-| `--cas-server-url` value                         | (empty)                                          | CAS（Central Authentication Service）Server 的基础 URL，例如 `https://cas.example.com/cas`。设置后启用 CAS 登录。                                                                                                                                                                                                                    |
-| `--cas-callback-url` value                       | (empty)                                          | 向 CAS Server 注册的 CAS 回调 URL。未设置时，默认为 `<server-url>/auth/cas/callback`。                                                                                                                                                                                                                                     |
+| `--cas-server-url` value                         | (empty)                                          | CAS（Central Authentication Service）Server 的基础 URL，例如 `https://cas.example.com/cas`。设置后启用 CAS 登录，并要求配置 `--cas-callback-url` 或 `--server-external-url`。                                                                                                                                                                                             |
+| `--cas-callback-url` value                       | (empty)                                          | 向 CAS Server 注册的 CAS 回调 URL。启用 CAS 时必须配置，除非已设置 `--server-external-url`（此时默认为 `<server-external-url>/auth/cas/callback`）。                                                                                                                                                                                                                   |
 | `--cas-validate-endpoint` value                  | `/p3/serviceValidate`                            | CAS 票据验证端点，相对于 `--cas-server-url`。对于 CAS 3.0 之前的 Server，请使用 `/serviceValidate`（不支持属性）。                                                                                                                                                                                                        |
 | `--cas-username-attribute` value                 | (empty)                                          | 用作 GPUStack 用户名的 CAS XML 属性名称。未设置时，默认使用 CAS 的 `cas:user` 元素。                                                                                                                                                                                                                                    |
 | `--cas-full-name-attribute` value                | (empty)                                          | 用作用户全名的 CAS XML 属性名称。                                                                                                                                                                                                                                                                                        |
@@ -180,6 +188,10 @@ gpustack start [OPTIONS]
 
 ## 配置文件 { #config-file }
 
+!!! warning "网关用量上报认证"
+
+    请同时升级服务端、`gpustack-token-usage` 模块和生成的配置。模块须使用 1.9.0 或更高版本，自定义模块 URL 也须指向符合要求的版本。上报凭据仅放在 `report_header_add`，不要放入 `header_add` 或外部认证请求头。混用版本可能导致重试耗尽后丢失用量记录。回滚时暂停推理，禁止外部访问内部上报接口，并一起恢复服务端、模块和配置。无需迁移数据库。
+
 启动 GPUStack Server 或 Worker 时，可使用 YAML 格式的配置文件设置启动选项。以下为
 完整示例：
 
@@ -219,7 +231,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

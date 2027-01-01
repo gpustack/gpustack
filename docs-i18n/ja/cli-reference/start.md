@@ -49,8 +49,9 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` 値 | `docker.io`                            | GPUStackがシステム用および推論用イメージを取得するデフォルトのコンテナーレジストリー。<br/>GPUStackの業務用イメージはすべて`gpustack`名前空間に配置してください。多階層の名前空間が必要な場合も、`awesome.com/amazing-group/amazing-subgroup/gpustack`のように最終階層を`gpustack`にします。このフラグ（またはサーバー/ワーカーの設定キー`system_default_container_registry`、環境変数`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）には、`awesome.com/amazing-group/amazing-subgroup`のように親のパスを指定してください。<br/>デフォルトのGPUStackワーカー、ランナー、ランタイムイメージを別の名前空間に移すには、サーバー/ワーカーの設定キー`container_namespace`を設定してください。`--image-repo`と`--benchmark-image-repo`は、リポジトリー個別の上書きに使用します。 |
 | `--container-namespace` 値               | （空）                                | GPUStack のワーカー、ランナー、ランタイム、ベンチマーク、キャッシュサービスイメージのデフォルト名前空間。`container_namespace` 設定キーまたは `GPUSTACK_CONTAINER_NAMESPACE` 環境変数でも設定できます。 |
 | `--image-repo` 値                        | `gpustack/gpustack`                    | GPUStackコンテナーのデフォルトのイメージリポジトリーを上書きします。値にタグを含めないでください。GPUStackがバージョンタグを自動で付加します。<br/>イメージ`gpustack/gpustack:<tag>`が`gpustack`名前空間の外（例：`awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`）にある場合、まず`--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup`で親の名前空間を含むレジストリーを指定し、次にこのフラグ（またはサーバー/ワーカーの設定キー`image_repo`、環境変数`GPUSTACK_IMAGE_REPO`）を`gpustack-ai/gpustack`に設定してください。 |
-| `--gateway-mode` 値                      | `auto`                                 | ゲートウェイの動作モード。選択肢はembedded、in-cluster、external、disabled、auto（デフォルト）です。 |
+| `--gateway-mode` 値                      | `auto`                                 | ゲートウェイの動作モード。選択肢はembedded、incluster、external、disabled、auto（デフォルト）です。 |
 | `--gateway-kubeconfig` 値                | （空）                                | ゲートウェイ用kubeconfigファイルのパス。gateway-modeがexternalの場合のみ有効です。 |
+| `--gateway-upstream-server-address` 値            | （空）                                | 外部ゲートウェイが `gpustack` アップストリームとコールドスタートのエントリー用アップストリームで GPUStack サーバーに接続するための `host:port` 形式のアドレスをカンマで区切って指定します（例：`10.0.0.10:8080,10.0.0.11:8080`）。すべて IP アドレスにするか、すべて同じポートの完全な DNS 名（例：`lb.internal:8080`）にします。未設定時のデフォルトは `<advertise-address>:<api-port>` です。`--gateway-mode=external` で複数のサーバーを実行する場合は必須です。 |
 | `--gateway-namespace` 値                 | `higress-system`                       | ゲートウェイコンポーネントをデプロイする名前空間。 |
 | `--trusted-proxy-cidrs` 値               | (empty)                                | ゲートウェイ前方にデプロイされたプロキシの CIDR ネットワーク(複数回指定可)。クライアント IP の解決では、これらのプロキシを通じて `X-Forwarded-For` を右からたどります。未設定の場合はゲートウェイ自身が観測したアドレスのみが使用され、クライアントが送る転送ヘッダーで送信元アドレスを偽装することはできません。前方のプロキシが自身で `X-Forwarded-For` を追加する場合にのみ設定してください。 |
 | `--service-discovery-name` 値            | （空）                                | DNS上のサービスディスカバリーサービス名。サービスディスカバリーを使用してKubernetesにデプロイする場合のみ有効です。 |
@@ -58,6 +59,12 @@ gpustack start [OPTIONS]
 | `--disable-tracing` | `False` | GPUStack が管理するトレースのエクスポートと組み込み Tempo を無効にします。 |
 | `--trace-otlp-endpoint` value | (空) | トレースを外部レシーバーにエクスポートするための OTLP/gRPC の `host:port`。設定すると組み込み Tempo に代わって使用されます。 |
 | `--log-otlp-endpoint` value | (空) | 構造化ログの収集とエクスポートを有効にする完全な OTLP/HTTP ログ URL。例は `http://<collector-host>:4318/v1/logs` です。 |
+
+!!! note "外部 Higress ゲートウェイ"
+
+    - 2 つの GPUStack インスタンスで同じ外部 Higress ゲートウェイを共有しないでください。`gpustack-upstreams` のパスは名前空間で分離されていますが、`McpBridge`、モデルエントリー名、`WasmPlugin` CR はゲートウェイ全体で共有されます。
+    - Higress の `EnvoyFilter` CRD をインストールし、ゲートウェイの名前空間で `EnvoyFilter` リソースを管理する権限を GPUStack に付与してください。GPUStack は内部ヘッダーフィルターを確認してから、ゲートウェイのルートとプラグインを公開します。
+    - `gpustack-internal-headers` の `EnvoyFilter` はゲートウェイのリスナー全体に適用されるため、GPUStack と外部 Higress ゲートウェイを共有する他のルートでは、プライベート IP からのリクエストで `x-envoy-internal` を受け取らなくなります。
 
 ### サーバーオプション { #server-options }
 
@@ -71,6 +78,7 @@ gpustack start [OPTIONS]
 | `--database-port` 値                          | `5432`                                           | 組み込みPostgresSQLデータベースのポート。 |
 | `--metrics-port` 値                           | `10161`                                          | サーバーメトリクスを公開するポート。 |
 | `--disable-metrics`                              | `False`                                          | サーバーメトリクスを無効にします。 |
+| `--trace-ingest-port` 値                          | `30082`                                          | 認証済みの Worker からトレースを受信する trace-ingest プロセスの内部 HTTP ポートです。 |
 | `--disable-worker`                               | （空）                                          | （非推奨）GPUStackサーバーの組み込みワーカーを無効にします。新規インストールでは、デフォルトで組み込みワーカーは存在しません。必要な場合は'--enable-worker'で有効にしてください。どちらのフラグも設定されていない場合、後方互換性のため、v2.0.1より前の既存インストールでは組み込みワーカーがデフォルトで有効になります。 |
 | `--enable-worker`                                | `False`                                          | GPUStackサーバーの組み込みワーカーを有効にします。 |
 | `--bootstrap-password` 値                     | 自動生成。                                  | デフォルトの管理者ユーザーの初期パスワード。 |
@@ -91,7 +99,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | クロスオリジンリクエストでCookieと認証情報を許可します。 |
 | `--allow-origins` 値                          | `["*"]`                                          | クロスオリジンリクエストで許可するオリジン。複数のオリジンを指定する場合はフラグを繰り返します。例：`--allow-origins https://example.com --allow-origins https://api.example.com` |
 | `--allow-methods` 値                          | `["GET", "POST"]`                                | クロスオリジンリクエストで許可するHTTPメソッド。複数のメソッドを指定する場合はフラグを繰り返します。例：`--allow-methods GET --allow-methods POST` |
-| `--allow-headers` 値                          | `["Authorization", "Content-Type", "X-API-Key"]` | クロスオリジンリクエストで許可するHTTPリクエストヘッダー。複数のヘッダーを指定する場合はフラグを繰り返します。例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
+| `--allow-headers` 値                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | クロスオリジンリクエストで許可するHTTPリクエストヘッダー。複数のヘッダーを指定する場合はフラグを繰り返します。例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
 | `--oidc-issuer` 値                            | （空）                                          | OpenID Connectの発行者URL。 |
 | `--oidc-client-id` 値                         | （空）                                          | OpenID ConnectのクライアントID。 |
 | `--oidc-client-secret` 値                     | （空）                                          | OpenID Connectのクライアントシークレット。 |
@@ -110,8 +118,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` 値                    | （空）                                          | SAML Identity ProviderのSingle LogoutエンドポイントURL。 |
 | `--saml-sp-slo-url` 値                        | （空）                                          | SAML Service ProviderのSingle Logout ServiceコールバックURL（例：`<server-url>/auth/saml/logout/callback`）。 |
 | `--saml-security` 値                          | （空）                                          | JSON形式のSAMLセキュリティー設定。 |
-| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になります。 |
-| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。未設定の場合は`<server-url>/auth/cas/callback`を使用します。 |
+| `--cas-server-url` 値                         | （空）                                          | CAS（Central Authentication Service）サーバーのベースURL（例：`https://cas.example.com/cas`）。これを設定するとCASログインが有効になり、`--cas-callback-url`または`--server-external-url`の設定が必要です。 |
+| `--cas-callback-url` 値                       | （空）                                          | CASサーバーに登録したCASコールバックURL。CASを有効にする場合、`--server-external-url`を設定していない限り必須です（`--server-external-url`を設定している場合は`<server-external-url>/auth/cas/callback`を使用します）。 |
 | `--cas-validate-endpoint` 値                  | `/p3/serviceValidate`                            | `--cas-server-url`を基準とするCASチケット検証エンドポイント。CAS 3.0より前のサーバーでは`/serviceValidate`を使用してください（属性はサポートされません）。 |
 | `--cas-username-attribute` 値                 | （空）                                          | GPUStackのユーザー名に使用するCAS XML属性名。未設定の場合はCASの`cas:user`要素を使用します。 |
 | `--cas-full-name-attribute` 値                | （空）                                          | ユーザーの氏名に使用するCAS XML属性名。 |
@@ -180,6 +188,10 @@ gpustack start [OPTIONS]
 
 ## 設定ファイル { #config-file }
 
+!!! warning "ゲートウェイの使用量報告の認証"
+
+    サーバー、`gpustack-token-usage` モジュール、生成された設定を同時に更新してください。カスタム URL を使用する場合も、モジュールのバージョンは 1.9.0 以降にしてください。報告用の認証情報は `report_header_add` のみに設定し、`header_add` や外部認証ヘッダーには含めないでください。バージョンが混在すると再試行の上限に達して使用量の記録が失われる場合があります。ロールバック時は推論を停止し、内部報告先への外部アクセスを遮断してから、3 つを一緒に戻します。データベースの移行は不要です。
+
 GPUStackのサーバーまたはワーカーの起動時に、YAML形式の設定ファイルで起動オプションを指定できます。
 以下は完全な設定例です。
 
@@ -219,7 +231,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

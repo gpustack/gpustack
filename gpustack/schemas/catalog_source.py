@@ -13,6 +13,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
+from gpustack.utils.yaml_error import describe_yaml_error
 from .models import Model, SourceEnum
 from .model_sets import Catalog, DraftModel, ModelSet, ModelSpec
 from .recipes import Recipe, RecipeDocument, RecipeVariant
@@ -196,8 +197,8 @@ def _load_catalog(raw: Optional[str], strict: bool = False) -> Catalog:
     """
     try:
         data = yaml.safe_load(raw or "")
-    except yaml.YAMLError as e:
-        raise ValueError(f"content is not valid YAML: {e}")
+    except Exception as e:
+        raise ValueError(f"content is not valid YAML: {describe_yaml_error(e)}")
     if data is None:
         data = {}
     if not isinstance(data, dict):

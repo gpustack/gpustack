@@ -94,6 +94,8 @@ GPUStack 目前支持 vLLM、SGLang、MindIE 和 VoxBox 等内置后端。
 
     编辑模型部署后，配置不会应用到已有模型实例。需要删除已有模型实例，GPUStack 会按更新后的模型配置重新创建实例。
 
+    手动调小 `Replicas` 会直接停止多余副本，不会等待在途请求排空。如需在缩容期间保持业务无中断，请使用 GPUStack 企业版的自动扩缩（自动缩容会先排空在途请求再停止副本），或在缩容前先在路由侧摘除流量。
+
 ## 停止模型部署 { #stop-model-deployment }
 
 停止模型部署会将目标副本数设为零，删除实例并释放资源。对于启用定时伸缩的部署，还会设置 `scaling_schedule.paused` 以暂停计划执行。启用设置、基准副本数和规则均保留。编辑或回滚时，只要保持计划启用，就会保留其暂停状态；普通部署仅通过副本伸缩控制，不存在暂停状态。
@@ -193,6 +195,7 @@ replicas: 1
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → 推测解码 |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | 自动扩缩；在不提供自动扩缩的环境中，导入设置了该字段的文件会被拒绝 |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`，表单仅在创建部署时提供 |
@@ -232,7 +235,7 @@ replicas: 1
 - **集群是条目的普通字段。** 在编辑器中修改 `cluster_name`，或为导入选择其他集群，覆盖操作就会将部署移到该集群。由于只能覆盖**已停止**的部署，无需迁移实例；后续新实例会放到当时指定的集群。请同步更新 `gpu_selector` 和 `worker_selector` 以匹配新集群，或移除它们。
 - **覆盖是替换部署，而不是合并。** 文件表示期望状态，因此从文件中删除的字段会恢复默认值。移除 `gpu_selector` 块即可使部署恢复自动调度。计划标记为 `Unchanged` 的条目完全不会写入。
 - **模型路由遵循 `enable_model_route`。** 覆盖时将其设为 `false`，会删除此部署创建的路由及其 LoRA 子路由。从文件中移除某个 LoRA 适配器，只会删除该适配器的路由，其他路由不受影响。无论哪种情况，如果要删除的路由还服务于其他部署，条目会被拒绝，请先解除其他目标。
-- **副本数来自文件。** 如果目标环境的规模与源环境不同，请在编辑器中修改 `replicas`。手动选择 GPU 时，请像编辑部署一样，检查 `gpu_selector` 中仍有足够 GPU 满足新的副本数。启用定时伸缩时，此数值设置 `scaling_schedule.baseline_replicas`，因为副本数由计划控制。
+- **副本数来自文件。** 如果目标环境的规模与源环境不同，请在编辑器中修改 `replicas`。手动选择 GPU 时，请像编辑部署一样，检查 `gpu_selector` 中仍有足够 GPU 满足新的副本数。启用定时伸缩时，副本数由计划控制：必须提供 `scaling_schedule.baseline_replicas`，`replicas` 可以省略；两者都填写时数值必须一致。如果条目中给出两个不同的数值，导入会被拒绝，并在错误中同时列出这两个数值。
 - GPUStack 无法识别的字段会被拒绝，不会静默丢弃。通常表示文件来自更新的 GPUStack 版本；请移除错误中指出的字段并重试。
 - **不存在的集群会明确报出，不会猜测。** 从另一个安装导入文件时，如果集群名称不同，每个 `cluster_name` 未知的条目都会被标记。请改成此处已有的集群名称，或选择具体集群放置所有部署。对于尚不存在的部署，如果条目完全没有指定集群，也会同样标记，因为没有可放置的位置。
 - **文件决定目标组织。** 查看 `All` 的平台管理员没有选定组织，因此 `Follow the file` 会根据文件指定的集群确定组织。如果文件指定两个组织的集群，或没有指定此 GPUStack 中已有的集群，会被拒绝，不会默认放到某处。请为导入选择具体集群，或先切换到目标组织。
@@ -351,6 +354,21 @@ Binpack：优先考虑集群资源的整体利用率，减少 Worker/GPU 上的�
 Auto：系统自动计算每个副本的 GPU 数量，默认使用 2 的幂，并以所选 GPU 数量为上限。
 
 Manual：从下拉菜单中选择每个副本使用的 GPU 数量。
+
+### 选择 GPU 和扩缩方式 { #choosing-gpus-and-scaling-modes }
+
+优先使用自动调度以便利用空闲 GPU。需要固定设备时再用 `gpu_selector` 指定具体 GPU，并确认可用卡数能满足各副本需求。选卡不等于预留容量。
+
+**GPUStack 企业版**提供自动扩缩、调度预检和资源池。请根据负载选择 **GPU 使用方式**。
+
+- **按副本分配**适合能同时驻留的模型。多个模型在同一卡上分别设置 0–1 副本并不能保证轮用。保存前请检查预检中的显存告警。固定副本、纯定时部署和未设优先级的部署均免抢。部署或角色设置 `gpu_type_selector` 后，整个部署既不抢占其他部署，也不会被抢占。跨组织抢占默认关闭。
+- **[共用资源池](https://docs.gpustack-enterprise.ai/zh/enterprise/resource-pools/#configure-stop-rotation)**适合无法同时驻留且能接受冷启动的模型。清除 GPU 和 Worker 选择器及定时计划，确认按需扩缩（0–1）。池内等待的模型严格按 FIFO 顺序轮用。让出 GPU 的模型会停止，资源池选了 Sleep 时则休眠。选择“按副本分配”且符合条件的部署仍可使用 Sleep Mode。资源池不支持 PD 部署。资源池和自动扩缩仅支持 vLLM 和 SGLang。
+
+SGLang 1.0 及更高版本需要配置管理员密钥（`--admin-api-key` 或 `SGLANG_ADMIN_API_KEY`）才能使用 Sleep Mode。缺少密钥时，GPUStack 会在缩容时停止空闲副本。如果引擎的服务名称与模型路径不同，请使用 L1，因为从磁盘重载会改变服务名称。
+
+选择“按副本分配”后，配置[自动扩缩指标](https://docs.gpustack-enterprise.ai/zh/enterprise/autoscaling/#choose-metrics)时，交互请求可先选并发数，负载稳定且请求相似时可选 RPS，结合队列深度或 KV 缓存压力判断过载。LLM 使用 RPS 时必须同时配置在途请求数或 KV 缓存使用率。
+
+启用 `instance_saturation` 前，针对单个运行实例（`target_mode=model_instance`）用代表性流量和延迟目标压测。并发选 `concurrency`，RPS 选 `fixed_rate`。确认 `slo_met_rate` 为正、所有就绪副本配置和卡型一致且校准为 `VERIFIED`。混合卡型改用请求指标。出现 `DRIFT` 时核对镜像、参数和 GPU 后重新压测。慢请求可[查看追踪](observability.md#inference-logs-and-traces)。
 
 ## 高级配置 { #advanced-configuration }
 

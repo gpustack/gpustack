@@ -491,7 +491,7 @@ async def test_mcp_diagnostics_and_source_tools(app_factory, monkeypatch):
 async def test_cookie_and_reverse_proxy_headers(app_factory):
     create, _ = app_factory
     app = create(server_external_url="https://stack.example")
-    cookie = app.state.jwt_manager.create_jwt_token("owner")
+    cookie = app.state.jwt_manager.create_jwt_token("owner", user_id=11)
     async with (
         app.router.lifespan_context(app),
         _http(app, cookies={auth.SESSION_COOKIE_NAME: cookie}) as client,
@@ -654,3 +654,18 @@ async def test_member_can_search_and_read_offline_docs(
         assert section["title"] == "Latency tuning"
         assert section["truncated"] is True
         assert 3072 < len(section["content"].encode("utf-8")) <= 6144
+
+
+@pytest.mark.parametrize(
+    "schedule, policy, owned",
+    [
+        (None, None, False),
+        ({"enabled": True}, None, True),
+        ({"enabled": True}, {"enabled": False}, True),
+        ({"enabled": True}, {"enabled": True}, False),
+        ({"enabled": False}, None, False),
+    ],
+)
+def test_who_sets_the_count(schedule, policy, owned):
+    row = {"scaling_schedule": schedule, "autoscaling_policy": policy}
+    assert assistant_config._schedule_owns_replicas(row) is owned

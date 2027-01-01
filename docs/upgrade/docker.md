@@ -24,9 +24,52 @@ For installations prior to v0.7, please refer to the [migration guide](../migrat
 
     If you use an external database, follow your database provider's backup procedure instead.
 
+!!! note "Verify gateway plugins after upgrading an external Higress"
+
+    This applies when an external Higress gateway fetches plugin modules from GPUStack servers over HTTP. During a rolling upgrade, if a fetch fails while old servers are still running, the gateway keeps the previous plugin until a new `WasmPlugin` spec update is pushed. Upgraded servers automatically verify the HTTP endpoints and write `spec.sha256` on each managed `WasmPlugin` once the rollout stabilizes.
+
+    Any single `WasmPlugin` in the gateway namespace that cannot be fetched — including a third-party or custom `WasmPlugin` — holds back updates for all plugins in Higress, so every `WasmPlugin` in the gateway namespace must be fetchable.
+
+    To compare the plugin digests currently loaded in Envoy (`15000/config_dump`, `EcdsConfigDump`) against the bundled digests on an upgraded server, run the first command from a host that has `python3` (the gateway image does not include `python3`, and `127.0.0.1:15000` is local to the gateway container), and run the second command against an upgraded server container. Resource names differ from manifest names (for example, `gpustack-llm-ext-auth` vs `gpustack-ext-auth`, and `gpustack-model-mapper` vs `gpustack-lb`), so compare the SHA-256 digests:
+
+    ```bash
+    docker exec <gateway-container> curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    docker exec <gpustack-server-container> python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    If the gateway keeps the previous plugin after all old servers have stopped, confirm that no old server is still running and that every `WasmPlugin` in the gateway namespace is fetchable, then patch `spec.sha256` on the affected `WasmPlugin` to the server's bundled digest (or restart the gateway container).
+
 Upgrade the **server** first, then upgrade the **workers**. The server is upgraded by pulling a new image (either a specific version tag or the `latest` tag), removing the old container, and starting a new one with the updated image using the **same arguments and volumes** as before.
 
+!!! note
+
+    Back up the deployment configuration and `GPUSTACK_SYSTEM_SETTINGS_KEY` separately from the database. If Docker generated the key, preserve `<data_dir>/system_settings_key` on the data volume.
+
+    During a rolling upgrade, set [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) on all Servers that support Settings. Keep the same key and deployment options across replicas. If a deployment option would override an unsuspended settings group, the new replica stops before becoming ready. Revert the conflicting option and retry. Upgrade all Servers before updating the UI and lifting the freeze.
+
+    Before rolling back to a version that only supports a Loki query URL, clear the query credential in the current UI while writes are enabled. For versions without Settings, restore the required integrations in the deployment before rollback.
+
 ## Upgrade the Server
+
+With the embedded gateway and built-in Tempo, the Server needs TCP port `30082` on loopback for Worker trace uploads. If another process is listening there, the Server refuses to start to protect Worker credentials. In that case, set `GPUSTACK_TRACE_INGEST_PORT` to a free port or set `GPUSTACK_DISABLE_TRACING=true` to disable managed tracing. Do not publish the receiver port.
 
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z

@@ -675,6 +675,7 @@ async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, cap
         model_routes, "_resolve_target_org", AsyncMock(return_value=(5, None))
     )
     monkeypatch.setattr(model_routes, "_check_model_create", AsyncMock())
+    monkeypatch.setattr(model_routes, "assert_cluster_belongs_to_org", AsyncMock())
     monkeypatch.setattr(
         model_routes,
         "_persist_model_create",
@@ -728,9 +729,18 @@ async def test_rollback_passes_the_stored_plan_to_transactional_write(
 async def test_worker_runtime_write_does_not_create_history(
     setup, save_boundary, monkeypatch
 ):
+    from gpustack.schemas.models import ModelInstance
+
     setup.ctx.user.kind = PrincipalType.SYSTEM
     setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
     save_boundary.meta = {"max_model_len": 8192}
+    monkeypatch.setattr(
+        ModelInstance,
+        "all_by_fields",
+        AsyncMock(
+            return_value=[SimpleNamespace(worker_id=5, distributed_servers=None)]
+        ),
+    )
     service = SimpleNamespace(update=AsyncMock())
     monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
     projection = AsyncMock(
@@ -747,6 +757,68 @@ async def test_worker_runtime_write_does_not_create_history(
     model_routes.record_update.assert_not_awaited()
     projection.assert_not_called()
     setup.session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_id, deleted, allowed",
+    [
+        (5, False, True),
+        (6, False, True),
+        (7, False, False),
+        (5, True, False),
+    ],
+)
+async def test_non_pd_worker_metadata_requires_active_instance_membership(
+    setup, save_boundary, monkeypatch, worker_id, deleted, allowed
+):
+    from datetime import datetime, timezone
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstance,
+        ModelInstanceSubordinateWorker,
+    )
+
+    setup.model.backend_version = None
+    setup.model.image_name = None
+    setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(
+        id=worker_id,
+        cluster_id=setup.model.cluster_id,
+        deleted_at=datetime.now(timezone.utc) if deleted else None,
+    )
+    save_boundary.meta = {"max_model_len": 8192}
+    save_boundary.backend_version = "0.9.1"
+    member = SimpleNamespace(
+        worker_id=5,
+        distributed_servers=DistributedServers(
+            subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=6)]
+        ),
+    )
+    monkeypatch.setattr(
+        ModelInstance, "all_by_fields", AsyncMock(return_value=[member])
+    )
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
+
+    if allowed:
+        await model_routes.save_model_update(
+            setup.session, setup.ctx, setup.model, save_boundary
+        )
+        service.update.assert_awaited_once_with(
+            setup.model,
+            {"meta": save_boundary.meta, "backend_version": "0.9.1"},
+            auto_commit=False,
+        )
+        setup.session.commit.assert_awaited_once()
+    else:
+        with pytest.raises(ForbiddenException):
+            await model_routes.save_model_update(
+                setup.session, setup.ctx, setup.model, save_boundary
+            )
+        service.update.assert_not_awaited()
+        setup.session.commit.assert_not_awaited()
+        setup.session.rollback.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -858,6 +930,38 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
         setup.session,
         fields={"model_id": setup.model.id, "worker_id": 5, "deleted_at": None},
     )
+
+
+@pytest.mark.asyncio
+async def test_pd_worker_metadata_rejects_deleted_worker(setup, monkeypatch):
+    from datetime import datetime, timezone
+    from gpustack.schemas.models import ModelInstance, PDRevisionState
+
+    setup.model.pd_revision_state = PDRevisionState(
+        running_revision_id=2, execution_id="qa"
+    )
+    setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(
+        id=5,
+        cluster_id=setup.model.cluster_id,
+        deleted_at=datetime.now(timezone.utc),
+    )
+    members = AsyncMock()
+    monkeypatch.setattr(ModelInstance, "all_by_fields", members)
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
+    payload = ModelUpdate.model_validate(
+        {**setup.model.model_dump(), "meta": {"max_model_len": 2048}}
+    )
+
+    with pytest.raises(ForbiddenException):
+        await model_routes.save_model_update(
+            setup.session, setup.ctx, setup.model, payload
+        )
+    members.assert_not_awaited()
+    service.update.assert_not_awaited()
+    setup.session.commit.assert_not_awaited()
+    setup.session.rollback.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1121,3 +1225,23 @@ async def test_a_role_clearing_its_inherited_parameters_restarts(
     )
 
     assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+async def test_list_model_revisions_skips_row_query_for_oversized_page(setup):
+    setup.session.exec = AsyncMock(return_value=SimpleNamespace(one=lambda: 3))
+
+    result = await routes.list_model_revisions(
+        setup.session,
+        setup.ctx,
+        1,
+        page=999_999_999_999_999_999,
+        perPage=20,
+    )
+
+    assert result.items == []
+    assert result.pagination.page == 999_999_999_999_999_999
+    assert result.pagination.perPage == 20
+    assert result.pagination.total == 3
+    assert result.pagination.totalPage == 1
+    assert setup.session.exec.await_count == 1

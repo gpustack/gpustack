@@ -352,6 +352,101 @@ class TestFallbackIngressAndFilter:
         assert kwargs["rules"] == []
 
     @pytest.mark.asyncio
+    async def test_lb_enabled_reclaims_legacy_artifacts_for_capped_fallback_target(
+        self, monkeypatch
+    ):
+        # Using the real route_lb_enabled decision: a route whose primary target
+        # is weighted and whose fallback target carries max_running_requests=1
+        # renders cleanly under LB, so the fallback plugin must tear down the
+        # legacy .fallback ingress, legacy filter, and legacy mapper rules so
+        # redirected traffic cannot bypass gpustack-lb concurrency enforcement.
+        from types import SimpleNamespace
+
+        from gpustack.routes.plugins.lb import reconciler as lb_rec
+        from gpustack.schemas.model_routes import (
+            ModelRoute,
+            ModelRouteTarget,
+            TargetStateEnum,
+        )
+        from gpustack.server.bus import EventType
+
+        route = ModelRoute(id=1, name="r", targets=2, ready_targets=2)
+        primary = ModelRouteTarget(
+            id=1,
+            name="primary",
+            route_id=1,
+            route_name="r",
+            provider_id=1,
+            overridden_model_name="mock-503",
+            weight=100,
+            state=TargetStateEnum.ACTIVE,
+        )
+        fallback_target = ModelRouteTarget(
+            id=2,
+            name="fb",
+            route_id=1,
+            route_name="r",
+            model_id=2,
+            weight=0,
+            max_running_requests=1,
+            fallback_status_codes=["5xx"],
+            state=TargetStateEnum.ACTIVE,
+        )
+        targets = [primary, fallback_target]
+
+        async def fake_route_one_by_id(cls, session, id, **kw):
+            return route
+
+        async def fake_all_by_field(cls, session, field, value, **kw):
+            return targets
+
+        async def fake_destinations(session, target):
+            name = "provider-1.static" if target.provider_id else "model-2-10.static"
+            reg = SimpleNamespace(port=80, get_service_name=lambda _n=name: _n)
+            return [(1, "m", reg)]
+
+        monkeypatch.setattr(ModelRoute, "one_by_id", classmethod(fake_route_one_by_id))
+        monkeypatch.setattr(
+            ModelRouteTarget, "all_by_field", classmethod(fake_all_by_field)
+        )
+        monkeypatch.setattr(lb_rec, "_destinations_for_target", fake_destinations)
+
+        ingress_calls = []
+        filter_calls = []
+
+        async def fake_ingress(**kwargs):
+            ingress_calls.append(kwargs)
+
+        async def fake_filter(**kwargs):
+            filter_calls.append(kwargs)
+
+        ctx = _Ctx(
+            route,
+            fallback_destinations=[(1, "m", _Registry("model-2-10.static"))],
+            destinations=[(1, "mock-503", _Registry("provider-1.static"))],
+        )
+        with (
+            patch(
+                "gpustack.gateway.utils.ensure_model_ingress",
+                side_effect=fake_ingress,
+            ),
+            patch(
+                "gpustack.gateway.utils.ensure_fallback_filter",
+                side_effect=fake_filter,
+            ),
+        ):
+            await fallback_plugin.reconcile_route(ctx)
+
+        assert _declarations(ctx)["owner"] == "mapper"
+        assert _declarations(ctx)["rules"] == []
+        (ingress,) = ingress_calls
+        assert ingress["event_type"] == EventType.DELETED
+        assert ingress["ingress_name"] == "ai-route-route-1.fallback.internal"
+        (filter_call,) = filter_calls
+        assert filter_call["event_type"] == EventType.DELETED
+        assert filter_call["ingress_name"] == "ai-route-route-1.internal"
+
+    @pytest.mark.asyncio
     async def test_no_fallback_target_tears_down(self, monkeypatch):
         from gpustack.server.bus import EventType
 
@@ -388,3 +483,21 @@ class TestFallbackIngressAndFilter:
 
         assert ingress_calls[0]["event_type"] == EventType.DELETED
         assert filter_calls[0]["event_type"] == EventType.DELETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        (["model-1-0.static"], True),
+        (["provider-9.dns"], False),
+        (["model-1-0.static", "provider-9.dns"], False),
+    ],
+)
+async def test_a_backup_that_is_no_server_is_not_asked_again(
+    monkeypatch, names, expected
+):
+    route, target = _route(fallback_codes=["5xx"])
+    ctx = _Ctx(route, fallback_destinations=[(1, "m", _Registry(n)) for n in names])
+    (call,), _ = await _run(monkeypatch, [target], ctx)
+    assert call["retry_elsewhere"] is expected

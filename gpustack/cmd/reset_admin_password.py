@@ -88,7 +88,7 @@ def run(args):
         reset_password = generate_secure_password()
         user_update.password = reset_password
         user_update.require_password_change = True
-        client.users.update("me", user_update)
+        client.users.update(user_me.id, user_update)
 
         print(f"Reset admin password: {reset_password}")
     except Exception as e:

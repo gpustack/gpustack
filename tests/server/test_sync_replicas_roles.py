@@ -243,6 +243,13 @@ async def _run(
         ),
         patch("gpustack.server.controllers.ModelInstanceService", recorder),
         patch(
+            "gpustack.server.replicas.replica_drain_ops.ModelInstanceService", recorder
+        ),
+        patch(
+            "gpustack.server.replicas.sleep_reconcile.ModelInstanceService", recorder
+        ),
+        patch("gpustack.server.pd.router_handover.ModelInstanceService", recorder),
+        patch(
             "gpustack.schemas.workers.Worker.all_by_field",
             AsyncMock(
                 return_value=[
@@ -254,6 +261,9 @@ async def _run(
         # mark is a row write. Recorded rather than performed, for the same
         # reason the deletes are: this harness has no database.
         patch.object(ModelInstance, "update", AsyncMock()),
+        # What a member is started with is written onto its row as well.
+        patch("gpustack.server.controllers._record_launch_spec", AsyncMock()),
+        patch("gpustack.server.pd.router_handover._record_launch_spec", AsyncMock()),
     ):
         current = await model_spec_digest(_pass(), model)
         for stamped in instances:
@@ -1745,8 +1755,12 @@ async def test_an_independent_auto_role_does_not_pin_its_instance_to_parent_vers
     ],
 )
 async def test_only_new_ordinary_sglang_instances_activate_components(
-    parameters, categories, managed
+    monkeypatch, parameters, categories, managed
 ):
+    monkeypatch.setattr(
+        "gpustack.scheduler.evaluator.load_backend_definition",
+        AsyncMock(return_value=None),
+    )
     model = _model(
         replicas=2,
         backend=BackendEnum.SGLANG,
@@ -2073,3 +2087,76 @@ async def test_sync_replicas_skips_conflicting_pd_plan_without_raising(
         expected_msg in record.message and model.name in record.message
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False])
+@pytest.mark.parametrize("option", ["--dp-size=2", "--attn-dp-size=2"])
+@pytest.mark.parametrize(
+    "image,router",
+    [
+        ("gpustack/runner:cuda13.0-sglang1.0.0", "native"),
+        ("gpustack/runner:cuda13.0-sglang0.5.23", "legacy"),
+        ("private/sglang:latest", None),
+    ],
+)
+async def test_sglang_command_only_scale_up_keeps_running_engine(
+    monkeypatch, pinned, option, image, router
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    version = "release-custom"
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version,
+        version_configs=VersionConfigDict(
+            root={version: {"image_name": image, "run_command": option}}
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    model = _model(
+        replicas=2,
+        backend=BackendEnum.SGLANG,
+        backend_version=version if pinned else None,
+    )
+    running = _instance(1)
+    running.port, running.ports = 40000, [40000]
+    before = running.model_dump()
+    [created] = (await _run(model, [running])).created
+    assert running.model_dump() == before
+    servers = created.distributed_servers
+    assert servers.workloads == ([] if router else None)
+    assert servers.sglang_routing_plan.ranks == 2
+    assert servers.sglang_routing_plan.attention == (option == "--attn-dp-size=2")
+    assert servers.sglang_routing_plan.router == router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings,reason",
+    [
+        ({"entrypoint": "sglang serve '"}, "No closing quotation"),
+        ({"run_command": "--model-path '"}, "No closing quotation"),
+        ({"run_command": "--dp-size=abc"}, "--dp-size requires a positive integer"),
+    ],
+)
+async def test_invalid_sglang_catalog_reports_replica_error(
+    monkeypatch, settings, reason
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(root={"release-custom": settings}),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    model = _model(backend="SGLang", backend_version="release-custom")
+    [replica] = (await _run(model, [])).created
+    assert replica.state == ModelInstanceStateEnum.ERROR
+    assert reason in replica.state_message
+    assert replica.worker_id is None

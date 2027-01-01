@@ -1,15 +1,24 @@
+from datetime import datetime, timezone
+import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
-from fastapi import FastAPI
+from fastapi import Request
 from fastapi.testclient import TestClient
+import httpx
 import pytest
+import pytest_asyncio
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
 import yaml
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.routes import metrics
-from gpustack.routes.routes import management_router
+from gpustack.schemas.metrics_config import MetricsConfig
 from gpustack.schemas.principals import PrincipalType
+from gpustack.server.db import get_session
+from gpustack.utils.metrics import get_builtin_metrics_config
 
 
 def _principal(kind):
@@ -23,91 +32,430 @@ def _principal(kind):
     )
 
 
-@pytest.fixture(scope="module")
-def management_app():
-    app = FastAPI()
-    register_handlers(app)
-    app.include_router(management_router)
-    return app
+async def _seed_metrics_config(engine, config):
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        session.add(
+            MetricsConfig(
+                id=1,
+                config=config,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
 
 
-@pytest.fixture
-def metrics_api(management_app, monkeypatch, config, tmp_path):
+async def _get_metrics_config_row(engine):
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        return await session.get(MetricsConfig, 1)
+
+
+@pytest_asyncio.fixture
+async def metrics_api(management_app, monkeypatch, config, tmp_path):
     monkeypatch.setattr(config, "data_dir", str(tmp_path))
-    monkeypatch.setattr(metrics, "_config_cache", {})
-    monkeypatch.setattr(metrics, "_cache_locks", {})
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(MetricsConfig.__table__.create)
+
     monkeypatch.setattr(management_app, "dependency_overrides", {})
-    return SimpleNamespace(
-        app=management_app,
-        path=tmp_path / "custom_metrics_config.yaml",
-    )
+
+    async def session_override():
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            yield session
+
+    management_app.dependency_overrides[get_session] = session_override
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=management_app),
+        base_url="http://test",
+    ) as client:
+        yield SimpleNamespace(
+            app=management_app,
+            client=client,
+            engine=engine,
+            path=tmp_path / "custom_metrics_config.yaml",
+        )
+    await engine.dispose()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("principal_kind", ["user", "worker", "cluster", "server"])
 @pytest.mark.parametrize("existing", [False, True])
-def test_non_admin_cannot_write_metrics_config(metrics_api, principal_kind, existing):
+async def test_non_admin_cannot_write_metrics_config(
+    metrics_api, principal_kind, existing
+):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal(
         principal_kind
     )
-    original = b"runtime_mapping: {vllm: {}}\n"
-    cached = {"runtime_mapping": {"vllm": {}}}
+    original = {"runtime_mapping": {"vllm": {}}}
     if existing:
-        metrics_api.path.write_bytes(original)
-        metrics._config_cache[str(metrics_api.path)] = cached
+        await _seed_metrics_config(metrics_api.engine, original)
 
-    with TestClient(metrics_api.app) as client:
-        response = client.post("/v2/metrics/config", json={"runtime_mapping": {}})
+    response = await metrics_api.client.post(
+        "/v2/metrics/config", json={"runtime_mapping": {}}
+    )
 
     assert response.status_code == 403
+    row = await _get_metrics_config_row(metrics_api.engine)
     if existing:
-        assert metrics_api.path.read_bytes() == original
-        assert metrics._config_cache[str(metrics_api.path)] == cached
+        assert row is not None
+        assert row.config == original
     else:
-        assert not metrics_api.path.exists()
-        assert not metrics._config_cache
+        assert row is None
+    assert not metrics_api.path.exists()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("existing", [False, True])
-def test_platform_admin_can_update_metrics_config(metrics_api, existing):
+async def test_platform_admin_can_update_metrics_config(metrics_api, existing):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+    local = {"runtime_mapping": {"local": True}}
     if existing:
-        metrics_api.path.write_text("runtime_mapping: {}\n")
+        metrics_api.path.write_text(yaml.safe_dump(local))
     updated = {"runtime_mapping": {"vllm": {"*": {"source": "target"}}}}
 
-    with TestClient(metrics_api.app) as client:
-        before = client.get("/v2/metrics/config")
-        assert before.status_code == 200
-        assert before.json() != updated
-        response = client.post("/v2/metrics/config", json=updated)
-        after = client.get("/v2/metrics/config")
+    before = await metrics_api.client.get("/v2/metrics/config")
+    assert before.status_code == 200
+    if existing:
+        assert before.json() == local
+    else:
+        assert before.json() == get_builtin_metrics_config()
+
+    response = await metrics_api.client.post("/v2/metrics/config", json=updated)
+    after = await metrics_api.client.get("/v2/metrics/config")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
-    assert yaml.safe_load(metrics_api.path.read_text()) == updated
     assert after.status_code == 200
     assert after.json() == updated
 
+    row = await _get_metrics_config_row(metrics_api.engine)
+    assert row is not None
+    assert row.config == updated
 
+    if existing:
+        assert yaml.safe_load(metrics_api.path.read_text()) == local
+    else:
+        assert not metrics_api.path.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("principal_kind", ["user", "worker", "cluster", "server"])
 @pytest.mark.parametrize("endpoint", ["config", "default-config"])
-def test_authenticated_principals_can_read_metrics_config(
+async def test_authenticated_principals_can_read_metrics_config(
     metrics_api, principal_kind, endpoint
 ):
     metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal(
         principal_kind
     )
     custom = {"runtime_mapping": {"vllm": {}}}
-    metrics_api.path.write_text(yaml.safe_dump(custom))
+    await _seed_metrics_config(metrics_api.engine, custom)
 
-    with TestClient(metrics_api.app) as client:
-        response = client.get(f"/v2/metrics/{endpoint}")
+    response = await metrics_api.client.get(f"/v2/metrics/{endpoint}")
 
     assert response.status_code == 200
     if endpoint == "config":
         assert response.json() == custom
     else:
-        with open(metrics.get_builtin_metrics_config_file_path()) as f:
-            assert response.json() == yaml.safe_load(f)
+        assert response.json() == get_builtin_metrics_config()
+
+
+@pytest.mark.asyncio
+async def test_metrics_config_is_shared_across_server_instances(
+    management_app, monkeypatch, config, tmp_path
+):
+    monkeypatch.setattr(config, "data_dir", str(tmp_path))
+    db_path = tmp_path / "shared.db"
+    engine_a = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    engine_b = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine_a.begin() as conn:
+        await conn.run_sync(MetricsConfig.__table__.create)
+
+    monkeypatch.setattr(management_app, "dependency_overrides", {})
+
+    async def session_override(request: Request):
+        engine = engine_b if request.headers.get("X-Replica") == "b" else engine_a
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            yield session
+
+    management_app.dependency_overrides[get_session] = session_override
+    management_app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    first = {"runtime_mapping": {"vllm": {"source": "a"}}}
+    second = {"runtime_mapping": {"vllm": {"source": "b"}}}
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=management_app),
+            base_url="http://test",
+        ) as client:
+            response = await client.post(
+                "/v2/metrics/config", json=first, headers={"X-Replica": "a"}
+            )
+            assert response.status_code == 200
+            response = await client.get(
+                "/v2/metrics/config", headers={"X-Replica": "b"}
+            )
+            assert response.status_code == 200
+            assert response.json() == first
+
+            response = await client.post(
+                "/v2/metrics/config", json=second, headers={"X-Replica": "b"}
+            )
+            assert response.status_code == 200
+            response = await client.get(
+                "/v2/metrics/config", headers={"X-Replica": "a"}
+            )
+            assert response.status_code == 200
+            assert response.json() == second
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_metrics_config_falls_back_to_local_file_then_builtin(metrics_api):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    builtin = get_builtin_metrics_config()
+
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 200
+    assert response.json() == builtin
+
+    local = {"runtime_mapping": {"local": True}}
+    metrics_api.path.write_text(yaml.safe_dump(local))
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 200
+    assert response.json() == local
+
+    updated = {"runtime_mapping": {"db": True}}
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+    response = await metrics_api.client.post("/v2/metrics/config", json=updated)
+    assert response.status_code == 200
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 200
+    assert response.json() == updated
+    assert yaml.safe_load(metrics_api.path.read_text()) == local
+
+    default = await metrics_api.client.get("/v2/metrics/default-config")
+    assert default.status_code == 200
+    assert default.json() == builtin
+
+
+@pytest.mark.asyncio
+async def test_legacy_local_metrics_config_is_promoted_to_database(metrics_api, caplog):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    legacy = {"runtime_mapping": {"legacy": True}}
+    metrics_api.path.write_text(yaml.safe_dump(legacy))
+
+    with caplog.at_level(logging.INFO, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 200
+    assert response.json() == legacy
+    assert str(metrics_api.path) in caplog.text
+    row = await _get_metrics_config_row(metrics_api.engine)
+    assert row is not None
+    assert row.config == legacy
+
+    metrics_api.path.write_text(yaml.safe_dump({"runtime_mapping": {"changed": True}}))
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 200
+    assert response.json() == legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "[]\n",
+        "42\n",
+        "runtime_mapping:\n  vllm: 2026-01-01\n",
+        "runtime_mapping:\n  vllm: .nan\n",
+    ],
+    ids=["empty", "list", "scalar", "date", "nan"],
+)
+async def test_invalid_legacy_metrics_config_is_rejected(metrics_api, caplog, content):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    metrics_api.path.write_text(content)
+
+    with caplog.at_level(logging.ERROR, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 422
+    assert str(metrics_api.path) in caplog.text
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"runtime_mapping: [\n",
+        b"\xff\xfe",
+    ],
+    ids=["syntax", "encoding"],
+)
+async def test_unparseable_legacy_metrics_config_is_rejected(
+    metrics_api, caplog, payload
+):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("user")
+    metrics_api.path.write_bytes(payload)
+
+    with caplog.at_level(logging.ERROR, logger=metrics.__name__):
+        response = await metrics_api.client.get("/v2/metrics/config")
+
+    assert response.status_code == 422
+    assert str(metrics_api.path) in caplog.text
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+async def test_metrics_config_payload_must_be_object(metrics_api):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    response = await metrics_api.client.post("/v2/metrics/config", json=[])
+
+    assert response.status_code == 422
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"runtime_mapping":',
+        '{"runtime_mapping": {"label": "\\ud800"}}',
+        '{"a":' * (metrics._MAX_METRICS_CONFIG_JSON_DEPTH + 1)
+        + "0"
+        + "}" * (metrics._MAX_METRICS_CONFIG_JSON_DEPTH + 1),
+    ],
+    ids=["malformed", "lone-surrogate", "deep-nesting"],
+)
+async def test_metrics_config_rejects_unusable_json(metrics_api, content):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    response = await metrics_api.client.post(
+        "/v2/metrics/config",
+        content=content,
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+async def test_metrics_config_rejects_non_finite_numbers(metrics_api, literal):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+
+    response = await metrics_api.client.post(
+        "/v2/metrics/config",
+        content=f'{{"runtime_mapping": {{"value": {literal}}}}}',
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert await _get_metrics_config_row(metrics_api.engine) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("db_error_type", [SQLAlchemyError, OSError])
+async def test_metrics_config_database_error_returns_503(metrics_api, db_error_type):
+    metrics_api.app.dependency_overrides[get_current_user] = lambda: _principal("admin")
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=db_error_type("database unavailable")),
+        commit=AsyncMock(),
+        rollback=AsyncMock(),
+        add=MagicMock(),
+    )
+    metrics_api.app.dependency_overrides[get_session] = lambda: session
+
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 503
+
+    response = await metrics_api.client.post(
+        "/v2/metrics/config", json={"runtime_mapping": {}}
+    )
+    assert response.status_code == 503
+    assert not metrics_api.path.exists()
+    session.rollback.assert_not_awaited()
+
+    session.get = AsyncMock(return_value=None)
+    session.commit = AsyncMock(side_effect=db_error_type("commit failed"))
+    response = await metrics_api.client.post(
+        "/v2/metrics/config", json={"runtime_mapping": {}}
+    )
+    assert response.status_code == 503
+    session.rollback.assert_awaited_once()
+
+    metrics_api.path.write_text(yaml.safe_dump({"runtime_mapping": {"legacy": True}}))
+    session.rollback.reset_mock()
+    response = await metrics_api.client.get("/v2/metrics/config")
+    assert response.status_code == 503
+    session.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_promote_metrics_config_keeps_existing_row_on_concurrent_insert(caplog):
+    existing = MetricsConfig(
+        config={"winner": True},
+        updated_at=datetime.now(timezone.utc),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[None, existing]),
+        commit=AsyncMock(
+            side_effect=IntegrityError("insert", {}, Exception("duplicate"))
+        ),
+        rollback=AsyncMock(),
+        add=MagicMock(),
+    )
+
+    with caplog.at_level(logging.INFO, logger=metrics.__name__):
+        result = await metrics._promote_metrics_config(
+            session, {"local": True}, "/data/custom_metrics_config.yaml"
+        )
+
+    assert result == {"winner": True}
+    assert "Promoted legacy custom metrics config" not in caplog.text
+    session.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_upsert_metrics_config_recovers_from_concurrent_insert():
+    existing = MetricsConfig(
+        config={"old": True},
+        updated_at=datetime.now(timezone.utc),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[None, existing]),
+        commit=AsyncMock(
+            side_effect=[IntegrityError("insert", {}, Exception("duplicate")), None]
+        ),
+        rollback=AsyncMock(),
+        add=MagicMock(),
+    )
+
+    await metrics._upsert_metrics_config(session, {"new": True})
+
+    assert session.rollback.await_count == 1
+    assert session.commit.await_count == 2
+    assert existing.config == {"new": True}
+    session.add.assert_any_call(existing)
+
+
+@pytest.mark.asyncio
+async def test_upsert_metrics_config_rolls_back_on_commit_failure():
+    session = SimpleNamespace(
+        get=AsyncMock(return_value=None),
+        commit=AsyncMock(side_effect=SQLAlchemyError("commit failed")),
+        rollback=AsyncMock(),
+        add=MagicMock(),
+    )
+
+    with pytest.raises(SQLAlchemyError):
+        await metrics._upsert_metrics_config(session, {"runtime_mapping": {}})
+
+    session.rollback.assert_awaited_once()
 
 
 def _worker_with_topology_and_rdma(owner_principal_id=17):

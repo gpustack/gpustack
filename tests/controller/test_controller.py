@@ -97,7 +97,7 @@ async def test_find_scale_down_candidates():
             return_value=mis,
         ),
         patch(
-            'gpustack.schemas.workers.Worker.all',
+            'gpustack.schemas.workers.Worker.all_by_ids',
             return_value=workers,
         ),
         patch(
@@ -185,7 +185,7 @@ async def test_scale_down_scoring_includes_cache_reservations(
             'gpustack.policies.scorers.placement_scorer.async_session',
             return_value=mock_async_session(),
         ),
-        patch('gpustack.schemas.workers.Worker.all', return_value=[worker]),
+        patch('gpustack.schemas.workers.Worker.all_by_ids', return_value=[worker]),
         patch(
             'gpustack.schemas.cache_services.CacheServiceInstance.all_by_fields',
             return_value=[cache],

@@ -30,7 +30,8 @@ def _request(**options):
     state = SimpleNamespace(
         server_config=config,
         jwt_manager=SimpleNamespace(
-            create_jwt_token=lambda username: "session", expires_in_seconds=60
+            create_jwt_token=lambda username, user_id=None: "session",
+            expires_in_seconds=60,
         ),
     )
     return SimpleNamespace(
@@ -47,7 +48,9 @@ async def test_oidc_login_and_callback_across_replicas(monkeypatch, options):
         auth, "get_oidc_user_data", AsyncMock(return_value={"sub": "alice"})
     )
     monkeypatch.setattr(
-        auth, "_resolve_or_provision_external_user", AsyncMock(return_value=object())
+        auth,
+        "_resolve_or_provision_external_user",
+        AsyncMock(return_value=SimpleNamespace(id=1, name="alice", is_active=True)),
     )
 
     login = await auth.oidc_login(_request(**options))

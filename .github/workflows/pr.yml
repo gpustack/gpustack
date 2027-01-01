@@ -159,6 +159,37 @@ jobs:
         run: |
           make test
 
+  e2e-utils-test:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Prepare test dependencies
+        run: |
+          DEPS_ONLY=true bash hack/install.sh
+
+      - name: Run e2e utils unit tests
+        run: |
+          uv run pytest e2e/utils/tests
+
   build:
     needs: changes
     if: needs.changes.outputs.code != 'false'
@@ -206,6 +237,7 @@ jobs:
       - changes
       - lint
       - test
+      - e2e-utils-test
       - build
       - dependency-review
     timeout-minutes: 5
@@ -217,6 +249,7 @@ jobs:
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          E2E_UTILS_TEST_RESULT: ${{ needs.e2e-utils-test.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
         run: |
@@ -235,6 +268,7 @@ jobs:
           for pair in \
             "lint:$LINT_RESULT" \
             "test:$TEST_RESULT" \
+            "e2e-utils-test:$E2E_UTILS_TEST_RESULT" \
             "build:$BUILD_RESULT" \
             "dependency-review:$DEP_REVIEW_RESULT"; do
             name="${pair%%:*}"

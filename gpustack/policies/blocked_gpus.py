@@ -118,6 +118,8 @@ def find_blocked_gpus(
     gpu_memory_utilization: Mapping[str, float],
     owner_principal_id: Optional[int],
     selected_gpus: Optional[Mapping[str, Mapping[str, List[int]]]] = None,
+    *,
+    fractions_by_capacity: Optional[Mapping[str, Mapping[int, float]]] = None,
 ) -> BlockedGPUs:
     """Find the GPUs with less VRAM left than an engine reserves on a card.
 
@@ -131,6 +133,7 @@ def find_blocked_gpus(
         gpu_memory_utilization: Required fraction by GPU type, "*" for all types.
         owner_principal_id: The deployment's owner. None is the platform.
         selected_gpus: Manually selected GPU indexes by GPU type and worker name.
+        fractions_by_capacity: Per-device defaults when capacities differ within a type.
     """
     result = BlockedGPUs()
     if not any(gpu_memory_utilization.values()):
@@ -144,17 +147,19 @@ def find_blocked_gpus(
         )
         if not utilization:
             continue
+        by_size = (fractions_by_capacity or {}).get(gpu_type, {})
         for worker in typed_workers:
             selected = (selected_gpus or {}).get(gpu_type, {}).get(worker.name, [])
             allocatable = view.allocatable(worker, gpu_type).vram
             blocked = []
-            for gpu in worker.status.gpu_devices or []:
+            for gpu in getattr(worker.status, "gpu_devices", None) or []:
                 if not gpu.memory or not gpu.memory.total:
                     continue
                 if selected_gpus and gpu.index not in selected:
                     continue
                 result.checked.add((worker.id, gpu_type, gpu.index))
-                if allocatable.get(gpu.index, 0) < int(gpu.memory.total * utilization):
+                fraction = by_size.get(gpu.memory.total, utilization)
+                if allocatable.get(gpu.index, 0) < int(gpu.memory.total * fraction):
                     blocked.append(gpu)
             if not blocked:
                 continue

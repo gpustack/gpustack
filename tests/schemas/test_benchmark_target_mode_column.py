@@ -1,24 +1,32 @@
-"""The `target_mode` column has to hold the enum VALUE, not its member name.
+"""The `target_mode` column stores the enum VALUE, not its member name.
 
-`load_type` on the same table already carries the comment explaining why, and
-the migration that adds `target_mode` writes the literal `'model_instance'`. When the
-field omitted `sa_type=AutoString`, SQLModel gave it a native enum column keyed
-on member NAMES, so every read of a row the migration had backfilled raised
-``'model_instance' is not among the defined enum values``. Observed consequence: the
-benchmark watch stream died on subscribe and the worker re-subscribed every
-five seconds, which takes the whole benchmark feature out.
+`target_mode` and `load_type` on `benchmarks` use a non-native VARCHAR-backed
+Enum with `values_callable` so persisted rows hold enum values
+(`'model_instance'`, `'route'`) rather than member names (`'INSTANCE'`), with
+no native database enum type or CHECK constraint, while hydrating back as the
+declared Python Enum.
 """
 
 import sqlalchemy as sa
-from sqlmodel.sql.sqltypes import AutoString
+from sqlalchemy.dialects import postgresql
 
 from gpustack.schemas.benchmark import Benchmark, BenchmarkTargetModeEnum
 
 
 def test_target_mode_column_stores_the_value_not_the_member_name():
     column = Benchmark.__table__.c["target_mode"]
-    assert isinstance(column.type, AutoString)
-    assert not isinstance(column.type, sa.Enum)
+    assert isinstance(column.type, sa.String)
+    assert isinstance(column.type, sa.Enum)
+    assert not column.type.native_enum
+    assert not column.type.create_constraint
+    assert list(column.type.enums) == [m.value for m in BenchmarkTargetModeEnum]
+
+    dialect = postgresql.asyncpg.dialect()
+    type_impl = column.type.dialect_impl(dialect)
+    bind = type_impl.bind_processor(dialect)
+    read = type_impl.result_processor(dialect, None)
+    assert bind(BenchmarkTargetModeEnum.INSTANCE) == "model_instance"
+    assert read("model_instance") is BenchmarkTargetModeEnum.INSTANCE
 
 
 def test_target_mode_column_matches_load_type():

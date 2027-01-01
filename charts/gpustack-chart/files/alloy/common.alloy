@@ -20,6 +20,26 @@ declare "logs" {
     optional = false
   }
 
+  argument "managed" {
+    optional = true
+    default = false
+  }
+
+  argument "auth" {
+    optional = true
+    default = null
+  }
+
+  argument "cert_file" {
+    optional = true
+    default = ""
+  }
+
+  argument "key_file" {
+    optional = true
+    default = ""
+  }
+
   argument "redact_pattern" {
     optional = true
     // Scope each rule's flags. With no rules, a word boundary and its
@@ -76,18 +96,26 @@ declare "logs" {
     client {
       endpoint = argument.endpoint.value
       headers = argument.headers.value
+      auth = argument.auth.value
+      compression = {"true" = "none", "false" = "gzip"}[string.format("%t", argument.managed.value)]
 
       tls {
         ca_file = argument.ca_file.value
+        cert_file = argument.cert_file.value
+        key_file = argument.key_file.value
       }
     }
 
+    // A managed destination can change without restarting this process.
+    // Never replay a batch to a different destination.
     sending_queue {
+      enabled = !argument.managed.value
       sizer = "bytes"
       queue_size = 16777216
     }
 
     retry_on_failure {
+      enabled = !argument.managed.value
       max_elapsed_time = "300s"
     }
   }
@@ -256,6 +284,12 @@ declare "logs" {
         `replace_pattern(log.cache["engine_json"], "(\"bootstrap_room\"\\s*:\\s*)([0-9]{1,20})(\\s*[,}])", "$1\"$2\"$3") where IsString(log.cache["engine_json"])`,
         `set(log.cache["engine_record"], ParseJSON(log.cache["engine_json"])) where IsString(log.cache["engine_json"])`,
         `set(log.body, "SGLang request event") where log.cache["sglang_request"] == true`,
+        // Strip ANSI from the parsing copy of native sgl-router text logs.
+        `set(log.cache["sgl_router_access"], log.body) where log.attributes["role"] == "router" and IsMatch(log.body, "sgl_router::server::app")`,
+        `replace_pattern(log.cache["sgl_router_access"], "\\x1b\\[[0-9;]*m", "") where IsString(log.cache["sgl_router_access"])`,
+        `merge_maps(log.attributes, ExtractPatterns(log.cache["sgl_router_access"], "^\\S+\\s+INFO\\s+sgl_router::server::app: http_request pod_id=\\S* request_id=(?P<request_id>[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}) method=(?:POST|PUT) "), "upsert") where IsString(log.cache["sgl_router_access"])`,
+        `set(log.cache["sgl_router_json"], ParseJSON(log.body)) where IsString(log.cache["sgl_router_access"]) and IsMatch(log.body, "^\\s*[{]")`,
+        `set(log.attributes["request_id"], log.cache["sgl_router_json"]["fields"]["request_id"]) where log.cache["sgl_router_json"]["target"] == "sgl_router::server::app" and log.cache["sgl_router_json"]["fields"]["message"] == "http_request" and IsMatch(log.cache["sgl_router_json"]["fields"]["method"], "^(POST|PUT)$") and IsString(log.cache["sgl_router_json"]["fields"]["request_id"]) and IsMatch(log.cache["sgl_router_json"]["fields"]["request_id"], "^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")`,
         `set(log.cache["sglang_router"], true) where log.attributes["role"] == "router" and IsMatch(log.body, "\"target\"[[:space:]]*:[[:space:]]*\"smg(::[^\"]+)?\"")`,
         `set(log.cache["router_record"], ParseJSON(log.body)) where log.cache["sglang_router"] == true`,
         `set(log.body, "SGLang Router log") where log.cache["sglang_router"] == true`,

@@ -12,6 +12,8 @@ from fastapi.responses import StreamingResponse
 from sqlmodel import select
 
 from gpustack.server.db import async_session
+from gpustack.schemas.api_keys import ApiKey
+from gpustack.server.services import DeletedApiKeyService
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
@@ -170,6 +172,17 @@ async def delete_organization(session: SessionDep, id: int):
         )
 
     try:
+        # ``_has_resources`` above already refuses an Org that still has live
+        # keys, so this set is normally empty. It stays for the window between
+        # that check and the delete, and because the DB cascade is what takes
+        # the rows: a usage report in flight should still resolve them. The
+        # delete's commit takes the rows and keeps the copies together.
+        keys = await ApiKey.all_by_fields(
+            session,
+            fields={},
+            extra_conditions=[ApiKey.owner_principal_id == id],
+        )
+        await DeletedApiKeyService(session).record(keys)
         await org.delete(session)
     except Exception as e:
         raise InternalServerErrorException(

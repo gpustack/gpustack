@@ -225,9 +225,9 @@ async def serve_usage_ingest(cfg: Config) -> None:
     """Serve the usage-report endpoint.
 
     Binds loopback beside the embedded gateway, which reaches it from the
-    same network namespace so nothing outside the host can and the gateway
-    token is the only credential it needs; any other gateway mode binds all
-    interfaces, as the API server does, behind a deployment's Service.
+    same network namespace. Other gateway modes bind all interfaces behind
+    a deployment's Service. Reports require a dedicated credential, while
+    the log-level API uses the gateway token.
 
     Raises:
         SystemExit: The server never started (a failed lifespan, such as an

@@ -160,15 +160,15 @@ Bu bilinçli bir davranıştır. Üyeleri tek tek yeniden başlatmak, yeni yapı
 
 Değişikliği uygulamak için dağıtımda `Restart` kullanın. Grubun tamamı kaldırılıp güncel yapılandırmayla yeniden oluşturulur. Yalnızca bazı rolleri yeniden başlatma seçeneği sunulmaz; bu tam olarak yukarıdaki karma eşleşmeyi oluştururdu.
 
-Ölçeklendirme, herhangi bir yapılandırma değişikliğinin beklemede olmaması koşuluyla, tüm grubu yeniden başlatmadan her rolün örnek sayısını değiştirir. Yönlendirici davranışı `pd-modes.yaml`'deki `router.membership_update`'a bağlıdır:
+Ölçeklendirme, herhangi bir yapılandırma değişikliğinin beklemede olmaması koşuluyla, tüm grubu yeniden başlatmadan her rolün örnek sayısını değiştirir. Yönlendirici davranışı, seçilen tarifin `pd-modes.yaml` içindeki `router.membership_update` değerine bağlıdır:
 
-| Politika | Gönderilen modlar | Ölçeklendirme veya üye kurtarma davranışı |
+| Politika | Yerleşik tarifler | Ölçeklendirme veya üye kurtarma davranışı |
 | --- | --- | --- |
-| `dynamic` | vLLM NIXL, SGLang Mooncake/NIXL, vLLM Ascend Mooncake | GPUStack, yönlendiriciyi üyelik API'si aracılığıyla günceller. |
-| `restart` | vLLM Mooncake | GPUStack, eklenen GPU üyeleri hazır olduğunda yönlendiricinin yerini alır, başlangıç eşlerini ve önyükleme meta verilerini yeniler. Kaldırılan veya yeniden başlatılan üyeler, her iki tarafta da kullanılabilir bir eş bulunduğunda yenilemeyi tetikler. Hayatta kalan GPU örnekleri çalışmaya devam ediyor ancak hizmet kısa süreliğine kullanılamıyor ve yayın sırasındaki istekler başarısız olabilir. |
+| `dynamic` | vLLM NIXL (P/D), vLLM Ascend Mooncake (P/D), SGLang Mooncake/NIXL (`SGLang Model Gateway`) | GPUStack, yönlendiriciyi üyelik API'si aracılığıyla günceller. |
+| `restart` | vLLM Mooncake, SGLang Mooncake/NIXL (`sgl-router`, SGLang `>=0.5.23` için varsayılan), vLLM NIXL (E/P/D), vLLM Ascend Mooncake (E/P/D) | GPUStack, eklenen GPU üyeleri hazır olduğunda yönlendiricinin yerini alır, başlangıç eşlerini ve önyükleme meta verilerini yeniler. Kaldırılan veya yeniden başlatılan üyeler, her iki tarafta da kullanılabilir bir eş bulunduğunda yenilemeyi tetikler. Hayatta kalan GPU örnekleri çalışmaya devam ediyor ancak hizmet kısa süreliğine kullanılamıyor ve yayın sırasındaki istekler başarısız olabilir. |
 | `manual` | Özel | Operatör, yönlendirici eşlerini ve önyükleme meta verilerini günceller ve gerektiğinde yönlendiriciyi yeniden başlatır. |
 
-Çalışma zamanı argüman yer tutucuları içermeyen statik Router komutu, üyeliği elle yönetir. Yer tutuculu komutlar yukarıdaki güncelleme kurallarını kullanır. Dağıtım formu ve replika düzenleyicisi katalogdaki politikayı gösterir. Örnek silinirken de kurtarma için yönlendirici değişimi veya operatör müdahalesi gerekiyorsa uyarı gösterilir.
+Çalışma zamanı argüman yer tutucuları içermeyen statik Router komutu, üyeliği elle yönetir. Yer tutuculu komutlar yukarıdaki güncelleme kurallarını kullanır. Dağıtım formu ve replika düzenleyicisi seçilen veya bağlı tarifin politikasını gösterir. Örnek silinirken de kurtarma için yönlendirici değişimi veya operatör müdahalesi gerekiyorsa uyarı gösterilir.
 
 Statik yönlendirici anlık görüntüleri, örnek kimliğini, yeniden başlatma oluşturmayı, HTTP adresini ve adlandırılmış bağlantı noktalarını içerir. Aynı adreste değiştirme veya yeniden başlatma bu nedenle Mooncake önyükleme meta verilerini yenilemeye devam eder. Anlık görüntüsü olmayan mevcut yönlendiriciler, eşleri hazır olduğunda bir kez değiştirilir.
 

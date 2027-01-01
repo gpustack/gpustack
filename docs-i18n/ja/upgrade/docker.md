@@ -28,9 +28,52 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 
     外部データベースを使用する場合は、そのデータベースプロバイダーのバックアップ手順に従ってください。
 
+!!! note "外部の Higress をアップグレードした後にゲートウェイプラグインを確認する"
+
+    外部の Higress ゲートウェイが HTTP 経由で GPUStack サーバーからプラグインモジュールを取得する場合に該当します。ローリングアップグレード中に古いサーバーがまだ動作している状態で取得が失敗すると、新しい `WasmPlugin` spec の更新がプッシュされるまで、ゲートウェイは以前のプラグインを保持します。アップグレード後のサーバーは、ロールアウトが安定すると HTTP エンドポイントを自動的に検証し、管理対象の `WasmPlugin` に `spec.sha256` を書き込みます。
+
+    ゲートウェイ名前空間内で取得できない `WasmPlugin` が 1 つでもあると（サードパーティ製またはカスタムの `WasmPlugin` を含む）、Higress のすべてのプラグインの更新が保留されます。ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してください。
+
+    Envoy に現在読み込まれているプラグインのダイジェスト（`15000/config_dump`、`EcdsConfigDump`）を、アップグレード後のサーバーに同梱されているダイジェストと比較するには、`python3` が利用可能なホストから 1 つ目のコマンドを実行し（ゲートウェイイメージには `python3` が含まれておらず、`127.0.0.1:15000` はゲートウェイコンテナー内でのみ到達可能です）、2 つ目のコマンドをアップグレード後のサーバーコンテナーに対して実行します。リソース名とマニフェスト名は異なる場合があるため（例：`gpustack-llm-ext-auth` と `gpustack-ext-auth`、`gpustack-model-mapper` と `gpustack-lb`）、SHA-256 ダイジェストを比較してください。
+
+    ```bash
+    docker exec <gateway-container> curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    docker exec <gpustack-server-container> python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    すべての古いサーバーが停止した後もゲートウェイが以前のプラグインを保持している場合は、古いサーバーが動作していないことと、ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してから、対象の `WasmPlugin` の `spec.sha256` をサーバー同梱のダイジェストにパッチする（またはゲートウェイコンテナーを再起動する）ことで解消できます。
+
 最初に**サーバー**、次に**ワーカー**をアップグレードします。サーバーは、新しいイメージ（特定のバージョンタグまたは `latest` タグ）を取得し、古いコンテナーを削除して、以前と**同じ引数とボリューム**で新しいイメージのコンテナーを起動することでアップグレードします。
 
+!!! note
+
+    デプロイ設定と `GPUSTACK_SYSTEM_SETTINGS_KEY` はデータベースとは別にバックアップしてください。Docker が生成したキーを使う場合は、データボリュームの `<data_dir>/system_settings_key` を保持します。
+
+    ローリングアップグレード中は、設定画面に対応するすべてのサーバーで [`GPUSTACK_SYSTEM_SETTINGS_READ_ONLY=true`](../environment-variables.md#authentication-security) を指定し、全レプリカで同じキーとデプロイ設定を維持してください。デプロイ設定が停止されていないオンライン設定グループを上書きする場合、新しいレプリカは準備完了になる前に起動を中止します。競合する設定を元に戻して再試行してください。全サーバーの更新後に UI を更新し、読み取り専用を解除します。
+
+    Loki のクエリ URL だけに対応するバージョンに戻す場合、書き込み可能な状態で現行バージョンの設定画面からクエリ用の認証情報を削除してください。設定画面に対応しないバージョンに戻す場合は、ロールバック前に必要な連携をデプロイ設定に戻してください。
+
 ## サーバーのアップグレード { #upgrade-the-server }
+
+組み込みゲートウェイと組み込み Tempo を併用する場合、サーバーはループバックアドレスの TCP ポート `30082` で Worker からトレースを受信します。別のプロセスが使用中の場合は、Worker の認証情報を保護するためサーバーの起動を中止します。アップグレード前に `GPUSTACK_TRACE_INGEST_PORT` に空きポートを指定するか、`GPUSTACK_DISABLE_TRACING=true` で GPUStack が管理するトレースを無効にしてください。受信ポートは外部に公開しないでください。
 
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z

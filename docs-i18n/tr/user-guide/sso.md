@@ -8,6 +8,22 @@ GPUStack, OIDC, SAML ve CAS gibi Tek Oturum Açma (SSO) kimlik doğrulama yönte
 
 Aynı anda bir SSO yöntemi etkindir ve oturum açma sayfası, SSO düğmesini kullanımdaki protokolle etiketler, ör. `Log in with OIDC`. Bunun yerine kimlik sağlayıcıyı adlandırmak için; `Log in with Okta`, `--external-auth-provider-name`'yi ayarlayın.
 
+Platform yöneticileri **Ayarlar > Kimlik doğrulama ve SSO** bölümünde OIDC, SAML veya CAS seçerek kimlik sağlayıcısını ve öznitelik eşlemelerini yapılandırabilir. Kimlik sağlayıcısına kaydettiğiniz HTTPS geri çağırma adresini kullanın. SSH tüneli üzerinden bağlanıyorsanız geri döngü adresi yerine kayıtlı alan adını girin. CAS için hizmet URL’sinde dinamik `gpustack_cas_state` parametresine izin verin. İstemci sırlarını veya özel anahtarları kaydetmek için [ayar şifreleme anahtarı (otomatik oluşturulan veya `GPUSTACK_SYSTEM_SETTINGS_KEY` ile belirtilen)](../environment-variables.md#authentication-security) gerekir.
+
+SSO’yu etkinleştirmeden veya sağlayıcıyı değiştirmeden önce ayrı bir tarayıcı oturumunda yerel yönetici olarak oturum açabildiğinizi doğrulayın. Ayarları test edip kaydedin, ardından oturum açma ve kapatma işlemlerini doğrulayın. Bağlantı denetimi tek başına kimliği ve yetkileri doğrulamaz. Mevcut hesaplar sağlayıcı veya kullanıcı adı eşlemesi değişikliklerini sınırlayabilir. Dağıtımda SSO ayarları belirtilirse grubun tümü salt okunur olur. Bu seçeneklerin kaldırılması askıya alınan ayarları otomatik olarak yeniden etkinleştirmez.
+
+## SSO yapılandırmasını dağıtım seçeneklerinden Ayarlar'a taşıma { #move-sso-from-deployment-options-to-settings }
+
+Taşımadan önce grup eşitlemeyi, TLS sertifikası doğrulamasını atlama seçeneğini (`--external-auth-insecure-skip-tls-verify`), özel SAML güvenlik ayarlarını (`--saml-security`) veya oturum kapatıldıktan sonra yönlendirme için özel bir parametre adı (`--external-auth-post-logout-redirect-key`) kullanıp kullanmadığınızı kontrol edin. Ayarlar bu seçenekleri desteklemez. Kimlik sağlayıcı URL'leri HTTPS kullanmalı ve sorgu parametresi içermemelidir. Bu seçeneklere, HTTP'ye veya sorgu parametrelerine ihtiyacınız varsa SSO'yu dağıtım seçenekleriyle yönetmeye devam edin.
+
+Salt okunur yükseltme sırasında kimlik sağlayıcıyı, kullanıcı adı eşlemesini, OIDC istemci kimliğini (`--oidc-client-id`), UserInfo sorgusunu atlama ayarını (`--oidc-skip-userinfo`) ve SAML SP varlık kimliğini (`--saml-sp-entity-id`) değiştirmeyin. Bunlardan biri kayıtlı bilgilerle çakışırsa sunucu başlatılamaz. Yükseltmeye devam etmeden önce önceki seçenekleri geri yükleyip sunucuyu yeniden başlatın. Değişiklik gerekiyorsa önce yükseltmeyi tamamlayıp salt okunur modu kapatın.
+
+1. **SSO seçeneklerini kaldırmadan önce** yeni GPUStack sürümünü mevcut seçeneklerle en az bir kez başlatın. Aşamalı yükseltmede önce tüm sunucuları yükseltin ve SSO seçeneklerini koruyarak `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` kısıtlamasını kaldırın. GPUStack, dağıtım sırlarını kopyalamadan etkin kimlik sağlayıcıyı ve kullanıcı adı eşlemesini kaydeder.
+2. Yerel yönetici olarak oturum açın. Dağıtımdaki tüm SSO seçeneklerini kaldırın ve sunucuları yeniden başlatın. Ayarlar'da SSO'yu etkinleştirene kadar SSO ile yeni oturum açılamaz.
+3. **Ayarlar > Kimlik doğrulama ve SSO** bölümünde aynı yapılandırmayı girin veya gözden geçirin, eksik kimlik bilgilerini ekleyin, SSO'yu etkinleştirip kaydedin. Mevcut bir hesapla oturum açmayı doğrulayın.
+
+Bu protokol için mevcut hesaplar varsa ve kimlik bilgileri kayıtla eşleşmiyorsa veya kayıt yoksa GPUStack HTTP 409 döndürür. İlk adımı atladıysanız önceki seçenekleri geri yükleyin, sunucuları yeniden başlatın ve adımları tekrarlayın. Dağıtım seçenekleri kaydedilen ayarları geçici olarak geçersiz kıldıysa yeniden etkinleştirmek için kimlik bilgileri dağıtımda son kullanılanlarla eşleşmelidir.
+
 ## OIDC { #oidc }
 
 OIDC'yi destekleyen herhangi bir kimlik doğrulama sağlayıcısı yapılandırılabilir. Varsa `email`, `name` ve `picture` talepleri kullanılır. İzin verilen yönlendirme URI'si `<server-url>/auth/oidc/callback` içermelidir.
@@ -18,13 +34,13 @@ OIDC yapılandırması için aşağıdaki CLI bayrakları mevcuttur:
 
 | <div style="width:180px">Bayrak</div> | Açıklama |
 |-------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--oidc-issuer` | OIDC veren kuruluş URL'si. `<issuer>/.well-known/openid-configuration` altındaki OIDC keşfi, OIDC yapılandırmasını keşfetmek için kullanılacaktır.                                   |
+| `--oidc-issuer` | Kiracıya özgü OIDC veren kuruluş URL'si (örneğin, Microsoft Entra ID için `https://login.microsoftonline.com/<tenant-id>/v2.0`). OIDC yapılandırması `<issuer>/.well-known/openid-configuration` üzerinden keşfedilir; `{tenantid}` şablonunu içeren çok kiracılı veren kuruluşlar (`/common/` gibi) reddedilir. |
 | `--oidc-client-id` | OIDC istemci kimliği.                                                                                                                                                      |
 | `--oidc-client-secret` | OIDC istemci sırrı.                                                                                                                                                  |
 | `--oidc-redirect-uri` | OIDC uygulamanızda yapılandırılan yönlendirme URI'si. Bu `<server-url>/auth/oidc/callback` olarak ayarlanmalıdır.                                                         |
 | `--oidc-pkce` (İsteğe bağlı) | Sağlayıcınız gerektiriyorsa `S256` yöntemiyle PKCE’yi etkinleştirin. Uyumluluk için varsayılan olarak devre dışıdır. İstemci gizli anahtarı ayarını koruyun. |
 | `--external-auth-provider-name` (İsteğe bağlı) | Giriş sayfasının SSO düğmesinde gösterilen kimlik sağlayıcının adı, ör. `Okta`. Ayarlanmadığında varsayılan olarak `OIDC` olur.                                                     |
-| `--external-auth-name` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcı adına eşlenmesi, örneğin, `preferred_username`. Varsayılan olarak, varsa `email` talebi kullanılır.                                        |
+| `--external-auth-name` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcı adına eşlenmesi, örneğin, `preferred_username`. Varsayılan olarak, varsa `email` talebi kullanılır (yoksa `sub` talebine geri dönülür). Kullanıcı adı olarak `email` kullanıldığında, sağlayıcı doğrulanmamış bir `email_verified` veya `xms_edov` talebi döndürürse oturum açma reddedilir. |
 | `--external-auth-full-name` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcının tam adıyla eşleştirilmesi. Birden fazla öğe birleştirilebilir, örneğin `name` veya `firstName+lastName`. Varsayılan olarak `name` talebi kullanılır. |
 | `--external-auth-avatar-url` (İsteğe bağlı) | OIDC kullanıcı bilgilerinin kullanıcının avatar URL'sine eşlenmesi. Varsayılan olarak, varsa `picture` talebi kullanılır.                                                         |
 | `--external-auth-default-inactive` (İsteğe bağlı) | Yeni SSO kullanıcılarının varsayılan olarak etkinleştirilmesini engeller.                                                                                                              |
@@ -199,6 +215,8 @@ sudo docker run -d --name gpustack \
 
 ## CAS { #cas }
 
+Ayarlar sayfasından yapılandırılan CAS için oturum açmayı geri çağırmayı alan ana bilgisayarda HTTPS üzerinden başlatın. CAS geri çağırma adresi yalnızca sunucu için geçerli bir harici HTTPS URL’si ayarlandığında boş bırakılabilir. Aksi halde önerilen HTTPS geri çağırma adresini doğrulayıp kaydedin veya CAS sunucusuna kaydettiğiniz URL’yi girin.
+
 !!! note
 
     Modern Apereo CAS sunucuları, yerel CAS protokolünün yanı sıra OIDC ve SAML2 için modüller sunar. CAS sunucunuzdan herhangi biri etkinleştirilmişse, yukarıdaki [OIDC](#oidc) veya [SAML](#saml) bölümü aracılığıyla da bağlantı kurabilirsiniz — yetenek aynıdır; sunucunuzun gerçekte ortaya çıkardığı şeyle eşleşeni seçin. Aşağıdaki yerel CAS protokolü, yalnızca CAS mevcut olduğunda (eski Apereo / eğitim / kamu dağıtımlarında yaygındır) veya en küçük entegrasyon yüzeyini istediğinizde doğru seçimdir.
@@ -211,8 +229,8 @@ CAS yapılandırması için aşağıdaki CLI bayrakları mevcuttur:
 
 | <div style="width:200px">Bayrak</div> | Açıklama |
 |-----------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `--cas-server-url` | CAS sunucusu temel URL'si, örneğin, `https://cas.example.com/cas`. Bunun ayarlanması CAS oturum açmayı etkinleştirir.                                                                                                  |
-| `--cas-callback-url` (İsteğe bağlı) | CAS sunucusuna kayıtlı CAS geri arama URL'si. Ayarlanmadığında istek zamanında varsayılan olarak `<server-url>/auth/cas/callback` olur.                                                                  |
+| `--cas-server-url` | CAS sunucusu temel URL'si, örneğin, `https://cas.example.com/cas`. Bunun ayarlanması CAS oturum açmayı etkinleştirir ve `--cas-callback-url` veya `--server-external-url` ayarlanmasını gerektirir. |
+| `--cas-callback-url` (Koşullu) | CAS sunucusuna kayıtlı CAS geri arama URL'si. CAS etkinleştirildiğinde `--server-external-url` ayarlanmadığı sürece gereklidir (ayarlandığında varsayılan olarak `<server-external-url>/auth/cas/callback` olur). |
 | `--cas-validate-endpoint` (İsteğe bağlı) | CAS bilet doğrulama uç noktası, `--cas-server-url`'e göre. Varsayılan: `/p3/serviceValidate` (CAS 3.0, kullanıcı özelliklerini döndürür). `/serviceValidate`'i yalnızca CAS-3.0 öncesi bir sunucuyu hedeflerken kullanın. |
 | `--cas-username-attribute` (İsteğe bağlı) | GPUStack kullanıcı adı olarak kullanılacak CAS XML öznitelik adı. Ayarlanmadığında varsayılan olarak CAS `cas:user` öğesine döner.                                                                                 |
 | `--cas-full-name-attribute` (İsteğe bağlı) | Kullanıcının tam adı olarak kullanılacak CAS XML öznitelik adı, örneğin, `displayName`. Varsa `displayName` özelliğine, aksi takdirde kullanıcı adına geri döner.                                    |
@@ -224,6 +242,8 @@ Bu seçenekleri CLI bayrakları yerine ortam değişkenleri aracılığıyla da 
 
 ```bash
 GPUSTACK_CAS_SERVER_URL="https://cas.example.com/cas"
+# Required: set either GPUSTACK_SERVER_EXTERNAL_URL or GPUSTACK_CAS_CALLBACK_URL
+GPUSTACK_SERVER_EXTERNAL_URL="https://gpustack.example.com"
 # Optional
 GPUSTACK_CAS_CALLBACK_URL="{your-server-url}/auth/cas/callback"
 GPUSTACK_CAS_VALIDATE_ENDPOINT="/p3/serviceValidate"

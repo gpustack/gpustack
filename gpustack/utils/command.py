@@ -12,11 +12,22 @@ from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
-from gpustack.utils.template import placeholders
+from gpustack.utils.template import deployment_variables, placeholders, render
 from gpustack.utils.version import version_in_range
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
+
+SGLANG_WEIGHT_OPTIONS = (
+    "tensor-parallel-size",
+    "tp-size",
+    "tp",
+    "pipeline-parallel-size",
+    "pp-size",
+    "data-parallel-size",
+    "dp-size",
+    "dp",
+)
 
 GGUF_GPU_LAYER_ALIASES = (
     "ngl",
@@ -202,6 +213,121 @@ def find_last_int_parameter(
         except ValueError:
             return None
     return None
+
+
+def sglang_run_command_args(
+    command: Optional[str], env: Optional[Dict[str, Any]]
+) -> List[str]:
+    """Read the command before placement, keeping Worker variables symbolic."""
+    if not command:
+        return []
+    # An env entry named gpu_count cannot choose the size of its own allocation.
+    variables = dict(env or {})
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    return safe_split(render(command, variables, warn_unresolved=False))
+
+
+@dataclass(frozen=True)
+class SGLangPDLaunch:
+    """Role launch inputs before selector-only sizing and memory projections."""
+
+    argv: List[str]
+    env: Dict[str, str]
+
+
+def sglang_command_parallelism(
+    argv: List[str], backend_parameters: Optional[List[str]] = None
+) -> Dict[str, int]:
+    """Read the command's weight layout, respecting later deployment overrides."""
+    user = flatten_to_argv(backend_parameters)
+    result = {}
+    for aliases in (
+        ("tp-size", "tensor-parallel-size", "tp"),
+        ("pp-size", "pipeline-parallel-size"),
+        ("dp-size", "data-parallel-size", "dp"),
+    ):
+        if find_last_parameter(user, aliases, tokenized=True) is not None:
+            continue
+        value = find_last_int_parameter(argv, aliases, tokenized=True)
+        if value is not None:
+            result[aliases[0]] = value
+        elif placeholders(find_last_parameter(argv, aliases, tokenized=True)):
+            # A partial layout (e.g. PP alone when TP is local GPU count)
+            # would force the missing dimension to one before placement.
+            return {}
+
+    if "dp-size" in result:
+        effective = [*argv, *user]
+        # Legacy DPA shares the TP group. With --attn-dp-size, --dp instead
+        # counts independent copies. A template default of one permits auto TP.
+        attention_dp = find_last_int_parameter(
+            effective,
+            ["attn-dp-size", "attention-data-parallel-size"],
+            tokenized=True,
+        )
+        legacy_dpa = attention_dp in (None, 1) and find_bool_parameter(
+            effective, ["enable-dp-attention"], last_wins=True, tokenized=True
+        )
+        if result["dp-size"] == 1 or legacy_dpa:
+            del result["dp-size"]
+    return result
+
+
+_SGLANG_DIFFUSION_VALUE_PARALLELISM_OPTIONS = (
+    "num-gpus",
+    "tp-size",
+    "tensor-parallel-size",
+    "tp",
+    "ulysses-degree",
+    "ring-degree",
+    "sp-degree",
+    "cfg-parallel-size",
+    "dit-tp-size",
+    "pp-size",
+    "pipeline-parallel-size",
+    "dp-size",
+    "data-parallel-size",
+    "dp",
+)
+
+
+def sglang_diffusion_width(
+    argv: Sequence[str], backend_parameters: Optional[Sequence[str]] = None
+) -> Tuple[Optional[int], Optional[str]]:
+    """Read SGLang diffusion GPU count, preferring ``--num-gpus`` over ``--tp-size``."""
+    effective = [*argv, *flatten_to_argv(backend_parameters)]
+    for flag in ("num-gpus", "tp-size"):
+        raw = find_last_parameter(effective, (flag,), tokenized=True)
+        if raw is None:
+            continue
+        if placeholders(raw):
+            return None, None
+        try:
+            value = int(raw)
+        except ValueError:
+            return None, None
+        if value <= 0:
+            raise ValueError(f"SGLang {flag} must be positive.")
+        return value, flag
+    return None, None
+
+
+def has_sglang_diffusion_parallelism(
+    argv: Sequence[str], backend_parameters: Optional[Sequence[str]] = None
+) -> bool:
+    """Return True when launch args or backend parameters declare a diffusion layout."""
+    effective = [*argv, *flatten_to_argv(backend_parameters)]
+    if (
+        find_parameter(
+            effective, _SGLANG_DIFFUSION_VALUE_PARALLELISM_OPTIONS, tokenized=True
+        )
+        is not None
+    ):
+        return True
+    return find_bool_parameter(
+        effective, ("enable-cfg-parallel",), last_wins=True, tokenized=True
+    )
 
 
 def find_bool_parameter(
@@ -542,6 +668,38 @@ def _looks_like_parameter(value: str) -> bool:
         return True
 
 
+def _scan_json_segment_end(text: str, start: int) -> Optional[int]:
+    """Return the exclusive end index of a JSON segment, or None if shell-escaped."""
+    depth = 0  # Bracket nesting level
+    in_string = False  # Whether we're inside a quoted string
+    escape = False  # Whether previous char was backslash
+    j = start
+    n = len(text)
+
+    while j < n:
+        c = text[j]
+        if escape:
+            escape = False
+        elif c == "\\":
+            if not in_string:
+                # A backslash outside a JSON string indicates shell escaping
+                # (for example --c={\"a\":\"b\"}); leave it for shlex.split.
+                return None
+            escape = True
+        elif c == '"':
+            in_string = not in_string
+        elif not in_string:
+            if c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+        j += 1
+
+    return j
+
+
 def _mask_json_segments(text: str):
     """
     Replace JSON segments with placeholders before shlex.split.
@@ -567,37 +725,11 @@ def _mask_json_segments(text: str):
             and text[i + 1] in "{["
         ):
             start = i + 1
-            j = start
-
-            # Track state for proper JSON parsing
-            depth = 0  # Bracket nesting level
-            in_string = False  # Whether we're inside a quoted string
-            escape = False  # Whether previous char was backslash
-
-            # Manually parse to find the matching closing bracket
-            while j < n:
-                c = text[j]
-
-                # Handle escape sequences (e.g., \" inside strings)
-                if escape:
-                    escape = False
-                elif c == "\\":
-                    escape = True
-                # Toggle string state on unescaped quotes
-                elif c == '"':
-                    in_string = not in_string
-                # Only count brackets outside of strings
-                elif not in_string:
-                    if c in "{[":
-                        depth += 1
-                    elif c in "}]":
-                        depth -= 1
-                        # Found matching closing bracket
-                        if depth == 0:
-                            j += 1
-                            break
-
-                j += 1
+            j = _scan_json_segment_end(text, start)
+            if j is None:
+                result.append(separator)
+                i += 1
+                continue
 
             json_text = text[start:j]
             if separator != "=":
@@ -902,6 +1034,8 @@ def _bool_flag_on(
     parameters: Optional[List[str]],
     argv: Optional[List[str]],
     flags: Sequence[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """The state of a boolean flag, or ``None`` where neither source has it.
 
@@ -910,10 +1044,10 @@ def _bool_flag_on(
     parameters after that command, so theirs is the value it runs with. Only
     the source that mentions the flag is consulted, and within it the last
     value wins: a bare flag turns it on, one set to a false value turns it
-    off.
+    off. Set ``tokenized`` for resolved parameters. The command is always argv.
     """
     flags = _as_param_names(flags)
-    for source, tokenized in ((parameters, False), (argv, True)):
+    for source, is_argv in ((parameters, tokenized), (argv, True)):
         # The last mention is the one the engine runs with. A value that is
         # a template placeholder is not a value yet -- the worker substitutes
         # it before the engine sees it, and ``{{on}}`` may stand for
@@ -921,7 +1055,7 @@ def _bool_flag_on(
         # than falling back to an earlier one.
         values = [
             value
-            for key, value in _iter_param_pairs(source or [], tokenized=tokenized)
+            for key, value in _iter_param_pairs(source or [], tokenized=is_argv)
             if key in flags
         ]
         if values:
@@ -933,7 +1067,10 @@ def _bool_flag_on(
 
 
 def sglang_low_priority_values_first(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> bool:
     """Whether the deployment started SGLang scheduling the lower value first.
 
@@ -941,15 +1078,24 @@ def sglang_low_priority_values_first(
     less urgent -- vLLM's direction -- where the gateway's translation for
     SGLang assumes the engine's default, the opposite. Read like the flag
     that turns priority scheduling on; see :func:`_bool_flag_on`.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
     return (
-        _bool_flag_on(backend_parameters, argv, SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+        _bool_flag_on(
+            backend_parameters,
+            argv,
+            SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS,
+            tokenized=tokenized,
+        )
         is True
     )
 
 
 def vllm_priority_scheduling_state(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """What the deployment's own parameters say about vLLM priority scheduling.
 
@@ -958,8 +1104,11 @@ def vllm_priority_scheduling_state(
     :func:`extend_vllm_priority_scheduling_arguments`. ``True`` or ``False``
     where the deployment chose a policy, and that is what the engine runs
     with -- GPUStack does not override it.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
-    policy = find_last_parameter(backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS)
+    policy = find_last_parameter(
+        backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=tokenized
+    )
     if policy is None:
         policy = find_last_parameter(
             argv or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=True
@@ -974,15 +1123,21 @@ def vllm_priority_scheduling_state(
 
 
 def sglang_priority_scheduling_state(
-    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+    backend_parameters: Optional[List[str]],
+    argv: Optional[List[str]] = None,
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """What the deployment's own parameters say about SGLang priority scheduling.
 
     ``None`` where nothing names the flag and GPUStack starts the engine with
     it on; see :func:`extend_sglang_priority_scheduling_arguments`. Otherwise
     the state the deployment set, which is what the engine runs with.
+    Set ``tokenized`` when the backend parameters are already argv.
     """
-    return _bool_flag_on(backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+    return _bool_flag_on(
+        backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS, tokenized=tokenized
+    )
 
 
 def request_priority_injection_enabled(model: Any) -> bool:

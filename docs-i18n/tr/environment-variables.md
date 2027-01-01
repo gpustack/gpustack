@@ -17,9 +17,20 @@ Yapılandırma değerleri aşağıdaki öncelik sırasına göre uygulanır (en 
 1. Komut satırı argümanları
 2. Ortam değişkenleri
 3. Yapılandırma dosyası
-4. Varsayılan değerler
+4. Ayarlar sayfasında kaydedilmiş etkin değerler (desteklenen seçenekler için)
+5. Varsayılan değerler
 
 Bu, komut satırı argümanlarının her zaman ortam değişkenlerini geçersiz kılacağı ve ortam değişkenlerinin de yapılandırma dosyasındaki değerleri geçersiz kılacağı anlamına gelir.
+
+### Genel ve sorun giderme { #general-and-troubleshooting }
+
+Platform yöneticisi olarak **Ayarlar → Genel ve sorun giderme** bölümünü açın. Dağıtım sırasında açıkça belirtilen değerler önceliklidir ve ilgili seçenekler arayüzde salt okunur olur. Bu değerleri kaldırdıktan sonra askıya alınan ayarları yeniden uygulamak için gözden geçirip kaydedin.
+
+- **Harici sunucu URL’si** (`GPUSTACK_SERVER_EXTERNAL_URL`). Oturum açma geri çağrıları ve küme erişimi için HTTPS temel URL’sini girin. Adresi kaydettikten veya sildikten sonra **tüm sunucuları** yeniden başlatın.
+- **Varsayılan imaj kayıt defteri** (`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`). Adresi `registry.example.com:5000/team` örneğindeki gibi protokolsüz girin. Worker süreçleri varsayılan kayıt defterini kayıt sırasında alır. Değişikliğin sonraki dağıtımlarda geçerli olması için mevcut Worker süreçlerini yeniden başlatın. Kümede belirtilen kayıt defteri önceliklidir.
+- **Sunucu günlük düzeyi** (dağıtım sırasında hata ayıklama modunu `GPUSTACK_DEBUG` belirler). Her sunucu, GPUStack uygulamasının günlük düzeyindeki değişiklikleri 5 saniyede bir kontrol eder. `DEBUG` ve `TRACE` düzeylerinde hata ayıklama modu açıktır. Kapatıldığında `INFO` düzeyine dönülür. Worker günlükleri etkilenmez.
+
+GPUStack sürümünü elle kontrol etmek için **Güncellemeleri denetle** seçeneğine tıklayın. Aynı sayfada model kataloğu, yerleşik altyapılar, topluluk altyapıları, yerleşik yönlendiriciler ve KV önbellek sağlayıcıları için güncelleme kaynaklarını yönetebilirsiniz.
 
 ## GPUStack Çekirdek Ortam Değişkenleri { #gpustack-core-environment-variables }
 
@@ -99,18 +110,29 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------- | ------- | ---------- |
 | `GPUSTACK_SERVER_CACHE_TTL_SECONDS` | Saniyeler içinde sunucu önbelleği TTL. | `600`   | Sunucu |
+| `GPUSTACK_AUTH_CACHE_TTL_SECONDS`   | Tek düğümlü sunucularda commit sonrası geçersiz kılınan kimlik doğrulama önbellekleri (`UserService.get_by_id`, `APIKeyService.get_by_access_key`) için saniye cinsinden TTL. Çoklu replika dağıtımları `GPUSTACK_SERVER_CACHE_TTL_SECONDS` değerini kullanmaya devam eder. Doğrudan veritabanında yapılan (ORM kancalarını atlayan) kimlik bilgisi düzenlemelerinin tek bir düğümde uygulanması bu TTL süresine kadar (varsayılan olarak 1 saat) sürebilir. | `3600`  | Sunucu |
 
 ### Kimlik Doğrulama ve Güvenlik { #authentication-security }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
 | `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. | `120` | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_KEY` | Ayarlarda saklanan kimlik bilgilerini şifreleyen Fernet anahtarı. Açıkça belirtilen değer yerel anahtardan önceliklidir. JWT imzalama anahtarından farklı bir anahtar kullanın. | (ayarlanmamış) | Sunucu |
+| `GPUSTACK_SYSTEM_SETTINGS_READ_ONLY` | Farklı sunucu sürümleri birlikte çalışırken yöneticilerin sistem ayarlarını değiştirmesini veya test etmesini engeller. Mevcut ayarlar geçerliliğini korur. | `false` | Sunucu |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Arayan tarafından sağlanan bir temel URL'yi (`/get-models`, `/test-model`, `/test-decision-model`) çevirerek sağlayıcı uç noktalarının ulaşabileceği CIDR'lerin, IP adreslerinin ve DNS adlarının izin verilenler listesi. Bir hedefe yalnızca ana bilgisayar adının adlardan birine eşit olması veya bu adlardan biriyle bitmesi (nokta sınırı) veya çözümlenen her adresin CIDR'lerden birinin içinde olması durumunda izin verilir; http(s) olmayan temel URL dahil olmak üzere diğer her şey reddedilir. Boş, kısıtlama olmadığı anlamına gelir. örneğin, `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (boş) | Sunucu |
+| `GPUSTACK_WORKER_ALLOWED_MODEL_PATHS` | İşçi `/files/*` uç noktalarının `cache_dir` ile birlikte inceleyebileceği virgülle ayrılmış mutlak dizin yolları listesi. Boş olmadığında, her `/files/*` isteği sembolik bağlantılar çözümlendikten sonra listedeki dizinlerden birinin veya `cache_dir` dizininin içinde yer almalıdır; listedeki göreli yollar, `..` bölümleri ve kök dizin yok sayılır. Boş bırakıldığında `cache_dir` dışındaki mevcut `local_path` dağıtımları korunur, ancak `data_dir` altında `cache_dir` dışındaki işçi çalışma zamanı dosyalarına erişim yine de engellenir. Örneğin `/models,/mnt/nfs/models` | (boş) | İşçi |
+
+Yerleşik veritabanı kullanan bağımsız bir Docker sunucusunda anahtar belirtilmezse ilk başlatmada `<data_dir>/system_settings_key` oluşturulur ve sonraki başlatmalarda aynı dosya kullanılır. Dosyayı veritabanından ayrı yedekleyin. Şifrelenmiş ayarlar varsa GPUStack kaybolan veya bozulan anahtarı otomatik olarak değiştirmez. Özgün anahtarı yedekten geri yükleyin.
+
+Helm veya harici veritabanı kullanıyorsanız kimlik bilgilerini okuyan veya kaydeden tüm sunucularda aynı kalıcı `GPUSTACK_SYSTEM_SETTINGS_KEY` değerini kullanın. Helm’de `server.settingsKeySecretName` alanına bu anahtarı içeren Secret nesnesinin adını girin.
+
+Anahtarları yenilemek için önce tüm sunuculara `old,new`, ardından tümüne `new,old` değerini uygulayın. Gerçek anahtarları virgülle ayırın. Yazma sırasında yalnızca ilk anahtar kullanılır. Askıya alınanlar dahil, şifrelenmiş kimlik bilgileri içeren tüm grupları yeni anahtarla yeniden kaydedin. Yalnızca yeni anahtarla şifrelerinin çözülebildiğini doğruladıktan sonra eski anahtarı kaldırın. Askıya alınan grupları sırf anahtar yenilemek için etkinleştirmeyin.
 
 ### Ağ Geçidi Yapılandırması { #gateway-configuration }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_UPSTREAM_SERVER_ADDRESS` | Harici ağ geçidinin GPUStack sunucularına erişmek için kullandığı adresler. [`--gateway-upstream-server-address`](cli-reference/start.md) ile aynıdır. Birden fazla sunucu `--gateway-mode=external` ile çalışıyorsa ayarlayın. | (boş) | Sunucu |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | Saniye cinsinden aralık GPUStack Sunucunun yerleşik ağ geçidi dinleme bağlantı noktasını kontrol etmesi | `2`       | Sunucu |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | Yeniden deneme sayısı GPUStack Sunucu, yerleşik ağ geçidi dinleme bağlantı noktasını kontrol ediyor | `300`     | Sunucu |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | Sunucunun, ağ geçidinin yerel olarak doğruladığı API anahtarlarını veritabanından yeniden hesaplama aralığı. ORM'yi atlayan silmeler olay üretmez; bu nedenle genel bir rotada silinmiş bir anahtarın çalışmaya devam edebileceği en uzun süre budur. | `30`      | Sunucu |
@@ -118,6 +140,7 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 | `GPUSTACK_GATEWAY_AUTH_MAX_CR_BYTES`               | Sunucunun ağ geçidinin kimlik doğrulama eklentisine yazdığı anahtar tablolar ve genel rota kuralları için bayt bütçesi. Etcd'nin ~1,5 MiB nesne sınırının altında boyutlandırılmıştır; onu geçen anahtarlar, her istekte sunucu aracılığıyla kimlik doğrulaması yapar. | `1100000` | Sunucu |
 | `GPUSTACK_GATEWAY_TLS_MIN_PROTOCOL_VERSION`        | Ağ geçidinin HTTPS dinleyicilerinin kabul ettiği en düşük TLS protokolü sürümü. `TLSv1.0`, `TLSv1.1`, `TLSv1.2`, `TLSv1.3`'den biri; başlangıçta başka herhangi bir şey reddedilir. Boş, TLS 1.0 ve 1.1'i kabul eden varsayılan ayarda Higress bırakır. `incluster` modunda yoksayıldı — aşağıya bakın. | (boş) | Sunucu |
 | `GPUSTACK_GATEWAY_TLS_MAX_PROTOCOL_VERSION`        | Dinleyicilerin kabul ettiği en yüksek versiyon. Aynı değerler ve aynı kapsam; nadiren ihtiyaç duyulur. | (boş) | Sunucu |
+| `GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD`  | Yerleşik Higress Pilot'a `DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD` olarak aktarılan varsayılan yukarı akış devre kesici sınırı (`max_connections`, `max_pending_requests`, `max_requests`). 2.000'den fazla çalışan (her biri 5 kalıcı watch akışı) olan kümelerde `503 upstream_cx_overflow` hatasını önlemek için Higress'in `10000` varsayılanından yükseltilmiştir. Değer `>= 1024` olarak sınırlandırılır. `incluster` modunda Helm değerlerindeki `higress-core.global.defaultUpstreamConcurrencyThreshold` ayarını kullanın. | `100000` | Sunucu |
 
 TLS protokolü sürüm yapılandırması, `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` ile adlandırılan girişe yazılır ve GPUStack'in bir LLM rotası için oluşturduğu her giriş, sınırları buradan kopyalar. `incluster` modunda, giriş Helm chart'ına aittir, bu nedenle bunun yerine `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion`'i oraya ayarlayın — değişkenler göz ardı edilir ve bir ayarlandığında bir uyarı günlüğe kaydedilir. Bir değişiklik bu girişe hemen ve bir sonraki mutabakat sırasında mevcut LLM rotalarına uygulanır; Bir kerede yayılmak için sunucuyu yeniden başlatın.
 
@@ -132,10 +155,14 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Kapsam |
 | --- | --- | --- | --- |
+| `GPUSTACK_MANAGED_TRACE_EXPORT` | Yerleşik Tempo’yu koruyarak yönetilen izleme yolunu etkinleştirir. | `false` | Server |
+| `GPUSTACK_MANAGED_LOG_EXPORT` | Yönetilen günlük aktarımı için yapılandırılmış günlükleri etkinleştirir. | `false` | Server & Worker |
 | `GPUSTACK_DISABLE_TRACING` | GPUStack tarafından yönetilen iz aktarımını ve yerleşik Tempo'yu devre dışı bırakır. | `false` | Sunucu & Worker |
 | `GPUSTACK_TRACE_OTLP_ENDPOINT` | İzleri aktarmak için harici OTLP/gRPC `host:port` adresi. Ayarlandığında varsayılan yerleşik Tempo alıcısının yerine kullanılır. | — | Sunucu & Worker |
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |
 | `GPUSTACK_TRACE_QUERY_URL` | Dağıtım ayrıntılarından izleri sorgulamak için Tempo'nun HTTP(S) temel URL'si. | — | Sunucu |
+| `GPUSTACK_TRACE_INGEST_PORT` | Kimliği doğrulanmış Worker izlerini alan trace-ingest işleminin dahili HTTP bağlantı noktası. İnternete açmayın. | `30082` | Sunucu |
+| `GPUSTACK_WORKER_TRACE_INGEST_PORT` | Worker izlerini göndermek için sunucuda kullanılacak bağlantı noktası. Aynı sürümde yerleşik Tempo ve varsayılan sunucu adresi kullanıldığında Helm tarafından ayarlanır. Bu ayar yalnızca HTTP için geçerlidir. HTTPS kullanıldığında yapılandırılan ağ geçidi adresi kullanılır. | — | Worker |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | `http://<collector-host>:4318/v1/logs` gibi tam OTLP/HTTP günlük alım URL'si. Ayarlandığında yapılandırılmış günlük aktarımı etkinleşir. | — | Sunucu & Worker |
 | `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` ve `query_system_logs` Asistan/MCP aracı üzerinden aktarılan platform günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. Bkz. [Sistem Sağlığı ve Aktarılan Günlük Sorguları](user-guide/observability.md#system-health-and-exported-log-queries). | — | Sunucu |
 | `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki günlük sorguları için `Authorization` başlık değeri. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
@@ -233,6 +260,7 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `GPUSTACK_SCHEDULER_PAIRING_AFFINITY_MAX_SCORE`      | Ayrıştırılmış bir grubun bir rolünü büyütürken aday worker üzerinde zaten bulunan her karşıt rol üyesi için en yüksek puan; KV aktarımının aynı host üzerinde kalmasını bu sağlar. Bu, kullanılan ağırlık değil, **alt sınırdır**: zamanlayıcı, bu değer ile zincirdeki diğer puanlayıcıların toplam üst sınırının bir fazlasından büyük olanı alır. Böylece hangi puanlayıcılar etkin olursa olsun «en fazla karşıt rol kardeşi olan kazanır, eşitliği kapasite bozar» kuralı geçerli olur. `0` kapatma anahtarı olarak yorumlanır ve asla alt sınıra yükseltilmez. | `200`   | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE`    | Bir grubun bir rolünü küçültürken aynı worker üzerindeki karşıt rol üyelerinin bir üyeyi koruma puanına en yüksek katkısı. Tüm fazla üyelerin sağlıklı olduğu, durum ve boşaltma puanlarının eşit olduğu olağan durumda hangi üyenin silineceğini belirler. Durum puanlayıcısının «başlatılıyor» ile «çalışıyor» arasındaki farkı olan **50 değerinin altında** tutun. 50 veya üzerinde, komşuları olan başlatılmakta bir üye tek başına duran sağlıklı üyeyi geride bırakır ve zamanlayıcı artık önce bozuk üyeyi silmez. `0`, silinecek üyeyi yalnızca durum ve yerleşime göre seçer. | `20`    | Sunucu |
 | `GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS`            | Küçültülen bir grup üyesinin yönlendiricinin kayıt defterinden çıktıktan sonra ne kadar süre çalışmaya devam edeceği. Bu, işlem sonlandırma tolerans süresi değildir: hâlâ o üyeden KV önbelleği alan decode işlemlerinin tamamlanması için gereken süredir; motor bunu kendi başına bekleyemez. `0` hemen siler; rol tanımlamayan dağıtımlarda zaten bu davranış uygulanır. | `60`    | Sunucu |
+| `GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS`           | Statik bir PD yönlendiricisinin yerine geçecek olanın başlaması için tanınan süre; aşılırsa vazgeçilir ve daha sonra yeniden denenir (en az `30`). Otomatik ölçeklemenin yönlendiriciyi değiştirmesine izin veren dağıtımlar için geçerlidir. O zamana kadar önceki yönlendirici hizmet verir, ayrılacak Prefill veya Decode üyeleri de bekler. Varsayılan değer ilk imaj çekme süresini hesaba katar. Başka bir dağıtıma ayrılan GPU'lar yalnızca birkaç dakika tutulur; bu nedenle yönlendirici imajı bulunmayan düğümlerde bu ayırma önce sona erebilir ve üyeler hizmette kalır. | `600`   | Sunucu     |
 | `GPUSTACK_SCHEDULER_GATHER_BLOCKED_DWELL_SECONDS`    | Bir `MustGather` grubunun bir üyesinin dağıtım raporları `gather_blocked_scale_out` gelmeden ne kadar süre yersiz oturabileceği. Geçtiğinde hiçbir şeyin süresi dolmaz - yalnızca "zamanlayıcı henüz çalışmadı" ile "zamanlayıcı çalıştı ve toplama etki alanı içinde bunu koyacak hiçbir yer yok" ifadesini ayırır. Her ölçeklendirme bunlardan ilkini harcar, dolayısıyla bekleme olmadan işaretçi hepsinde görünür. `0`, yeri doldurulmamış bir üye bulunduğu anda reddi bildirir. | `120`   | Sunucu |
 
 ### GPU Örnek Yapılandırması { #gpu-instance-configuration }
@@ -251,9 +279,10 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Saniye cinsinden işçi kalp atışı aralığı. | `30`    | İşçi |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Saniye cinsinden çalışan durumu senkronizasyon aralığı. | `30`    | İşçi |
 | `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Yerleşik vLLM NIXL ve SGLang NIXL dağıtımlarında KV aktarım arayüzünü belirleyen Worker başlangıç ayarı. Örnekler arasında Linux ağ arayüzü `ens5f0`, RDMA HCA portu `mlx5_2:1` ve virgülle ayrılmış cihaz listesi `ens5f0,ens6f0` bulunur. Bkz. [KV Aktarım Arayüzü](user-guide/pd-disaggregation.md#the-kv-transfer-interface). | (boş)   | İşçi |
-| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | İşçiye ulaşılamıyor kontrol modu. Seçenekler: `auto`, `enabled`, `disabled`. `auto` işçi sayısı > 50 olduğunda kontrolü devre dışı bırakır. | `auto`  | Sunucu |
+| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | İşçiye ulaşılamıyor kontrol modu. Seçenekler: `auto`, `enabled`, `disabled`. `auto` işçi sayısı > 50 olduğunda kontrolü durdurur; ancak ulaşılamaz olarak işaretlenmiş işçileri, düzelebilmeleri için denetlemeyi sürdürür. | `auto`  | Sunucu |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker kalp atışı için saniye cinsinden tolerans süresi. | `150`   | Sunucu |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | Model örneğinin yeniden zamanlanması için saniye cinsinden tolerans süresi. | `300`   | Sunucu |
+| `GPUSTACK_SLEEP_HOLD_DELAY_SECONDS`                              | Kaynak havuzunda uykuya geçen bir motorun, hizmetten çekildikten sonra isteklere kaç saniye daha yanıt vereceği. Ağ geçidi çekilmeyi yaklaşık bir saniye içinde fark eder ve o zamana kadar motora istek gönderir. Modeller arası geçiş bu kadar uzar. `0` beklemeyi kapatır: geçiş hızlanır, ancak bir istek HTTP 503 alabilir. Tam saniye saklayan MySQL ve OceanBase ile bekleme en fazla bir saniye daha uzun olabilir. | `1.5`   | Sunucu         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_MAX_SIZE`                       | Model değerlendirme önbelleğinin maksimum boyutu. | `1000`  | Sunucu |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_TTL`                            | Saniyeler içinde model değerlendirme önbelleğinin TTL'si. | `3600`  | Sunucu |
 | `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`           | Worker üzerinde sahipsiz kalan iş yüklerinin temizlenmesi için saniye cinsinden tolerans süresi. | `300`   | İşçi |
@@ -284,9 +313,10 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | Otomatik sunum komutu komut dosyası yürütmesini devre dışı bırakın. `1` veya `true` olarak ayarlandığında, paket kurulumunu ve diğer kurulum görevlerini yürüten komut dosyası çalışmayacaktır. | `0`     | Modeli |
 | `PYPI_PACKAGES_INSTALL`                                   | Model sunumu veya kıyaslama kapsayıcısı başlatılmadan önce kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`, aksi takdirde `pip install` kullanır. Kıyaslamalar için kıyaslamanın `env` alanı üzerinden yapılandırılır (örneğin, `transformers` sürümünü yükseltmek veya tokenizer bağımlılıklarını kurmak için). | (boş) | Model ve Kıyaslama |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | Kapasite planlaması için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen RAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | Model ağırlıklarını yüklemeyen bağımsız servisler için hızlandırıcı atamadan zamanlamayı etkinleştirir (`true`, `1`, `yes` veya `on`, büyük/küçük harf ayrımı yoktur). [Model Yüklemeyen İş Yükleri](#non-model-workloads) bölümüne bakın. | `false` | Modeli |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | Model yüklemeyen iş yükleri için isteğe bağlı CPU çekirdek sayısı; sonlu ve pozitif bir sayı olmalıdır. GPUStack zamanlama kapasitesinde değil, konteyner kaynaklarında kullanılır. | (boş) | Modeli |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | Zamanlayıcının kapasite planlaması için kullanıcı tarafından belirtilen RAM gereksinimi (bayt). `GPUSTACK_NON_MODEL_WORKLOAD=true` olduğunda, varsayılan 2 GiB zamanlayıcı ayırmasını ve konteyner bellek sınırını geçersiz kılar; en az 64 MiB (67108864 bayt) olan bir tam sayı olmalıdır. | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
-| `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Qwen3 yeniden sıralama şablonlarını istek gövdesine uygulayın. https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.'deki talimatlara bakın | (boş) | Modeli |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için hızlandırıcı türü ön kontrolü atlanır. P/D eşleşme kontrolleri yalnızca bir doğrulama ilkesi ayarlanmamışsa atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 sonrasında eklendi. Yeni vLLM MP sürümlerinde ayrı dağıtımlar üzerinden manuel DP yöntemini korumak için `1` olarak ayarlayın. | `0` | Modeli |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Manuel olarak seçilen GPU sayısının paralellik dünya boyutuna (tp×pp×dp) eşit olması gerektiği doğrulamasını atlar. Yalnızca GPU'lar manuel olarak seçildiğinde etkili olur; otomatik planlama hiçbir zaman etkilenmez. Paralellik parametrelerinin kasıtlı olarak seçilen GPU sayısından farklı olduğu manuel tek düğümlü dağıtımlar için kullanın. | (boş) | Modeli |
@@ -318,6 +348,65 @@ Sunum komut dosyası otomatik olarak şunları yönetir:
 - `PYPI_PACKAGES_INSTALL`'de belirtilen ek PyPI paketlerini yükleme
 - Paket kurulumu için hem `uv pip` hem de `pip` desteği
 - Özel PyPI endekslerini `PIP_INDEX_URL` ve `PIP_EXTRA_INDEX_URL` aracılığıyla yönetme
+
+#### Model Yüklemeyen İş Yükleri { #non-model-workloads }
+
+Dynamo frontend gibi model ağırlıklarını yüklemeyen bağımsız bir servis için,
+dağıtımın ortam değişkenlerinde `GPUSTACK_NON_MODEL_WORKLOAD=true` ayarlayın:
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+Bu mod, model mimarisi ve ağırlıklara dayalı kaynak değerlendirmesini atlar.
+GPUStack GPU atamaz ve VRAM ayırmaz. Kaynak dosyası kontrolleri, indirmeler ve bağlamalar
+uygulanmaya devam eder; böylece servis tokenizer dosyalarını kullanabilir. Bayrak,
+arka uç sürümünün çerçevesinden bağımsızdır ve normal CPU model çıkarımını değiştirmez.
+
+Kademeli yükseltme sırasında zamanlayıcı, model dışı iş yüklerini yalnızca bu yüklerin
+CPU ve bellek ayarlarını desteklediğini bildiren çalışanlara atar. Uygun bir çalışan
+yoksa uyumlu bir çalışan kullanılabilir olana kadar örnek beklemede kalır.
+
+Zamanlayıcı, Custom dışındaki arka uçlar dahil tüm bağımsız dağıtımlar için GPU türü
+seçimi dahil kaynak gereksinimlerini kaydeder. Örneğin sonraki her başlatılması,
+kaydedilen kaynak tahsisini kullanır.
+Bayrağı, CPU/RAM bildirimlerini veya GPU türü seçimini değiştirmek mevcut tahsisi değiştirmez.
+Custom dışındaki bir arka uç Custom olarak değiştirildikten sonra aynı örnek yerinde
+yeniden başlatıldığında da bu geçerlidir. Yeni kaynak ayarları, örnek yeniden
+zamanlandığında veya yeni bir örnek oluşturulduğunda uygulanır.
+Model dışı iş yüklerinde konteyner bellek sınırı, kaydedilen RAM tahsisini kullanır.
+Bu yalnızca kaynak yapılandırmasının tutarlılığını sağlar; görüntü, komut ve diğer
+arka uç ayarları sabitlenmez. Kaydı olmayan eski örnekler uyumluluk davranışını korur.
+GPUStack, bunların güncel dağıtım ayarlarından kayıt oluşturmaz; aynı kaynak
+güvencelerini sağlamak için yeniden zamanlanmaları gerekir.
+
+Model dışı iş yükleri için zamanlayıcı varsayılan olarak 2 GiB RAM ayırır ve
+konteynerin kesin bellek sınırı da 2 GiB'dir. Açıkça belirtilen
+`GPUSTACK_MODEL_RAM_CLAIM` her iki değerin yerini alır.
+CPU kaynakları yalnızca `GPUSTACK_MODEL_CPU_CLAIM` ayarlandığında bildirilir. Geçersiz kaynak
+bildirimleri dağıtım oluşturulurken veya güncellenirken reddedilir.
+
+Açıkça belirtilen CPU için Docker CPU shares (göreli ağırlık) kullanırken Kubernetes,
+CPU requests ve limits değerlerini eşit ayarlar (kesin üst sınır). Her iki çalışma zamanı
+da bellek sınırını uygular. Docker ayrıca bellek sınırı ile bellek ve swap toplamı sınırını
+aynı değere ayarlayarak ek swap kullanımını devre dışı bırakır. Kubernetes, bellek requests
+ve limits değerlerini eşit ayarlar; varsayılan değer 2 GiB'dir. CPU bildirilmediğinde Pod,
+Burstable QoS sınıfındadır. CPU bildirildiğinde Pod'un QoS sınıfı diğer konteynerlerin
+kaynak ayarlarına da bağlıdır; bkz. [Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/).
+
+Model dışı mod, yalnızca özel arka uç sürümü veya görüntü ve komutun açıkça belirtildiği
+**Custom** arka ucunu kullanan bağımsız dağıtımları destekler. Manuel
+`gpu_selector.gpu_ids`, açıkça belirtilen
+`gpu_selector.gpus_per_replica`, `gpu_type_selector`, `GPUSTACK_MODEL_VRAM_CLAIM`,
+`distributed_inference_across_workers=true` ve yerel çok rollü/PD dağıtımları
+reddedilir. Bu ayarları kullanmak için bayrağı
+kapatın. Konteyner ayrıcalıkları ve ortam değişkenleri Custom arka ucunun normal
+davranışını izler. Görüntü ve uygulamayı CPU çalışması için yapılandırın: konteynerler
+GPU aygıtlarına erişmeye devam edebilir ve Docker yansıtılmış dağıtımları worker'ın
+aygıt isteklerini devralabilir.
 
 ## GPUStack Çalışma Zamanı Ortamı Değişkenleri { #gpustack-runtime-environment-variables }
 

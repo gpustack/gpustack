@@ -385,6 +385,10 @@ class WorkerStatus(SystemInfo):
     )
     supports_router_cpu_recovery: bool = False
     """Whether the Worker can confirm a Router has stopped before reassignment."""
+    supports_non_model_workload: bool = False
+    """Whether the Worker applies non-model container CPU and memory settings."""
+    checks_pod_memory: bool = False
+    """Whether the Worker checks the engine Pod's memory before a guarded sleep."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )
@@ -449,6 +453,13 @@ class WorkerStatusStored(BaseModel):
     ifname: str
     port: int
     metrics_port: Optional[int] = None
+
+    @field_validator("port", "metrics_port", mode="before")
+    @classmethod
+    def _reject_boolean_ports(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("port must be an integer, not a boolean")
+        return v
 
     system_reserved: Optional[SystemReserved] = Field(
         default=None, sa_column=Column(pydantic_column_type(SystemReserved))

@@ -122,6 +122,10 @@ LoRA support varies across inference backends:
 
 GPUStack injects these parameters automatically; you usually do not need to repeat them under `Backend Parameters`. Only override defaults (for example, raising `maxLoraRank`) by adding the flag under `Advanced` → `Backend Parameters`.
 
+!!! note
+
+    For vLLM, setting `--lora-modules` under `Backend Parameters` replaces the entire list from `LoRA Adapters`. Include every adapter you want to serve. GPUStack leaves `--max-loras` and `--max-lora-rank` unset unless you specify them. [vLLM 0.35.0](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/#max-lora-rank) defaults to a maximum rank of 16. If any adapter has a higher rank, set `--max-lora-rank` explicitly to a supported value at least as high as the largest rank.
+
 For full details and limits, see each backend's official documentation:
 
 - vLLM: [LoRA Adapters](https://docs.vllm.ai/en/stable/features/lora/)

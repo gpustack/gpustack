@@ -675,6 +675,9 @@ def test_sglang_valid_policy_preserves_saved_argv(parameters):
         ('', '--dp-rank-policy least_in_flight'),
         (None, '--policy=least_in_flight'),
         (None, '--policy=cache_aware'),
+        (None, '--policy=session_aware --session-id-header=session-id'),
+        (None, '--policy=cache_aware --dp-rank-policy=least_tokens'),
+        (None, '--policy=cache_aware --policy=manual'),
     ],
 )
 async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, policy):
@@ -701,6 +704,10 @@ async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, pol
         ('1.0.0-custom', None, '--dp-rank-policy=round_robin'),
         (None, 'custom/sglang', '--policy=least_in_flight'),
         ('1.0.0', 'custom/sglang', '--dp-rank-policy=round_robin'),
+        ('0.5.23', None, '--policy=session_aware'),
+        ('0.5.23', None, '--dp-rank-policy=least_tokens'),
+        (None, 'custom/sglang:1.0.0', '--dp-rank-policy=least_tokens'),
+        (None, 'vendor/runner:cuda13.0-sglang1.0.0', '--policy=least_in_flight'),
     ],
 )
 def test_sglang_policy_respects_explicit_image_and_version(version, image, policy):
@@ -746,10 +753,31 @@ async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, me
         (["--tp=2", "--attn-dp-size=2"], ["--policy round_robin"], "round_robin"),
         (["--dp=2"], ["--dp-rank-policy=round_robin"], "round_robin"),
         (["--dp=2"], ["--dp-rank-policy", "least_in_flight"], "least_in_flight"),
+        (
+            ["--dp=2"],
+            ["--policy=least_in_flight --dp-rank-policy=round_robin"],
+            "round_robin",
+        ),
+        (["--dp-size=2"], ["--policy=cache_aware"], "least_in_flight"),
+        (
+            ["--tp=2", "--attn-dp-size=2"],
+            ["--policy=session_aware --session-id-header=session-id"],
+            "least_in_flight",
+        ),
+        (["--dp=2"], ["--dp-rank-policy=least_tokens"], "least_tokens"),
+        (
+            ["--dp=2"],
+            ["--dp-rank-policy=least_tokens", "--policy=cache_aware"],
+            "least_tokens",
+        ),
     ],
 )
-def test_sglang_native_rank_policy(parallelism, options, expected):
-    from gpustack.utils.model_instance_workers import sglang_policy_parameters
+@pytest.mark.parametrize(
+    "version,image",
+    [("1.0.0", None), (None, "docker.io/gpustack/runner:cuda13.0-sglang1.0.0")],
+)
+def test_sglang_native_rank_policy(parallelism, options, expected, version, image):
+    from gpustack.utils.model_instance_workers import parse_sglang_routing
 
     parameters = parallelism + options
     model = ModelCreate(
@@ -757,28 +785,100 @@ def test_sglang_native_rank_policy(parallelism, options, expected):
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/sg",
         backend="SGLang",
-        backend_version="1.0.0",
+        backend_version=version,
+        image_name=image,
         backend_parameters=list(parameters),
     )
     models._validate_sglang_smg_policy(model)
-    engine, policy, _ = sglang_policy_parameters(parameters, native=True)
+    engine, routing = parse_sglang_routing(parameters, native=True)
     assert engine == parallelism
-    assert policy == expected
+    assert routing.rank_policy == expected
     assert model.backend_parameters == parameters
+    assert model.image_name == image and model.backend_version == version
+
+
+@pytest.mark.parametrize(
+    "options,policy,rank,chat",
+    [
+        (
+            "--dp-rank-policy=least_tokens --chat-routing legacy",
+            None,
+            "least_tokens",
+            "legacy",
+        ),
+        (
+            "--policy=cache_aware --dp-rank-policy round_robin",
+            "cache_aware",
+            "round_robin",
+            "reorg",
+        ),
+        (
+            "--dp-rank-policy round_robin --policy=cache_aware",
+            "cache_aware",
+            "round_robin",
+            "reorg",
+        ),
+        (
+            "--dp-rank-policy=least_in_flight --policy=round_robin",
+            None,
+            "round_robin",
+            None,
+        ),
+    ],
+)
+def test_sglang_native_policy_and_rank_order(options, policy, rank, chat):
+    from gpustack.utils.model_instance_workers import parse_sglang_routing
+
+    engine, routing = parse_sglang_routing(
+        ["--dp=2", options, "--schedule-policy=lpm"], native=True
+    )
+    assert engine == ["--dp=2", "--schedule-policy=lpm"]
+    assert (routing.policy, routing.rank_policy, routing.chat_routing) == (
+        policy,
+        rank,
+        chat,
+    )
 
 
 @pytest.mark.parametrize(
     "parameters,message",
     [
-        (["--dp=2", "--policy=cache_aware"], "cache_aware"),
+        (["--dp=2", "--dp-rank-policy=cache_aware"], "--policy=cache_aware"),
         (["--dp=2", "--policy=manual"], "manual"),
         (["--dp=2", "--policy=random"], "random"),
         (["--dp=2", "--policy=power_of_two"], "power_of_two"),
-        (["--dp=2", "--dp-rank-policy=least_tokens"], "least_tokens"),
+        (["--dp=2", "--policy=least_tokens"], "--dp-rank-policy=least_tokens"),
+        (["--dp=2", "--session-id-header=session-id"], "session_aware"),
+        (["--dp=2", "--policy=cache_aware --session-id-header=x-id"], "session_aware"),
+        (["--dp=2", "--policy=session_aware --session-id-header=x:id"], "header"),
+        (["--dp=2", "--policy=cache_aware --policy=session_aware"], "--policy"),
+        (["--dp=2", "--policy=round_robin --policy=cache_aware"], "--dp-rank-policy"),
+        (["--dp=2", "--policy=cache_aware --chat-routing=legacy"], "reorg"),
+        (["--dp=2", "--chat-routing=arbitrary"], "--chat-routing"),
+        (["--dp=2", "--policy=session_aware --session-id-header="], "nonempty"),
+        (["--dp=2", "--policy=cache_aware --disable-radix-cache"], "radix"),
+        (["--dp=2", "--policy=cache_aware --skip-tokenizer-init"], "tokenizer"),
+        (["--dp=2", "--policy=cache_aware --tokenizer-path=/other"], "tokenizer"),
+        (
+            ["--dp=2", "--dp-rank-policy=least_tokens --kv-events-config={}"],
+            "kv-events",
+        ),
+        (
+            ["--dp=2", "--dp-rank-policy=least_tokens --load-publish-endpoint=off"],
+            "load-publish",
+        ),
         (["--dp-rank-policy=round_robin"], "multi-rank"),
-        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size"),
+        (["--enable-dp-attention"], "Remove --enable-dp-attention"),
+        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size 2"),
         (["--dp=2", "--attn-dp-size=2"], "--attn-dp-size"),
-        (["--dp=2", "--nnodes=2"], "--attn-dp-size"),
+        (["--dp=2", "--nnodes=2"], "multi-node data parallel"),
+        (["--tp=2", "--attn-dp-size=4"], "must be divisible"),
+        (["--tp-size=2 --attn-dp-size=2 --attn-cp-size=2"], "must be divisible"),
+        (["--tp=2", "--attn-cp-size=0"], "must be positive"),
+        (
+            ["--tensor-parallel-size=2", "--attention-context-parallel-size=4"],
+            "must be divisible",
+        ),
     ],
 )
 def test_sglang_native_rejects_incompatible_configuration(parameters, message):
@@ -796,6 +896,323 @@ def test_sglang_native_rejects_incompatible_configuration(parameters, message):
     if message == 'multi-rank':
         assert '--dp-rank-policy' in exc.value.message
     models._validate_sglang_smg_policy(model, stopping_only=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,policy,command,error",
+    [
+        ("1.0.0", "--policy=cache_aware", "--nnodes=2", "one worker"),
+        (None, "--dp-rank-policy=least_tokens", "--nnodes=2", "one worker"),
+        ("1.0.0", "--policy=session_aware", "--nnodes=2", None),
+        ("0.5.23", "--policy=cache_aware", "--nnodes=2", None),
+        ("1.0.0", "--policy=cache_aware", "--kv-events-config={}", "kv-events"),
+        ("1.0.0", "--policy=cache_aware", "--tokenizer-revision=dev", "tokenizer"),
+        ("1.0.0", "--policy=cache_aware", "--chat-template 'text --tokenizer'", None),
+        ("1.0.0", "--policy=cache_aware", "--chat-routing=reorg", "Backend Parameters"),
+        ("1.0.0", "--dp-rank-policy=least_tokens", "--tokenizer-path=/other", None),
+        ("1.0.0", "--policy=cache_aware --nnodes 1", "--nnodes 2", None),
+    ],
+)
+async def test_sglang_managed_routing_checks_effective_engine_command(
+    version, policy, command, error
+):
+    from gpustack.scheduler import evaluator
+
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        run_command=command,
+        backend_parameters=["--tp=2 --attn-dp-size=2", policy],
+        scheduler_validation="warn",
+    )
+    session = MagicMock()
+    if error:
+        with pytest.raises(BadRequestException) as exc:
+            await models.validate_model_in(session, model, backend_families={})
+        assert error in exc.value.message
+    else:
+        await models.validate_model_in(session, model, backend_families={})
+    accepted, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    assert accepted == (error is None), messages
+    if error:
+        assert messages == [exc.value.message]
+
+
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.23", "1.0.0-custom", None])
+def test_sglang_independent_dp_explicit_nodes(version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--dp=2", "--nnodes=2"],
+    )
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "multi-node data parallel" in error.value.message
+    assert "--attn-dp-size" not in error.value.message
+    model.backend_parameters.append("--enable-dp-attention")
+    models._validate_sglang_smg_policy(model)
+    model.backend_parameters.pop()
+    model.run_command = "--model-path {{model_path}} --enable-dp-attention"
+    models._validate_sglang_smg_policy(model)
+    assert "--enable-dp-attention" not in model.backend_parameters
+
+
+@pytest.mark.parametrize(
+    "version,image",
+    [
+        (None, None),
+        ("0.5.21", None),
+        ("1.0.0-custom", None),
+        ("1.0.0", "vendor/custom"),
+    ],
+)
+def test_sglang_defers_attention_layout_for_legacy_or_unknown_engine(version, image):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        image_name=image,
+        backend_parameters=["--tp=2", "--attn-cp-size=4"],
+    )
+    models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_sglang_pd_checks_effective_engine_parameters(role, version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--attn-dp-size=2"],
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[{"name": name} for name in ("prefill", "decode", "router")],
+    )
+    member = next(r for r in model.roles if r.name == role)
+    member.backend_parameters = ["--tp=2", "--dp=2", "--attn-dp-size=2"]
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "cannot combine" in error.value.message
+
+    member.scheduler_validation = "warn"
+    warnings = []
+    models._validate_sglang_smg_policy(model, validation_warnings=warnings)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f"{role}: ") and "cannot combine" in warnings[0]
+    member.scheduler_validation = "strict"
+    member.backend_parameters.append("--data-parallel-size=1")
+    models._validate_sglang_smg_policy(model)
+    member.backend_parameters = ["--tp=2", "--dp=2", "--enable-dp-attention"]
+    if version == "1.0.0":
+        with pytest.raises(BadRequestException) as error:
+            models._validate_sglang_smg_policy(model)
+        assert "--attn-dp-size 2" in error.value.message
+    else:
+        models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+def test_sglang_prefill_cp_defers_only_the_engine_derived_width(version):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version=version,
+        backend_parameters=["--tp=2", "--attn-dp-size=2", "--attn-cp-size=4"],
+    )
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "must be divisible" in error.value.message
+    model.backend_parameters.extend(["--enable-prefill-cp", "--cp-strategy=interleave"])
+    models._validate_sglang_smg_policy(model)
+    model.backend_parameters.append("--attn-dp-size=4")
+    with pytest.raises(BadRequestException) as error:
+        models._validate_sglang_smg_policy(model)
+    assert "must be divisible" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,accepted",
+    [
+        ("--enable-prefill-cp --cp-strategy=interleave", True),
+        ("{{PREFILL_OPTIONS}}", True),
+        ("{{RUN_OPTIONS}}", False),
+        ("--model-path {{model_path}}", False),
+        ("--chat-template='quoted --enable-prefill-cp'", False),
+    ],
+)
+async def test_sglang_preview_defers_cp_only_for_possible_prefill_cp(command, accepted):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        run_command=command,
+        env={"RUN_OPTIONS": "--disable-overlap-schedule"},
+        backend_parameters=["--tp=2", "--attn-cp-size=4"],
+    )
+    if accepted:
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
+        model.backend_parameters.append("--attn-dp-size=4")
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
+    assert "must be divisible" in error.value.message
+
+
+_LEGACY_DPA = "--enable-dp-attention"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,entry,seed,command,parameters,reason",
+    [
+        (
+            "1.0.0",
+            "",
+            None,
+            "--model-path {{model_path}} " + _LEGACY_DPA,
+            [],
+            _LEGACY_DPA,
+        ),
+        ("1.0.0", "", None, None, [_LEGACY_DPA], _LEGACY_DPA),
+        ("1.0.0", "", _LEGACY_DPA, None, [], _LEGACY_DPA),
+        ("1.0.0", _LEGACY_DPA, None, "--dp=1", [], _LEGACY_DPA),
+        ("1.0.0", None, None, None, [], _LEGACY_DPA),
+        ("1.0.0", "--dp=2", None, "--attn-dp-size=2", [], "cannot combine"),
+        ("0.5.15", "", "--nnodes=2", None, ["--dp=2"], "multi-node"),
+        ("0.5.21", "", None, "--attention-data-parallel-size 2", [], "0.5.22"),
+        ("1.0.0", "--tp=2", "--attn-dp-size={{DPA}}", None, [], "must be divisible"),
+        (
+            "1.0.0",
+            "--dp=2",
+            _LEGACY_DPA,
+            "--dp-size=1 --attn-dp-size=4",
+            ["--attention-data-parallel-size 2 --tp=2"],
+            None,
+        ),
+        ("1.0.0", "--tp=1", None, "--tp={{gpu_count}} --attn-dp-size=2", [], None),
+        ("0.5.21", "", None, "--attn-dp-size={{gpu_count}}", [], None),
+        ("1.0.0", "", None, "--chat-template 'text --enable-dp-attention'", [], None),
+        ("1.0.0-custom", None, None, _LEGACY_DPA, [], None),
+        (None, None, None, _LEGACY_DPA, [], None),
+    ],
+)
+async def test_sglang_create_and_preview_check_launch_order(
+    monkeypatch, version, entry, seed, command, parameters, reason
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    # Only a missing version entrypoint inherits the incompatible default.
+    entrypoint = f"sglang serve {entry}" if entry is not None else None
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version or "1.0.0",
+        default_entrypoint=f"sglang serve {_LEGACY_DPA}",
+        version_configs=VersionConfigDict(
+            root={version or "1.0.0": {"entrypoint": entrypoint, "run_command": seed}}
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        run_command=command,
+        backend_parameters=parameters,
+        env={"DPA": "4", "gpu_count": "1"},
+    )
+    session = MagicMock()
+    if reason:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(
+                session, model, owner_principal_id=17, backend_families={}
+            )
+        assert error.value.status_code == 400 and reason in error.value.message
+        lookup.assert_awaited_once_with(session, "SGLang", 17, cached=True)
+    else:
+        await models.validate_model_in(session, model, backend_families={})
+    accepted, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    assert accepted == (reason is None), messages
+    if reason:
+        assert messages == [error.value.message]
+        model.scheduler_validation = "warn"
+        assert await evaluator.evaluate_model_input(
+            session, model, backend_families={}
+        ) == (True, messages)
+    assert model.run_command == command and model.backend_parameters == parameters
+
+
+@pytest.mark.asyncio
+async def test_sglang_create_defers_unavailable_catalog(monkeypatch):
+    from gpustack.scheduler import evaluator
+
+    lookup = AsyncMock(side_effect=RuntimeError("catalog unavailable"))
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    model = ModelCreate(**_payload(["llm"]), backend="SGLang", backend_version="1.0.0")
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sglang_invalid_entrypoint_rejected_at_create_and_preview(monkeypatch):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        version_configs=VersionConfigDict(
+            root={"bad-custom": {"entrypoint": "sglang serve '"}}
+        ),
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=definition)
+    )
+    model = ModelCreate(
+        **_payload(["llm"]), backend="SGLang", backend_version="bad-custom"
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert "No closing quotation" in error.value.message
+    assert await evaluator.evaluate_model_input(
+        MagicMock(), model, backend_families={}
+    ) == (False, [error.value.message])
+
+
+@pytest.mark.parametrize("category", ["image", "video"])
+def test_diffusion_command_does_not_request_smg(category):
+    from gpustack.utils.model_instance_workers import validate_sglang_smg_policy
+
+    model = ModelCreate(
+        **_payload([category]),
+        backend="SGLang",
+        image_name="vendor/sglang:unknown",
+        run_command="--dp-size=2",
+    )
+    warnings = []
+    validate_sglang_smg_policy(model, validation_warnings=warnings)
+    assert not warnings
+    model.backend_parameters = ["--policy=round_robin"]
+    with pytest.raises(ValueError, match="ordinary multi-rank"):
+        validate_sglang_smg_policy(model)
 
 
 def test_sglang_pd_policy_is_outside_ordinary_component_validation():
@@ -820,6 +1237,7 @@ def test_sglang_pd_policy_is_outside_ordinary_component_validation():
         (None, None, False),
         ('custom', None, False),
         ('0.5.21', 'custom/sglang:latest', False),
+        (None, 'gpustack/runner:cuda13.0-sglang0.5.21', True),
     ],
 )
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])
@@ -1202,3 +1620,242 @@ async def test_the_seeded_commands_are_read_in_the_callers_scope_with_families_p
     )
 
     await models.validate_model_in(MagicMock(), model, backend_families={})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'command,overrides,ranks',
+    [
+        (None, [], 4),
+        ('--dp=2', [], 2),
+        ('--dp=2', ['--data-parallel-size 1'], 1),
+        ('--dp=1 --attn-dp-size=2', ['--attention-data-parallel-size=4'], 4),
+        ("--chat-template 'text --dp-size=2'", [], 8),
+    ],
+)
+async def test_sglang_command_routing_order(monkeypatch, command, overrides, ranks):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.utils.sglang_port_layout import sglang_port_layout
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                "release-custom": {
+                    "entrypoint": "sglang serve --dp-size=8",
+                    "run_command": "--dp-size={{RANKS}}",
+                    "image_name": "docker.io/gpustack/runner:cuda13.0-sglang1.0.0",
+                }
+            }
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, 'load_backend_definition', lookup)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version="release-custom",
+        run_command=command,
+        env={"RANKS": "4"},
+        backend_parameters=[*overrides, "--dp-rank-policy=least_tokens"],
+    )
+    original = model.model_dump()
+    session = MagicMock()
+    valid, messages = await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    )
+    if ranks == 1:
+        assert not valid and "multi-rank" in messages[0]
+    else:
+        assert valid, messages
+        template = await evaluator._load_launch_template(session, model)
+        view, _ = template.sglang_view(model)
+        layout = sglang_port_layout(view, None, [ranks])
+        assert layout.ranks == ranks
+        assert layout.native_router
+        assert ('_sglang_load', ranks, None) in layout.port_requests()
+        assert ('_sglang_kv_events', ranks, None) in layout.port_requests()
+    assert model.model_dump() == original
+
+
+@pytest.mark.asyncio
+async def test_unknown_sglang_image_does_not_gain_an_unverified_router(monkeypatch):
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        image_name="vendor/runner:cuda13.0-sglang1.0.0",
+        run_command="--dp-size=2",
+    )
+    session = MagicMock()
+    monkeypatch.setattr(
+        evaluator, 'load_backend_definition', AsyncMock(return_value=None)
+    )
+    assert await evaluator.evaluate_model_input(
+        session, model, backend_families={}
+    ) == (True, [SGLANG_UNKNOWN_COMMAND_ROUTER])
+    model.backend_parameters = ["--policy=round_robin"]
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(session, model, backend_families={})
+    assert "known SGLang Runner" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_sglang_create_warns_when_command_router_is_unknown(monkeypatch):
+    from fastapi import Response
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    session = AsyncMock()
+    ctx = SimpleNamespace(current_principal_id=1, user=None)
+    model = ModelCreate(
+        **_payload(["llm"]),
+        cluster_id=1,
+        enable_model_route=False,
+        backend="SGLang",
+        image_name="vendor/sglang:unknown",
+        run_command="--dp-size=2",
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        models, "_resolve_target_org", AsyncMock(return_value=(1, None))
+    )
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(models, "_assert_model_name_available", AsyncMock())
+    monkeypatch.setattr(
+        models, "_persist_model_create", AsyncMock(return_value=SimpleNamespace(id=1))
+    )
+    response = Response()
+    await models.create_model(session, ctx, model, response=response)
+    assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image,warning",
+    [
+        ("vendor/sglang:unknown", True),
+        ("gpustack/runner:cuda13.0-sglang1.0.0", False),
+    ],
+)
+async def test_sglang_update_warns_from_merged_command(monkeypatch, image, warning):
+    from fastapi import Response
+    from gpustack.scheduler import evaluator
+    from gpustack.utils.model_instance_workers import SGLANG_UNKNOWN_COMMAND_ROUTER
+
+    session = AsyncMock()
+    ctx = SimpleNamespace(current_principal_id=1, user=None)
+    stored = Model(
+        **_payload(["llm"]),
+        id=1,
+        cluster_id=1,
+        backend="SGLang",
+        image_name=image,
+        backend_parameters=["--dp-size=2"],
+    )
+    incoming = ModelUpdate(
+        **_payload(["llm"]), run_command="--dp-size=2", backend_parameters=[]
+    )
+    monkeypatch.setattr(
+        evaluator, "load_backend_definition", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(models, "lock_model", AsyncMock(return_value=stored))
+    monkeypatch.setattr(models, "ensure_baseline", AsyncMock(return_value=None))
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
+    monkeypatch.setattr(models, "assert_model_routes_accept_contract", AsyncMock())
+    monkeypatch.setattr(
+        models.ModelRoute, "one_by_fields", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(models.ModelService, "update", AsyncMock())
+    monkeypatch.setattr(models, "revoke_model_access_cache", AsyncMock())
+    response = Response()
+    await models.update_model(session, ctx, stored.id, incoming, response=response)
+    if warning:
+        assert SGLANG_UNKNOWN_COMMAND_ROUTER in response.headers["Warning"]
+    else:
+        assert "Warning" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,entrypoint,seed,command,parameters",
+    [
+        ("0.5.21", None, "--attn-dp-size={{gpu_count}}", None, []),
+        ("1.0.0", "--tp=1", "--attn-dp-size=2", "--tp={{gpu_count}}", []),
+        ("1.0.0", "--tp=1", "--attn-dp-size=2", None, ["--tensor-parallel-size 2"]),
+        ("1.0.0", "--dp=2", "--enable-dp-attention", "--dp-size=1", []),
+        ("1.0.0-custom", "--enable-dp-attention", None, None, []),
+        (None, "--enable-dp-attention", None, None, []),
+    ],
+)
+async def test_sglang_pd_admission_defers_unknowns_and_honors_overrides(
+    monkeypatch, version, entrypoint, seed, command, parameters
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        is_built_in=True,
+        default_version=version or "1.0.0",
+        version_configs=VersionConfigDict(
+            root={version or "1.0.0": {"entrypoint": entrypoint, "run_command": seed}}
+        ),
+    )
+    lookup = AsyncMock(return_value=definition)
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors", AsyncMock(return_value=set())
+    )
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version=version,
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[
+            {
+                "name": "prefill",
+                "run_command": command,
+                "backend_parameters": parameters,
+            },
+            {"name": "decode", "backend_version": "0.5.23"},
+            {"name": "router"},
+        ],
+    )
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert lookup.await_count == 2
+    assert await evaluator.evaluate_model_input(
+        MagicMock(), model, backend_families={}
+    ) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_sglang_pd_create_uses_own_command_when_catalog_is_unavailable(
+    monkeypatch,
+):
+    from gpustack.scheduler import evaluator
+
+    lookup = AsyncMock(side_effect=RuntimeError("catalog unavailable"))
+    monkeypatch.setattr(evaluator, "load_backend_definition", lookup)
+    monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors", AsyncMock(return_value=set())
+    )
+    model = ModelCreate(
+        **_payload(["llm"]),
+        backend="SGLang",
+        backend_version="1.0.0",
+        disaggregation={"mode": "sglang-mooncake"},
+        roles=[{"name": "prefill"}, {"name": "decode"}],
+    )
+    await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert lookup.await_count == 2
+    model.roles[1].run_command = "--enable-dp-attention"
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model, backend_families={})
+    assert "--enable-dp-attention" in error.value.message

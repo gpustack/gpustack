@@ -51,14 +51,19 @@ def _read_asset(
         return data
 
 
-def read_tokenizer_files(directory: Path, *, router: str) -> Dict[str, bytes]:
+def read_tokenizer_files(
+    directory: Path, *, router: str, follow_directory_link: bool = True
+) -> Dict[str, bytes]:
     """Read bounded regular files and reject invalid JSON or custom tokenizer code."""
     missing = (
         f'{router} requires tokenizer.json and tokenizer_config.json in the '
         'Router Worker model directory'
     )
     try:
-        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        if not follow_directory_link:
+            flags |= os.O_NOFOLLOW
+        directory_fd = os.open(directory, flags)
     except (FileNotFoundError, NotADirectoryError):
         raise TokenizerAssetError(missing) from None
     except OSError:

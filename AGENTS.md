@@ -37,10 +37,11 @@ hack/             the scripts behind every make target
 
 Formatting and linting are enforced by pre-commit; run `make lint` before you finish
 (or `make lint-changed` and `make guardrails` during iteration to check changed files,
-migrations, codegen freshness, and AST security rules). Guardrails and invariant tests
+migrations, codegen freshness, and AST security/performance rules). Guardrails and invariant tests
 verify route wiring, handler `TenantContext` coverage, cross-tenant CRUD/watch isolation
 across tenant-owned tables (`tests/routes/test_tenant_isolation_*.py`), schema exposure,
-static migration rules, and AST security patterns; they do not substitute for
+static migration rules, control-plane scaling invariants
+(`tests/server/test_scale_perf_invariants.py`), and AST security/performance patterns; they do not substitute for
 endpoint-specific cross-Org foreign-key tests or multi-dialect migration testing across
 PostgreSQL, openGauss, MySQL, and OceanBase.
 
@@ -83,6 +84,36 @@ and say in the PR what you checked:
   confinement instead of hand-rolling ad-hoc checks.
 - **A migration touching an ownership or permission column** — it silently rewrites who
   can see what.
+
+## Performance-sensitive changes
+
+Large fleets (thousands of workers and tens of thousands of GPUs) amplify O(N) queries,
+event-loop stalls, and connection-pool pressure that stay invisible in small test setups:
+
+- **Avoid hydrating `Worker.status` on list/summary/control-plane paths** — `Worker.status`
+  is a large JSON column. Use column projections, `defer(Worker.status)`, raw-SQL loaders,
+  or `resolve_worker_statuses` instead of unbounded `Worker.all(session)`.
+- **Centralize worker-derived caches in `gpustack/server/worker_derived_cache.py`** — use
+  `WorkerDerivedCache` rather than ad-hoc module-level dicts or extra
+  `register_post_commit_hook("worker", ...)` hooks so singleflight locking, version guards,
+  HA invalidation, and tenant scoping stay consistent. Pass `allow_commit` explicitly:
+  `allow_commit=False` when the caller holds an open multi-query snapshot transaction.
+- **Never open a second DB session while holding one** — calling `async_session()` /
+  `get_async_session()` inside a function that already owns an `AsyncSession` can deadlock
+  the global connection pool under concurrency. Reuse the caller's session (or guard on
+  `session is None` / `not session.in_transaction()`).
+- **Keep the asyncio event loop non-blocking** — never call `time.sleep`, synchronous
+  `requests` / `urllib.request`, or blocking `subprocess` functions inside `async def`
+  control-plane handlers; offload large-fleet CPU loops via `asyncio.to_thread()`.
+- **Keep cache keys free of volatile telemetry** — fields that change on every heartbeat
+  (such as GPU `power_used`, `temperature`, utilization rates, or memory usage) must not
+  enter evaluation or placement cache keys.
+- **Avoid O(N) per-worker network probes before solving** — narrow candidates first and
+  probe only selected workers (or bounded batches) with explicit concurrency limits.
+- **Preserve gateway scaling defaults** — keep Higress upstream concurrency limits
+  (`GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD` / `defaultUpstreamConcurrencyThreshold`) at
+  `>= 100000` across embedded s6 scripts and the Helm chart, and keep `/v2` API routes
+  isolated from inference Wasm filters.
 
 ## Database migrations
 

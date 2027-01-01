@@ -178,7 +178,7 @@ def test_runtime_policy_entries_resolve_and_worker_router_has_no_management_rout
         (method, endpoint) for (method, _), endpoint in PRODUCTION_ROUTES.items()
     }
     assert SYSTEM_ROUTES | CLUSTER_SYSTEM_ROUTES <= registered
-    assert ("POST", model_instances.create_model_instance) in SYSTEM_ROUTES
+    assert ("POST", model_instances.create_model_instance) not in SYSTEM_ROUTES
     for route in worker_client_router.routes:
         assert all(
             (method, route.endpoint) in SYSTEM_ROUTES for method in route.methods

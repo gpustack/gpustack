@@ -4,7 +4,7 @@ import http
 import logging
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Dict, List, Optional, Set
 
 from kubernetes_asyncio import client, watch
 
@@ -109,6 +109,11 @@ _SETTING = _CRDSpec(
     kind="Setting",
     scope=_Scope.SYSTEM_NAMESPACED,
     group="gpustack.ai",
+)
+
+
+_OPERATOR_SELECTOR = (
+    "app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator"
 )
 
 
@@ -790,13 +795,6 @@ class ClusterOps:
     # Devices Operations
     #
 
-    async def read_devices(self, name: str) -> Optional[dict]:
-        """
-        Read one node's Devices in the cluster by node name.
-        If the node has no Devices, return None.
-        """
-        return await self._read(_DEVICES, name)
-
     async def list_devices(self, resource_version: Optional[str] = None) -> dict:
         """
         List every node's Devices in the cluster.
@@ -809,6 +807,53 @@ class ClusterOps:
         which the worker's own inventory does not carry.
         """
         return await self._list(_DEVICES, resource_version)
+
+    #
+    # Node and Pod Operations
+    #
+
+    async def read_node_labels(self, name: str) -> Optional[Dict[str, str]]:
+        """The labels of a node, or None if there is no such node."""
+        try:
+            node = await client.CoreV1Api(self.api_client).read_node(name=name)
+        except client.exceptions.ApiException as e:
+            if e.status == http.HTTPStatus.NOT_FOUND:
+                return None
+            raise
+        return node.metadata.labels or {}
+
+    async def list_node_resources(self) -> Dict[str, Set[str]]:
+        """The names of the resources each node has for Pods, by node.
+
+        A resource counts even while all of it is in use or none of it is healthy.
+        """
+        nodes = await client.CoreV1Api(self.api_client).list_node()
+        return {
+            node.metadata.name: {
+                name
+                for name, quantity in (node.status.capacity or {}).items()
+                if quantity != "0"
+            }
+            for node in nodes.items
+        }
+
+    async def list_operator_images(self) -> List[str]:
+        """The images the operator's own Pods run, none if there is no operator."""
+        pods = await client.CoreV1Api(self.api_client).list_namespaced_pod(
+            namespace=self.system_namespace, label_selector=_OPERATOR_SELECTOR
+        )
+        return sorted({c.image for pod in pods.items for c in pod.spec.containers})
+
+    async def read_pod(self, name: str) -> Optional[client.V1Pod]:
+        """A Pod in the system namespace, where deployments run, None if missing."""
+        try:
+            return await client.CoreV1Api(self.api_client).read_namespaced_pod(
+                name=name, namespace=self.system_namespace
+            )
+        except client.exceptions.ApiException as e:
+            if e.status == http.HTTPStatus.NOT_FOUND:
+                return None
+            raise
 
     #
     # Instance Types Flavor Operations

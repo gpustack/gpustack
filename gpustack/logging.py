@@ -111,6 +111,10 @@ def check_log_redact_patterns() -> None:
 
 def validate_log_export_config(cfg: "Config") -> bool:
     """Return False for disabled export and raise a secret-free error for invalid settings."""
+    if getattr(cfg, "managed_log_export", False) is True:
+        if not cfg.log_pod_release:
+            check_log_redact_patterns()
+        return True
     endpoint = getattr(cfg, "log_otlp_endpoint", None)
     if not endpoint:
         return False

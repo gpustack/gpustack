@@ -8,13 +8,20 @@ the preview body wins over the saved mapping.
 """
 
 from types import SimpleNamespace
+from typing import List, Optional, Set
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from gpustack.api.exceptions import BadRequestException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ForbiddenException,
+    NotFoundException,
+)
+from gpustack.api.tenant import TenantContext
 from gpustack.routes import cluster_topology as route
 from gpustack.schemas.clusters import ClusterTopology
+from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.topology.tree import NODE_LAYER, UNCLASSIFIED
 from tests.utils.topology_layers import layer_dict, layer_obj, lid
 
@@ -63,7 +70,7 @@ def _stubs(workers, saved=None, allocated=None, models=None):
     cluster = SimpleNamespace(id=1, topology=saved)
     return (
         patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
-        patch.object(route.Worker, "all_by_field", AsyncMock(return_value=workers)),
+        patch.object(route.Worker, "all_by_fields", AsyncMock(return_value=workers)),
         patch.object(route, "assert_cluster_visible", lambda *a, **k: None),
         patch.object(route, "assert_cluster_writable", lambda *a, **k: None),
         patch(
@@ -76,8 +83,8 @@ def _stubs(workers, saved=None, allocated=None, models=None):
         ),
         # These cases are about the tree, not about who may see it: a caller
         # that sees everything keeps them reading as they did. The scoping
-        # itself is pinned by `test_gather_references_are_scoped_to_the_caller`.
-        patch("gpustack.api.tenant.tenant_list_conditions", lambda ctx, model: []),
+        # itself is pinned by the tenant-isolation tests below.
+        patch.object(route, "tenant_list_conditions", lambda ctx, model: []),
     )
 
 
@@ -569,7 +576,6 @@ async def _set(workers, assignments, saved=None, locked_workers=None):
         stubs[5],
         stubs[6],
         patch("gpustack.server.services.WorkerService", _FakeService),
-        patch.object(route, "tenant_list_conditions", return_value=[]),
         patch.object(_FakeService, "get_workers_for_update", locked_read, create=True),
     ):
         body = route.LocationsRequest(
@@ -799,8 +805,9 @@ async def test_gather_references_are_scoped_to_the_caller():
             "gpustack.schemas.models.Model.all_by_fields",
             new=AsyncMock(side_effect=_all_by_fields),
         ),
-        patch(
-            "gpustack.api.tenant.tenant_list_conditions",
+        patch.object(
+            route,
+            "tenant_list_conditions",
             lambda ctx, model: ["OWNED-BY-CALLER"],
         ),
     ):
@@ -829,3 +836,308 @@ async def test_worker_capacity_batches_reservations_and_fails_closed(unavailable
     assert [capacities[wid].free_gpus for wid in [1, 2]] == (
         [0, 0] if unavailable else [1, 2]
     )
+
+
+# --- tenant isolation ------------------------------------------------------ #
+
+
+def _compile_conditions(conditions) -> List[str]:
+    return [
+        str(condition.compile(compile_kwargs={"literal_binds": True}))
+        for condition in conditions
+    ]
+
+
+def _tenant_ctx(
+    *,
+    principal_id: Optional[int],
+    org_role: Optional[OrgRole] = None,
+    is_platform_admin: bool = False,
+    accessible_cluster_ids: Optional[Set[int]] = None,
+    kind: PrincipalType = PrincipalType.USER,
+    scoped_cluster_id: Optional[int] = None,
+    scoped_cluster_owner_id: Optional[int] = None,
+) -> TenantContext:
+    user = SimpleNamespace(kind=kind, id=principal_id or 1)
+    return TenantContext(
+        user=user,
+        is_platform_admin=is_platform_admin,
+        current_principal_id=principal_id,
+        org_role=org_role,
+        accessible_cluster_ids=accessible_cluster_ids or set(),
+        scoped_cluster_id=scoped_cluster_id,
+        scoped_cluster_owner_id=scoped_cluster_owner_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_cluster_topology_scopes_workers_to_caller_tenant():
+    """A cluster_access grantee can view the cluster topology endpoint without
+    receiving the owning organization's workers."""
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    owner_worker = _worker(
+        1,
+        "orga-worker",
+        labels={RACK: "rack-a", "tenant": "org-a"},
+        gpus=2,
+    )
+    owner_worker.owner_principal_id = 10
+    grantee_ctx = _tenant_ctx(
+        principal_id=20,
+        org_role=OrgRole.OWNER,
+        accessible_cluster_ids={2},
+    )
+    captured = {}
+
+    async def _all_by_fields(session, fields=None, extra_conditions=None, **kwargs):
+        captured["fields"] = fields
+        captured["sql"] = _compile_conditions(extra_conditions or [])
+        return [
+            w
+            for w in [owner_worker]
+            if f"workers.owner_principal_id = {w.owner_principal_id}" in captured["sql"]
+        ]
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(
+            route.Worker, "all_by_fields", AsyncMock(side_effect=_all_by_fields)
+        ),
+        patch(
+            "gpustack.schemas.models.Model.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "gpustack.server.worker_allocated_cache.get_workers_allocated",
+            AsyncMock(return_value={}),
+        ),
+    ):
+        view = await route.get_cluster_topology(
+            session=None, ctx=grantee_ctx, id=cluster.id
+        )
+
+    assert captured["fields"] == {"cluster_id": 2}
+    assert captured["sql"] == ["workers.owner_principal_id = 20"]
+    assert view.workers == []
+    assert view.total_workers == 0
+    assert view.tree.children == []
+    assert view.tree.worker_ids == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ctx", "expected_sql"),
+    [
+        (
+            _tenant_ctx(principal_id=10, org_role=OrgRole.MEMBER),
+            ["workers.owner_principal_id = 10"],
+        ),
+        (
+            _tenant_ctx(principal_id=10, org_role=OrgRole.OWNER),
+            ["workers.owner_principal_id = 10"],
+        ),
+        (
+            _tenant_ctx(principal_id=None, is_platform_admin=True),
+            [],
+        ),
+        (
+            _tenant_ctx(
+                principal_id=None,
+                kind=PrincipalType.SYSTEM,
+                scoped_cluster_id=2,
+                scoped_cluster_owner_id=10,
+            ),
+            ["workers.cluster_id = 2", "workers.owner_principal_id = 10"],
+        ),
+    ],
+)
+async def test_get_cluster_topology_allows_owner_admin_and_scoped_system(
+    ctx, expected_sql
+):
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    worker = _worker(1, "orga-worker", labels={RACK: "rack-a"}, gpus=2)
+    captured = {}
+
+    async def _all_by_fields(session, fields=None, extra_conditions=None, **kwargs):
+        captured["fields"] = fields
+        captured["sql"] = _compile_conditions(extra_conditions or [])
+        return [worker]
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(
+            route.Worker, "all_by_fields", AsyncMock(side_effect=_all_by_fields)
+        ),
+        patch(
+            "gpustack.schemas.models.Model.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "gpustack.server.worker_allocated_cache.get_workers_allocated",
+            AsyncMock(return_value={1: SimpleNamespace(ram=0, vram={})}),
+        ),
+    ):
+        view = await route.get_cluster_topology(session=None, ctx=ctx, id=cluster.id)
+
+    assert captured["fields"] == {"cluster_id": 2}
+    assert captured["sql"] == expected_sql
+    assert [w.id for w in view.workers] == [1]
+
+
+@pytest.mark.asyncio
+async def test_get_cluster_topology_rejects_ungranted_tenant():
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    stranger_ctx = _tenant_ctx(principal_id=20, org_role=OrgRole.OWNER)
+    worker_query = AsyncMock()
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(route.Worker, "all_by_fields", worker_query),
+    ):
+        with pytest.raises(NotFoundException):
+            await route.get_cluster_topology(session=None, ctx=stranger_ctx, id=2)
+
+    worker_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ctx", "expected_exc"),
+    [
+        # No cluster_access grant -> 404.
+        (_tenant_ctx(principal_id=20, org_role=OrgRole.OWNER), NotFoundException),
+        # cluster_access grantee cannot preview unsaved cluster topology -> 403.
+        (
+            _tenant_ctx(
+                principal_id=20,
+                org_role=OrgRole.OWNER,
+                accessible_cluster_ids={2},
+            ),
+            ForbiddenException,
+        ),
+        # Non-owner member of the owning org cannot mutate or preview topology -> 403.
+        (_tenant_ctx(principal_id=10, org_role=OrgRole.MEMBER), ForbiddenException),
+    ],
+)
+async def test_preview_cluster_topology_requires_cluster_write_access(
+    ctx, expected_exc
+):
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    worker_query = AsyncMock()
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(route.Worker, "all_by_fields", worker_query),
+    ):
+        with pytest.raises(expected_exc):
+            await route.preview_cluster_topology(session=None, ctx=ctx, id=2)
+
+    worker_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ctx", "expected_sql"),
+    [
+        (
+            _tenant_ctx(principal_id=10, org_role=OrgRole.OWNER),
+            ["workers.owner_principal_id = 10"],
+        ),
+        (
+            _tenant_ctx(principal_id=None, is_platform_admin=True),
+            [],
+        ),
+        (
+            _tenant_ctx(
+                principal_id=10,
+                org_role=None,
+                is_platform_admin=True,
+            ),
+            ["workers.owner_principal_id = 10"],
+        ),
+    ],
+)
+async def test_preview_cluster_topology_allows_owner_and_admin_with_scoped_workers(
+    ctx, expected_sql
+):
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    worker = _worker(1, "orga-worker", labels={RACK: "rack-a"}, gpus=2)
+    captured = {}
+
+    async def _all_by_fields(session, fields=None, extra_conditions=None, **kwargs):
+        captured["fields"] = fields
+        captured["sql"] = _compile_conditions(extra_conditions or [])
+        return [worker]
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(
+            route.Worker, "all_by_fields", AsyncMock(side_effect=_all_by_fields)
+        ),
+        patch(
+            "gpustack.schemas.models.Model.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "gpustack.server.worker_allocated_cache.get_workers_allocated",
+            AsyncMock(return_value={1: SimpleNamespace(ram=0, vram={})}),
+        ),
+    ):
+        view = await route.preview_cluster_topology(session=None, ctx=ctx, id=2)
+
+    assert captured["fields"] == {"cluster_id": 2}
+    assert captured["sql"] == expected_sql
+    assert [w.id for w in view.workers] == [1]
+
+
+@pytest.mark.asyncio
+async def test_set_cluster_topology_locations_scopes_all_worker_reads():
+    cluster = SimpleNamespace(id=2, owner_principal_id=10, topology=None)
+    worker = _worker(1, "orga-worker", labels={}, gpus=2)
+    owner_ctx = _tenant_ctx(principal_id=10, org_role=OrgRole.OWNER)
+    seen_calls = []
+
+    async def _all_by_fields(session, fields=None, extra_conditions=None, **kwargs):
+        seen_calls.append((fields, _compile_conditions(extra_conditions or [])))
+        return [worker]
+
+    locked_read = AsyncMock(return_value=[worker])
+    _FakeService.commits = 0
+
+    with (
+        patch.object(route.Cluster, "one_by_id", AsyncMock(return_value=cluster)),
+        patch.object(
+            route.Worker, "all_by_fields", AsyncMock(side_effect=_all_by_fields)
+        ),
+        patch("gpustack.server.services.WorkerService", _FakeService),
+        patch.object(_FakeService, "get_workers_for_update", locked_read, create=True),
+        patch(
+            "gpustack.schemas.models.Model.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "gpustack.server.worker_allocated_cache.get_workers_allocated",
+            AsyncMock(return_value={1: SimpleNamespace(ram=0, vram={})}),
+        ),
+    ):
+        await route.set_cluster_topology_locations(
+            session=None,
+            ctx=owner_ctx,
+            id=2,
+            body=route.LocationsRequest(
+                assignments=[
+                    route.LocationAssignment(
+                        worker_ids=[1], layer=lid("rack"), value="R1"
+                    )
+                ]
+            ),
+        )
+
+    assert _compile_conditions(locked_read.await_args.kwargs["extra_conditions"]) == [
+        "workers.cluster_id = 2",
+        "workers.owner_principal_id = 10",
+    ]
+    assert seen_calls == [
+        ({"cluster_id": 2}, ["workers.owner_principal_id = 10"]),
+        ({"cluster_id": 2}, ["workers.owner_principal_id = 10"]),
+    ]

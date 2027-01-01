@@ -954,6 +954,51 @@ def test_pd_runner_selection_with_legacy_version_map(read_backend_version_config
         assert resolved.run_command == backend.default_run_command
 
 
+@pytest.mark.parametrize("image", [None, "example/custom-motor:dev"])
+@pytest.mark.parametrize(
+    "parameters, invalid_flag",
+    [
+        (['--log-level="INFO --kv-affinity-hit-rate-threshold=0.7"'], "--log-level"),
+        (
+            ['--kv-affinity-hit-rate-threshold="0.7 --log-level=INFO"'],
+            "--kv-affinity-hit-rate-threshold",
+        ),
+        (["--log-level=INFO --kv-affinity-hit-rate-threshold=0.7"], None),
+        (["--log-level=INFO", "--kv-affinity-hit-rate-threshold=0.7"], None),
+    ],
+)
+def test_motor_router_respects_quoted_parameter_values(image, parameters, invalid_flag):
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    draft = deployment(
+        backend="MindIE-Motor", image_name=image, backend_parameters=parameters
+    )
+    draft.image_name = None
+    draft.backend_version = "0.30.0"
+    draft.disaggregation = DisaggregationSpec(
+        mode="vllm-ascend-mooncake", topology="pd"
+    )
+    result = resolve_pd_deployment(
+        draft,
+        {"ascend"},
+        {},
+        {"vLLM": [_ascend_030_runner(_ASCEND_030_MANIFEST)]},
+    )
+
+    if invalid_flag:
+        assert result.plan is None
+        assert any(
+            reason.code == "invalid_configuration" and invalid_flag in reason.message
+            for reason in result.reasons
+        )
+        return
+    assert result.plan, result.reasons
+    assert result.plan.roles["router"].backend_parameters == [
+        "--log-level=INFO",
+        "--kv-affinity-hit-rate-threshold=0.7",
+    ]
+
+
 def test_motor_plan_resolves_independent_conductor_settings():
     from gpustack.schemas.models import RoleSpec
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
@@ -2543,10 +2588,14 @@ def test_custom_managed_router_accepts_optional_run_command_and_rejects_without_
         dependencies={"nixl-cu12": "1"},
         bundles=[],
     )
+    command = (
+        "/opt/bin/my-vllm-router --custom-flag 42 "
+        "--label=\"it's\" --template=\"text --host other\""
+    )
     draft = deployment(
         backend="vLLM Router",
         image_name="example/custom-vllm-router:dev",
-        run_command="/opt/bin/my-vllm-router --custom-flag 42",
+        run_command=command,
     )
     draft.image_name = None
     draft.backend_version = "0.33.0"
@@ -2555,13 +2604,15 @@ def test_custom_managed_router_accepts_optional_run_command_and_rejects_without_
     assert res.plan is not None
     router = res.plan.roles["router"]
     assert router.entrypoint is None
-    assert router.run_command == "/opt/bin/my-vllm-router --custom-flag 42"
+    assert router.run_command == command
     assert router.command_source == "role"
     assert "--vllm-pd-disaggregation" in router.required_args
-    assert router.launch_preview[:3] == [
+    assert router.launch_preview[:5] == [
         "/opt/bin/my-vllm-router",
         "--custom-flag",
         "42",
+        "--label=it's",
+        "--template=text --host other",
     ]
     assert "--vllm-pd-disaggregation" in router.launch_preview
 

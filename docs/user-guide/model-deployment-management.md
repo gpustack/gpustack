@@ -90,6 +90,8 @@ For a built-in vLLM or SGLang backend, `run_command` supplies initial startup ar
 
     After editing the model deployment, the configuration will not be applied to existing model instances. You need to delete the existing model instances. GPUStack will recreate new instances based on the updated model configuration.
 
+    Manually reducing `Replicas` stops excess replicas immediately without waiting for in-flight requests to drain. For zero-downtime scale-down, use GPUStack Enterprise autoscaling (which drains in-flight requests before stopping replicas) or remove traffic from the route before reducing the replica count.
+
 ## Stop Model Deployment
 
 Stopping a model deployment sets its replica target to zero, deletes its instances, and releases resources. For deployments with scheduled scaling enabled, it also sets `scaling_schedule.paused` to suspend schedule execution. The enabled setting, baseline, and rules are preserved. Edits and rollbacks that keep the schedule enabled preserve its pause state; ordinary deployments use replica scaling without any pause state.
@@ -189,6 +191,7 @@ Every field in the file is something you set on the deploy form. Below is what e
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → speculative decoding |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | Autoscaling; importing a file that sets it is refused where autoscaling is not available |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`, which the form offers only while creating a deployment |
@@ -228,7 +231,7 @@ The following rules apply when importing:
 - **The cluster is an ordinary field of the entry.** Change `cluster_name` in the editor, or pick a different cluster for the import, and the overwrite moves the deployment there. Because an overwrite only reaches a **stopped** deployment, there are no instances to migrate: the next ones are placed in whichever cluster it names by then. Remember to update `gpu_selector` and `worker_selector` to match the new cluster, or remove them.
 - **An overwrite replaces the deployment, it does not merge into it.** The file is the desired state, so a field you delete from it goes back to its default. Removing the `gpu_selector` block is how you return a deployment to automatic scheduling. Entries the plan marks `Unchanged` are not written at all.
 - **Model routes follow `enable_model_route`.** Setting it to `false` on an overwrite deletes the route that deployment created, along with its LoRA child routes. Removing a LoRA adapter from the file deletes that adapter's route on its own, with the rest left alone. Either way, if a route being deleted also serves another deployment, the entry is rejected instead — detach the other targets first.
-- **Replicas come from the file.** Edit `replicas` in the editor when the target environment is a different size from the one the file came from. With hand-picked GPUs, check that `gpu_selector` still holds enough of them for the new count, exactly as you would when editing the deployment. With scheduled scaling enabled the count sets `scaling_schedule.baseline_replicas`, since the schedule owns the replica count.
+- **Replicas come from the file.** Edit `replicas` in the editor when the target environment is a different size from the one the file came from. With hand-picked GPUs, check that `gpu_selector` still holds enough of them for the new count, exactly as you would when editing the deployment. With scheduled scaling enabled the schedule owns the replica count: `scaling_schedule.baseline_replicas` is required, `replicas` may be left out, and an entry that sets both must give them the same count. An entry naming two different counts is rejected, with an error naming both.
 - A field GPUStack does not recognize is rejected rather than silently dropped. This usually means the file came from a newer GPUStack release; remove the field named in the error and retry.
 - **A cluster this GPUStack does not have is named, not guessed at.** Importing a file from another installation, where the clusters are called something else, flags each entry whose `cluster_name` is unknown. Either rename it to a cluster that exists here, or pick a specific cluster to put everything in. An entry that names no cluster at all, for a deployment that does not exist yet, is flagged the same way — there is nowhere to put it.
 - **The file says which organization it lands in.** A platform admin viewing `All` has no organization selected, so `Follow the file` reads one off the clusters the file names. A file naming clusters from two organizations, or none this GPUStack has, is refused rather than defaulting anywhere — pick a specific cluster for the import, or switch to the organization first.
@@ -347,6 +350,21 @@ This schedule type allows users to specify which GPU to deploy the model instanc
 Auto: The system automatically calculates the GPU count per replica, using powers of two by default and capped by the selected GPUs.
 
 Manual: Select the number of GPUs each replica should use from the dropdown.
+
+### Choosing GPUs and scaling modes
+
+Use automatic placement for the widest choice of free GPUs. Pin specific devices with `gpu_selector` only when placement matters. Check that enough selected GPUs are available for each replica. A selector does not reserve capacity.
+
+**GPUStack Enterprise** adds autoscaling, placement preview and resource pools. Choose a **GPU usage** option based on your workload.
+
+- **Per-replica allocation** keeps models available together when they fit. Scaling several models independently from zero to one on the same GPU gives no turn-taking guarantee. Check memory warnings in the preview before saving. Fixed replicas, schedule-only deployments and deployments without priority are protected. With `gpu_type_selector` on the deployment or a role, the deployment neither preempts nor can be preempted. Cross-organization preemption is off by default.
+- **[Shared resource pool](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#configure-stop-rotation)** suits models that cannot fit together and can tolerate cold starts. Clear GPU and Worker selectors and schedules, then confirm on-demand scaling (0–1). The pool serves waiting models in strict FIFO order. A model that gives way stops, or sleeps if the pool is set to do so. Sleep Mode remains an option for eligible deployments with per-replica allocation. Pools do not support PD deployments. Pools and autoscaling support only vLLM and SGLang.
+
+SGLang 1.0 and later need a configured administrator key (`--admin-api-key` or `SGLANG_ADMIN_API_KEY`) to use Sleep Mode. Without it, GPUStack stops an idle replica when scaling down. Use L1 if the engine's served name differs from the model path, because reloading from disk changes the serving name.
+
+When [choosing autoscaling metrics](https://docs.gpustack-enterprise.ai/enterprise/autoscaling/#choose-metrics) for per-replica allocation, start with concurrency for interactive traffic or RPS for steady, similar requests. Use queue depth or KV cache pressure to spot overload. For LLMs, pair RPS with in-flight requests or KV cache usage.
+
+Before enabling `instance_saturation`, benchmark one running instance (`target_mode=model_instance`) with representative traffic and latency targets. Use `concurrency` for concurrent requests or `fixed_rate` for RPS. Check for a positive `slo_met_rate` and `VERIFIED` across all ready replicas with matching configuration and GPU type. On mixed GPUs use request metrics instead. On `DRIFT`, repeat the benchmark after checking the image, parameters and GPUs. For slow requests, [inspect traces](observability.md#inference-logs-and-traces).
 
 ## Advanced Configuration
 

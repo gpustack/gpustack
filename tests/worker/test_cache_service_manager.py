@@ -3245,3 +3245,289 @@ async def test_watch_cache_service_instances_scopes_to_worker_id():
         callback=manager._handle_cache_service_instance_event,
         params={"worker_id": 42},
     )
+
+
+@pytest.mark.parametrize(
+    "component,enable_p2p,expected_host",
+    [
+        ("server", False, "127.0.0.1"),
+        ("server", True, "0.0.0.0"),
+        ("coordinator", True, "0.0.0.0"),
+    ],
+)
+def test_node_local_bind_host_follows_p2p_and_component_role(
+    component, enable_p2p, expected_host
+):
+    """Node-local attach endpoints bind loopback unless P2P peers must dial
+    them; non-attach components like the P2P coordinator stay reachable across
+    workers, and the HTTP frontend always stays on loopback."""
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        attach_locality="node_local",
+        fields=[
+            CacheProviderField(name="ram_size", type="number", required=True),
+            CacheProviderField(name="enable_p2p", type="boolean", default=False),
+        ],
+        components={
+            "coordinator": CacheProviderComponent(
+                topology="replicas",
+                gpu_access=False,
+                ports=["port"],
+                run_command="lmcache coordinator --host {{host}} --port {{port}}",
+            ),
+            "server": CacheProviderComponent(
+                topology="per_node",
+                attach_endpoint=True,
+                metrics_port="metrics",
+                ports=["port", "metrics"],
+                run_command=(
+                    "lmcache server --host {{host}} --port {{port}} "
+                    "--http-host 127.0.0.1 --http-port {{metrics_port}}"
+                ),
+            ),
+        },
+    )
+    create, _ = _run_start(
+        manager,
+        clientset,
+        _new_cache_service(
+            config=CacheServiceConfig(fields={"ram_size": 8, "enable_p2p": enable_p2p})
+        ),
+        provider,
+        instance=_new_instance(component=component),
+    )
+
+    command = create.call_args[0][0].containers[0].execution.command
+    host_idx = command.index("--host")
+    assert command[host_idx + 1] == expected_host
+    if component == "server":
+        http_host_idx = command.index("--http-host")
+        assert command[http_host_idx + 1] == "127.0.0.1"
+
+
+def test_metrics_scrape_target_tracks_instance_lifecycle():
+    """The worker exposes a loopback metrics scrape target only while the
+    instance is healthy and running on this worker, and clears it on failure
+    or removal."""
+    from gpustack.schemas.cache_providers import CacheProviderMetrics
+
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider(
+        default_metrics=CacheProviderMetrics(path="/custom/metrics"),
+        health_check=CacheProviderHealthCheck(
+            scheme="http", path="/healthcheck", target="metrics"
+        ),
+    )
+    manager._provider_catalog.lookup.return_value = (provider, True)
+    service = _new_cache_service()
+    instance = _new_instance(
+        id=11,
+        state=CacheServiceStateEnum.RUNNING,
+        ports={"port": 40010, "metrics": 40011},
+    )
+
+    with patch(
+        "gpustack.worker.cache_service_manager.httpx.get",
+        return_value=SimpleNamespace(status_code=200),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+
+    assert manager.get_metrics_scrape_target(11) == (40011, "/custom/metrics")
+
+    # Failing health check removes the scrape target.
+    manager._last_health_check.clear()
+    with patch(
+        "gpustack.worker.cache_service_manager.httpx.get",
+        return_value=SimpleNamespace(status_code=503),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+
+    assert manager.get_metrics_scrape_target(11) is None
+
+    # Re-registering and stopping clears the target again.
+    manager._last_health_check.clear()
+    with patch(
+        "gpustack.worker.cache_service_manager.httpx.get",
+        return_value=SimpleNamespace(status_code=200),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+    assert manager.get_metrics_scrape_target(11) == (40011, "/custom/metrics")
+
+    with patch("gpustack.worker.cache_service_manager.delete_workload"):
+        manager._stop_cache_service_instance(instance)
+    assert manager.get_metrics_scrape_target(11) is None
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/metrics?foo=bar",
+        "/metrics#frag",
+        "/../env",
+        "/./metrics",
+        "//metrics",
+        "/%2e%2e/env",
+        "/%2fenv",
+        "/metrics foo",
+        "/metrics\x7f",
+        "/metrics\\env",
+        "http://evil.example/metrics",
+    ],
+)
+def test_normalize_metrics_path_rejects_unsafe_paths(bad_path):
+    assert CacheServiceManager._normalize_metrics_path(bad_path) is None
+
+
+def test_resolve_metrics_scrape_target_rejects_bool_port():
+    from gpustack.schemas.cache_providers import CacheProviderMetrics
+
+    manager, _ = _build_manager(worker_id=1)
+    provider = _new_provider(default_metrics=CacheProviderMetrics(path="/metrics"))
+    manager._provider_catalog.lookup.return_value = (provider, True)
+    instance = _new_instance(
+        id=11,
+        state=CacheServiceStateEnum.RUNNING,
+        ports={"port": 40010, "metrics": True},
+    )
+
+    assert (
+        manager._resolve_metrics_scrape_target(instance, _new_cache_service()) is None
+    )
+
+
+def test_failed_probe_does_not_repopulate_metrics_target_during_throttle():
+    """When a RUNNING instance fails its health check and a lagged sync pass
+    still sees RUNNING within the 15s throttle window, the cleared metrics
+    target must stay cleared until a fresh health probe succeeds."""
+    from gpustack.schemas.cache_providers import CacheProviderMetrics
+
+    manager, _ = _build_manager(worker_id=1)
+    provider = _new_provider(
+        default_metrics=CacheProviderMetrics(path="/metrics"),
+        health_check=CacheProviderHealthCheck(
+            scheme="http", path="/healthcheck", target="metrics"
+        ),
+    )
+    manager._provider_catalog.lookup.return_value = (provider, True)
+    service = _new_cache_service()
+    instance = _new_instance(
+        id=11,
+        state=CacheServiceStateEnum.RUNNING,
+        ports={"port": 40010, "metrics": 40011},
+    )
+
+    with patch(
+        "gpustack.worker.cache_service_manager.httpx.get",
+        return_value=SimpleNamespace(status_code=200),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+    assert manager.get_metrics_scrape_target(11) == (40011, "/metrics")
+
+    # Probe fails and write-back fails, leaving the cached instance RUNNING.
+    manager._last_health_check.clear()
+    with (
+        patch(
+            "gpustack.worker.cache_service_manager.httpx.get",
+            return_value=SimpleNamespace(status_code=503),
+        ),
+        patch.object(manager, "_update_cache_service_instance", return_value=False),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+    assert manager.get_metrics_scrape_target(11) is None
+
+    # A throttled pass (<15s) must not re-populate the target without probing.
+    with patch(
+        "gpustack.worker.cache_service_manager.httpx.get",
+        side_effect=AssertionError("should be throttled"),
+    ):
+        manager._sync_single_cache_service_instance_state(instance, service)
+    assert manager.get_metrics_scrape_target(11) is None
+
+
+def test_metrics_scrape_target_cleared_on_restart_and_start_failure():
+    """Starting or restarting an instance clears any previously registered
+    metrics target immediately and keeps it cleared when startup fails."""
+    manager, clientset = _build_manager(worker_id=1)
+    provider = _new_provider()
+    service = _new_cache_service()
+    instance = _new_instance(id=11, state=CacheServiceStateEnum.PENDING)
+    manager._metrics_targets[11] = (40011, "/metrics")
+    seen_during_provisioning = {}
+
+    def failing_provisioning(*args, **kwargs):
+        seen_during_provisioning["target"] = manager.get_metrics_scrape_target(11)
+        return 1
+
+    clientset.cache_services.get.return_value = service
+    ports = iter([40020, 40021])
+    with (
+        patch.object(
+            manager._provider_catalog, "lookup", return_value=(provider, True)
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager.network.get_free_band",
+            side_effect=lambda **kwargs: next(ports),
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager.registration.determine_default_registry",
+            return_value=None,
+        ),
+        patch(
+            "gpustack.worker.cache_service_manager.transform_workload_plan",
+            side_effect=lambda cfg, plan, fallback: plan,
+        ),
+        patch("gpustack.worker.cache_service_manager.delete_workload"),
+        patch(
+            "gpustack.worker.cache_service_manager.run_provisioning",
+            side_effect=failing_provisioning,
+        ),
+        patch.object(manager, "_update_cache_service_instance", return_value=True),
+    ):
+        manager._start_cache_service_instance(instance)
+
+    assert seen_during_provisioning["target"] is None
+    assert manager.get_metrics_scrape_target(11) is None
+
+
+@pytest.mark.parametrize(
+    "state",
+    [CacheServiceStateEnum.ERROR, CacheServiceStateEnum.PENDING],
+)
+def test_sync_clears_metrics_target_for_non_running_states(state):
+    manager, clientset = _build_manager(worker_id=1)
+    instance = _new_instance(
+        id=11,
+        state=state,
+        updated_at=datetime.now(timezone.utc),
+    )
+    manager._metrics_targets[11] = (40011, "/metrics")
+    clientset.cache_service_instances.list.return_value = SimpleNamespace(
+        items=[instance]
+    )
+
+    manager.sync_cache_service_instances_state()
+
+    assert manager.get_metrics_scrape_target(11) is None
+
+
+@pytest.mark.parametrize(
+    "workload_state",
+    [WorkloadStatusStateEnum.PENDING, WorkloadStatusStateEnum.INITIALIZING],
+)
+def test_sync_clears_metrics_target_for_initializing_workload(workload_state):
+    manager, _ = _build_manager(worker_id=1)
+    instance = _new_instance(id=11, state=CacheServiceStateEnum.STARTING)
+    manager._metrics_targets[11] = (40011, "/metrics")
+
+    with (
+        patch(
+            "gpustack.worker.cache_service_manager.get_workload",
+            return_value=SimpleNamespace(state=workload_state, state_message="booting"),
+        ),
+        patch.object(manager, "_update_cache_service_instance", return_value=True),
+    ):
+        manager._sync_single_cache_service_instance_state(
+            instance, _new_cache_service()
+        )
+
+    assert manager.get_metrics_scrape_target(11) is None

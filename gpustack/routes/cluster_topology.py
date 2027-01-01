@@ -31,20 +31,31 @@ unclassified bucket carries the worker ids behind it so "3 workers have no
 rack yet" is one click away from being fixed.
 """
 
+import asyncio
+import json
 import logging
-from typing import Dict, List, Optional
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from pydantic import BaseModel
+from sqlmodel import select
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.api.tenant import (
     assert_cluster_visible,
     assert_cluster_writable,
+    tenant_cache_scope,
     tenant_list_conditions,
 )
 from gpustack.schemas.clusters import Cluster, ClusterTopology
 from gpustack.schemas.workers import Worker
+from gpustack.server.cluster_load import resolve_worker_statuses
+from gpustack.server.worker_derived_cache import (
+    WorkerDerivedCache,
+    release_clean_read_transaction,
+    session_dialect_name,
+)
 from gpustack.topology.tree import (
     NODE_LAYER,
     NODE_LAYER_SLUG,
@@ -182,15 +193,149 @@ class TopologyViewPublic(BaseModel):
     suggestions: List[SuggestionPublic] = []
 
 
+_TOPOLOGY_VIEW_CACHE_TTL_SECONDS = 5.0
+_TOPOLOGY_VIEW_CACHE_MIN_WORKERS = 100
+_TOPOLOGY_VIEW_CACHE_MAX_ENTRIES = 64
+_TOPOLOGY_VIEW_STORE: WorkerDerivedCache[Tuple[Any, ...], Tuple[object, Any]] = (
+    WorkerDerivedCache(
+        ttl=_TOPOLOGY_VIEW_CACHE_TTL_SECONDS,
+        max_entries=_TOPOLOGY_VIEW_CACHE_MAX_ENTRIES,
+        topics=("worker", "modelinstance", "cacheserviceinstance"),
+        cluster_id_matcher=lambda key, cid: key[0] == cid,
+    )
+)
+_TOPOLOGY_VIEW_CACHE = _TOPOLOGY_VIEW_STORE.entries
+
+
+def _invalidate_topology_view_cache(cluster_id: Optional[int] = None) -> None:
+    _TOPOLOGY_VIEW_STORE.invalidate(cluster_id)
+
+
+def _extract_topology_status_stub(raw_status: Any) -> Optional[SimpleNamespace]:
+    if not raw_status:
+        return None
+    if isinstance(raw_status, str):
+        try:
+            parsed = json.loads(raw_status)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        raw_devices = parsed.get("gpu_devices") or []
+        indexes = [
+            SimpleNamespace(index=d.get("index"))
+            for d in raw_devices
+            if isinstance(d, dict) and d.get("index") is not None
+        ]
+        facts = parsed.get("topology_facts")
+        return SimpleNamespace(
+            gpu_devices=indexes,
+            topology_facts=facts if isinstance(facts, dict) else None,
+        )
+    if isinstance(raw_status, dict):
+        raw_devices = raw_status.get("gpu_devices") or []
+        indexes = [
+            SimpleNamespace(index=d.get("index"))
+            for d in raw_devices
+            if isinstance(d, dict) and d.get("index") is not None
+        ]
+        facts = raw_status.get("topology_facts")
+        return SimpleNamespace(
+            gpu_devices=indexes,
+            topology_facts=facts if isinstance(facts, dict) else None,
+        )
+    return raw_status
+
+
+def _build_topology_worker_stubs(
+    light_rows: Sequence[Tuple[Any, ...]],
+    statuses_by_id: Dict[int, Any],
+) -> List[Any]:
+    return [
+        SimpleNamespace(
+            id=row[0],
+            name=row[2],
+            state=row[3],
+            labels=row[4],
+            status=_extract_topology_status_stub(statuses_by_id.get(row[0])),
+        )
+        for row in light_rows
+    ]
+
+
+async def _cluster_workers(session, ctx, cluster_id: int) -> List[Any]:
+    """Workers in the cluster visible to the caller.
+
+    A shared cluster visible through ``cluster_access`` does not expose the
+    owner organization's workers to grantees, matching ``/v2/workers``.
+    """
+    if session_dialect_name(session):
+        stmt = select(
+            Worker.id,
+            Worker.updated_at,
+            Worker.name,
+            Worker.state,
+            Worker.labels,
+        ).where(
+            Worker.deleted_at.is_(None),
+            Worker.cluster_id == cluster_id,
+            *tenant_list_conditions(ctx, Worker),
+        )
+        light_rows = list(
+            (await session.exec(stmt.execution_options(autoflush=False))).all()
+        )
+        statuses_by_id = await resolve_worker_statuses(
+            session, [(row[0], row[1]) for row in light_rows]
+        )
+        if len(light_rows) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
+            return await asyncio.to_thread(
+                _build_topology_worker_stubs, light_rows, statuses_by_id
+            )
+        return _build_topology_worker_stubs(light_rows, statuses_by_id)
+    return await Worker.all_by_fields(
+        session,
+        fields={"cluster_id": cluster_id},
+        extra_conditions=list(tenant_list_conditions(ctx, Worker)),
+    )
+
+
 @router.get("/{id}/topology", response_model=TopologyViewPublic)
 async def get_cluster_topology(session: SessionDep, ctx: TenantContextDep, id: int):
     """The saved mapping over the live fleet."""
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
-    workers = await Worker.all_by_field(session, "cluster_id", id)
-    return await _view_public(
-        cluster.topology, workers, await _gather_references(session, ctx, id)
+    cluster_topology = cluster.topology
+    cluster_updated_at = getattr(cluster, "updated_at", None)
+    gather_refs = await _gather_references(session, ctx, id)
+    gather_refs_key = tuple(
+        (layer, tuple(sorted(names))) for layer, names in sorted(gather_refs.items())
     )
+    cache_key = (id, tenant_cache_scope(ctx), gather_refs_key)
+
+    async def _load() -> Tuple[Tuple[object, Any], bool]:
+        workers = await _cluster_workers(session, ctx, id)
+        await release_clean_read_transaction(session)
+        if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
+            payload, capacity_complete = await _view_public_json(
+                cluster_topology, workers, gather_refs
+            )
+            return (cluster_updated_at, payload), capacity_complete
+        return (
+            cluster_updated_at,
+            await _view_public(cluster_topology, workers, gather_refs),
+        ), False
+
+    _, body = await _TOPOLOGY_VIEW_STORE.get_or_load(
+        session,
+        cache_key,
+        _load,
+        allow_commit=True,
+        singleflight=True,
+        validator=lambda entry: entry[0] == cluster_updated_at,
+    )
+    if isinstance(body, bytes):
+        return Response(content=body, media_type="application/json")
+    return body
 
 
 async def _gather_references(session, ctx, cluster_id: int) -> Dict[str, List[str]]:
@@ -209,7 +354,6 @@ async def _gather_references(session, ctx, cluster_id: int) -> Dict[str, List[st
     so the narrower list here can understate what blocks a delete, never
     permit one it should not.
     """
-    from gpustack.api.tenant import tenant_list_conditions
     from gpustack.schemas.models import Model
 
     out: Dict[str, List[str]] = {}
@@ -249,8 +393,9 @@ async def preview_cluster_topology(
     """
     cluster = await Cluster.one_by_id(session, id)
     assert_cluster_visible(ctx, cluster, not_found_message=f"cluster {id} not found")
+    assert_cluster_writable(ctx, cluster)
     topology = body.topology if body and body.topology is not None else cluster.topology
-    workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _cluster_workers(session, ctx, id)
     return await _view_public(
         topology, workers, await _gather_references(session, ctx, id)
     )
@@ -318,16 +463,13 @@ def _locations_public(locs: Dict[str, object]) -> Dict[str, LocationPublic]:
     }
 
 
-async def _view_public(
-    topology, workers, gather_refs: Optional[Dict[str, List[str]]] = None
+def _build_view_public_sync(
+    topology,
+    workers,
+    capacity: Dict[int, "_Capacity"],
+    gather_refs: Dict[str, List[str]],
 ) -> TopologyViewPublic:
-    gather_refs = gather_refs or {}
-    try:
-        view = build_view(topology, workers)
-    except TopologyError as e:
-        raise BadRequestException(message=str(e))
-
-    capacity = await _worker_capacity(workers)
+    view = build_view(topology, workers)
     by_id = {w.id: w for w in workers}
 
     workers_public = [
@@ -369,6 +511,48 @@ async def _view_public(
     )
 
 
+def _build_view_public_json_sync(
+    topology,
+    workers,
+    capacity: Dict[int, "_Capacity"],
+    gather_refs: Dict[str, List[str]],
+) -> bytes:
+    return (
+        _build_view_public_sync(topology, workers, capacity, gather_refs)
+        .model_dump_json()
+        .encode("utf-8")
+    )
+
+
+async def _view_public_json(
+    topology, workers, gather_refs: Optional[Dict[str, List[str]]] = None
+) -> Tuple[bytes, bool]:
+    gather_refs = gather_refs or {}
+    capacity, complete = await _worker_capacity_with_status(workers)
+    try:
+        payload = await asyncio.to_thread(
+            _build_view_public_json_sync, topology, workers, capacity, gather_refs
+        )
+        return payload, complete
+    except TopologyError as e:
+        raise BadRequestException(message=str(e))
+
+
+async def _view_public(
+    topology, workers, gather_refs: Optional[Dict[str, List[str]]] = None
+) -> TopologyViewPublic:
+    gather_refs = gather_refs or {}
+    capacity = await _worker_capacity(workers)
+    try:
+        if len(workers) > _TOPOLOGY_VIEW_CACHE_MIN_WORKERS:
+            return await asyncio.to_thread(
+                _build_view_public_sync, topology, workers, capacity, gather_refs
+            )
+        return _build_view_public_sync(topology, workers, capacity, gather_refs)
+    except TopologyError as e:
+        raise BadRequestException(message=str(e))
+
+
 def _state_of(worker) -> Optional[str]:
     state = getattr(worker, "state", None)
     return getattr(state, "value", state) if state is not None else None
@@ -379,8 +563,11 @@ class _Capacity(BaseModel):
     free_gpus: int = 0
 
 
-async def _worker_capacity(workers) -> Dict[int, _Capacity]:
-    """Per worker: how many GPUs it has, and how many carry nothing.
+async def _worker_capacity_with_status(
+    workers,
+) -> Tuple[Dict[int, _Capacity], bool]:
+    """Per worker: how many GPUs it has, how many carry nothing, and whether
+    every worker's allocation lookup succeeded.
 
     Allocation comes from ``get_workers_allocated``, which derives it from the
     current workload bindings — the same single source of truth the
@@ -390,11 +577,13 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
     """
     from gpustack.server.worker_allocated_cache import get_workers_allocated
 
+    complete = True
     try:
         allocations = await get_workers_allocated(worker.id for worker in workers)
     except Exception:
         logger.exception("Could not read reservations for topology preview")
         allocations = {}
+        complete = False
 
     out: Dict[int, _Capacity] = {}
     for worker in workers:
@@ -414,6 +603,7 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
             # used rather than fully free: the preview's job is to answer "can
             # my group fit here", and an optimistic guess is the one answer
             # that sends an operator to a rack that cannot take the group.
+            complete = False
             logger.warning(
                 "Could not read allocation for worker %s; counting its GPUs as "
                 "used in the topology preview: %s",
@@ -425,7 +615,12 @@ async def _worker_capacity(workers) -> Dict[int, _Capacity]:
             gpus=len(indexes),
             free_gpus=len([i for i in indexes if i not in used]),
         )
-    return out
+    return out, complete
+
+
+async def _worker_capacity(workers) -> Dict[int, _Capacity]:
+    capacity, _ = await _worker_capacity_with_status(workers)
+    return capacity
 
 
 def _to_public(
@@ -512,7 +707,7 @@ async def set_cluster_topology_locations(
             *tenant_list_conditions(ctx, Worker),
         ],
     )
-    workers = await Worker.all_by_field(session, "cluster_id", id)
+    workers = await _cluster_workers(session, ctx, id)
     by_id = {w.id: w for w in locked_workers}
     try:
         resolved_view = build_view(cluster.topology, workers)
@@ -573,6 +768,7 @@ async def set_cluster_topology_locations(
 
     if changed:
         await service.batch_update(list(changed.values()))
+        _invalidate_topology_view_cache(id)
 
     # One inverse assignment per (field, previous value): the undo of "these
     # three got R3" is "these two get back R1 and that one gets cleared".
@@ -582,7 +778,7 @@ async def set_cluster_topology_locations(
         if ids
     ]
 
-    refreshed = await Worker.all_by_field(session, "cluster_id", id)
+    refreshed = await _cluster_workers(session, ctx, id)
     return LocationsPublic(
         previous=inverse,
         topology=await _view_public(

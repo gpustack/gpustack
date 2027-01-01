@@ -8,6 +8,7 @@ from gpustack.logging import TRACE_LEVEL, setup_logging
 from gpustack.server import cache as cache_module
 from gpustack.server.cache import (
     build_cache_key,
+    bypass_locked_cache,
     delete_cache_by_key,
     locked_cached,
     class_key,
@@ -115,6 +116,25 @@ class TestBuildCacheKey:
 
 
 class TestLockedCached:
+    @pytest.mark.asyncio
+    async def test_bypass_is_task_local_and_restores_cache_after_failure(self):
+        class Service:
+            @locked_cached(cache=make_cache())
+            async def fetch(self):
+                return value
+
+        service = Service()
+        value = "cached"
+        assert await service.fetch() == "cached"
+        value = "live"
+        other = asyncio.create_task(service.fetch())
+        with pytest.raises(RuntimeError, match="policy failed"):
+            with bypass_locked_cache():
+                assert await other == "cached"
+                assert await service.fetch() == "live"
+                raise RuntimeError("policy failed")
+        assert await service.fetch() == "cached"
+
     @pytest.mark.asyncio
     async def test_result_is_cached_on_second_call(self):
         call_count = 0

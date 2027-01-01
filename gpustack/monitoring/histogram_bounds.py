@@ -4,11 +4,16 @@ import math
 from collections import defaultdict
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries
+from gpustack.schemas.model_metrics import MetricDimensions, MetricSeries, ModelMetric
 
 from .queries import MetricQueryScope, histogram_statistics
 
 QUANTILES = {'p50': 0.5, 'p95': 0.95, 'p99': 0.99}
+FIRST_BUCKET_UNRESOLVED = 'histogram_first_bucket_unresolved'
+QUANTILE_OUT_OF_RANGE = 'histogram_quantile_out_of_range'
+# Covers rounding of summed bucket increases only. A looser tolerance would treat
+# neighboring ranks of a large population as equal.
+_RANK_TOLERANCE = 1e-12
 
 
 def histogram_tail(
@@ -34,7 +39,8 @@ def histogram_lower_bounds(
     return {
         stat: ceiling
         for stat, quantile in QUANTILES.items()
-        if quantile > fraction and not math.isclose(quantile, fraction, rel_tol=1e-12)
+        if quantile > fraction
+        and not math.isclose(quantile, fraction, rel_tol=_RANK_TOLERANCE)
     }
 
 
@@ -47,19 +53,73 @@ def first_bucket_ceiling(
     return bound if 0 < bound < math.inf else None
 
 
-def all_in_first_bucket(
+def quantile_corrections(
     profiles: Mapping[object, Mapping[float, float]], count: float
-) -> bool:
-    if count <= 0:
-        return False
-    bound = first_bucket_ceiling(profiles)
-    return (
-        bound is not None
-        and all(profile.get(0, 0) == 0 for profile in profiles.values())
-        and math.isclose(
-            sum(profile[bound] for profile in profiles.values()), count, rel_tol=1e-9
+) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+    """Replace percentiles that bucket interpolation misreports.
+
+    A rank inside the first positive bucket is only bounded from above, so
+    interpolation reflects the bucket width rather than the observations. A rank
+    that lands on a cumulative count is the ceiling of that bucket; rounding can
+    otherwise push it past empty buckets into the next populated one.
+
+    Args:
+        profiles: Validated cumulative buckets with equal bounds, by source.
+        count: Observations across all sources.
+
+    Returns:
+        A (value, upper bound) pair for each percentile to replace. The value is
+        None when only the bound is known.
+    """
+    ceiling = first_bucket_ceiling(profiles)
+    if ceiling is None or count <= 0:
+        return {}
+    merged = {
+        bound: sum(profile[bound] for profile in profiles.values())
+        for bound in sorted(next(iter(profiles.values())))
+        if math.isfinite(bound)
+    }
+    corrections = {}
+    for stat, quantile in QUANTILES.items():
+        rank = quantile * count
+        edge = next(
+            (
+                b
+                for b, below in merged.items()
+                if math.isclose(below, rank, rel_tol=_RANK_TOLERANCE)
+            ),
+            None,
         )
-    )
+        if edge is not None:
+            corrections[stat] = edge, None
+        elif merged.get(0, 0) < rank < merged[ceiling]:
+            corrections[stat] = None, ceiling
+    return corrections
+
+
+def mark_first_bucket_unresolved(metric: ModelMetric) -> None:
+    """Explain upper bounds unless a more serious reason is already set."""
+    if metric.reason in (
+        None,
+        'no_samples',
+        'zero_observations',
+        QUANTILE_OUT_OF_RANGE,
+    ):
+        metric.reason = FIRST_BUCKET_UNRESOLVED
+
+
+def refresh_bound_reason(metric: ModelMetric) -> None:
+    """Match a bound reason to the observations left after filtering or merging.
+
+    Reasons unrelated to bounds, such as a failed query, are kept.
+    """
+    if metric.has_upper_bounds:
+        mark_first_bucket_unresolved(metric)
+    elif metric.reason in (FIRST_BUCKET_UNRESOLVED, QUANTILE_OUT_OF_RANGE):
+        if metric.has_lower_bounds:
+            metric.reason = QUANTILE_OUT_OF_RANGE
+        else:
+            metric.reason = None if metric.observed else 'no_samples'
 
 
 def group_key(dimensions: MetricDimensions, view: str) -> object:
@@ -126,12 +186,6 @@ def requires_bound_check(
     )
 
 
-def is_first_bucket_estimate(
-    value: Optional[float], bound: float, quantile: float
-) -> bool:
-    return value is not None and math.isclose(value, bound * quantile, rel_tol=1e-9)
-
-
 def _cdf_fractions(rows, ceilings, view):
     fractions = {}
     for row in rows:
@@ -188,7 +242,7 @@ def apply_lower_bounds(
                 incomplete = True
                 points.append((timestamp, None))
             elif quantile > fraction and not math.isclose(
-                quantile, fraction, rel_tol=1e-12
+                quantile, fraction, rel_tol=_RANK_TOLERANCE
             ):
                 censored = True
                 points.append((timestamp, None))

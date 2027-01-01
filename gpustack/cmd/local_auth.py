@@ -14,7 +14,7 @@ from datetime import timedelta
 from typing import Optional
 
 from gpustack.config.config import Config
-from gpustack.security import JWTManager
+from gpustack.security import JWTManager, LOCAL_ADMIN_JWT_PURPOSE
 from gpustack.utils.envs import get_gpustack_env
 
 # Admin JWTs minted locally are only used to reach the local server endpoint
@@ -87,4 +87,7 @@ def mint_admin_jwt(secret: str, admin_username: str) -> str:
     return JWTManager(
         secret_key=secret,
         expires_delta=_ADMIN_JWT_TTL,
-    ).create_jwt_token(admin_username)
+    ).create_jwt_token(
+        admin_username,
+        purpose=LOCAL_ADMIN_JWT_PURPOSE,
+    )

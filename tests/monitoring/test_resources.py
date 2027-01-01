@@ -205,6 +205,40 @@ async def test_local_multi_gpu_placement_does_not_query_unrelated_workers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'fields',
+    [
+        {'state': 'running'},
+        {'state': 'downloading', 'download_progress': 42.5},
+        {
+            'state': 'sleeping',
+            'sleep_status': {'phase': 'asleep', 'current_level': 'L2'},
+        },
+    ],
+)
+async def test_an_association_tells_how_far_a_replica_is(fields):
+    from gpustack.schemas.autoscaling import ModelInstanceSleepStatus
+    from gpustack.schemas.models import Model, ModelInstanceStateEnum
+    from gpustack.monitoring.resources import inventory_devices, resource_associations
+
+    worker, instance = _worker(), _instance()
+    instance.state = ModelInstanceStateEnum(fields['state'])
+    instance.download_progress = fields.get('download_progress')
+    if 'sleep_status' in fields:
+        instance.sleep_status = ModelInstanceSleepStatus(**fields['sleep_status'])
+    model = Model(id=5, name='visible', owner_principal_id=17)
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [(instance, model)]))
+    )
+    [found] = await resource_associations(
+        worker, inventory_devices(worker), _context(), session
+    )
+    assert found.state == fields['state']
+    names = {'download_progress', 'sleep_status'}
+    assert found.model_dump(include=names) == instance.model_dump(include=names)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('dialect', [postgresql.dialect(), mysql.dialect()])
 async def test_subordinate_worker_view_keeps_main_worker_and_cpu_placement(dialect):
     from gpustack.schemas.models import (

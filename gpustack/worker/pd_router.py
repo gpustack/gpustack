@@ -69,6 +69,7 @@ from gpustack.utils.pd_router_command import (
 
 from gpustack.validation.pd.effective import (
     argument_groups,
+    role_parameter_rows,
     suppressed_environment,
     suppressed_parameters,
 )
@@ -159,6 +160,8 @@ class PeerAddress(NamedTuple):
     port: int
     ports: Mapping[str, int] = {}
     """Named port bands of this peer, base only, by declared name."""
+    kv_events_count: int = 1
+    """Number of consecutive publisher ports behind this peer's single URL."""
 
 
 PeerMap = Mapping[str, Sequence[PeerAddress]]
@@ -312,18 +315,7 @@ def _static_hybrid_router_parameters(parameters, expected: int) -> List[str]:
         raise ValueError(f"{flag} must match the shared API local DP {expected}.")
     if not overrides:
         return list(parameters or [])
-    # These fragments are parsed again when the Custom backend builds its argv.
-    # Quote values inside their option rather than storing unquoted argv tokens.
-    fragments = []
-    for token in result:
-        key, separator, value = token.partition('=')
-        if is_parameter_key(key):
-            fragments.append(f'{key}={shlex.quote(value)}' if separator else key)
-        elif fragments and is_parameter_key(fragments[-1]):
-            fragments[-1] += ' ' + shlex.quote(token)
-        else:
-            fragments.append(token)
-    return fragments
+    return role_parameter_rows(result)
 
 
 def _peer_scope(peer: PeerAddress) -> Dict[str, object]:
@@ -829,15 +821,7 @@ def apply_managed_router(
             command[-1] = render(command[-1], variables, context="router policy")
         projected.run_command = shlex.join(command)
         if remaining != overrides:
-            projected.backend_parameters = [
-                (
-                    f"{key}={shlex.quote(value)}"
-                    if sep and is_parameter_key(key)
-                    else token
-                )
-                for token in remaining
-                for key, sep, value in [token.partition("=")]
-            ]
+            projected.backend_parameters = role_parameter_rows(remaining)
 
     return projected
 
@@ -865,7 +849,10 @@ def group_peer_addresses(
     for instance, ip, port, named in active_router_peers(
         instances, group_id, worker_ip_by_id
     ):
-        peers.setdefault(instance.role, []).append(PeerAddress(ip, port, named))
+        events = (getattr(instance, 'named_ports', None) or {}).get('kv_events')
+        peers.setdefault(instance.role, []).append(
+            PeerAddress(ip, port, named, getattr(events, 'count', 1))
+        )
 
     for instance in instances:
         if (

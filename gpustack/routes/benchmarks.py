@@ -103,6 +103,7 @@ from gpustack.server.services import (
 from gpustack.server.worker_request import (
     build_log_stream_timeout,
     format_log_stream_exception,
+    get_worker_http_clients,
     request_to_worker,
     stream_to_worker,
 )
@@ -1088,8 +1089,34 @@ def _validate_token_windows(benchmark_in: BenchmarkCreate) -> None:
             )
 
 
+def _is_resource_visible(ctx: TenantContext, resource: object) -> bool:
+    """Whether `resource` exists and is visible under `ctx`."""
+    try:
+        assert_resource_visible(ctx, resource)
+    except NotFoundException:
+        return False
+    return True
+
+
+async def _one_visible(
+    session: SessionDep,
+    model_cls,
+    ctx: TenantContext,
+    fields: dict,
+):
+    rows = await model_cls.all_by_fields(
+        session,
+        fields,
+        extra_conditions=tenant_list_conditions(ctx, model_cls),
+    )
+    for row in rows:
+        if _is_resource_visible(ctx, row):
+            return row
+    return None
+
+
 async def _resolve_target_model(
-    session: SessionDep, benchmark_in: BenchmarkCreate
+    session: SessionDep, benchmark_in: BenchmarkCreate, ctx: TenantContext
 ) -> Model:
     """The deployment a run measures.
 
@@ -1105,7 +1132,7 @@ async def _resolve_target_model(
     """
     if benchmark_in.model_id is not None:
         model = await Model.one_by_id(session, benchmark_in.model_id)
-        if not model:
+        if not _is_resource_visible(ctx, model):
             raise BadRequestException(
                 message=f"Model {benchmark_in.model_id} not found"
             )
@@ -1114,9 +1141,9 @@ async def _resolve_target_model(
     if benchmark_in.model_name:
         fields = {"name": benchmark_in.model_name}
         if benchmark_in.cluster_id is not None:
-            # A model name is unique within a cluster, not across the fleet.
+            # A model name is unique within an owner/cluster, not across the fleet.
             fields["cluster_id"] = benchmark_in.cluster_id
-        model = await Model.one_by_fields(session, fields)
+        model = await _one_visible(session, Model, ctx, fields)
         if not model:
             raise BadRequestException(
                 message=f"Model '{benchmark_in.model_name}' not found"
@@ -1128,12 +1155,12 @@ async def _resolve_target_model(
         raise BadRequestException(
             message="Field model_id, model_name or model_instance_name must be specified"
         )
-    instance = await ModelInstance.one_by_field(session, "name", name)
+    instance = await _one_visible(session, ModelInstance, ctx, {"name": name})
     if not instance:
         raise BadRequestException(message=f"Model instance '{name}' not found")
     model = await Model.one_by_id(session, instance.model_id)
-    if not model:
-        raise BadRequestException(message=f"Model {instance.model_id} not found")
+    if not _is_resource_visible(ctx, model):
+        raise BadRequestException(message=f"Model instance '{name}' not found")
     return model
 
 
@@ -1457,7 +1484,7 @@ async def validate_benchmark_plan(
     session: SessionDep, benchmark_in: BenchmarkCreate, ctx: TenantContext
 ) -> tuple[Model, ModelInstance, Optional[str]]:
     """Resolve the visible target and validate its workload without creating a run."""
-    model = await _resolve_target_model(session, benchmark_in)
+    model = await _resolve_target_model(session, benchmark_in, ctx)
     assert_resource_visible(ctx, model, not_found_message="Model not found")
     instance = await _resolve_target_endpoint(
         session, model, benchmark_in.model_instance_name
@@ -1612,13 +1639,14 @@ async def _create_benchmarks(
                 message=f"Duplicate benchmark name '{name}' in this batch."
             )
         seen_names.add(normalized_name)
+        mutated = await validate_and_mutate_benchmark_in(
+            session, benchmark_in, ctx, request
+        )
         if await Benchmark.one_by_field(session, "name", name):
             raise AlreadyExistsException(
                 message=f"Benchmark with name '{name}' already exists."
             )
-        pending.append(
-            await validate_and_mutate_benchmark_in(session, benchmark_in, ctx, request)
-        )
+        pending.append(mutated)
 
     created = []
     try:
@@ -1667,8 +1695,19 @@ async def update_benchmark(
     assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     try:
         await benchmark.update(session, benchmark_in)
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to update benchmark: {e}")
+    except Exception as exc:
+        if isinstance(exc, StatementError):
+            exc.hide_parameters = True
+        if isinstance(exc, IntegrityError) and _is_benchmark_name_conflict(exc):
+            await session.rollback()
+            raise AlreadyExistsException(
+                message=f"Benchmark with name '{benchmark_in.name}' already exists."
+            ) from None
+        logger.exception("Failed to update benchmark %s", id)
+        await session.rollback()
+        raise InternalServerErrorException(
+            message='Failed to update benchmark'
+        ) from None
 
     return benchmark
 
@@ -2055,14 +2094,15 @@ async def get_benchmark_logs(  # noqa: C901
             else None
         ),
     )
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     if log_options.follow:
         return StreamingResponseWithStatusCode(
             stream_to_worker(
                 worker=worker,
                 method="GET",
                 path=f"benchmark_logs/{benchmark.id}",
-                proxy_client=request.app.state.http_client,
-                no_proxy_client=request.app.state.http_client_no_proxy,
+                proxy_client=proxy_client,
+                no_proxy_client=no_proxy_client,
                 params={
                     "tail": log_options.tail,
                     "follow": log_options.follow,
@@ -2079,8 +2119,8 @@ async def get_benchmark_logs(  # noqa: C901
             worker=worker,
             method="GET",
             path=f"benchmark_logs/{benchmark.id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             params={
                 "tail": log_options.tail,
                 "follow": log_options.follow,

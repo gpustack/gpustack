@@ -2,8 +2,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
+from gpustack.config import registration
 from gpustack.schemas.workers import WorkerRegistrationPublic, WorkerStatus
 from gpustack.worker import worker_manager
 
@@ -137,3 +139,101 @@ async def test_register_warns_once_when_worker_api_key_changes(
         assert "local OTLP trace proxy" in caplog.text
         assert previous_token not in caplog.text
     assert registration.token not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_uuid", [None, "deleted-worker-uuid"])
+async def test_registration_key_is_reused_until_registration_succeeds(
+    monkeypatch, caplog, config, tmp_path, stored_uuid
+):
+    """Attempts share one key across worker restarts, also when the data dir holds
+    the uuid of an earlier worker. The next registration uses a new key."""
+    if stored_uuid:
+        (tmp_path / "worker_uuid").write_text(stored_uuid)
+    client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    client.create_async = AsyncMock(
+        side_effect=[
+            httpx.ReadTimeout(""),
+            httpx.ReadTimeout(""),
+            _registration_public(),
+            _registration_public(),
+        ]
+    )
+    client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=client)
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+
+    def restarted_manager():
+        manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+        manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+        manager._is_embedded = False
+        manager._prepare_clients = Mock()
+        manager._clientset = object()
+        manager._collector = Mock()
+        manager._collector.timed_collect.return_value = SimpleNamespace(
+            model_dump=lambda: {
+                "hostname": "worker-host",
+                "ip": "192.0.2.10",
+                "ifname": "eth0",
+                "port": 10100,
+                "worker_uuid": "",
+                "status": WorkerStatus.get_default_status().model_dump(),
+            }
+        )
+        return manager
+
+    manager = restarted_manager()
+    for _ in range(2):
+        with pytest.raises(httpx.ReadTimeout):
+            await manager.register_with_server()
+    await restarted_manager().register_with_server()
+    await restarted_manager().register_with_server()
+
+    keys = [
+        call.kwargs["idempotency_key"] for call in client.create_async.await_args_list
+    ]
+    assert keys[0]
+    assert keys[:3] == [keys[0]] * 3
+    assert keys[3] and keys[3] != keys[0]
+    assert not (tmp_path / "registration_key").exists()
+    assert "Failed to register worker: ReadTimeout" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_registration_succeeds_when_the_key_cannot_be_removed(
+    monkeypatch, caplog, config, tmp_path
+):
+    client = Mock(spec=worker_manager.WorkerRegistrationClient)
+    client.create_async = AsyncMock(return_value=_registration_public())
+    client.aclose = AsyncMock()
+    monkeypatch.setattr(
+        worker_manager, "registration_client", Mock(return_value=client)
+    )
+    monkeypatch.setattr(worker_manager, "ensure_server_tls_trust", AsyncMock())
+    monkeypatch.setattr(
+        registration.os, "remove", Mock(side_effect=PermissionError("denied"))
+    )
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._cfg = config.model_copy(update={"data_dir": str(tmp_path)})
+    manager._is_embedded = False
+    manager._prepare_clients = Mock()
+    manager._clientset = object()
+    manager._collector = Mock()
+    manager._collector.timed_collect.return_value = SimpleNamespace(
+        model_dump=lambda: {
+            "hostname": "worker-host",
+            "ip": "192.0.2.10",
+            "ifname": "eth0",
+            "port": 10100,
+            "worker_uuid": "",
+            "status": WorkerStatus.get_default_status().model_dump(),
+        }
+    )
+
+    await manager.register_with_server()
+
+    assert registration.read_worker_token(str(tmp_path)) == "worker-token"
+    manager._prepare_clients.assert_called_once_with("worker-token")
+    assert "Failed to remove the registration key: denied" in caplog.text

@@ -158,7 +158,7 @@ class AssistantMCP:
             cookie_token=await cookie_auth(request),
         )
         await _system_route_access(request, user)
-        management_scope(request, user)
+        await management_scope(request, user)
 
         ctx = await get_tenant_context(
             request, user, request.headers.get("x-organization-id")

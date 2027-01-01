@@ -90,15 +90,23 @@ def _engine(**changes):
     [("runner", "strict"), ("runner", "warn"), ("role", "strict")],
 )
 @pytest.mark.parametrize(
-    "version,categories,parameters,required_version",
+    "version,categories,parameters,diagnostic",
     [
         ("0.5.21", ["llm"], ["--attn-dp-size=2", "--tp=2"], "0.5.22"),
         ("0.5.4", ["image"], [], "0.5.5"),
+        (
+            "0.5.23",
+            ["llm"],
+            ["--tp=2", "--dp=4", "--enable-dp-attention"],
+            "must be divisible",
+        ),
+        ("1.0.0", ["llm"], ["--tp=2", "--dp=2", "--attn-dp-size=2"], "cannot combine"),
+        ("1.0.0", ["llm"], ["--tp=2", "--attn-dp-size=4"], "must be divisible"),
     ],
-    ids=["dpa", "diffusion"],
+    ids=["dpa", "diffusion", "legacy-attention", "dp-with-dpa", "attention-width"],
 )
 def test_bound_sglang_checks_only_runner_images(
-    config, image_source, policy, version, categories, parameters, required_version
+    config, image_source, policy, version, categories, parameters, diagnostic
 ):
     from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
         SGLangResourceFitSelector,
@@ -135,15 +143,104 @@ def test_bound_sglang_checks_only_runner_images(
         config, prefill, [], resource_view=ResourceView([])
     )
     if image_source == 'runner' and policy == 'strict':
-        with pytest.raises(EngineCompatibilityError, match=required_version):
+        with pytest.raises(EngineCompatibilityError, match=diagnostic):
             selector._validate_and_set_arguments()
     else:
         selector._validate_and_set_arguments()
         if image_source == 'runner':
             assert len(selector._validation.warnings) == 1
-            assert required_version in selector._validation.warnings[0]
+            assert diagnostic in selector._validation.warnings[0]
         else:
             assert not selector._validation.warnings
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ['--chat-template="it\'s"'],
+        ['--chat-template="some --dp=2 --attn-dp-size=2"'],
+        ["--chat-template", "it's"],
+    ],
+)
+def test_sglang_admission_preserves_bound_role_values(role, parameters):
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    engine = next(r for r in model.roles if r.name == role)
+    engine.backend_parameters = parameters
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert resolution_can_commit(result), result.reasons
+    warnings = []
+    _validate_sglang_smg_policy(
+        model, pd_plan=result.plan, validation_warnings=warnings
+    )
+    assert not warnings
+
+
+@pytest.mark.parametrize(
+    "override,diagnostic",
+    [("--tp=2", "must be divisible"), ("--dp=2", "cannot combine")],
+)
+def test_sglang_admission_preserves_real_parallelism_overrides(override, diagnostic):
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    model.roles[0].backend_parameters = [f'--chat-template="it\'s" {override}']
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert resolution_can_commit(result), result.reasons
+    prefill = result.plan.roles['prefill']
+    prefill.entrypoint = ['sglang', 'serve', '--attn-dp-size=4']
+    prefill.run_command = '--tp=4'
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=result.plan)
+    assert diagnostic in error.value.message
+
+    model.roles[0].scheduler_validation = 'warn'
+    warnings = []
+    _validate_sglang_smg_policy(
+        model, pd_plan=result.plan, validation_warnings=warnings
+    )
+    assert len(warnings) == 1
+    assert warnings[0].startswith('prefill: ') and diagnostic in warnings[0]
+
+
+def test_sglang_admission_uses_bound_role_command_and_entrypoint():
+    from gpustack.api.exceptions import BadRequestException
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    model = _deployment('SGLang Router')
+    model.backend_version = '1.0.0'
+    result = resolve_pd_deployment(
+        model, {'nvidia'}, {}, {'SGLang': [_engine(service_version='1.0.0')]}
+    )
+    assert resolution_can_commit(result), result.reasons
+    plan = result.plan
+    prefill = plan.roles['prefill']
+    prefill.entrypoint = ['sglang', 'serve', '--attn-dp-size=2']
+    prefill.run_command = '--tp=1'
+    prefill.backend_parameters = []
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=plan)
+    assert 'must be divisible' in error.value.message
+    prefill.backend_parameters = ['--tp-size=2']
+    _validate_sglang_smg_policy(model, pd_plan=plan)
+    prefill.backend_parameters = ['--dp=2']
+    with pytest.raises(BadRequestException) as error:
+        _validate_sglang_smg_policy(model, pd_plan=plan)
+    assert 'cannot combine' in error.value.message
+    prefill.run_command = '--enable-dp-attention'
+    prefill.backend_parameters = []
+    model.roles[0].scheduler_validation = 'warn'
+    warnings = []
+    _validate_sglang_smg_policy(model, pd_plan=plan, validation_warnings=warnings)
+    assert len(warnings) == 1
+    assert (
+        warnings[0].startswith('prefill: ') and '--enable-dp-attention' in warnings[0]
+    )
+    prefill.image_source = 'role'
+    model.roles[0].scheduler_validation = 'strict'
+    _validate_sglang_smg_policy(model, pd_plan=plan)
 
 
 def test_sglang_native_only_runner_uses_the_packaged_router_version():
@@ -167,6 +264,29 @@ def test_sglang_native_only_runner_uses_the_packaged_router_version():
     assert legacy.plan is not None
     assert resolution_can_commit(legacy)
     assert any(reason.code == 'sglang_gateway_missing' for reason in legacy.reasons)
+
+
+@pytest.mark.parametrize('router', [None, 'SGLang Router', 'SGLang Model Gateway'])
+def test_a_runner_that_lists_no_gateway_package_does_not_launch_the_gateway(router):
+    """A catalog Runner lists what it ships. SGLang images from 1.0.0 carry only
+    the native sgl-router and list no Router package at all; a Router launched
+    as the Python Gateway there exits at once and the group never serves."""
+    engine = _engine(
+        service_version='1.0.0',
+        bundles=None,
+        image_manifest_digest=None,
+        dependencies={'sglang': '1.0.0', 'mooncake-transfer-engine': '0.3.14'},
+    )
+    model = _deployment(router)
+    model.backend_version = '1.0.0'
+    resolved = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert resolved.plan is not None, resolved.reasons
+    if router == 'SGLang Model Gateway':
+        assert resolved.plan.router == 'SGLang Model Gateway'
+        assert any(r.code == 'sglang_gateway_missing' for r in resolved.reasons)
+    else:
+        assert resolved.plan.router == 'sgl-router'
+        assert resolved.plan.roles['router'].entrypoint == ['sgl-router']
 
 
 @pytest.mark.parametrize(
@@ -355,6 +475,236 @@ def test_sglang_catalog_backend_uses_the_engine_image_and_native_readiness():
         reason.code == 'sglang_router_bundle_unverified' for reason in missing.reasons
     )
     assert missing.reasons[0].code == 'version_not_found'
+
+
+@pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+@pytest.mark.parametrize(
+    'command,parameters,ranks,attention',
+    [
+        (None, ['--tp=2'], 1, False),
+        (None, ['--tp=1 --dp=2'], 2, False),
+        (None, ['--tp=2', '--attn-dp-size=2'], 2, True),
+        (None, ['--tp=2', '--dp-size=2 --enable-dp-attention'], 2, True),
+        ('--attention-data-parallel-size={{DPA}}', ['--tp=2'], 2, True),
+        ('--tp={{gpu_count}} --ep={{gpu_count}}', ['--attn-dp-size=2'], 2, True),
+        ('--attn-dp-size={{gpu_count}}', ['--attention-data-parallel-size=2'], 2, True),
+        ('--attn-dp-size=4', ['--attn-dp-size=1', '--tp=2'], 1, False),
+        ("--name='text --dp=3'", ["--name2='text --dp=3'"], 1, False),
+    ],
+)
+def test_sglang_kv_events_plan_matches_worker_ports(
+    mode, command, parameters, ranks, attention
+):
+    from gpustack.scheduler.port_budget import member_port_demand
+    from gpustack.schemas.model_revisions import PDExecutionConfig
+    from gpustack.schemas.models import ModelPublic, role_effective_model
+    from gpustack.utils.model_ports import model_port_requests
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    model = _deployment('SGLang Router')
+    model.disaggregation.mode = PDModeEnum(mode)
+    model.disaggregation.features = ['kv_event_routing']
+    prefill = model.roles[0]
+    prefill.run_command = command
+    prefill.env = {'DPA': '2'}
+    prefill.backend_parameters = parameters
+    engine = _engine()
+    engine.bundles[0]['cli_flags'] += [
+        '--tokenizer-path',
+        '--chat-routing',
+        '--policy',
+        '--dp-aware',
+    ]
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert resolution_can_commit(result), result.reasons
+    plan = result.plan
+    for role in (plan.roles['prefill'], plan.mode_spec.role('prefill')):
+        assert [p.count for p in role.ports if p.name == 'kv_events'] == [ranks]
+    router = plan.roles['router']
+    assert router.required_args.count('--dp-aware') == int(ranks > 1)
+    assert router.launch_preview.count('--dp-aware') == int(ranks > 1)
+    assert not any(p.name == 'kv_events' for p in plan.roles['decode'].ports)
+    assert prefill.backend_parameters == parameters
+
+    live = ModelPublic.model_validate(
+        model, update={'id': 1, 'created_at': '2026-01-01', 'updated_at': '2026-01-01'}
+    )
+    config = PDExecutionConfig(revision=1, spec=model.model_dump(), plan=plan)
+    config = PDExecutionConfig.model_validate_json(config.model_dump_json())
+    bound = project_pd_execution_model(live, config)
+    assert bound._frozen_pd_mode.router.connection_args.count('--dp-aware') == int(
+        ranks > 1
+    )
+    role = role_effective_model(bound, 'prefill')
+    bands = {key: count for key, count, _ in model_port_requests(role, 'prefill', [2])}
+    assert bands['kv_events'] == ranks
+    assert bands.get('_sglang_connecting', 0) == (14 if attention else 0)
+    assert member_port_demand(role, 'prefill', 2) == sum(bands.values())
+
+
+@pytest.mark.parametrize(
+    'explicit_image,kv_flags', [(False, True), (True, True), (True, False)]
+)
+def test_sglang_kv_events_requires_rank_aware_router_only_for_multiple_ranks(
+    explicit_image, kv_flags
+):
+    model = _deployment('SGLang Router')
+    model.disaggregation.features = ['kv_event_routing']
+    model.roles[0].backend_parameters = ['--tp=2', '--attn-dp-size=2']
+    engine = _engine()
+    if kv_flags:
+        engine.bundles[0]['cli_flags'] += [
+            '--tokenizer-path',
+            '--chat-routing',
+            '--policy',
+        ]
+    if explicit_image:
+        model.roles[-1].image_name = engine.docker_image
+        model.roles[-1].backend_parameters = ['--dp-aware']
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert not resolution_can_commit(result)
+    assert result.reasons[0].code == 'feature_capability_unavailable'
+    assert result.reasons[0].setting == '--dp-aware'
+    assert 'Router image' in result.reasons[0].message
+    model.roles[0].backend_parameters = ['--tp=2']
+    model.roles[-1].backend_parameters = []
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert result.plan and '--dp-aware' not in result.plan.roles['router'].required_args
+
+
+@pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+@pytest.mark.parametrize('source', ['recipe', 'parameters', 'command'])
+def test_sglang_kv_events_preserves_unverified_router_image(mode, source):
+    model = _deployment('sgl-router')
+    model.disaggregation.mode = PDModeEnum(mode)
+    model.disaggregation.features = ['kv_event_routing']
+    model.roles[0].backend_parameters = ['--dp=2']
+    router = model.roles[-1]
+    router.image_name = 'example/custom-sgl-router:dev'
+    if source == 'parameters':
+        router.backend_parameters = ['--dp-aware']
+    elif source == 'command':
+        router.run_command = '/opt/sgl-router --dp-aware'
+    engine = _engine()
+    engine.dependencies['mooncake-transfer-engine'] = '1.0.0'
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+
+    assert result.status == 'needs_confirmation', result.reasons
+    assert resolution_can_commit(result)
+    assert any(reason.code == 'router_bundle_unconfirmed' for reason in result.reasons)
+    resolved = result.plan.roles['router']
+    assert resolved.image_name == router.image_name
+    assert resolved.bundle is None
+    assert resolved.launch_preview.count('--dp-aware') == 1
+    assert '--cache-affinity-min-matched-tokens' not in resolved.launch_preview
+    ports = result.plan.roles['prefill'].ports
+    assert [p.count for p in ports if p.name == 'kv_events'] == [2]
+
+
+@pytest.mark.parametrize(
+    'override',
+    [
+        '--dp-aware',
+        '--dp-aware=false',
+        '--dp-aware=true',
+        '--dp-aware=typo',
+        '--dp-aware true',
+        '--dp-aware --dp-aware',
+        '--dp_aware',
+        'suppress',
+    ],
+)
+def test_sglang_kv_events_respects_explicit_rank_routing(override):
+    from gpustack.schemas.models import RoleDefaultSuppressions
+
+    model = _deployment('SGLang Router')
+    model.disaggregation.features = ['kv_event_routing']
+    model.roles[0].backend_parameters = ['--dp=2']
+    router = model.roles[-1]
+    if override == 'suppress':
+        router.default_suppressions = RoleDefaultSuppressions(
+            backend_parameters=['--dp-aware']
+        )
+    else:
+        router.backend_parameters = [override]
+    result = resolve_pd_deployment(
+        model, {'nvidia'}, {}, {'SGLang': [_engine(bundles=None)]}
+    )
+    if override == '--dp-aware':
+        assert result.plan.roles['router'].launch_preview.count('--dp-aware') == 1
+    else:
+        assert not resolution_can_commit(result)
+        reason = result.reasons[0]
+        assert reason.setting == '--dp-aware'
+        expected = 'suppression' if override == 'suppress' else 'once without a value'
+        assert expected in reason.message
+
+
+@pytest.mark.parametrize('option', ['--dp-aware=true', '--dp-aware --dp-aware'])
+def test_sglang_kv_events_checks_custom_router_command(option):
+    model = _deployment('sgl-router')
+    model.disaggregation.features = ['kv_event_routing']
+    model.roles[0].backend_parameters = ['--dp=2']
+    router = model.roles[-1]
+    router.image_name = 'example/custom-sgl-router:dev'
+    router.run_command = f'/opt/sgl-router {option}'
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [_engine()]})
+    assert not resolution_can_commit(result)
+    assert result.reasons[0].setting == '--dp-aware'
+    assert 'once without a value' in result.reasons[0].message
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_sglang_kv_events_version_entrypoint_and_command_precedence(enabled):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    model = _deployment('SGLang Router')
+    model.backend_version = '1.0.0'
+    model.disaggregation.features = ['kv_event_routing'] if enabled else []
+    model.roles[0].backend_parameters = ['--tp=2']
+    definition = InferenceBackend(
+        backend_name='SGLang',
+        is_built_in=True,
+        version_configs=VersionConfigDict(
+            root={
+                '1.0.0': {
+                    'entrypoint': 'sglang serve --attn-dp-size=4',
+                    'run_command': (
+                        '--model-path {{model_path}} '
+                        '--attention-data-parallel-size=2'
+                    ),
+                }
+            }
+        ),
+    )
+    engine = _engine(service_version='1.0.0', bundles=None)
+    result = resolve_pd_deployment(
+        model, {'nvidia'}, {'SGLang': definition}, {'SGLang': [engine]}
+    )
+    assert resolution_can_commit(result), result.reasons
+    ports = result.plan.roles['prefill'].ports
+    assert [p.count for p in ports if p.name == 'kv_events'] == ([2] if enabled else [])
+    assert ('--dp-aware' in result.plan.roles['router'].required_args) == enabled
+
+
+@pytest.mark.parametrize('pp,allowed', [(1, False), (2, True)])
+def test_sglang_kv_events_requires_all_publishers_on_the_head_node(pp, allowed):
+    model = _deployment('SGLang Router')
+    model.disaggregation.features = ['kv_event_routing']
+    model.roles[0].backend_parameters = [
+        '--tp=4',
+        '--attn-dp-size=2',
+        '--nnodes=2',
+        f'--pp-size={pp}',
+    ]
+    engine = _engine(bundles=None)
+    result = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert resolution_can_commit(result) == allowed, result.reasons
+    if allowed:
+        assert '--dp-aware' in result.plan.roles['router'].required_args
+    else:
+        assert 'KV Events' in str(result.reasons)
+        assert 'node' in str(result.reasons)
 
 
 def test_sglang_events_reserves_publisher_and_enables_native_cache_policy():

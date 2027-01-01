@@ -1,5 +1,7 @@
 from datetime import timezone, datetime
+from enum import Enum
 import json
+import math
 from typing import (
     Annotated,
     Any,
@@ -26,8 +28,10 @@ T = TypeVar("T", bound=BaseModel)
 
 # SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
 # as "all" only bind positive IDs to the database.
-DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
-DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
+MAX_DATABASE_ID = 2**31 - 1
+MIN_DATABASE_ID = -(2**31)
+DatabaseIdOrAll = Annotated[int, Field(le=MAX_DATABASE_ID)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=MIN_DATABASE_ID)]
 
 
 class PublicFields:
@@ -173,6 +177,79 @@ class NullToEmptyString(sa.TypeDecorator):
         return value
 
 
+class PreSerializedJSON:
+    """Wrapper for a JSON string already serialized off the event loop via pydantic-core."""
+
+    __slots__ = ("raw_json",)
+
+    def __init__(self, raw_json: str):
+        self.raw_json = raw_json
+
+
+def has_non_finite_float(obj: Any) -> bool:
+    """Return True if ``obj`` contains ``NaN`` or ``Infinity`` float values."""
+    obj_type = type(obj)
+    if obj_type is float:
+        return not math.isfinite(obj)
+    if obj_type is int or obj_type is str or obj_type is bool or obj is None:
+        return False
+    if obj_type is list or obj_type is tuple:
+        for item in obj:
+            if has_non_finite_float(item):
+                return True
+        return False
+    if obj_type is dict:
+        for val in obj.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    if isinstance(obj, BaseModel):
+        for val in obj.__dict__.values():
+            if has_non_finite_float(val):
+                return True
+        return False
+    return False
+
+
+def _dump_pydantic_column_json(
+    adapter: TypeAdapter,
+    value: Any,
+    pydantic_type: Any,
+    is_direct_type: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    exclude_unset: bool,
+) -> Optional[str]:
+    """Serialize directly to a JSON string via pydantic-core, avoiding
+    intermediate Python dicts/lists and pure-Python ``json.dumps``."""
+    value_to_dump = (
+        value
+        if (is_direct_type and isinstance(value, pydantic_type))
+        else adapter.validate_python(value)
+    )
+    # Reject NaN/Infinity explicitly rather than letting pydantic-core coerce
+    # them into JSON null (which breaks required float fields on readback).
+    if has_non_finite_float(value_to_dump):
+        raise ValueError("Out of range float values are not JSON compliant")
+    try:
+        if isinstance(value_to_dump, BaseModel):
+            return value_to_dump.model_dump_json(
+                by_alias=True,
+                exclude_defaults=exclude_defaults,
+                exclude_none=exclude_none,
+                exclude_unset=exclude_unset,
+            )
+        return adapter.dump_json(
+            value_to_dump,
+            by_alias=True,
+            exclude_defaults=exclude_defaults,
+            exclude_none=exclude_none,
+            exclude_unset=exclude_unset,
+        ).decode("utf-8")
+    except (TypeError, ValueError):
+        return None
+
+
 def _dump_pydantic_column_value(
     adapter: TypeAdapter,
     value: Any,
@@ -243,10 +320,21 @@ def pydantic_column_type(  # noqa: C901
         def bind_processor(self, dialect):
             impl_processor = self.impl.bind_processor(dialect)
             dumps = self.json_encoder.dumps
+            use_direct_json = (
+                self.json_encoder is json
+                and getattr(dialect, "_json_serializer", None) is None
+            )
 
             def process(value: T):
-                if value is not None:
-                    value = _dump_pydantic_column_value(
+                if value is None or value is JSON.NULL:
+                    return impl_processor(value) if impl_processor else dumps(value)
+                if isinstance(value, PreSerializedJSON):
+                    if use_direct_json:
+                        return value.raw_json
+                    dumped = json.loads(value.raw_json)
+                    return impl_processor(dumped) if impl_processor else dumps(dumped)
+                if use_direct_json:
+                    serialized = _dump_pydantic_column_json(
                         _get_adapter(),
                         value,
                         pydantic_type,
@@ -255,7 +343,18 @@ def pydantic_column_type(  # noqa: C901
                         exclude_none,
                         exclude_unset,
                     )
-                return impl_processor(value) if impl_processor else dumps(value)
+                    if serialized is not None:
+                        return serialized
+                dumped = _dump_pydantic_column_value(
+                    _get_adapter(),
+                    value,
+                    pydantic_type,
+                    _is_direct_type,
+                    exclude_defaults,
+                    exclude_none,
+                    exclude_unset,
+                )
+                return impl_processor(dumped) if impl_processor else dumps(dumped)
 
             return process
 
@@ -281,6 +380,27 @@ def pydantic_column_type(  # noqa: C901
             return "JSON()"
 
     return PydanticJSONType
+
+
+def str_enum_column_type(
+    enum_cls: Type[Enum],
+    *,
+    length: int = 64,
+) -> sa.Enum:
+    """Non-native ``VARCHAR``-backed ``sa.Enum`` storing and loading enum values.
+
+    Persists each member's ``.value`` (not its member name) in a plain
+    ``VARCHAR(length)`` column with no database enum type and no ``CHECK``
+    constraint, while hydrating rows back as ``enum_cls`` instances at the
+    SQLAlchemy load boundary.
+    """
+    return sa.Enum(
+        enum_cls,
+        native_enum=False,
+        values_callable=lambda members: [member.value for member in members],
+        length=length,
+        create_constraint=False,
+    )
 
 
 _IGNORE_CAMEL_CASE_FIELDS = {

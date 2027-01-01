@@ -27,10 +27,10 @@ MAINTAINED_RECIPE_SOURCE = "gpustack-recipes"
 # Match only known quantization suffixes. A release or task suffix after a
 # precision marker can identify different weights and must not be stripped.
 _QUANTIZED_SUFFIX = re.compile(
-    r"-(?:quark-)?(?:nvfp4|mxfp[48]|fp[48]|int[48]|bf16|fp16|awq|gptq|"
-    r"w[48]a(?:4|8|16)(?:c8)?|qat-(?:mobile|w4a16)-ct)"
-    r"(?:-(?:dynamic|block|v2|mtp|mxfp|mxfp[48]|fp8|bf16|int4|w4a4|moefp4|"
-    r"lmhead|quarot|gguf))*$",
+    r"-(?:(?:quark|channel|block|mixed)-)?(?:nvfp4|mxfp[48]|fp[48]|int[48]|bf16|fp16|"
+    r"awq|gptq|w[48]a(?:4|8|16)(?:c8)?|qat-(?:mobile|w4a16)-ct)"
+    r"(?:-(?:dynamic|block|channel|attn|v2(?:_\d+)?|mtp|mxfp|mxfp[48]|fp8|bf16|"
+    r"int[48]|w[48]a(?:4|8|16)|moefp4|lmhead|quarot|gguf))*$",
     re.IGNORECASE,
 )
 

@@ -131,6 +131,8 @@ async def resource_associations(
                 model_name=model.name,
                 state=instance.state.value,
                 state_message=instance.state_message,
+                download_progress=instance.download_progress,
+                sleep_status=instance.sleep_status,
                 role=instance.role,
                 backend=instance.backend,
                 backend_version=instance.backend_version,

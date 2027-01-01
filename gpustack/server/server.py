@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+import gc
 from multiprocessing import Process
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import logging
 import secrets
 import tenacity
 from typing import Any, Awaitable, Callable, Optional
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
@@ -62,7 +64,7 @@ from gpustack.server.app import create_app
 from gpustack.extension import plugin_needs_instantiation
 from gpustack.server.passwords import set_password
 from gpustack.server.services import provision_bootstrap_admin_orgs
-from gpustack.config.config import Config
+from gpustack.config.config import Config, set_global_config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.config import registration
 from gpustack.server.pd.mode_catalog import load_pd_modes
@@ -96,22 +98,34 @@ from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
 from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
-    cleanup_orphan_lora_routes,
-    create_lora_model_routes,
+    lora_route_savepoint,
+    reconcile_lora_model_routes,
 )
 from gpustack.utils.lora_model_source import normalized_lora_list
 from gpustack.utils.file import write_credential_file
 from gpustack.server.init_db import init_db, get_query_count
+from gpustack.scheduler.policy import SchedulingPolicy
 from gpustack.scheduler.scheduler import Scheduler
+from gpustack.server.settings.container_registry import (
+    container_registry,
+    effective_registry,
+)
+from gpustack.server.settings.external_url import resolve_server_address
+from gpustack.server.settings.server_logging import server_logging
+from gpustack.server.settings.service import suspend_deployment_settings
+from gpustack.server.settings.storage import initialize_settings_key
 from gpustack.server.system_load import SystemLoadCollector
 from gpustack.server.sources.probe import SourceRefresher
 from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
 from gpustack.server.metrics_collector import (
+    close_gateway_metrics,
     drain_gateway_metrics_flusher,
+    flush_gateway_metrics,
     flush_gateway_metrics_to_db,
 )
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
+from gpustack.server.video_usage_reconciler import VideoUsageReconciler
 from gpustack.server.resource_event_logger import ResourceEventLogger
 from gpustack.server.resource_usage_collector import ResourceUsageCollector
 from gpustack.server.storage_usage_collector import StorageUsageCollector
@@ -143,16 +157,25 @@ from gpustack.gateway.utils import (
     cleanup_ai_proxy_config,
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
+    authorize_proxy_request_target,
+    keep_upstream_names_tidy,
     resolve_instance_address_from_model_header,
 )
-from gpustack.gateway import get_async_k8s_config
+from gpustack.gateway import (
+    get_async_k8s_config,
+    get_gpustack_higress_registry,
+    initialize_gateway,
+)
+from gpustack.gateway.plugin_refresh import refresh_http_wasm_plugins
 from gpustack.gateway.plugins import verify_published_plugin_modules
 from gpustack.envs import (
     GATEWAY_PORT_CHECK_INTERVAL,
     GATEWAY_PORT_CHECK_RETRY_COUNT,
     DEFAULT_CLUSTER_KUBERNETES,
 )
+from gpustack.server.coordinator import leadership
 from gpustack.server.coordinator import LocalCoordinator
+from gpustack.server.replicas.engine_sleep import driver as engine_sleep_driver
 from gpustack.server.coordinator.cache import preload_cache
 from gpustack.server.coordinator.models import (
     external_topics,
@@ -167,7 +190,7 @@ from alembic.config import Config as AlembicConfig
 from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer, StallPolicy
 from gpustack.utils.stall import stall_error_json, stall_error_sse
 from gpustack.api.auth import (
-    authenticate_proxy_request_headers,
+    resolve_proxy_request_auth,
 )
 
 from gpustack.gpu_instances import gateway_client
@@ -277,7 +300,8 @@ class _ExternalSubprocess:
 
 # Bounded graceful shutdown timings for the API Server process. Together with
 # the 2.0s DB flush budget inside lifespan, the drain fits inside gpustack-stop's
-# bounded wait before bundled PostgreSQL stops.
+# bounded wait before bundled PostgreSQL stops. Handing back the requests that wait
+# for a replica takes its time from what requests in flight have.
 _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2
 _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS = 2.5
 _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.0
@@ -300,13 +324,16 @@ class Server:
         self._coordinator = None
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
+        self._leader_upstream_names_task = None
         self._benchmark_monitoring_archiver_task = None
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
         self._gateway_metrics_drain_task: Optional[asyncio.Task] = None
+        self._gateway_metrics_deadline = 0.0
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._uvicorn_serve_task: Optional[asyncio.Task] = None
         self._pid_file: Optional[Path] = None
+        self._gateway_plugin_refresh_task: Optional[asyncio.Task] = None
 
     @property
     def all_processes(self):
@@ -357,101 +384,143 @@ class Server:
             self._run_migrations()
             await self._prepare_data()
 
-            # Migrations and data preparation can take longer than the heartbeat
-            # grace on a large database. Refresh the window once they are done so a
-            # standby node, which never runs the leader tasks below, still gets the
-            # full grace period before stored heartbeats count as silence.
-            mark_observation_start()
+            # Gateway setup owns its own event loop. Resolve its hostname before
+            # publishing ingress rules or building the API's trusted host list.
+            await asyncio.to_thread(initialize_gateway, self._config)
+            await self._cleanup_orphaned_gateway_data()
+            async with container_registry(self._config), server_logging(self._config):
+                await self._serve()
+        finally:
+            self._remove_server_pid_file()
 
-            self._validate_configured_model_catalog()
-            # Validate the PD-mode catalog here rather than on first lookup: a
-            # mode name or engine set that disagrees with the schema would
-            # otherwise surface as a table miss at deploy time, injecting
-            # nothing and coming up looking healthy.
-            load_pd_modes()
+    async def _serve(self) -> None:
+        # Migrations and data preparation can take longer than the heartbeat
+        # grace on a large database. Refresh the window once they are done so a
+        # standby node, which never runs the leader tasks below, still gets the
+        # full grace period before stored heartbeats count as silence.
+        mark_observation_start()
 
-            # it's safe to determine server_role after migration
-            if self._config.server_role() == Config.ServerRole.BOTH:
-                self._after_healthy_sub_processes.append(self._worker_process)
+        self._validate_configured_model_catalog()
+        # Validate the PD-mode catalog here rather than on first lookup: a
+        # mode name or engine set that disagrees with the schema would
+        # otherwise surface as a table miss at deploy time, injecting
+        # nothing and coming up looking healthy.
+        load_pd_modes()
 
-            self._enqueue_operator_process()
+        # it's safe to determine server_role after migration
+        if self._config.server_role() == Config.ServerRole.BOTH:
+            self._after_healthy_sub_processes.append(self._worker_process)
 
-            # Create FastAPI app. Plugin ``__init__(app, cfg)`` runs here and
-            # may attach a distributed-mode coordinator to the plugin instance.
-            app = create_app(self._config)
-            app.state.drain_gateway_metrics = self._drain_gateway_metrics
-            self._app = app
+        self._enqueue_operator_process()
 
-            # Initialize coordinator from plugin instances (LocalCoordinator if
-            # none supplied). Must run before the event bus goes online so any
-            # early publishes are routed correctly.
-            await self._init_coordinator(app)
+        # Create FastAPI app. Plugin ``__init__(app, cfg)`` runs here and
+        # may attach a distributed-mode coordinator to the plugin instance.
+        app = create_app(self._config)
+        app.state.drain_gateway_metrics = self._drain_gateway_metrics
+        self._app = app
 
-            # Preload change-detection cache after the coordinator is up.
-            # Required in distributed mode so the first cross-instance event
-            # on each topic carries accurate ``changed_fields``.
-            await self._preload_change_detector_cache()
+        # Initialize coordinator from plugin instances (LocalCoordinator if
+        # none supplied). Must run before the event bus goes online so any
+        # early publishes are routed correctly.
+        await self._init_coordinator(app)
 
-            self._start_sub_processes()
+        # Preload change-detection cache after the coordinator is up.
+        # Required in distributed mode so the first cross-instance event
+        # on each topic carries accurate ``changed_fields``.
+        await self._preload_change_detector_cache()
 
-            # Start Leader-Only tasks (includes scheduler and controllers)
-            # In single-node mode, they start immediately.
-            # In distributed mode, they start only when this node becomes leader.
-            await self._start_leader_only_tasks()
+        self._start_sub_processes()
 
-            # These tasks can run on all instances
-            self._start_benchmark_monitoring_archiver()
-            self._start_worker_status_flusher()
-            self._start_gateway_metrics_flusher()
-            self._start_metrics_exporter()
-            self._start_query_count_logger()
-            self._start_default_registry_checker()
-            self._start_proxy_servers(app)
-            self._start_extension_plugins(app)
-            self._start_gpustack_operator_subscription()
+        # Start Leader-Only tasks (includes scheduler and controllers)
+        # In single-node mode, they start immediately.
+        # In distributed mode, they start only when this node becomes leader.
+        await self._start_leader_only_tasks()
 
-            serving_host = (
-                "127.0.0.1"
-                if self._config.gateway_mode == GatewayModeEnum.embedded
-                else "0.0.0.0"
+        # These tasks can run on all instances
+        self._start_benchmark_monitoring_archiver()
+        self._start_worker_status_flusher()
+        self._start_gateway_metrics_flusher()
+        self._start_metrics_exporter()
+        self._start_query_count_logger()
+        self._start_default_registry_checker()
+        self._start_proxy_servers(app)
+        self._start_extension_plugins(app)
+        self._start_gpustack_operator_subscription()
+
+        serving_host = (
+            "127.0.0.1"
+            if self._config.gateway_mode == GatewayModeEnum.embedded
+            else "0.0.0.0"
+        )
+
+        config = uvicorn.Config(
+            app,
+            host=serving_host,
+            port=self._config.get_api_port(),
+            access_log=False,
+            log_level="error",
+            log_config=uvicorn_log_config(),
+            backlog=envs.SERVER_UVICORN_BACKLOG,
+            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+        )
+
+        setup_logging()
+        logger.info(f"Gateway mode: {self._config.gateway_mode.value}.")
+        serving_api_message = f"Serving GPUStack API on {config.host}:{config.port}."
+        if self._config.gateway_mode == GatewayModeEnum.embedded:
+            logger.debug(serving_api_message)
+            logger.info(
+                f"GPUStack Server will serve on 0.0.0.0:{self._config.get_gateway_port()}."
             )
-
-            config = uvicorn.Config(
-                app,
-                host=serving_host,
-                port=self._config.get_api_port(),
-                access_log=False,
-                log_level="error",
-                log_config=uvicorn_log_config(),
-                backlog=envs.SERVER_UVICORN_BACKLOG,
-                timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-
-            setup_logging()
-            logger.info(f"Gateway mode: {self._config.gateway_mode.value}.")
-            serving_api_message = (
-                f"Serving GPUStack API on {config.host}:{config.port}."
-            )
-            if self._config.gateway_mode == GatewayModeEnum.embedded:
-                logger.debug(serving_api_message)
+            if self._config.get_tls_secret_name() is not None:
                 logger.info(
-                    f"GPUStack Server will serve on 0.0.0.0:{self._config.get_gateway_port()}."
+                    f"GPUStack Server will serve TLS on 0.0.0.0:{self._config.tls_port}."
                 )
-                if self._config.get_tls_secret_name() is not None:
-                    logger.info(
-                        f"GPUStack Server will serve TLS on 0.0.0.0:{self._config.tls_port}."
-                    )
-            else:
-                logger.info(serving_api_message)
+        else:
+            logger.info(serving_api_message)
 
+        # Freeze permanent startup objects (modules, schemas, SQLAlchemy
+        # mappers, Pydantic adapters) out of cyclic Gen-2 GC traversal and
+        # widen GC thresholds so large-fleet servers avoid multi-second
+        # stop-the-world Gen-2 pauses while refcounting and Gen-0/Gen-1
+        # continue reclaiming short-lived objects immediately.
+        prev_gc_threshold = gc.get_threshold()
+        gc_tuned = prev_gc_threshold == (700, 10, 10)
+        if gc_tuned:
+            gc.collect()
+            gc.freeze()
+            gc.set_threshold(50000, 25, 150)
+        try:
             server = create_managed_uvicorn_server(config)
             self._uvicorn_server = server
+            # Tells whoever holds requests that the Server is about to stop.
+            app.state.http_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
             self._create_async_task(self._check_gateway_startup(server))
+            # Kept outside ``_async_tasks`` so cancelling it at the start of
+            # ``_graceful_shutdown`` does not abort ``asyncio.gather`` before
+            # waiting requests are handed back and buffered usage is flushed.
+            self._gateway_plugin_refresh_task = asyncio.create_task(
+                self._refresh_gateway_plugins(server)
+            )
 
             await asyncio.gather(*self._async_tasks)
         finally:
-            self._remove_server_pid_file()
+            if gc_tuned:
+                gc.unfreeze()
+                gc.set_threshold(*prev_gc_threshold)
+            await self._cancel_gateway_plugin_refresh()
+            await engine_sleep_driver.close()
+
+    async def _cancel_gateway_plugin_refresh(self):
+        task = self._gateway_plugin_refresh_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -479,10 +548,32 @@ class Server:
         except Exception as e:
             logger.warning(f"Gateway startup check failed to complete: {e}")
 
+    async def _refresh_gateway_plugins(self, server: uvicorn.Server):
+        """Background refresh for HTTP-fetched WasmPlugins after startup.
+
+        Waits until the local HTTP server is accepting requests, then verifies
+        that bundled HTTP plugin URLs return the expected digest consecutively
+        before stamping ``spec.sha256`` onto managed WasmPlugin CRs. Never
+        blocks or fails server startup, and stops cleanly on shutdown.
+        """
+        if self._config.gateway_mode not in (
+            GatewayModeEnum.external,
+            GatewayModeEnum.incluster,
+        ):
+            return
+        try:
+            while not server.started:
+                if server.should_exit:
+                    return
+                await asyncio.sleep(0.05)
+            await refresh_http_wasm_plugins(self._config)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Background gateway plugin refresh failed: {e}")
+
     def _start_default_registry_checker(self):
-        registration.determine_default_registry(
-            self._config.system_default_container_registry,
-        )
+        registration.determine_default_registry(effective_registry(self._config))
 
     def _run_migrations(self):
         logger.info("Running database migration.")
@@ -516,6 +607,13 @@ class Server:
 
         async with async_session() as session:
             await self._init_data(session)
+            await initialize_settings_key(session, self._config)
+            # Removing a deployment override must not reactivate a former IdP
+            # or export destination without administrator review.
+            await suspend_deployment_settings(session, self._config)
+            resolved = await resolve_server_address(session, self._config)
+            if resolved is not self._config:
+                self._config = set_global_config(resolved)
 
         logger.debug("Data initialization completed.")
 
@@ -541,10 +639,33 @@ class Server:
 
     def _start_scheduler(self):
         """Start the scheduler and return the task."""
-        scheduler = Scheduler(self._config)
+        scheduler = Scheduler(self._config, policy=self._scheduling_policy())
         task = self._create_supervised_task("Scheduler", scheduler.start)
         logger.debug("Scheduler started.")
         return task
+
+    def _scheduling_policy(self) -> Optional[SchedulingPolicy]:
+        """The policy a plugin offers, if any.
+
+        A plugin that fails to build one ends the process like a failing leader
+        task: scheduling without it would hand out what it withholds.
+        """
+        for name, ctx in getattr(self._app.state, "plugin_contexts", {}).items():
+            if ctx.plugin_cls is None or plugin_needs_instantiation(ctx.plugin_cls):
+                continue
+            try:
+                policy = ctx.plugin_cls.scheduling_policy(ctx)
+            except Exception:
+                logger.critical(
+                    "Failed to build the scheduling policy of plugin %s, exiting "
+                    "for restart",
+                    name,
+                    exc_info=True,
+                )
+                os._exit(1)
+            if policy is not None:
+                return policy
+        return None
 
     def _start_controllers(self):
         """Start all controllers and return the list of tasks."""
@@ -596,8 +717,10 @@ class Server:
 
     def _start_worker_syncer(self, app: FastAPI):
         worker_syncer = WorkerSyncer(
-            lambda: getattr(app.state, "http_client", None),
-            lambda: getattr(app.state, "http_client_no_proxy", None),
+            lambda: getattr(app.state, "worker_http_client", None)
+            or getattr(app.state, "http_client", None),
+            lambda: getattr(app.state, "worker_http_client_no_proxy", None)
+            or getattr(app.state, "http_client_no_proxy", None),
         )
         self._create_supervised_task("WorkerSyncer", worker_syncer.start)
 
@@ -669,16 +792,22 @@ class Server:
         self._pid_file = None
 
     async def _graceful_shutdown(self) -> None:
-        """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
+        """Hand back waiting requests, end the others, then flush usage."""
+        loop = asyncio.get_running_loop()
+        requests_end = loop.time() + _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+        # Written now, so that only the reports of this step are left for its end,
+        # and a slow database has more time for the others.
+        self._create_async_task(flush_gateway_metrics())
         try:
+            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
                 and not self._uvicorn_serve_task.done()
             ):
-                self._uvicorn_server.should_exit = True
+                self._stop_accepting_requests(requests_end)
                 wait_timeout = (
-                    _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+                    max(requests_end - loop.time(), 0)
                     + _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS
                 )
                 try:
@@ -695,12 +824,30 @@ class Server:
                 except Exception:
                     logger.exception("API server exited with error during shutdown")
             await self._drain_gateway_metrics()
+            # A request that was cancelled at the end of its time may have reported
+            # its usage after the drain. Without time left nothing is written: what
+            # the drain had to give up may have reached the database.
+            await close_gateway_metrics(self._gateway_metrics_deadline - loop.time())
         finally:
             self._remove_server_pid_file()
+
+    def _stop_accepting_requests(self, until: float) -> None:
+        """Close the port, and leave the requests in flight the rest of the time."""
+        server = self._uvicorn_server
+        if server.should_exit:
+            return
+        server.config.timeout_graceful_shutdown = max(
+            until - asyncio.get_running_loop().time(), 0
+        )
+        server.should_exit = True
 
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""
         if self._gateway_metrics_drain_task is None:
+            self._gateway_metrics_deadline = (
+                asyncio.get_running_loop().time()
+                + _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS
+            )
             self._gateway_metrics_drain_task = asyncio.create_task(
                 drain_gateway_metrics_flusher(
                     self._gateway_metrics_stop,
@@ -753,6 +900,19 @@ class Server:
         self._create_supervised_task("UsageDetailsArchiver", archiver.start)
 
         logger.debug("Usage details archiver started.")
+
+    def _start_video_usage_reconciler(self, app: FastAPI):
+        reconciler = VideoUsageReconciler(
+            get_proxy_client=lambda: getattr(app.state, "worker_http_client", None)
+            or getattr(app.state, "http_client", None),
+            get_no_proxy_client=lambda: getattr(
+                app.state, "worker_http_client_no_proxy", None
+            )
+            or getattr(app.state, "http_client_no_proxy", None),
+        )
+        self._create_supervised_task("VideoUsageReconciler", reconciler.start)
+
+        logger.debug("Video usage reconciler started.")
 
     def _start_resource_usage(self):
         """Start the resource-metering pipeline: event logger → collectors →
@@ -1031,7 +1191,6 @@ class Server:
             self._migrate_legacy_token,
             self._migrate_legacy_workers,
             self._ensure_registration_token,
-            self._cleanup_orphaned_gateway_data,
             sync_builtin_templates_to_db,
             self._reconcile_lora_model_routes,
         ]
@@ -1039,26 +1198,31 @@ class Server:
             await init_data_func(session)
 
     async def _reconcile_lora_model_routes(self, session: AsyncSession):
-        """Bring per-LoRA ModelRoute rows in sync with each Model.lora_list:
-        create missing ones and remove orphans (LoRA child routes whose
-        name `<base>:<lora>` is no longer in lora_list and not mounted
-        on any RUNNING instance).
-        """
+        """Maintain adapter routes without publishing unrouted deployments."""
         all_models = await Model.all_by_fields(session, fields={"deleted_at": None})
-        models_with_lora = [m for m in all_models if normalized_lora_list(m)]
-        for model in models_with_lora:
-            await create_lora_model_routes(
-                session,
-                model,
-                access_policy=model.access_policy,
-                generic_proxy=model.generic_proxy,
+        # The last adapter may have been removed while still mounted. Its
+        # instance can stop before the controller starts listening.
+        bindings = await session.exec(
+            select(ModelRouteTarget.model_id)
+            .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
+            .where(
+                ModelRoute.deleted_at.is_(None),
+                ModelRouteTarget.deleted_at.is_(None),
+                ModelRouteTarget.model_id == ModelRoute.created_model_id,
+                ModelRouteTarget.overridden_model_name.is_not(None),
             )
-            await cleanup_orphan_lora_routes(session, model)
+            .distinct()
+        )
+        bound_ids = set(bindings.all())
+        models_with_lora = [
+            m for m in all_models if m.id in bound_ids or normalized_lora_list(m)
+        ]
+        for model in models_with_lora:
+            async with lora_route_savepoint(session, model.id):
+                await reconcile_lora_model_routes(session, model)
 
         await session.commit()
-        logger.info(
-            f"LoRA model route reconcile: {len(models_with_lora)} models with lora_list scanned"
-        )
+        logger.info("Scanned %d deployments for LoRA routes", len(models_with_lora))
 
     async def _init_platform_principal_id(self, session: AsyncSession):
         await init_platform_principal_id(session)
@@ -1315,29 +1479,36 @@ class Server:
             token=token,
         )
 
-    async def _cleanup_orphaned_gateway_data(self, session: AsyncSession):
+    async def _cleanup_orphaned_gateway_data(self) -> None:
         if self.config.gateway_mode == GatewayModeEnum.disabled:
             return
-        # Remove the orphaned ingresses of model routes
-        model_routes = await ModelRoute.all_by_field(
-            session=session, field="deleted_at", value=None
-        )
-        route_targets = await ModelRouteTarget.all_by_fields(
-            session=session,
-            fields={"deleted_at": None},
-        )
-        providers = await ModelProvider.all_by_fields(
-            session=session,
-            fields={"deleted_at": None},
-        )
-        model_instances = await ModelInstance.all_by_fields(
-            session=session,
-            fields={"deleted_at": None},
-        )
-        workers = await Worker.all_by_fields(
-            session=session,
-            fields={"deleted_at": None},
-        )
+        # Release the snapshot before making requests to the ready Gateway.
+        async with async_session() as session:
+            model_routes = await ModelRoute.all_by_field(
+                session=session, field="deleted_at", value=None
+            )
+            route_targets = await ModelRouteTarget.all_by_fields(
+                session=session,
+                fields={"deleted_at": None},
+            )
+            providers = await ModelProvider.all_by_fields(
+                session=session,
+                fields={"deleted_at": None},
+            )
+            models = await Model.all_by_fields(
+                session=session, fields={"deleted_at": None}
+            )
+            model_instances = await ModelInstance.all_by_fields(
+                session=session,
+                fields={"deleted_at": None},
+            )
+            from sqlalchemy.orm import defer
+
+            workers = await Worker.all_by_fields(
+                session=session,
+                fields={"deleted_at": None},
+                options=[defer(Worker.status)],
+            )
         fallback_route_ids = [
             ep.route_id
             for ep in route_targets
@@ -1408,6 +1579,12 @@ class Server:
             model_instances=model_instances,
             workers=workers,
             k8s_config=k8s_config,
+            model_ids=[model.id for model in models],
+            entry_upstream=(
+                get_gpustack_higress_registry(self.config)
+                if self.config.gateway_mode == GatewayModeEnum.embedded
+                else None
+            ),
         )
 
     async def _cleanup_ai_proxy_config(self):
@@ -1534,9 +1711,11 @@ class Server:
         _proxy_server = HTTPSProxyServer(
             host=self._config.get_proxy_listen_address(),
             port=self._config.get_proxy_port(),
-            connection_manager_getter=app.state.message_server_handler.get_connection_manager,
-            authenticator=authenticate_proxy_request_headers,
+            connection_manager_resolver=app.state.message_server_handler.resolve_connection_manager,
+            authenticator=resolve_proxy_request_auth,
             header_router=resolve_instance_address_from_model_header,
+            target_authorizer=authorize_proxy_request_target,
+            allow_connect=False,
             stall_policy=StallPolicy(
                 ttft_timeout=envs.PROXY_TTFT_TIMEOUT,
                 idle_timeout=envs.PROXY_STREAM_IDLE_TIMEOUT,
@@ -1685,6 +1864,8 @@ class Server:
         if coordinator is None:
             coordinator = LocalCoordinator(self._config)
             logger.debug("Using LocalCoordinator")
+        elif self._config.gateway_mode == GatewayModeEnum.embedded:
+            self._warn_about_embedded_gateway()
 
         self._coordinator = coordinator
         await self._coordinator.start()
@@ -1717,7 +1898,27 @@ class Server:
         await bus.event_bus.start()
         cache_module.set_coordinator(coordinator)
 
+        # Orders of the leader carry the term they were given in
+        leadership.set_coordinator(coordinator)
+
         await self._prepare_jwt_secret_key()
+
+    @staticmethod
+    def _warn_about_embedded_gateway():
+        """Say that servers which share a database need to share a gateway too.
+
+        Every embedded gateway is configured by its own server, and only the
+        leader writes routes. Whether there is another server is not known here:
+        it may be started at any time.
+        """
+        logger.warning(
+            "This server uses the embedded gateway together with a database that "
+            "several servers can share. That is fine for a single server. Do not "
+            "run several servers this way: requests sent to a standby server fail "
+            "with 503, and a former leader answers 404 for newer deployments. For "
+            "several servers, use one gateway for all of them with "
+            "--gateway-mode=external, or --gateway-mode=incluster on Kubernetes."
+        )
 
     async def _preload_change_detector_cache(self):
         if isinstance(self._coordinator, LocalCoordinator):
@@ -1865,6 +2066,9 @@ class Server:
         # grace period as on a fresh process before they count as silence.
         mark_observation_start()
 
+        # Resumes unfinished sleeps and wakes as the controllers meet them.
+        engine_sleep_driver.start(self._coordinator)
+
         # Scheduler
         self._start_scheduler()
 
@@ -1889,6 +2093,11 @@ class Server:
             self._cleanup_ai_proxy_config()
         )
 
+        if self._config.gateway_mode != GatewayModeEnum.disabled:
+            self._leader_upstream_names_task = asyncio.create_task(
+                keep_upstream_names_tidy(self._config)
+            )
+
         # System Load Collector
         self._start_system_load_collector()
 
@@ -1908,6 +2117,9 @@ class Server:
 
         # Usage Details Archiver (move aged rows to archive table)
         self._start_usage_details_archiver()
+
+        # Video Usage Reconciler (reconcile pending async video generation jobs)
+        self._start_video_usage_reconciler(self._app)
 
         # Resource usage metering (event logger → collectors → archiver)
         self._start_resource_usage()

@@ -6,6 +6,7 @@ from typing import Any, ClassVar, Dict, Iterable, Iterator, Optional, Tuple
 from sqlalchemy import event, inspect, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapper, Session
+from sqlalchemy.orm.attributes import get_history
 
 from gpustack.api.exceptions import InvalidException
 
@@ -68,8 +69,11 @@ def _assert_immutable_history(resource, connection=None):
     state = inspect(resource)
     if not state.persistent:
         return
+    committed = state.committed_state
     for name in resource._immutable_fields():
-        history = state.attrs[name].history
+        if name not in committed:
+            continue
+        history = get_history(resource, name)
         if not history.has_changes():
             continue
         if history.deleted:

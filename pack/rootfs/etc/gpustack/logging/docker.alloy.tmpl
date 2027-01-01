@@ -5,7 +5,7 @@ import.file "gpustack" {
 gpustack.logs "export" {
   endpoint = ${endpoint}
   headers = ${headers}
-  ca_file = ${ca_file}
+  ca_file = ${ca_file}${managed}
 }
 
 otelcol.storage.file "offsets" {
@@ -30,7 +30,13 @@ otelcol.receiver.filelog "engine" {
     type = "regex_parser",
     parse_from = `attributes["log.file.path"]`,
     on_error = "drop",
-    regex = `/engine-export/archives/(?P<cluster_id>[0-9]+)\.(?P<worker_id>[0-9]+)\.(?P<model_id>[0-9]+)\.(?P<model_instance_id>[0-9]+)\.(?P<restart_count>[0-9]+)\.(?P<role>[A-Za-z0-9_-]+)\.[0-9]+/container(?:\.workload-[0-9a-f]{64})?\.log(?:\.[0-9]+)?$$`,
+    regex = `/engine-export/archives/(?P<cluster_id>[0-9]+)\.(?P<worker_id>[0-9]+)\.(?P<model_id>[0-9]+)\.(?P<model_instance_id>[0-9]+)\.(?P<restart_count>[0-9]+)\.(?P<role>[A-Za-z0-9_-]+)\.[0-9]+/(?:container(?:\.workload-[0-9a-f]{64})?|component\.sglang_smg)\.log(?:\.[0-9]+)?$$`,
+  }, {
+    // The ordinary Router shares its Engine's archive directory.
+    type = "add",
+    if = `attributes["log.file.name"] startsWith "component.sglang_smg.log"`,
+    field = "attributes.role",
+    value = "router",
   }]
 
   output {

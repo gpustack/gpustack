@@ -565,24 +565,24 @@ async def build_xlsx(
     writer = _WorkbookWriter(workbook)
     try:
         for name, columns, rows in sheets:
-            worksheet = workbook.add_worksheet(_unique_sheet_name(name, taken))
-            # Column widths have to be set before ANY cell is written — in
-            # constant_memory mode a row is flushed as soon as the next one
-            # starts, so the sheet's column metadata is already gone by then.
-            # Hence the peek: the first data row is what tells us which
-            # columns hold dates.
-            try:
-                first_row = await rows.__anext__()
-            except StopAsyncIteration:
-                first_row = None
-            for index, width in enumerate(_column_widths(columns, first_row)):
-                worksheet.set_column(index, index, width)
-
-            for index, column in enumerate(columns):
-                worksheet.write_string(0, index, column)
-            row_index = 1
-            batch: List[Sequence[Any]] = []
             async with _closing(rows):
+                worksheet = workbook.add_worksheet(_unique_sheet_name(name, taken))
+                # Column widths have to be set before ANY cell is written — in
+                # constant_memory mode a row is flushed as soon as the next one
+                # starts, so the sheet's column metadata is already gone by then.
+                # Hence the peek: the first data row is what tells us which
+                # columns hold dates.
+                try:
+                    first_row = await rows.__anext__()
+                except StopAsyncIteration:
+                    first_row = None
+                for index, width in enumerate(_column_widths(columns, first_row)):
+                    worksheet.set_column(index, index, width)
+
+                for index, column in enumerate(columns):
+                    worksheet.write_string(0, index, column)
+                row_index = 1
+                batch: List[Sequence[Any]] = []
                 async for row in _chain_first(first_row, rows):
                     batch.append(row)
                     if len(batch) >= _XLSX_BATCH_ROWS:
@@ -595,15 +595,15 @@ async def build_xlsx(
                             datetime_format,
                         )
                         batch = []
-            if batch:
-                row_index = await asyncio.to_thread(
-                    writer.write_rows,
-                    worksheet,
-                    row_index,
-                    batch,
-                    date_format,
-                    datetime_format,
-                )
+                if batch:
+                    row_index = await asyncio.to_thread(
+                        writer.write_rows,
+                        worksheet,
+                        row_index,
+                        batch,
+                        date_format,
+                        datetime_format,
+                    )
     finally:
         # ``close()`` is where the workbook is actually built: it reads back
         # every temporary file, deflates it and assembles the zip, all
@@ -615,6 +615,16 @@ async def build_xlsx(
 
 
 _XLSX_FORBIDDEN_SHEET_CHARS = set(r"[]:*?/\\")
+_XLSX_MAX_SHEET_NAME_UTF16_UNITS = 31
+
+
+def _truncate_utf16(text: str, max_units: int) -> str:
+    units = 0
+    for index, ch in enumerate(text):
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > max_units:
+            return text[:index]
+    return text
 
 
 def _safe_sheet_name(name: str) -> str:
@@ -625,9 +635,10 @@ def _safe_sheet_name(name: str) -> str:
     trust the caller.
     """
     cleaned = "".join(
-        "_" if ch in _XLSX_FORBIDDEN_SHEET_CHARS else ch for ch in (name or "")
+        "_" if ch in _XLSX_FORBIDDEN_SHEET_CHARS or ord(ch) < 0x20 else ch
+        for ch in (name or "")
     ).strip("'")
-    cleaned = cleaned[:31]
+    cleaned = _truncate_utf16(cleaned, _XLSX_MAX_SHEET_NAME_UTF16_UNITS).strip("'")
     return cleaned or "Sheet"
 
 
@@ -647,7 +658,9 @@ def _unique_sheet_name(name: str, taken: set) -> str:
     while candidate.casefold() in taken:
         # Keep the suffix inside Excel's 31-char ceiling.
         tail = f"_{suffix}"
-        candidate = base[: 31 - len(tail)] + tail
+        candidate = (
+            _truncate_utf16(base, _XLSX_MAX_SHEET_NAME_UTF16_UNITS - len(tail)) + tail
+        )
         suffix += 1
     taken.add(candidate.casefold())
     return candidate

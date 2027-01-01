@@ -9,6 +9,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
 )
+from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
     _ai_proxy_resolved_names,
@@ -640,7 +641,7 @@ async def test_startup_cleanup_drops_only_entries_nothing_will_reconcile():
     per-route retirements against sibling reconciles; the replay
     rewrites each deployment's own entry moments later."""
     live_plugin = {
-        "metadata": {"name": "gpustack-ai-proxy"},
+        "metadata": {"name": "gpustack-ai-proxy", "labels": dict(managed_labels)},
         "spec": {
             "defaultConfig": {
                 "providers": [
@@ -696,7 +697,7 @@ async def test_startup_cleanup_drops_only_dead_providers():
     route that no longer exists is dropped.
     """
     live_plugin = {
-        "metadata": {"name": "gpustack-ai-proxy"},
+        "metadata": {"name": "gpustack-ai-proxy", "labels": dict(managed_labels)},
         "spec": {
             "defaultConfig": {
                 "providers": [
@@ -1523,6 +1524,69 @@ def test_only_a_placeholder_that_could_name_a_policy_is_unknown(run_command, exp
     assert request_priority_target(model) == expected
 
 
+@pytest.mark.parametrize("pd", [False, True], ids=["ordinary", "pd"])
+@pytest.mark.parametrize(
+    "backend,parameters",
+    [
+        ("SGLang", ['--chat-template="it\'s"']),
+        ("vLLM", ['--chat-template="it\'s"']),
+        ("SGLang", ['--chat-template="some --schedule-low-priority-values-first"']),
+        ("SGLang", ['--chat-template="some --enable-priority-scheduling=false"']),
+        ("vLLM", ['--chat-template="some --scheduling-policy=fcfs"']),
+        ("SGLang", ["--chat-template", "it's"]),
+        ("vLLM", ["--chat-template", "it's"]),
+    ],
+)
+def test_request_priority_respects_quoted_engine_values(pd, backend, parameters):
+    roles = None
+    if pd:
+        roles = [
+            RoleSpec(name=name, backend_parameters=parameters)
+            for name in ("prefill", "decode")
+        ]
+    model = _managed(backend, roles=roles, backend_parameters=[] if pd else parameters)
+
+    assert request_priority_problems(model) == []
+    assert request_priority_target(model) == backend.lower()
+    assert request_priority_warnings(model) == []
+
+
+@pytest.mark.parametrize(
+    "backend,command,parameters,target",
+    [
+        (
+            "SGLang",
+            "--schedule-low-priority-values-first",
+            ['--chat-template="some --schedule-low-priority-values-first=false"'],
+            "vllm",
+        ),
+        (
+            "vLLM",
+            "--scheduling-policy=fcfs",
+            [
+                '--scheduling-policy priority --chat-template="some --scheduling-policy=fcfs"'
+            ],
+            "vllm",
+        ),
+        (
+            "SGLang",
+            "--enable-priority-scheduling=false",
+            [
+                "--enable-priority-scheduling",
+                '--chat-template="some --enable-priority-scheduling=false"',
+            ],
+            "sglang",
+        ),
+    ],
+)
+def test_request_priority_respects_quoted_values_after_real_flags(
+    backend, command, parameters, target
+):
+    model = _managed(backend, run_command=command, backend_parameters=parameters)
+    assert request_priority_target(model) == target
+    assert not request_priority_warnings(model)
+
+
 def test_a_pd_deployment_reads_the_seeds_of_each_of_its_engines():
     """A PD plan resolves each role with its backend version's defaults
     before the role's own parameters, and the worker starts the role with
@@ -1831,3 +1895,88 @@ def test_an_entry_shape_that_could_manufacture_a_name_is_refused(mapping):
     # change from shipping one that resolves a request to the deny sentinel.
     with pytest.raises(ValueError):
         _ai_proxy_resolved_names(mapping)
+
+
+def test_additive_diff_preserves_existing_services_across_switch_and_scale_down():
+    """Pre-route additive writes union existing owned service names onto the
+    expected rule so a .static <-> .dns switch or scale-down never strips
+    credentials while routes still target the old service."""
+    live = _spec(
+        providers=[
+            ai_proxy_model_provider_config("gpustack-model-5", ["token"]),
+            ai_proxy_model_provider_config("gpustack-model-9", ["other"]),
+        ],
+        match_rules=[
+            _service_rule("gpustack-model-5", ["model-5-1.static", "model-5-2.static"]),
+            _service_rule("gpustack-model-9", ["model-9-1.static"]),
+        ],
+    )
+    providers, rules = model_ai_proxy_plugin_spec(
+        [
+            ModelAIProxyGroup(
+                model_id=5,
+                api_tokens=["token"],
+                service_names={"model-5-1.dns"},
+            )
+        ]
+    )
+
+    additive = ai_proxy_diff_spec(
+        live.model_copy(deep=True),
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=True,
+    )
+
+    # Caller's expected rules must not be mutated by the union.
+    assert rules[0].service == ["model-5-1.dns"]
+    assert _rule_keys(additive) == [
+        (
+            "gpustack-model-5",
+            (),
+            ("model-5-1.dns", "model-5-1.static", "model-5-2.static"),
+        ),
+        ("gpustack-model-9", (), ("model-9-1.static",)),
+    ]
+
+    exact = ai_proxy_diff_spec(
+        additive.model_copy(deep=True),
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=False,
+    )
+    assert _rule_keys(exact) == [
+        ("gpustack-model-5", (), ("model-5-1.dns",)),
+        ("gpustack-model-9", (), ("model-9-1.static",)),
+    ]
+
+
+def test_additive_diff_retains_owned_rule_when_expected_is_empty():
+    """An additive pre-route pass with no expected rules keeps the deployment's
+    existing rule and provider entry until the post-route exact pass prunes them."""
+    live = _spec(
+        providers=[ai_proxy_model_provider_config("gpustack-model-5", ["token"])],
+        match_rules=[_service_rule("gpustack-model-5", ["model-5-1.static"])],
+    )
+
+    additive = ai_proxy_diff_spec(
+        live.model_copy(deep=True),
+        expected_providers=[],
+        expected_match_rules=[],
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=True,
+    )
+    assert _provider_ids(additive) == ["gpustack-model-5"]
+    assert _rule_keys(additive) == [("gpustack-model-5", (), ("model-5-1.static",))]
+
+    exact = ai_proxy_diff_spec(
+        additive.model_copy(deep=True),
+        expected_providers=[],
+        expected_match_rules=[],
+        owned_provider_ids={"gpustack-model-5"},
+        preserve_existing_services=False,
+    )
+    assert _provider_ids(exact) == []
+    assert _rule_keys(exact) == []

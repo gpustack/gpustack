@@ -428,3 +428,83 @@ async def test_cidr_update_during_dial_reconnects_with_new_cidrs(monkeypatch):
     assert stale.close_code == 1008
     stale.send.assert_not_awaited()
     assert dialed_cidrs == ["10.0.0.4/32", "10.0.0.5/32"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_client_closes_its_websocket(monkeypatch):
+    """Cancelling the client closes the active WebSocket cleanly."""
+    socket = _ClosableSocket()
+
+    async def fake_connect(*_args, **_kwargs):
+        return socket
+
+    monkeypatch.setattr(message_client, "connect", fake_connect)
+    client = message_client.MessageClient("http://127.0.0.1:1", uuid.uuid4())
+
+    task = asyncio.create_task(client.run())
+    await _until(lambda: client._websocket is socket)
+    task.cancel()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+
+    assert socket.close_code == 1000
+    assert client._websocket is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_client_bounds_a_hanging_websocket_close(monkeypatch):
+    """A half-open WebSocket whose close handshake hangs cannot stall shutdown."""
+    stuck = asyncio.Event()
+    close_called = asyncio.Event()
+
+    class _HangingCloseSocket(_OpenSocket):
+        async def close(self):
+            close_called.set()
+            await stuck.wait()
+
+    async def fake_connect(*_args, **_kwargs):
+        return _HangingCloseSocket()
+
+    monkeypatch.setattr(message_client, "connect", fake_connect)
+    monkeypatch.setattr(message_client, "CLOSE_TIMEOUT", 0.05)
+    client = message_client.MessageClient("http://127.0.0.1:1", uuid.uuid4())
+
+    task = asyncio.create_task(client.run())
+    await _until(lambda: client._websocket is not None)
+    task.cancel()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+
+    assert close_called.is_set()
+    assert client._websocket is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manager_cls", [ConnectionManager, ClientConnectionManager])
+async def test_close_all_delivers_eof_without_sending_over_dead_socket(
+    monkeypatch, manager_cls
+):
+    """Tearing down a dead tunnel delivers EOF immediately without waiting on
+    DisconnectMessage sends, and later session closes remain no-ops."""
+    from gpustack.websocket_proxy import connection_manager as cm_module
+
+    stuck = asyncio.Event()
+
+    async def never(_data):
+        await stuck.wait()
+
+    websocket = _websocket()
+    websocket.send_bytes = AsyncMock(side_effect=never)
+    manager = manager_cls(websocket)
+    session = TunnelConnection(uuid.uuid4(), websocket)
+    session.set_connected()
+    manager._connections[session.session_id] = session
+
+    monkeypatch.setattr(cm_module, "SESSION_CLOSE_TIMEOUT", 5.0)
+    reader = asyncio.create_task(session.read(timeout=5))
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(manager.close_all(), timeout=0.5)
+    assert await asyncio.wait_for(reader, timeout=0.5) == b""
+    # A subsequent close (e.g. from relay/handler finally) must not block on
+    # the dead WebSocket either.
+    await asyncio.wait_for(session.close(), timeout=0.5)
+    websocket.send_bytes.assert_not_awaited()

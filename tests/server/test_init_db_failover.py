@@ -1,9 +1,13 @@
+from unittest.mock import AsyncMock
+
 import pytest
 from sqlalchemy import event
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 from gpustack import envs
 from gpustack.server import init_db as init_db_module
+from gpustack.server import db, trace_db
 from gpustack.server.init_db import (
     READ_ONLY_SQL_TRANSACTION_SQLSTATE,
     init_db_engine,
@@ -32,6 +36,32 @@ class _AsyncpgError(Exception):
 
 async def _not_opengauss(_db_url):
     return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured,overflow,expected", [(30, 20, 4), (2, 20, 2), (0, 0, 4), (2, 0, 2)]
+)
+async def test_ingest_pool_limit_keeps_smaller_database_limits(
+    monkeypatch, caplog, configured, overflow, expected
+):
+    monkeypatch.setattr(envs, "DB_POOL_SIZE", configured)
+    monkeypatch.setattr(envs, "DB_MAX_OVERFLOW", overflow)
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    with caplog.at_level("INFO", logger=init_db_module.__name__):
+        engine = await init_db_engine(POSTGRES_URL, pool_limit=4)
+    try:
+        assert engine.pool.size() == expected
+        assert engine.pool._max_overflow == 0
+        messages = [m for m in caplog.messages if "Database pool capped" in m]
+        if (configured, overflow) != (expected, 0):
+            assert len(messages) == 1
+            assert f"pool_size={expected}, max_overflow=0" in messages[0]
+            assert POSTGRES_URL not in messages[0]
+        else:
+            assert not messages
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture
@@ -131,6 +161,26 @@ async def test_pool_recycle_can_be_disabled(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", [POSTGRES_URL, MYSQL_URL])
+async def test_only_engines_receiving_uploads_install_trace_read_hooks(
+    monkeypatch, contained_listen_events, url
+):
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    engine = await init_db_engine(url)
+    try:
+        listen_events(engine)
+        assert not event.contains(engine.sync_engine, "checkout", trace_db._checkout)
+        monkeypatch.setattr(db, "engine", engine)
+        for _ in range(2):
+            await trace_db.read_trace_db("worker_auth", AsyncMock())
+        assert event.contains(engine.sync_engine, "checkout", trace_db._checkout)
+        assert event.contains(engine.sync_engine, "invalidate", trace_db._invalidate)
+        assert event.contains(engine.sync_engine, "handle_error", trace_db._disconnect)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_listen_events_registers_the_handler_on_postgres(
     monkeypatch, contained_listen_events
 ):
@@ -158,3 +208,11 @@ async def test_listen_events_skips_the_handler_on_mysql(contained_listen_events)
         )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unpooled_engine_opens_a_connection_per_checkout(monkeypatch):
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    engine = await init_db_engine(POSTGRES_URL, pooled=False)
+
+    assert isinstance(engine.pool, NullPool)

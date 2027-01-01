@@ -6,6 +6,7 @@ from typing import Optional
 
 import yaml
 
+from gpustack import envs
 from gpustack.logging import log_export_configured
 from gpustack.config.config import Config
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
@@ -38,6 +39,10 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
         f.write(f"GATEWAY_HTTP_PORT={cfg.get_gateway_port()}\n")
         f.write(f"GATEWAY_HTTPS_PORT={cfg.tls_port}\n")
         f.write(f"GATEWAY_CONCURRENCY={cfg.gateway_concurrency}\n")
+        f.write(
+            "DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD="
+            f"{envs.GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD}\n"
+        )
         f.write(f"GPUSTACK_API_PORT={cfg.get_api_port()}\n")
         f.write(
             f"GPUSTACK_USAGE_INGEST_ENABLED={'true' if local_usage_ingest else 'false'}\n"

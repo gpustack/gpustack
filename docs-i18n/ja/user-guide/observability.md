@@ -75,14 +75,14 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` プロキシモードの Worker は、サーバーのフォワードプロキシ（既定ポート `30079`）を経由してのみアクセスできます。このプロキシは中継するすべてのリクエストを認証します。これらの Worker のメトリクスをスクレイプするには、プロキシホップの資格情報として GPUStack API キー（UI で作成し、そのままコピーします。生成されたキーは `gpustack_<access_key>_<secret_key>` の形式です）を提示するジョブを追加します：
+   `tunnel` プロキシモードの Worker は、サーバーのフォワードプロキシ（既定ポート `30079`）を経由してのみアクセスできます。このプロキシは中継するすべてのリクエストを認証します。これらの Worker のメトリクスをスクレイプするには、プロキシホップの資格情報としてクラスターの登録トークンを提示するジョブを追加します。このトークンは、UI で Worker を追加するときに表示されるコマンドに含まれています。このトークンで Worker をクラスターに参加させることもできるため、外部に漏らさないでください。UI で作成した API キーは 401 で拒否されます。既定の組み込みゲートウェイでは、このポートはサーバーコンテナ内からの接続のみを受け付けます：
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -120,9 +120,15 @@ Tempo は定期クリーンアップで保持期間を過ぎたブロックを�
 
 保持ブロックの必要容量は、1 秒あたりに取り込むトレース件数に、トレース 1 件あたりのディスク上の平均ブロックサイズ（バイト単位）と保持秒数を掛けて見積もります。計算例として、毎秒 10 リクエスト、サンプリング率 100%、サンプリングしたリクエストあたりトレース 1 件、トレース 1 件あたりのブロックサイズを 1,000 バイトと仮定します。ブロックの容量は 1 日あたり約 864 MB、7 日間で約 6.05 GB です。仮に 50% の余裕を加えると約 9.1 GB です。実際の利用を代表するワークロードで、トレース 1 件あたりのブロックサイズと WAL、コンパクション、削除待ちのブロックのピーク使用量を計測し、必要容量と余裕を決めてください。
 
-デプロイの詳細画面にある `Request Tracing` タブでは、最初に直近 24 時間を検索します。トレースの表示には、組織のオーナーロールまたはプラットフォーム管理者権限が必要です。GPUStack はデプロイのメトリクスと同じモデルの参照範囲のルールを適用します。結果をページ単位で確認するか、GPUStack や Tempo に表示される Request ID または Trace ID をそのまま貼り付けて検索できます。すべてのターゲットが同じモデルを指すルートからの 503 レスポンスは、エンジンメトリクスのないエラーとしてここに表示されます。ログのエクスポートを設定している場合は、リクエスト詳細から Request ID をコピーし、ログ基盤で検索してください。外部 Tempo を使う場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリーエンドポイントを設定します。
+デプロイの詳細画面の `Request Tracing` タブには、初回は既定で直近 24 時間に条件に一致したプラットフォームリクエストが最大 20 件表示されます。組織のオーナーとプラットフォーム管理者は、アクセス権のあるモデルのトレースを表示できます。時間範囲を指定し、インスタンス、HTTP ステータス、最小所要時間で絞り込めます。特定のリクエストを探すには、`X-GPUStack-Request-Id` の値をそのまま貼り付けます。外部 Tempo の場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリエンドポイントを設定します。
 
-既定の**プラットフォームリクエスト**では、モデルの入口ごとに 1 行を表示します。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。**ルーター呼び出し**または**エンジン呼び出し**を選ぶと、Prefill と Decode の個別の実行を含む下流の呼び出しを確認できます。プラットフォームとルーターでは HTTP ステータスで絞り込めます。HTTP 200 の受信後に切断されたストリームは、2xx と切断の両方に該当します。行を開くと、最終結果、再試行、エンジンの処理時間を確認できます。
+`GET /v2/models/{id}/request-traces/capabilities` で `tracing_enabled` と `trace_query_configured` が両方とも `true` であることを確認します。前者が偽ならトレースのエクスポートを、後者だけが偽なら Server の Tempo クエリークライアントと HTTP エンドポイント（`GPUSTACK_TRACE_QUERY_URL` または Helm の `tracing.queryURL`）を確認します。OTLP 受信先だけでは検索できません。
+
+[Enterprise のリソースプール](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces)では、`pool.queue_wait`（GPU 待ち）、`pool.drain_previous`（前のモデルの処理完了待ち）、`pool.model_switch`（次のモデルの起動）を確認します。切り替えに時間がかかる場合はインスタンスの起動ログとプールの切り替え履歴を照合します。検索が未設定でも権限があれば履歴を確認できます。
+
+**さらに読み込む**を押すと、同じ条件で 1 回検索して結果を追加します。結果はサンプルのため、リクエストが集中した時間帯は一部が表示されないことがあります。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。HTTP 200 を受信した後に切断されたストリームは、**2xx** と **切断** の両方に一致します。リクエストの詳細を開くと、最終結果、再試行、および記録された Router、Prefill、Decode の各スパンを確認できます。インスタンスへの直接呼び出しは一覧に表示されません。
+
+API `GET /v2/models/{id}/request-traces` では、`q`（プラットフォームリクエスト ID の完全一致）、`window` または `start` と `end`（Unix 秒）、`instance_id`（プラットフォームの入口インスタンス）、`http_status`、`min_duration_ms`、`page_size`（1～200）を指定できます。続きはフィルターを保ち、`window` の代わりに `next_query` の各項目を指定します。`trace_id` と `entry_span_id` の組み合わせで重複を除きます。`truncated` が真の場合、混雑した時間帯の一部が省略されたか、Tempo の検索ジョブの一部が未完了です。Tempo が検索未完了を報告し、一致する結果がない場合、API は再試行できるように HTTP 503 を返します。
 
 外部 Tempo を使用する場合、各 GPUStack 環境には専用の Tempo テナントまたは専用の Tempo インスタンスが必要です。その環境のトレースの書き込みとクエリはすべて同じテナントに転送してください。モデル ID は各 GPUStack 環境内で採番されるため、テナントを共有すると、別の環境で同じモデル ID を持つリクエストが表示されるおそれがあります。
 
@@ -132,11 +138,19 @@ Tempo は定期クリーンアップで保持期間を過ぎたブロックを�
 
 特定のデプロイのエンジンとマネージド PD Router の自動トレースを無効にするには、そのデプロイの詳細設定の環境変数に `GPUSTACK_DISABLE_ENGINE_TRACING=1` を設定し、インスタンスを再起動します。ゲートウェイと Worker のトレースは引き続きグローバル設定に従います。変数を削除すると次回の起動時に自動トレースが復元されます。
 
-管理対象エンジンは、インスタンス専用の認証情報で Worker のローカルトレースプロキシに接続します。組み込み Tempo では、Worker は認証済み Server API 経由で送信し、Server がワークロードの所属を検証します。Tempo への書き込みには相互 TLS が必要で、クライアント認証情報はプラットフォーム専用です。外部推論リクエストの入口では新しい trace ID を生成し、呼び出し元のトレースコンテキストを継承しません。
+管理対象エンジンは、インスタンス専用の認証情報で Worker のローカルトレースプロキシに接続します。組み込み Tempo を使う場合、組み込みゲートウェイと Helm Ingress は `POST /v2/traces/otlp` を専用プロセス `trace-ingest` に転送します。このプロセスはデータベースで Worker の認証情報とインスタンスの割り当てを確認し、許可されたスパンを Tempo に転送します。Higress 自身のスパンは Tempo に直接送信されます。Tempo への書き込みには相互 TLS が必要で、クライアント認証情報はプラットフォーム専用です。外部推論リクエストの入口では新しい trace ID を生成し、呼び出し元のトレースコンテキストを継承しません。
+
+受信プロセスは最大 16 件の送信を同時に処理し、データベース接続を最大 4 本使用します。受信プロセスとメイン API は、同時処理の上限に達した場合や送信処理が 4 秒を超えた場合に HTTP 503 を返します。受信プロセスでは、複数のリクエストが共有する Worker 認証情報の検索にも 2 秒の制限があります。Server API とは別に、内部受信ポート（既定は `30082`）の `GET /healthz` でプロセスの状態を確認できます。Tempo への配信は確認しません。
 
 Worker が登録時に新しい API キーを受け取った場合は、その Worker のローカルプロキシ経由でトレースを送信する稼働中のモデルインスタンスを再起動して、新しいトレース認証情報を取得してください。同じ API キーを使用する通常の Worker の再起動では、既存のトレース認証情報は引き続き有効です。
 
-外部レシーバーの認証とネットワーク分離は運用者の責任です。ワークロードコンテナーが認証入口を迂回して共有レシーバーへ直接書き込めないようにしてください。認証なしで到達できるレシーバーはテナントを分離しません。プラットフォームの認証情報と Worker のデータディレクトリーをコンテナーに公開しないでください。ホスト権限を持つコンテナーには専用の信頼できる Worker が必要です。外部レシーバーへの切り替えやトレースの無効化で組み込み Tempo は停止します。
+外部レシーバーの認証とネットワーク分離は運用者の責任です。ワークロードコンテナーが認証入口を迂回して共有レシーバーへ直接書き込めないようにしてください。認証なしで到達できるレシーバーはテナントを分離しません。プラットフォームの認証情報と Worker のデータディレクトリーをコンテナーに公開しないでください。ホスト権限を持つコンテナーには専用の信頼できる Worker が必要です。デプロイ時にトレースの直接送信先として外部レシーバーを指定するか、トレースを無効にすると、組み込み Tempo は停止します。
+
+プラットフォーム管理者は **設定 > オブザーバビリティ** でトレースとログのエクスポートを個別に有効にできます。どちらも**実験的機能**です。初回は Docker で `GPUSTACK_MANAGED_TRACE_EXPORT=true` または `GPUSTACK_MANAGED_LOG_EXPORT=true` を設定し、サーバーコンテナーを再作成します。Helm では `tracing.managedExport` または `logging.managedExport` を有効にしてサーバーのリリースをアップグレードします。管理対象のトレースでは組み込み Tempo を維持し、外部レシーバーにコピーを送信します。同じ信号に直接の送信先を指定しないでください。ログ収集には対象ログの読み取り権限が必要です。
+
+個別の Docker ワーカーからログを収集するには、そのワーカーにも `GPUSTACK_MANAGED_LOG_EXPORT=true` を設定します。接続先サーバーの URL は検証可能な証明書を使用する HTTPS にしてください。外部コレクターの認証情報はサーバーのみに設定します。ワーカー専用の Helm リリースでは独自のログ送信先を使用します。
+
+OTLP/gRPC トレースのアドレス（`host:port`）と OTLP/HTTP ログの完全な URL は個別に設定します。`Authorization` の保存には[設定の暗号化キー（自動生成または `GPUSTACK_SYSTEM_SETTINGS_KEY` で指定）](../environment-variables.md#authentication-security)が必要です。トレースには TLS、ログには HTTPS を使用してください。任意のテストでは設定を保存せずにサーバーからサンプルを 1 件送信します。成功はコレクターがサンプルを受け付けたことを示します。サーバーは保存後数秒で設定を読み込みます。エクスポートは全組織が対象です。過負荷や受信側の障害でデータが欠落する場合があるため、実際の配信状況は受信側で確認してください。
 
 ### Docker の設定 { #configure-docker }
 
@@ -145,6 +159,8 @@ Worker が登録時に新しい API キーを受け取った場合は、その W
 3. `<collector-host>` をコンテナーから到達できる名前またはアドレスに置き換えます。`docker run -e` または Compose ファイルの `environment` で変数を渡し、コンテナーを再作成します。
 
 Docker は GPUStack コンテナー内で Tempo と Alloy を実行します。Tempo は WAL とブロックを `<data_dir>/tempo` 配下に保存し、クエリーと OTLP 取り込みの両方をデフォルトでループバック（`127.0.0.1`）のみで待ち受けます。個別に実行する Docker ワーカーは、ポート `4317` を公開せずに、認証済みのサーバーのトレース取り込み API を経由してワーカーとエンジンのスパンを自動転送します。トレースファイルは、サーバーのデータボリュームのライフサイクルに従います。ブロックの保持期間を変更するには、サーバーに `GPUSTACK_BUILTIN_TEMPO_RETENTION` を設定し、コンテナーを再作成します。
+
+単一の GPUStack 環境で Docker の複数のサーバーレプリカに負荷を分散する場合は、各レプリカの `GPUSTACK_TRACE_OTLP_ENDPOINT` と `GPUSTACK_TRACE_QUERY_URL` に同じ外部 Tempo インスタンスまたはテナントのエンドポイントを設定してください。各レプリカが個別の組み込み Tempo を使うと、レプリカによってトレース一覧が異なったり、一覧に表示されたトレースの詳細を取得できなかったりする場合があります。
 
 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` を変更しても相互 TLS は無効になりません。Worker は Server API を使用し、Tempo のクライアント証明書は受け取りません。Tempo の設定準備に失敗した場合、コンテナーの起動はエラーで停止します。
 
@@ -167,7 +183,7 @@ Tempo と Alloy のイメージは `global.hub` を使用します。デフォ�
 
 チャートはサーバー Pod から独立して Tempo を実行し、デフォルトで `/var/tempo` に `emptyDir` をマウントします。Tempo Pod を置き換えると、このボリュームに保存したトレースは失われます。Pod の置き換え後もトレースを保持するには、リリースと同じ名前空間にある既存の PVC を `tracing.tempo.existingClaim` に指定します。ボリュームへの書き込みを UID またはグループ `10001` に許可してください。ブロックの保持期間を変更するには、`tracing.tempo.retention` を設定してリリースをアップグレードします。 保持期間が空または無効な場合は `168h` が使われます。
 
-Worker とエンジンは認証済み Server 取り込み API を使用します。Server と組み込み Higress は相互 TLS で Tempo に書き込み、推論コンテナーには Tempo のクライアント認証情報を渡しません。
+同じリリースの Worker は既定で Server の内部サービスの専用ポートに送信します。Ingress の URL を使うリモート Worker は、そのホストの `POST /v2/traces/otlp` に送信します。Ingress はこのパスを同じ受信プロセスに転送します。受信プロセスは Worker の認証情報と認証ポリシーを確認してから、送信の処理枠を確保します。受信ポート（既定は `30082`）は内部ネットワークにのみ公開してください。API ポートへの直接送信はメインプロセスが処理します。Server と組み込み Higress は相互 TLS で Tempo に書き込み、推論コンテナーには Tempo のクライアント認証情報を渡しません。
 
 GitOps デプロイでは、サーバーリリースの名前空間に Secret を作成し、その名前を `tracing.tempo.queryTLSSecretName` に設定します。Secret には `ca.crt`、`server.crt`、`server.key`、`client.crt`、`client.key` を含めます。サーバー証明書は `<release>-tempo.<namespace>.svc.<cluster-domain>` をカバーする必要があります。サーバー証明書とクライアント証明書の更新には同じ CA を使います。新しい Secret を作成して Helm values の名前を更新すると、Tempo とサーバーの Pod が新しい証明書で更新されます。 SDS 経由で Higress が取得できるよう、`client.crt` と `client.key` と同じ内容をそれぞれ `tls.crt` と `tls.key` にも設定してください。アップグレード後は既存のモデルインスタンスを再起動してトレース認証情報を設定してください。
 
@@ -239,7 +255,9 @@ Docker のログエクスポートでは、不正な形式の `GPUSTACK_LOG_REDA
 - **コントロールプレーンの健全性**（`GET /v2/system/health`、`inspect_system_health` ツール）：データベースプローブのレイテンシー、Event Bus サブスクライバーキューの飽和度、異常なワーカーとモデルインスタンス、およびログエクスポート・ログ検索・トレース・トレース検索の設定状態を返します。ログ検索バックエンドがなくても動作します。
 - **エクスポート済みシステムログ**（`GET /v2/system/logs`、`query_system_logs` ツール）：範囲制限付きの構造化フィルター（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress`、または `gpustack.engine`、最小重大度 `severity`（`ERROR`、`WARNING` または `INFO`）、`request_id`、`trace_id`、`worker_id`、`model_id`、`model_instance_id`、`keyword`、時間範囲は最大 24 時間・デフォルト `15m`、`limit` は最大 100）を使用して Loki からエクスポート済みログを検索します。返される診断テキスト内に認証情報が含まれる場合はマスクされます。
 
-`/v2/system/logs` と `query_system_logs` を有効にするには、GPUStack サーバーで Loki のベース URL を設定します。
+`/v2/system/logs` と `query_system_logs` で既存のログを検索するには、ログのエクスポートとは別に **設定 > オブザーバビリティ > Loki クエリ** で Loki のベース URL を指定します。任意の `Authorization` ヘッダーには HTTPS が必要で、エクスポート用の認証情報とは別に設定します。URL を変更する際はクエリ用の認証情報を再入力するか、削除してください。テストでは設定は保存されず、該当ログがなくても成功します。設定画面ではプライベートネットワークの宛先を使用できますが、ループバックアドレスとメタデータサービスのアドレスはブロックされます。
+
+デプロイ時にもクエリを設定できます。次のいずれかを指定すると、設定画面の Loki クエリグループ全体が読み取り専用になります。
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki の HTTP(S) ベース URL（例：`https://loki.example.com:3100`）。
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`：認証が必要な HTTPS Loki エンドポイント用の任意の `Authorization` ヘッダー値。
@@ -367,8 +385,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster | Info | クラスター情報（ID、名前、プロバイダー）。 |
 | gpustack:cluster_status | Gauge | クラスターの状態（state ラベル付き）。 |
 | gpustack:model | Info | モデル情報（ID、名前、ランタイム、ソース、カテゴリー）。 |
-| gpustack:model_desired_instances | Gauge | モデルインスタンスの希望数。 |
-| gpustack:model_running_instances | Gauge | 実行中のモデルインスタンス数。 |
+| gpustack:model_desired_instances | Gauge | 全ロールの目標インスタンス数の合計。停止時は 0。 |
+| gpustack:model_running_instances | Gauge | ルーターとドレイン中のインスタンスを含む実行中のインスタンス数。 |
+| gpustack:model_unready_instances | Gauge | ロールごとに算出した準備完了インスタンスの不足数の合計。 |
 | gpustack:model_instance_status | Gauge | 各モデルインスタンスの状態（state ラベル付き）。 |
 | gpustack:model_instance_restart_count | Gauge | モデルインスタンスの再起動回数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | モデルインスタンスの最終再起動時刻（Unix タイムスタンプ、秒）。 |

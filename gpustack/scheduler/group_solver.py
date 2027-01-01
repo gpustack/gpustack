@@ -315,6 +315,14 @@ async def solve_group_placement(
         )
     ceiling = names.index(enforced.layer) if enforced.layer else len(scopes) - 1
     best: Optional[GroupInfeasible] = None
+    cluster_attendants_by_role = {
+        attendant.role: attendant
+        for attendant in attendants
+        if not enforced.must or attendant.cluster_wide
+    }
+    checked_empty_attendants: Set[str] = set()
+    root_worker_ids = root.descendant_worker_ids()
+    total_role_replicas = sum(r.replicas for r in ordered_roles)
 
     # Every domain is sized by the hungriest role with nothing placed, which
     # makes it one question asked once for the whole tree rather than once per
@@ -386,6 +394,19 @@ async def solve_group_placement(
             # as short of room — a message that contradicts itself.
             if best is None or placement.available >= best.available:
                 best = placement
+            global_refusal = await _check_global_attendant_infeasible(
+                placement,
+                cluster_attendants_by_role,
+                checked_empty_attendants,
+                capacity,
+                root,
+                root_worker_ids,
+                total_role_replicas,
+                preference,
+                enforced_must=enforced.must,
+            )
+            if global_refusal is not None:
+                return global_refusal
 
         if fits:
             # This layer holds the group, so no looser one is consulted -- not
@@ -872,6 +893,109 @@ async def _fit_in_domain(
     return first
 
 
+_ATTENDANT_PROBE_CHUNK = 32
+
+
+async def _check_global_attendant_infeasible(
+    placement: GroupInfeasible,
+    cluster_attendants_by_role: Dict[str, RoleDemand],
+    checked_empty_attendants: Set[str],
+    capacity: CapacityFn,
+    root: TopologyNode,
+    root_worker_ids: Sequence[int],
+    total_role_replicas: int,
+    preference: Optional[Dict[int, int]],
+    *,
+    enforced_must: bool,
+) -> Optional[GroupInfeasible]:
+    """Short-circuit when a cluster-wide attendant cannot fit even on an empty cluster."""
+    role = placement.role
+    if (
+        role is None
+        or placement.available != total_role_replicas
+        or role in checked_empty_attendants
+    ):
+        return None
+    attendant = cluster_attendants_by_role.get(role)
+    if attendant is None:
+        return None
+    checked_empty_attendants.add(role)
+    empty_slots = await capacity(role, root_worker_ids, ())
+    if _share_out(empty_slots, attendant.replicas, (), preference) is not None:
+        return None
+    unmeasured = len([w for w in root_worker_ids if w not in empty_slots])
+    prefix = (
+        "The group's accelerator-bearing members fit, but nothing"
+        if total_role_replicas
+        else "Nothing"
+    )
+    return GroupInfeasible(
+        reason=(
+            f"{prefix} in this cluster has room for the {role!r} role"
+            + (
+                "."
+                if not unmeasured
+                else f", and capacity could not be measured on "
+                f"{unmeasured} of {len(root_worker_ids)} workers."
+            )
+        ),
+        layer=root.layer if not enforced_must else placement.layer,
+        best_path=root.path() if not enforced_must else placement.best_path,
+        role=role,
+        needed=total_role_replicas,
+        available=total_role_replicas,
+        unmeasured=unmeasured,
+    )
+
+
+async def _fit_attendant_in_workers(
+    capacity: CapacityFn,
+    attendant: RoleDemand,
+    where: Sequence[int],
+    domain_worker_ids: Sequence[int],
+    placed: Sequence[object],
+    preference: Optional[Dict[int, int]],
+    *,
+    scoped_to_domain: bool,
+) -> Tuple[Optional[List[Tuple[int, int]]], Dict[int, int]]:
+    """Find a feasible attendant share, probing cluster-wide pools in chunks so
+    large fleets stop once enough slots are confirmed instead of scanning every
+    worker on every candidate domain."""
+    if scoped_to_domain or len(where) <= _ATTENDANT_PROBE_CHUNK:
+        slots = await capacity(attendant.role, where, placed)
+        return _share_out(slots, attendant.replicas, placed, preference), slots
+
+    # Check preferred (warm) workers and non-domain workers first (matching
+    # `_share_out`'s preference for hosts with fewer already-placed members),
+    # then domain workers, scanning in small chunks until enough slots fit.
+    domain_set = set(domain_worker_ids)
+    prioritized: List[int] = []
+    seen: Set[int] = set()
+    if preference:
+        for wid in where:
+            if wid in preference and wid not in seen:
+                seen.add(wid)
+                prioritized.append(wid)
+    for wid in where:
+        if wid not in domain_set and wid not in seen:
+            seen.add(wid)
+            prioritized.append(wid)
+    for wid in where:
+        if wid not in seen:
+            seen.add(wid)
+            prioritized.append(wid)
+
+    accumulated: Dict[int, int] = {}
+    for start in range(0, len(prioritized), _ATTENDANT_PROBE_CHUNK):
+        chunk = prioritized[start : start + _ATTENDANT_PROBE_CHUNK]
+        chunk_slots = await capacity(attendant.role, chunk, placed)
+        accumulated.update(chunk_slots)
+        share = _share_out(accumulated, attendant.replicas, placed, preference)
+        if share is not None:
+            return share, accumulated
+    return None, accumulated
+
+
 async def _fit_roles_in_domain(
     domain: TopologyNode,
     layer: str,
@@ -953,8 +1077,15 @@ async def _fit_roles_in_domain(
             if scoped_to_domain
             else list(attendant_worker_ids or cluster_worker_ids)
         )
-        slots = await capacity(attendant.role, where, placed)
-        share = _share_out(slots, attendant.replicas, placed, preference)
+        share, slots = await _fit_attendant_in_workers(
+            capacity,
+            attendant,
+            where,
+            worker_ids,
+            placed,
+            preference,
+            scoped_to_domain=scoped_to_domain,
+        )
         if share is None:
             unmeasured = len([w for w in where if w not in slots])
             scope = (

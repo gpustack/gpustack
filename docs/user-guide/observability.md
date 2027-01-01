@@ -75,14 +75,14 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents a GPUStack API key (create one in the UI and copy it unchanged — a generated key looks like `gpustack_<access_key>_<secret_key>`) as the credential for the proxy hop:
+   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents the registration token of a cluster as the credential for the proxy hop. The command that the UI shows when you add a worker contains it. Keep it secret, because it also allows workers to join the cluster. API keys created in the UI are refused with 401. With the embedded gateway, which is the default, this port only accepts connections from inside the server container:
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -120,9 +120,15 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
-The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. A 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+In deployment details, `Request Tracing` shows up to 20 matching platform requests from the last 24 hours initially. Organization owners and platform administrators can view traces for models they can access. Set a time range and filter by instance, HTTP status or minimum request duration. To locate a specific request, paste its exact `X-GPUStack-Request-Id`. For external Tempo, configure `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
 
-The default **Platform requests** scope shows one row per model entry. A fallback can appear under both models. Choose **Router calls** or **Engine calls** to inspect individual downstream calls, including separate prefill and decode executions. HTTP status filters apply to platform and Router requests. A stream that disconnects after receiving HTTP 200 can match both **2xx** and **Disconnected**. Open the row to check the final outcome, retries and engine timings.
+Check `GET /v2/models/{id}/request-traces/capabilities`. Both `tracing_enabled` and `trace_query_configured` must be `true`. If the first is false, check trace export. If only the second is false, check the Server's Tempo query client and HTTP endpoint (`GPUSTACK_TRACE_QUERY_URL` or Helm `tracing.queryURL`). An OTLP receiver alone cannot answer queries.
+
+For [Enterprise resource pools](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces), check `pool.queue_wait` (waiting for a GPU), `pool.drain_previous` (previous requests finishing) and `pool.model_switch` (starting the next model). If switching dominates, compare instance startup logs with the pool's switch history. Without trace queries, authorized users can still inspect that history.
+
+Select **Load more** to append results using the same filters. Each click makes one search. Results are samples and may omit requests, especially during bursts. A fallback can appear under both models. A stream that disconnects after HTTP 200 can match both **2xx** and **Disconnected**. Open a request to inspect its final outcome, retries and available Router, Prefill and Decode spans. Calls made directly to an instance do not appear in the list.
+
+The API `GET /v2/models/{id}/request-traces` accepts `q` (exact platform request ID), `window` or `start` and `end` (Unix seconds), `instance_id` (platform entry instance), `http_status`, `min_duration_ms` and `page_size` (1–200). When present, pass the fields in `next_query` with the same filters instead of `window`. Deduplicate by `trace_id` and `entry_span_id` as batches can overlap. A true `truncated` flag indicates partial results, either because the search skipped a busy interval or because Tempo did not finish all search jobs. If Tempo reports an incomplete search with no matches, the API returns HTTP 503 so callers can retry.
 
 When using external Tempo, give each GPUStack installation its own Tempo instance or tenant. If multiple installations use one Tempo cluster, configure their ingest and query endpoints to select the tenant assigned to each installation. Model IDs are local to GPUStack, so sharing a tenant can expose requests from another installation with the same model ID.
 
@@ -132,11 +138,19 @@ For standard vLLM and SGLang launches, GPUStack automatically configures enabled
 
 To skip automatic tracing for one deployment’s engines and managed PD Router, set `GPUSTACK_DISABLE_ENGINE_TRACING=1` under **Advanced Options → Environment Variables** on the deployment and restart its instances. Gateway and Worker tracing still follow the global settings. Remove the variable to restore automatic engine tracing on the next launch.
 
-Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With built-in Tempo, Workers forward through the authenticated Server API, which checks workload ownership. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With bundled Tempo, the embedded gateway and the Helm Ingress route `POST /v2/traces/otlp` to the dedicated `trace-ingest` process. It checks Worker credentials and instance assignments in the database, then forwards accepted spans to Tempo. Higress exports its own spans directly to Tempo. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+
+The receiver accepts up to 16 simultaneous uploads and uses at most four database connections. Both the receiver and the main API return HTTP 503 when all upload slots are busy or the four-second upload deadline expires. The receiver also limits its shared Worker credential lookup to two seconds. Monitor `GET /healthz` on the internal receiver port (default `30082`) separately from the Server API. This checks the receiver process, not delivery to Tempo.
 
 If a Worker receives a new API key during registration, restart the running model instances that export traces through that Worker's local proxy so they receive fresh trace credentials. Ordinary Worker restarts with the same API key keep the existing trace credentials valid.
 
-External receiver authentication and network isolation are the operator's responsibility. Prevent workload containers from writing directly to a shared receiver; a reachable unauthenticated receiver does not provide tenant isolation. Keep platform credentials and the Worker data directory inaccessible to workload containers. Host-privileged containers require separate trusted Workers. Switching to an external receiver or disabling tracing stops built-in Tempo.
+External receiver authentication and network isolation are the operator's responsibility. Prevent workload containers from writing directly to a shared receiver; a reachable unauthenticated receiver does not provide tenant isolation. Keep platform credentials and the Worker data directory inaccessible to workload containers. Host-privileged containers require separate trusted Workers. Configuring a direct external trace receiver at deployment or disabling tracing stops built-in Tempo.
+
+Platform administrators can enable **experimental** trace and log export independently in **Settings > Observability**. First, enable collection for the signal you need. For Docker, set `GPUSTACK_MANAGED_TRACE_EXPORT=true` or `GPUSTACK_MANAGED_LOG_EXPORT=true` and recreate the Server container. For Helm, upgrade the Server release with `tracing.managedExport` or `logging.managedExport` enabled. Managed tracing keeps built-in Tempo and sends a copy to the external receiver. Leave the direct destination for that signal unset. Log collection requires access to the log sources.
+
+For logs from a separate Docker Worker, also set `GPUSTACK_MANAGED_LOG_EXPORT=true` on that Worker. Its Server URL must use HTTPS with a verifiable certificate. Leave the external collector credential on the Server. A Worker-only Helm release keeps its own log destination.
+
+Set the OTLP/gRPC trace address (`host:port`) and full OTLP/HTTP log URL independently. Saving `Authorization` requires TLS for traces, HTTPS for logs and a [Settings encryption key (automatic or `GPUSTACK_SYSTEM_SETTINGS_KEY`)](../environment-variables.md#authentication-security). The optional test sends one sample from the Server without saving. Success means the Collector accepted the sample. The Server loads saved changes within a few seconds. Export covers all organizations. Overload or a receiver outage can cause gaps, so check actual delivery at the receiver.
 
 ### Configure Docker
 
@@ -145,6 +159,8 @@ External receiver authentication and network isolation are the operator's respon
 3. Replace `<collector-host>` with a name or address reachable from those containers. Pass the variables with `docker run -e` or under `environment` in your Compose file, then recreate the containers.
 
 Docker runs Tempo and Alloy inside the GPUStack container. Tempo stores its WAL and blocks under `<data_dir>/tempo` and listens on loopback (`127.0.0.1`) by default for both queries and OTLP ingest. Separate Docker Workers automatically forward local Worker and engine spans to the Server's authenticated trace ingest API without exposing port `4317`. Trace files follow the lifecycle of the Server data volume. To change block retention, set `GPUSTACK_BUILTIN_TEMPO_RETENTION` on the Server and recreate its container.
+
+If you load-balance multiple Docker Server replicas within one GPUStack installation, configure `GPUSTACK_TRACE_OTLP_ENDPOINT` and `GPUSTACK_TRACE_QUERY_URL` on each replica to use the same external Tempo instance or tenant. With separate local Tempo stores, replicas can return different trace lists or show entries whose details they cannot retrieve.
 
 Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TLS. Workers use the Server API instead of receiving Tempo client certificates. If Tempo configuration cannot be prepared, container startup fails with an error.
 
@@ -167,7 +183,7 @@ The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For 
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
-Workers and engines use the authenticated Server ingest API. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
+Workers in the same release use the dedicated port on the internal Server service by default. Remote Workers using the Ingress URL upload to `POST /v2/traces/otlp` on that host. The Ingress routes this path to the same receiver, which checks Worker credentials and authentication policies before reserving an upload slot. Keep the receiver port (default `30082`) internal. Clients connecting to the API port directly still use the main process. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
 
 For GitOps deployments, create a Secret in the Server release's namespace and set `tracing.tempo.queryTLSSecretName` to its name. Include `ca.crt`, `server.crt`, `server.key`, `client.crt`, and `client.key`. The server certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`. Use the same CA when renewing the server and client certificates. Create a new Secret and update its name in the Helm values to roll the Tempo and Server Pods with the renewed certificates. Also include `tls.crt` and `tls.key` containing the same client certificate and key as `client.crt` and `client.key`; Higress obtains these through SDS. Restart existing model instances after upgrading to provision their trace credentials.
 
@@ -239,7 +255,9 @@ Platform administrators can inspect control-plane health and query exported Loki
 - **Control-plane health** (`GET /v2/system/health`, `inspect_system_health` tool): Returns database probe latency, Event Bus subscriber queue saturation, unhealthy workers and model instances, and whether log export, log querying, tracing, and trace querying are configured. Works without a log query backend.
 - **Exported system logs** (`GET /v2/system/logs`, `query_system_logs` tool): Queries exported logs from Loki with bounded structured filters (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress`, or `gpustack.engine`; minimum `severity` (`ERROR`, `WARNING` or `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; time window up to 24 hours, default `15m`; `limit` up to 100). Credentials found in returned diagnostic text are redacted.
 
-To enable `/v2/system/logs` and `query_system_logs`, configure the Loki base URL on the GPUStack Server:
+To search existing logs with `/v2/system/logs` or `query_system_logs`, configure **Settings > Observability > Loki query** separately from log export. Enter the Loki base URL. The optional `Authorization` header requires HTTPS and is independent of the export credential. When changing the URL, replace or clear the query credential. A test runs without saving and can succeed with no matches. Settings accepts private network destinations but blocks loopback and metadata addresses.
+
+You can also configure queries at deployment. Setting any of these options makes the entire Loki query group read-only in Settings.
 
 - `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) base URL (for example `https://loki.example.com:3100`).
 - `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Optional `Authorization` header value for authenticated HTTPS Loki endpoints.
@@ -367,8 +385,9 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:cluster                            | Info  | Cluster information (ID, name, provider).                     |
 | gpustack:cluster_status                     | Gauge | Cluster status (with state label).                            |
 | gpustack:model                              | Info  | Model information (ID, name, runtime, source, category).      |
-| gpustack:model_desired_instances            | Gauge | Desired number of model instances.                            |
-| gpustack:model_running_instances            | Gauge | Number of running model instances.                            |
+| gpustack:model_desired_instances            | Gauge | Target instance count across all roles, zero when stopped.    |
+| gpustack:model_running_instances            | Gauge | Running instances, including routers and draining instances.  |
+| gpustack:model_unready_instances            | Gauge | Sum of positive shortfalls in ready instances per role.       |
 | gpustack:model_instance_status              | Gauge | Status of each model instance (with state label).             |
 | gpustack:model_instance_restart_count       | Gauge | Model instance restart count.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Model instance latest restart time as Unix timestamp seconds. |

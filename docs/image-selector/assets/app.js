@@ -20,7 +20,7 @@ const CONFIG = {
         },
         {
             comment: 'k8s',
-            names: ['gpustack/gpustack-operator', 'gpustack/ssh-server', 'gpustack/llm-router'],
+            names: ['gpustack/gpustack-operator', 'gpustack/ssh-server', 'gpustack/llm-router', 'gpustack/model-transfer'],
             prefixes: ['gpustack/mirrored-'],
             excludedPrefixes: ['gpustack/mirrored-higress-']
         }

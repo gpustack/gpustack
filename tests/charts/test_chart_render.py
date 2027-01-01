@@ -27,6 +27,10 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_tracing_envoyfilter,
 )
 
+# An empty list would make every private address internal to Envoy.
+NO_INTERNAL_ADDRESSES = {
+    "cidr_ranges": [{"address_prefix": "192.0.2.1", "prefix_len": 32}]
+}
 HELM = shutil.which("helm")
 SAFE_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -217,7 +221,14 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
         assert env.get("GPUSTACK_DISABLE_TRACING") == (
             "true" if trace_mode == "disabled" else None
         )
+        if kind == "DaemonSet":
+            assert env.get("GPUSTACK_WORKER_TRACE_INGEST_PORT") == (
+                "30082" if trace_mode == "builtin" else None
+            )
+    _check_trace_ingest_routes(docs, 30082 if trace_mode == "builtin" else None)
     server = container_env(docs, "StatefulSet", "gpustack-server")
+    assert "gpustack-alloy" not in names(docs, "Service")
+    assert "gpustack-managed-alloy" not in names(docs, "ConfigMap")
     assert (
         server.get("GPUSTACK_TRACE_QUERY_URL")
         == {
@@ -251,8 +262,412 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
             "ROUTE_CONFIGURATION",
         ]
         hcm = patches[0]["patch"]["value"]["typed_config"]
-        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert hcm["internal_address_config"] == NO_INTERNAL_ADDRESSES
         assert "tracing" not in hcm
+
+
+def _check_trace_ingest_routes(docs, port):
+    expected = [port] if port else []
+    ingress = next(
+        d
+        for d in docs
+        if d["kind"] == "Ingress" and d["metadata"]["name"] == "gpustack"
+    )
+    paths = ingress["spec"]["rules"][0]["http"]["paths"]
+    assert paths[-1]["path"] == "/"
+    assert [
+        (p["backend"]["service"]["name"], p["backend"]["service"]["port"]["number"])
+        for p in paths
+        if p["path"] == "/v2/traces/otlp" and p["pathType"] == "Exact"
+    ] == [("gpustack-server-cluster-ip", value) for value in expected]
+    for name in ("gpustack-server", "gpustack-server-cluster-ip"):
+        service = next(
+            d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name
+        )
+        assert [
+            p["port"] for p in service["spec"]["ports"] if p["name"] == "trace-http"
+        ] == expected
+
+
+def test_trace_receiver_accepts_null_server_environment():
+    docs = render("--set", "server.environmentConfig=null")
+    _check_trace_ingest_routes(docs, 30082)
+
+
+def test_trace_receiver_override_preserves_an_explicit_worker_server_url():
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.serverURL=https://control.example",
+        "--set-string",
+        "server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT=31337",
+    )
+    _check_trace_ingest_routes(docs, 31337)
+    worker = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert worker["GPUSTACK_SERVER_URL"] == "https://control.example"
+    assert "GPUSTACK_WORKER_TRACE_INGEST_PORT" not in worker
+
+
+def _chart_resource(docs, kind, name):
+    return next(
+        doc for doc in docs if doc["kind"] == kind and doc["metadata"]["name"] == name
+    )
+
+
+@pytest.mark.parametrize("traces, logs", [(True, False), (False, True), (True, True)])
+def test_managed_alloy_uses_only_selected_signals(traces, logs, tmp_path):
+    docs = render(
+        "--namespace",
+        "inference",
+        "--set",
+        "worker.enabled=true,clusterDomain=tenant.test,server.replicas=2,"
+        f"tracing.managedExport={str(traces).lower()},logging.managedExport={str(logs).lower()}",
+    )
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")["spec"]
+    pod = server["template"]["spec"]
+    main, sidecar = pod["containers"]
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert server["replicas"] == 2
+    assert ("GPUSTACK_MANAGED_TRACE_EXPORT" in env) is traces
+    assert ("GPUSTACK_MANAGED_LOG_EXPORT" in env) is logs
+    assert "GPUSTACK_LOG_OTLP_ENDPOINT" not in env
+    worker = _chart_resource(docs, "DaemonSet", "gpustack-worker")["spec"]["template"]
+    worker_env = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert ("GPUSTACK_MANAGED_LOG_EXPORT" in worker_env) is logs
+    assert ("GPUSTACK_LOG_POD_RELEASE" in worker_env) is logs
+    assert ("gpustack.ai/log-release" in worker["metadata"]["labels"]) is logs
+    for private in (
+        "GPUSTACK_MANAGED_TRACE_EXPORT",
+        "GPUSTACK_LOG_OTLP",
+        "GPUSTACK_TRACE_OTLP",
+        "GPUSTACK_SYSTEM_SETTINGS_KEY",
+        "managed-token",
+        "alloy-tls",
+        "alloy-logs-tls",
+    ):
+        assert private not in str(worker)
+    _check_managed_token(pod, main, sidecar, tmp_path)
+    volumes = {v["name"]: v for v in pod["volumes"]}
+
+    host = "gpustack-alloy.inference.svc.tenant.test"
+    service = _chart_resource(docs, "Service", "gpustack-alloy")["spec"]
+    assert service["selector"] == server["selector"]["matchLabels"]
+    ports = {p["port"] for p in service["ports"]}
+    assert ports == (({4317, 4318} if traces else set()) | ({4319} if logs else set()))
+    config = _chart_resource(docs, "ConfigMap", "gpustack-managed-alloy")["data"][
+        "managed.alloy"
+    ]
+    assert config.count("client_ca_file") == len(ports)
+    assert 'endpoint = "http://127.0.0.1:19318"' in config
+    assert ("/v1/traces" in config) is traces
+    assert ("/v1/logs" in config) is logs
+    assert "auth = otelcol.auth.bearer.bridge.handler" in config
+    assert "is_secret = true" in config and "nonsensitive" not in config
+    assert 'compression = "none"' in config and config.count("enabled = false") == 2
+    assert ('otelcol.receiver.otlp "traces"' in config) is traces
+    assert ('otelcol.receiver.otlp "logs"' in config) is logs
+    assert (
+        env["GPUSTACK_TRACE_QUERY_URL"]
+        == "https://gpustack-tempo.inference.svc.tenant.test:3200"
+    )
+    assert env["GPUSTACK_TRACE_QUERY_TLS_DIR"] == "/etc/gpustack/tempo-query-tls"
+    if traces:
+        assert env["GPUSTACK_TRACE_OTLP_ENDPOINT"] == f"{host}:4317"
+        assert env["GPUSTACK_TRACE_INGEST_URL"] == f"https://{host}:4318/v1/traces"
+        assert env["GPUSTACK_TRACE_OTLP_TLS_DIR"] == "/etc/gpustack/alloy-tls"
+        assert (
+            'endpoint = "https://gpustack-tempo.inference.svc.tenant.test:4318"'
+            in config
+        )
+        assert (
+            "otelcol.exporter.otlphttp.tempo.input, otelcol.exporter.otlphttp.bridge.input"
+            in config
+        )
+        envoy = _chart_resource(docs, "EnvoyFilter", "gpustack-otel-tracing")
+        cluster = envoy["spec"]["configPatches"][0]["patch"]["value"]
+        tls = cluster["transport_socket"]["typed_config"]
+        assert tls["sni"] == host
+        assert "kubernetes://gpustack-alloy-tls-cacert" in str(tls)
+        assert "gpustack-tempo-query-tls" not in str(tls)
+        assert {i["key"] for i in volumes["alloy-tls"]["secret"]["items"]} == {
+            "ca.crt",
+            "client.crt",
+            "client.key",
+        }
+    assert ("gpustack-alloy" in names(docs, "Role")) is logs
+    assert ("gpustack-alloy" in names(docs, "Deployment")) is logs
+    if logs:
+        _check_managed_log_reader(docs, host)
+
+
+def _check_managed_token(pod, main, sidecar, tmp_path):
+    assert sidecar["name"] == "managed-alloy"
+    assert "--server.http.listen-addr=127.0.0.1:12345" in sidecar["args"]
+    assert not sidecar.get("env") and not sidecar.get("envFrom")
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["managed-token"]["emptyDir"]["medium"] == "Memory"
+    for container in main, sidecar:
+        mount = next(
+            v for v in container["volumeMounts"] if v["name"] == "managed-token"
+        )
+        assert mount["readOnly"]
+    (init,) = pod["initContainers"]
+    assert init["name"] == "managed-token"
+    assert (
+        init["securityContext"]["runAsUser"] == sidecar["securityContext"]["runAsUser"]
+    )
+    # The actual init script must write one private, newline-free token per Pod.
+    target = tmp_path / "managed-token"
+    script = init["args"][0].replace("/run/gpustack/logging/managed-token", str(target))
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, check=True
+    )
+    assert not result.stdout and not result.stderr
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert (
+        len(target.read_bytes()) >= 32
+        and target.read_text().strip() == target.read_text()
+    )
+
+
+def _check_managed_log_reader(docs, host):
+    reader = _chart_resource(docs, "Deployment", "gpustack-alloy")["spec"]
+    assert reader["replicas"] == 1 and reader["strategy"]["type"] == "Recreate"
+    assert "managed-token" not in str(reader)
+    assert "gpustack-alloy-logs-tls" in str(reader)
+    assert "gpustack-alloy-tls" not in str(reader)
+    log_env = container_env(docs, "Deployment", "gpustack-alloy")
+    assert log_env["GPUSTACK_LOG_OTLP_ENDPOINT"] == f"https://{host}:4319/v1/logs"
+    assert log_env["GPUSTACK_MANAGED_LOG_EXPORT"] == "true"
+    assert "GPUSTACK_LOG_HIGRESS_SELECTOR" in log_env
+    assert "GPUSTACK_LOG_OTLP_AUTHORIZATION" not in log_env
+    pipeline = _chart_resource(docs, "ConfigMap", "gpustack-alloy")["data"]
+    assert (
+        'managed = sys.env("GPUSTACK_MANAGED_LOG_EXPORT") == "true"'
+        in pipeline["kubernetes.alloy"]
+    )
+    common = pipeline["common.alloy"]
+    assert common.count("logs = [otelcol.processor.transform.redact.input]") == 3
+    assert common.count("logs = [otelcol.exporter.otlphttp.logs.input]") == 1
+    assert common.count("enabled = !argument.managed.value") == 2
+    assert "auth = argument.auth.value" in common
+    assert "headers = argument.headers.value" in common
+
+
+def test_managed_alloy_separate_tls_identity_and_reuse(tmp_path, monkeypatch):
+    from base64 import b64decode
+    from cryptography import x509
+
+    args = (
+        "--namespace",
+        "inference",
+        "--set",
+        "tracing.managedExport=true,logging.managedExport=true,tracing.tempo.queryTLSSecretName=old-tempo",
+    )
+    docs = render(*args)
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+    assert "old-tempo" in str(server)
+    trace = _chart_resource(docs, "Secret", "gpustack-alloy-tls")
+    logs = _chart_resource(docs, "Secret", "gpustack-alloy-logs-tls")
+    assert logs["data"]["ca.crt"] != trace["data"]["ca.crt"]
+    for secret in trace, logs:
+        data = secret["data"]
+        cert = x509.load_pem_x509_certificate(b64decode(data["server.crt"]))
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        assert san.value.get_values_for_type(x509.DNSName) == [
+            "gpustack-alloy.inference.svc.cluster.local"
+        ]
+    assert trace["data"]["tls.crt"] == trace["data"]["client.crt"]
+    assert trace["data"]["tls.key"] == trace["data"]["client.key"]
+
+    chart = shutil.copytree(CHART, tmp_path / "chart")
+    monkeypatch.setattr(sys.modules[__name__], "CHART", str(chart))
+    template = chart / "templates" / "alloy.yaml"
+    lookup = 'lookup "v1" "Secret" $.Release.Namespace $name'
+    template.write_text(
+        template.read_text().replace(lookup, "get $.Values.existing $name")
+    )
+    existing = {s["metadata"]["name"]: s for s in (trace, logs)}
+    fixture = tmp_path / "existing.yaml"
+    fixture.write_text(yaml.safe_dump({"existing": existing}))
+    reused = render(*args, "-f", str(fixture))
+    for name, original in existing.items():
+        assert _chart_resource(reused, "Secret", name)["data"] == original["data"]
+    assert "Rotate" in render_error(
+        *args, "-f", str(fixture), "--set", "clusterDomain=other.net"
+    )
+    del logs["data"]["client.key"]
+    fixture.write_text(yaml.safe_dump({"existing": existing}))
+    assert "requires client.key" in render_error(*args, "-f", str(fixture))
+
+
+@pytest.mark.parametrize(
+    "option, server, worker",
+    [
+        ("", None, "false"),
+        (",debug=true", "true", "true"),
+        (",debug=false", "false", "false"),
+        (",server.environmentConfig.GPUSTACK_DEBUG=true", "true", "false"),
+        (",worker.environmentConfig.GPUSTACK_DEBUG=true", None, "true"),
+    ],
+)
+def test_debug_is_optional_on_server_and_defaults_off_on_worker(option, server, worker):
+    docs = render("--set", f"worker.enabled=true,tracing.enabled=false{option}")
+    server_data = _chart_resource(docs, "ConfigMap", "server-config")["data"]
+    worker_data = _chart_resource(docs, "ConfigMap", "worker-config")["data"]
+    if server is None:
+        assert "GPUSTACK_DEBUG" not in server_data
+    else:
+        assert server_data["GPUSTACK_DEBUG"] == server
+    assert worker_data["GPUSTACK_DEBUG"] == worker
+
+
+def test_debug_environment_overrides_render_one_key_per_component():
+    # A YAML loader silently discards duplicate keys, so check the manifests.
+    output = subprocess.check_output(
+        [
+            HELM,
+            "template",
+            "gpustack",
+            CHART,
+            *BASE,
+            "--show-only",
+            "templates/server-config.yaml",
+            "--show-only",
+            "templates/worker-config.yaml",
+            "--set",
+            "worker.enabled=true,tracing.enabled=false,debug=true,"
+            "server.environmentConfig.GPUSTACK_DEBUG=false,"
+            "worker.environmentConfig.GPUSTACK_DEBUG=false",
+        ],
+        text=True,
+        timeout=300,
+    )
+    assert output.count("GPUSTACK_DEBUG:") == 2
+    assert output.count('GPUSTACK_DEBUG: "false"') == 2
+
+
+def test_settings_freeze_and_unfreeze_roll_server_pods():
+    key = "GPUSTACK_SYSTEM_SETTINGS_READ_ONLY"
+    checksums = []
+    for value in (None, "true", "false"):
+        options = "tracing.enabled=false"
+        if value:
+            options += f",server.environmentConfig.{key}={value}"
+        docs = render("--set", options)
+        config = _chart_resource(docs, "ConfigMap", "server-config")
+        assert config["data"].get(key) == value
+        server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+        pod = server["spec"]["template"]
+        checksums.append(pod["metadata"]["annotations"]["checksum/server-config"])
+
+    assert len(set(checksums)) == 3
+
+
+def test_settings_registry_and_ingress_url_remain_deployment_inputs():
+    docs = render(
+        "--set",
+        "tracing.enabled=false,global.hub=mirror.example.com,"
+        "server.ingress.hostname=gpustack.example.com",
+    )
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert env["GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY"] == "mirror.example.com"
+    data = _chart_resource(docs, "ConfigMap", "server-config")["data"]
+    assert data["GPUSTACK_SERVER_EXTERNAL_URL"] == "http://gpustack.example.com"
+
+
+def test_settings_key_secret_is_server_only():
+    docs = render(
+        "--set",
+        "worker.enabled=true,server.usageIngest.enabled=true,"
+        "server.externalDatabaseURL=postgresql://db/gpu,server.settingsKeySecretName=offline-key,"
+        "logging.managedExport=true,tracing.enabled=false,server.environmentConfig.GPUSTACK_RUN_DIR=/opt/runtime",
+    )
+    server = _chart_resource(docs, "StatefulSet", "gpustack-server")
+    main, sidecar = server["spec"]["template"]["spec"]["containers"]
+    key = "GPUSTACK_SYSTEM_SETTINGS_KEY"
+    assert next(e for e in main["env"] if e["name"] == key) == {
+        "name": key,
+        "valueFrom": {"secretKeyRef": {"name": "offline-key", "key": key}},
+    }
+    assert "/opt/runtime/logging/managed-token" in str(main)
+    assert "offline-key" not in str(sidecar)
+    assert "gpustack-usage-ingest" in names(docs, "Deployment")
+    assert "gpustack-tempo" not in names(docs, "Deployment")
+    for doc in docs:
+        if doc is not server:
+            assert "offline-key" not in str(doc) and key not in str(doc)
+
+
+@pytest.mark.parametrize("field", ["server", "worker"])
+def test_settings_key_cannot_be_written_to_a_configmap(field):
+    error = render_error(
+        "--set-string",
+        f"{field}.environmentConfig.GPUSTACK_SYSTEM_SETTINGS_KEY=never-print-this",
+    )
+    assert "server.settingsKeySecretName" in error and "never-print-this" not in error
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        (
+            "logging.managedExport=true,logging.endpoint=https://logs/v1/logs",
+            "logging.managedExport",
+        ),
+        (
+            "logging.managedExport=true,logging.caSecret.name=direct",
+            "logging.managedExport",
+        ),
+        (
+            "logging.managedExport=true,logging.authorizationSecret.name=direct",
+            "logging.managedExport",
+        ),
+        ("logging.managedExport=true,logging.redactPatterns={a*}", "must not match"),
+        ("tracing.managedExport=true,tracing.enabled=false", "built-in Tempo"),
+        (
+            "server.environmentConfig.GPUSTACK_MANAGED_LOG_EXPORT=true",
+            "environmentConfig",
+        ),
+        ("tracing.managedExport=true,tracing.endpoint=external:4317", "built-in Tempo"),
+        (
+            "tracing.managedExport=true,tracing.advertiseEndpoint=external:4317",
+            "built-in Tempo",
+        ),
+        (
+            "tracing.managedExport=true,higress-core.global.enableIstioAPI=false",
+            "enableIstioAPI",
+        ),
+        (
+            "tracing.managedExport=true,server.environmentConfig.GPUSTACK_TRACE_OTLP_ENDPOINT=direct:4317",
+            "environmentConfig",
+        ),
+    ],
+)
+def test_managed_export_rejects_conflicting_sources(options, reason):
+    assert reason in render_error("--set", options)
+
+
+@pytest.mark.parametrize("signal", ["logging", "tracing"])
+def test_managed_export_needs_server_and_boolean(signal):
+    assert "requires server.enabled" in render_error(
+        *WORKER_ONLY, *SERVER_AND_TOKEN, "--set", f"{signal}.managedExport=true"
+    )
+    assert "must be a boolean" in render_error(
+        "--set-string", f"{signal}.managedExport=false"
+    )
+
+
+def test_managed_and_direct_can_select_different_signals():
+    docs = render("--set", "logging.managedExport=true,tracing.endpoint=direct:4317")
+    env = container_env(docs, "StatefulSet", "gpustack-server")
+    assert env["GPUSTACK_TRACE_OTLP_ENDPOINT"] == "direct:4317"
+    assert "gpustack-alloy-tls" not in names(docs, "Secret")
+    docs = render(
+        "--set", "tracing.managedExport=true,logging.endpoint=https://direct/v1/logs"
+    )
+    env = container_env(docs, "Deployment", "gpustack-alloy")
+    assert env["GPUSTACK_LOG_OTLP_ENDPOINT"] == "https://direct/v1/logs"
+    assert "gpustack-alloy-logs-tls" not in names(docs, "Secret")
 
 
 @pytest.mark.parametrize("replicas", [1, 2])
@@ -1123,6 +1538,24 @@ class TestServerAndWorker:
         assert f"docker.io/gpustack/gpustack-operator:{__operator_version__}" in images
         assert "docker.io/gpustack/mirrored-kueue:v0.18.11" in images
 
+    def test_workers_can_read_the_node_memory_cgroups(self):
+        (worker,) = [
+            doc["spec"]["template"]["spec"]
+            for doc in render("--set", "worker.enabled=true")
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        ]
+        volumes = {volume["name"]: volume for volume in worker["volumes"]}
+        mounts = {
+            mount["name"]: mount for mount in worker["containers"][0]["volumeMounts"]
+        }
+        assert volumes["host-cgroup"]["hostPath"] == {
+            "path": "/sys/fs/cgroup",
+            "type": "Directory",
+        }
+        assert mounts["host-cgroup"]["mountPath"] == "/run/gpustack/host-cgroup"
+        assert mounts["host-cgroup"]["readOnly"] is True
+
     def test_workers_address_the_in_release_server(self):
         docs = render("--set", "worker.enabled=true")
         env = container_env(docs, "DaemonSet", "gpustack-worker")
@@ -1505,28 +1938,64 @@ class TestImagePullSecret:
 
 
 @pytest.mark.parametrize(
-    "override,nvidia,mthreads,denglin",
+    "override,nvidia,mthreads,denglin,ascend",
     [
-        (None, "nvidia", "mthreads", "dlrt"),
-        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
+        (None, "nvidia", "mthreads", "dlrt", "ascend"),
+        (
+            "global.manufacturers.nvidia.runtimeName=runc",
+            "runc",
+            "mthreads",
+            "dlrt",
+            "ascend",
+        ),
         (
             "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
             "nvidia",
             "mt",
             "dlrt",
+            "ascend",
         ),
-        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
-        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
-        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.denglin.runtimeName=dl",
+            "nvidia",
+            "mthreads",
+            "dl",
+            "ascend",
+        ),
+        (
+            "global.manufacturers.nvidia.runtimeName=",
+            None,
+            "mthreads",
+            "dlrt",
+            "ascend",
+        ),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt", "ascend"),
         (
             "global.manufacturers.nvidia.runtimeInjectsDriver=false",
             None,
             "mthreads",
             "dlrt",
+            "ascend",
+        ),
+        (
+            "global.manufacturers.ascend.runtimeInjectsDriver=false",
+            "nvidia",
+            "mthreads",
+            "dlrt",
+            None,
+        ),
+        (
+            "global.manufacturers.ascend.runtimeName=hpu",
+            "nvidia",
+            "mthreads",
+            "dlrt",
+            "hpu",
         ),
     ],
 )
-def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+def test_worker_runtime_classes_match_operator(
+    override, nvidia, mthreads, denglin, ascend
+):
     overrides = ["--set", override] if override else []
     docs = render(
         "--set",
@@ -1547,10 +2016,17 @@ def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, dengl
         ("nvidia", nvidia),
         ("mthreads", mthreads),
         ("denglin", denglin),
+        ("ascend", ascend),
     ):
         pod = pods[f"gpustack-worker-{vendor}"]
         if expected is None:
-            assert vendor not in classes
+            # A row that does not justify a RuntimeClass has none created.
+            # Ascend is the exception: its runtimeInjectsDevices field still
+            # creates the class, the worker only does not name it.
+            if vendor == "ascend":
+                assert "ascend" in classes
+            else:
+                assert vendor not in classes
             assert "runtimeClassName" not in pod
             continue
         runtime = pod["runtimeClassName"]
@@ -1558,8 +2034,6 @@ def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, dengl
         assert classes[runtime] == expected
     assert "runtimeClassName" not in pods["gpustack-worker"]
     assert "runtimeClassName" not in pods["gpustack-worker-amd"]
-    assert "ascend" in classes
-    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
 
 
 class TestWorkerEnvironment:
@@ -1595,6 +2069,51 @@ class TestWorkerEnvironment:
         }
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
+
+    def test_the_ascend_worker_selects_device_zero_for_runtime_injection(self):
+        # The Ascend container runtime injects the driver and the 950
+        # generation's UB user-space libraries (liburma) only into a pod that
+        # names its devices, and it accepts integers and a-b ranges only:
+        # "all" aborts container creation. One id activates detection of
+        # every NPU because DCMI enumerates through the manager device, so
+        # the worker asks for device 0 instead of every device node.
+        #
+        # Mirrored deployment fills every env name this pod carries into the
+        # model pods it deploys; a device-selection variable would pin a
+        # class-carrying model pod to device 0 instead of the scheduler's
+        # allocation. The pod env replaces the image's ignore list, so it
+        # restates the MIG declarations the image filters: envFrom can carry
+        # them onto any vendor's worker, and a replaced list would let them
+        # mirror again.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={nvidia,ascend}",
+        )
+        daemonsets = {
+            doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "DaemonSet"
+        }
+        vendor = daemonsets["gpustack-worker-ascend"]["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        env = {entry["name"]: entry.get("value") for entry in vendor["env"]}
+        assert env.get("ASCEND_VISIBLE_DEVICES") == "0"
+        assert env.get(
+            "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS"
+        ) == (
+            "ASCEND_VISIBLE_DEVICES;"
+            "NVIDIA_MIG_CONFIG_DEVICES;"
+            "NVIDIA_MIG_MONITOR_DEVICES"
+        )
+        for name in ("gpustack-worker", "gpustack-worker-nvidia"):
+            container = daemonsets[name]["spec"]["template"]["spec"]["containers"][0]
+            names = {entry["name"] for entry in container["env"]}
+            assert "ASCEND_VISIBLE_DEVICES" not in names
+            assert (
+                "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_ENVIRONMENTS"
+                not in names
+            )
 
     def test_the_denglin_worker_runs_under_the_dlrt_class(self):
         # Denglin's container runtime handler is registered as the dlrt class,
@@ -1977,6 +2496,167 @@ class TestGuards:
             ), f"{name} covers the nodes it serves and must not be confined"
 
 
+class TestWatchIsolation:
+    ENABLE = "gateway.watchIsolation.enabled=true"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            (),
+            (*WORKER_ONLY, *SERVER_AND_TOKEN, "--set", ENABLE),
+        ],
+    )
+    def test_no_watch_resources_by_default_or_without_server(self, args):
+        docs = render(*args)
+        assert "gpustack-watch" not in names(docs, "Ingress")
+        assert "gpustack-watch-disable-ai-wasm" not in names(docs, "EnvoyFilter")
+
+    @pytest.mark.parametrize(
+        "setting,message",
+        [
+            ("higress-core.enabled=false", "bundled Higress"),
+            ("higress-core.global.enableIstioAPI=false", "global.enableIstioAPI"),
+        ],
+    )
+    def test_requires_bundled_gateway_with_istio_api(self, setting, message):
+        error = render_error("--set", f"{self.ENABLE},{setting}")
+        assert message in error
+
+    def test_rejects_truthy_string_false(self):
+        error = render_error("--set-string", "gateway.watchIsolation.enabled=false")
+        assert "gateway.watchIsolation.enabled must be a boolean" in error
+
+    @pytest.mark.parametrize(
+        ("override", "expect_watch"),
+        [
+            ("gateway=null", False),
+            ("server.ingress=null", True),
+            ("server.ingress.tls=null", True),
+        ],
+    )
+    def test_null_sections_fall_to_their_defaults(self, override, expect_watch):
+        # A section overridden to null must read as its documented default,
+        # not fail the render on a nil pointer.
+        docs = render("--set", self.ENABLE, "--set", override)
+        watch = [
+            d
+            for d in docs
+            if d["kind"] == "Ingress" and d["metadata"]["name"] == "gpustack-watch"
+        ]
+        assert bool(watch) is expect_watch
+        if expect_watch:
+            (rule,) = watch[0]["spec"]["rules"]
+            assert "host" not in rule
+            assert "tls" not in watch[0]["spec"]
+            assert watch[0]["metadata"].get("annotations", {}) == {
+                "higress.io/match-method": "GET",
+                "higress.io/exact-match-query-watch": "true",
+            }
+
+    def test_a_null_higress_core_is_reported_as_a_missing_bundled_gateway(self):
+        error = render_error("--set", f"{self.ENABLE},higress-core=null")
+        assert "requires the bundled Higress gateway" in error
+        assert "nil pointer" not in error
+
+    @pytest.fixture
+    def resources(self):
+        docs = render(
+            "--namespace",
+            "inference",
+            "--set",
+            f"{self.ENABLE},server.apiPort=31081",
+            "--set",
+            "gateway.ingressClassname=edge,higress-core.global.ingressClass=edge",
+            "--set",
+            "higress-core.gateway.name=edge,higress-core.gateway.labels.app=custom",
+            "--set",
+            "server.ingress.hostname=api.example.org",
+            "--set",
+            "server.ingress.tls.minProtocolVersion=TLSv1.2",
+            "--set",
+            "server.ingress.tls.cert=dGVzdA==,server.ingress.tls.key=dGVzdA==",
+        )
+        return {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+    def test_watch_ingress_matches_only_exact_watch_requests(self, resources):
+        anchor = resources["Ingress", "gpustack"]
+        watch = resources["Ingress", "gpustack-watch"]
+        assert watch["metadata"]["namespace"] == "inference"
+        assert anchor["metadata"]["annotations"] == {
+            "higress.io/tls-min-protocol-version": "TLSv1.2"
+        }
+        assert watch["metadata"]["annotations"] == {
+            **anchor["metadata"]["annotations"],
+            "higress.io/match-method": "GET",
+            "higress.io/exact-match-query-watch": "true",
+        }
+        assert watch["spec"]["ingressClassName"] == "edge"
+        assert watch["spec"]["tls"] == anchor["spec"]["tls"]
+        (rule,) = watch["spec"]["rules"]
+        assert rule["host"] == "api.example.org"
+        # The anchor also carries the trace-ingest path when the builtin Tempo
+        # is on; the watch routes shadow its root path only.
+        root = next(
+            path
+            for path in anchor["spec"]["rules"][0]["http"]["paths"]
+            if path["path"] == "/"
+        )
+        assert root["path"] == "/" and root["pathType"] == "Prefix"
+        assert root["backend"]["service"] == {
+            "name": "gpustack-server-cluster-ip",
+            "port": {"number": 31081},
+        }
+        paths = rule["http"]["paths"]
+        assert len(paths) == 6
+        assert {p["path"] for p in paths} == {
+            "/v2/models",
+            "/v2/model-instances",
+            "/v2/model-files",
+            "/v2/inference-backends",
+            "/v2/benchmarks",
+            "/v2/cache-service-instances",
+        }
+        assert all(
+            p["pathType"] == "Exact" and p["backend"] == root["backend"] for p in paths
+        )
+
+    def test_only_watch_routes_skip_inference_filters(self, resources):
+        envoy = resources["EnvoyFilter", "gpustack-watch-disable-ai-wasm"]
+        assert envoy["metadata"]["namespace"] == "inference"
+        gateway = resources["Deployment", "edge"]
+        assert (
+            envoy["spec"]["workloadSelector"]["labels"]
+            == gateway["spec"]["selector"]["matchLabels"]
+        )
+        (patch,) = envoy["spec"]["configPatches"]
+        assert patch["applyTo"] == "HTTP_ROUTE"
+        assert patch["match"] == {
+            "context": "GATEWAY",
+            "routeConfiguration": {"vhost": {"route": {"name": "gpustack-watch"}}},
+        }
+        # An exact allowlist keeps auth, header sanitation and third-party filters active.
+        plugins = (
+            "ai-proxy",
+            "ai-statistics",
+            "model-router",
+            "token-usage",
+            "model-mapper",
+            "lb-session-affinity",
+            "lb-least-load",
+            "lb-decision-service",
+            "lb",
+            "set-model-pre-route",
+        )
+        assert patch["patch"]["operation"] == "MERGE"
+        assert patch["patch"]["value"]["typed_per_filter_config"] == {
+            f"extensions.istio.io/wasmplugin/inference.gpustack-{plugin}": {
+                "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig",
+                "disabled": True,
+            }
+            for plugin in plugins
+        }
+
+
 class TestGatewayTLSVersions:
     """The chart's Ingress is the anchor the whole gateway's TLS floor comes from.
 
@@ -2079,6 +2759,30 @@ class TestWorkerOperatorSettingsAccess:
     cluster proxy, so it must be able to read and patch ``gpustack.ai``
     Settings."""
 
+    def test_worker_can_evict_the_pods_it_creates(self):
+        """Without this, a replica that autoscaling removes could not leave."""
+        roles = [
+            d
+            for d in render("--set", "worker.enabled=true")
+            if d["kind"] in ("Role", "ClusterRole")
+        ]
+        # An aggregated ClusterRole takes its rules from other roles and lists none.
+        (evicts,) = [
+            role
+            for role in roles
+            if any(
+                "pods/eviction" in rule.get("resources", [])
+                for rule in role.get("rules") or []
+            )
+        ]
+        verbs = {
+            resource: set(rule["verbs"])
+            for rule in evicts["rules"]
+            for resource in rule.get("resources", [])
+        }
+        assert verbs["pods/eviction"] == {"create"}
+        assert "create" in verbs["pods"]
+
     def test_worker_can_read_and_patch_settings(self):
         docs = render("--set", "worker.enabled=true")
         role = next(
@@ -2101,3 +2805,33 @@ class TestWorkerOperatorSettingsAccess:
             and d["roleRef"]["name"] == role["metadata"]["name"]
         )
         assert binding["subjects"][0]["name"] == "gpustack-worker"
+
+
+class TestGatewayUpstreamConcurrencyThreshold:
+    """Bundled Higress Pilot exports DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD so
+    large worker fleets (5 persistent watches per worker) do not exhaust the
+    10,000 upstream circuit-breaker default at 2,000 workers."""
+
+    def _pilot_threshold(self, docs: list[dict]) -> str:
+        controller = next(
+            d
+            for d in docs
+            if d["kind"] == "Deployment"
+            and d["metadata"]["name"].endswith("higress-controller")
+        )
+        pilot = next(
+            c
+            for c in controller["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "discovery"
+        )
+        env = {e["name"]: e.get("value") for e in pilot.get("env") or []}
+        return env["DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD"]
+
+    def test_defaults_to_100000(self):
+        assert self._pilot_threshold(render()) == "100000"
+
+    def test_operator_override_propagates(self):
+        docs = render(
+            "--set", "higress-core.global.defaultUpstreamConcurrencyThreshold=250000"
+        )
+        assert self._pilot_threshold(docs) == "250000"

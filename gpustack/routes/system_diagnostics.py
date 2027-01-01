@@ -11,10 +11,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.exceptions import BadRequestException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    ConflictException,
+    ServiceUnavailableException,
+)
 from gpustack.api.tenant import require_platform_admin
 from gpustack.config.config import get_global_config
 from gpustack.logging import log_export_configured
+from gpustack.observability import managed_export
 from gpustack.observability.log_query import (
     SystemLogQuery,
     SystemLogResponse,
@@ -25,6 +30,7 @@ from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import event_bus
 from gpustack.server.deps import SessionDep
+from gpustack.server.settings.observability import resolve_log_query
 
 router = APIRouter(dependencies=[Depends(require_platform_admin)])
 _UNHEALTHY_LIMIT = 20
@@ -230,10 +236,16 @@ async def get_system_health(session: SessionDep) -> SystemHealthSnapshot:
     latency_ms = (perf_counter() - started) * 1000
 
     workers = instances = None
+    query_configured = bool(cfg.get_log_query_url())
     if error is None:
         try:
             workers = await _worker_health(session)
             instances = await _instance_health(session)
+            query_configured = bool(
+                (await resolve_log_query(session, cfg)).get_log_query_url()
+            )
+        except (ConflictException, ServiceUnavailableException):
+            query_configured = False
         except _DATABASE_ERRORS:
             error = "Database health reads failed"
     return SystemHealthSnapshot(
@@ -242,9 +254,15 @@ async def get_system_health(session: SessionDep) -> SystemHealthSnapshot:
         workers=workers,
         model_instances=instances,
         logging=LoggingHealth(
-            log_level=logging.getLevelName(logging.getLogger().getEffectiveLevel()),
-            log_export_enabled=log_export_configured(cfg),
-            log_query_configured=bool(cfg.get_log_query_url()),
+            log_level=logging.getLevelName(
+                logging.getLogger("gpustack").getEffectiveLevel()
+            ),
+            log_export_enabled=(
+                managed_export.is_log_forwarding(cfg)
+                if cfg.managed_log_export
+                else log_export_configured(cfg)
+            ),
+            log_query_configured=query_configured,
         ),
         tracing=TracingHealth(
             tracing_enabled=bool(cfg.effective_trace_otlp_endpoint),
@@ -256,9 +274,13 @@ async def get_system_health(session: SessionDep) -> SystemHealthSnapshot:
 @router.get("/logs")
 async def get_system_logs(
     filters: Annotated[SystemLogQuery, Query()],
+    session: SessionDep,
 ) -> SystemLogResponse:
     """Read exported logs with fixed filters, reporting unavailable sources in-band."""
+    cfg = get_global_config()
+    snapshot = await resolve_log_query(session, cfg)
+    await session.rollback()
     try:
-        return await query_system_logs(get_global_config(), filters)
+        return await query_system_logs(snapshot, filters, online=snapshot is not cfg)
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from None

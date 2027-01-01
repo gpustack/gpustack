@@ -839,9 +839,17 @@ def test_invalid_launch_fails_before_publication(profile, tmp_path, override):
 
 
 @pytest.mark.parametrize(
-    "card,name", [("k100_ai", "K100_AI"), ("bw", "BW-100"), ("z100", "Z100")]
+    "expected,name",
+    [
+        (["k100_ai"], "K100_AI"),
+        (["bw"], "BW"),
+        (["bw", "bw100"], "BW-100"),
+        (["bw", "bw1000"], "BW1000"),
+        (["bw", "bw1100"], "BW1100"),
+        (["z100"], "Z100"),
+    ],
 )
-def test_hygon_names_only_match_their_own_profile(card, name):
+def test_hygon_names_only_match_their_own_profile(expected, name):
     hw = importer.load_hardware()
     gpu = SimpleNamespace(vendor="hygon", name=name)
     assert [
@@ -850,7 +858,7 @@ def test_hygon_names_only_match_their_own_profile(card, name):
         if service.gpu_matches(
             RecipeHardware(**importer.hardware_entry(hw, key, 1)), gpu
         )
-    ] == [card]
+    ] == expected
 
 
 def standalone_data(profile, source="huggingface"):

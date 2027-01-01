@@ -452,11 +452,11 @@ async def test_instance_score_chain_with_real_scorers():
             return_value=mock_async_session,
         ),
         patch(
-            "gpustack.policies.scorers.status_scorer.Worker.all",
+            "gpustack.policies.scorers.status_scorer.Worker.all_by_ids",
             new=AsyncMock(return_value=[worker1, worker2]),
         ),
         patch(
-            "gpustack.policies.scorers.placement_scorer.Worker.all",
+            "gpustack.policies.scorers.placement_scorer.Worker.all_by_ids",
             new=AsyncMock(return_value=[worker1, worker2]),
         ),
     ):

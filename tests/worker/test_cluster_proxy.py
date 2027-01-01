@@ -224,3 +224,19 @@ def test_plain_paths_pass_the_worker_guard():
 
 def test_gateway_hop_header_is_not_forwarded_to_kubernetes():
     assert "x-gpustack-gateway-hop" in cluster_proxy._REQUEST_HEADER_SKIP
+    assert "x-api-key" in cluster_proxy._REQUEST_HEADER_SKIP
+    filtered = cluster_proxy.filter_proxy_request_headers(
+        {
+            "Authorization": "Bearer worker-token",
+            "Cookie": "gpustack_session=jwt",
+            "X-API-Key": "gpustack_secret",
+            "X-GPUStack-Auth-Token": "gateway-token",
+            "X-GPUStack-Gateway-Hop": "hop-marker",
+            "Connection": "X-Hop-Header",
+            "X-Hop-Header": "drop",
+            "Accept": "application/json",
+        },
+        extra_excluded=cluster_proxy._REQUEST_HEADER_SKIP,
+        strip_internal_prefix=True,
+    )
+    assert filtered == {"Accept": "application/json"}

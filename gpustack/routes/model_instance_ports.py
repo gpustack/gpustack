@@ -26,7 +26,7 @@ from gpustack.schemas.port_reservations import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.server.deps import SessionDep, TenantContextDep
-from gpustack.server.worker_request import request_to_worker
+from gpustack.server.worker_request import get_worker_http_clients, request_to_worker
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
 logger = logging.getLogger(__name__)
@@ -73,13 +73,14 @@ async def _call(
     headers = {"Content-Type": "application/json"}
     if token is not None:
         headers["X-Claim-Token"] = str(token)
+    proxy_client, no_proxy_client = get_worker_http_clients(request.app.state)
     try:
         response, body = await request_to_worker(
             worker=worker,
             method=method,
             path=f"port-reservations/{instance_id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
+            proxy_client=proxy_client,
+            no_proxy_client=no_proxy_client,
             data=claim.model_dump_json().encode() if claim else None,
             headers=headers,
             timeout=aiohttp.ClientTimeout(total=15, sock_connect=5),
@@ -91,7 +92,7 @@ async def _call(
         ) from exc
     if method == "DELETE" and response.status == 404:
         return None
-    if response.status >= 400:
+    if not (200 <= response.status < 300):
         raise ServiceUnavailableException(
             message=f"Worker {worker.id} rejected port coordination ({response.status})",
         )

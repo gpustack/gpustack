@@ -354,12 +354,22 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
+@pytest.mark.parametrize("entrypoint_only", [False, True])
+def test_command_tp_drives_mp_rendezvous_and_env(
+    worker_id, monkeypatch, entrypoint_only
+):
     from gpustack.worker.backends.base import InferenceServer
 
     server = _vllm_server("mp", worker_id)
-    server._model.run_command = "{{model_path}} --tensor-parallel-size={{TP}} --pp 1"
-    server._model.env = {"TP": "2"}
+    if entrypoint_only:
+        version = server.inference_backend.version_configs.root["nightly"]
+        version.entrypoint = "vllm serve --tensor-parallel-size=2"
+        version.run_command = None
+    else:
+        server._model.run_command = (
+            "{{model_path}} --tensor-parallel-size={{TP}} --pp 1"
+        )
+        server._model.env = {"TP": "2"}
     server._worker.id = worker_id
     server._get_configured_image = MagicMock(return_value="test/vllm")
     server._get_serving_port = MagicMock(return_value=40000)
@@ -369,15 +379,17 @@ def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
     server._set_cache_env = MagicMock()
     monkeypatch.setattr(InferenceServer, "_get_configured_env", lambda self: {})
 
+    master_port = str(server._model_instance.ports[2])
     server._start()
     launch = server._create_workload.call_args.kwargs
-    argv = launch["command_args"]
+    argv = launch["command"] + launch["command_args"]
     assert "--tensor-parallel-size=2" in argv
     assert "--tensor-parallel-size" not in argv
     assert "--data-parallel-size" not in argv
     assert "--data-parallel-rpc-port" not in argv
     assert _argument_value(argv, "--nnodes") == "2"
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert _argument_value(argv, "--master-port") == master_port
     assert ("--headless" in argv) is (worker_id == 2)
     assert "VLLM_DP_MASTER_PORT" not in launch["env"]
     assert "VLLM_PORT" not in launch["env"]
@@ -390,6 +402,8 @@ def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
         ("--pp 4", [], (None, 4)),
         ("--tensor_parallel_size 2", ["--pp=2"], (2, 2)),
         ("--tp 2", ["--tensor-parallel-size=4"], (4, None)),
+        ("-pcp=4", [], (None, None)),
+        ("-pcp=4", ["--prefill-context-parallel-size=1"], (4, None)),
         ("--served-model-name='model --tp 2'", [], (4, None)),
     ],
 )
@@ -609,11 +623,16 @@ def test_command_cannot_enable_dp_without_its_reserved_ports(reserved):
     assert "--tensor-parallel-size" not in argv
 
 
-@pytest.mark.parametrize("command", ["--dp=2", "--data_parallel_size {{DP}}"])
+@pytest.mark.parametrize("command", ["--dp=2", "--data_parallel_size {{DP}}", None])
 def test_ray_rejects_command_dp_without_a_reserved_rpc_port(command):
     server = _vllm_server("ray", 1)
     server._model.backend_parameters = ["--distributed-executor-backend=ray"]
-    server._model.run_command = "{{model_path}} --tp=1 " + command
+    if command:
+        server._model.run_command = "{{model_path}} --tp=1 " + command
+    else:
+        version = server.inference_backend.version_configs.root["nightly"]
+        version.entrypoint = "vllm serve -dp=2"
+        version.run_command = None
     server._model.env = {"DP": "2"}
     mi = server._model_instance
     mi.ports = [40000, 40004]
@@ -622,7 +641,10 @@ def test_ray_rejects_command_dp_without_a_reserved_rpc_port(command):
         ValueError, match="RPC port.*literal integer in backend_parameters"
     ):
         server._build_command_args(
-            mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+            mi.port,
+            True,
+            entrypoint=server._get_configured_entrypoint(),
+            deployment_metadata=mi.get_deployment_metadata(1),
         )
 
 
@@ -648,6 +670,28 @@ def test_ray_dp_uses_effective_parallelism(command, parameter, ports, rpc_port):
     assert _argument_value(argv, "--data-parallel-backend") == (
         "ray" if rpc_port else None
     )
+
+
+@pytest.mark.parametrize("executor", ["mp", "ray"])
+def test_entrypoint_prefill_parallelism_uses_both_workers(executor):
+    server = _vllm_server(executor, 1)
+    server._model.backend_parameters = [f"--distributed-executor-backend={executor}"]
+    version = server.inference_backend.version_configs.root["nightly"]
+    version.entrypoint = "vllm serve -pcp=2"
+    version.run_command = None
+    mi = server._model_instance
+    argv, _ = server._build_command_args(
+        mi.port,
+        True,
+        entrypoint=server._get_configured_entrypoint(),
+        deployment_metadata=mi.get_deployment_metadata(1),
+    )
+    assert "--pipeline-parallel-size" not in argv
+    if executor == "mp":
+        assert _argument_value(argv, "--tensor-parallel-size") == "1"
+        assert _argument_value(argv, "--nnodes") == "2"
+    else:
+        assert "--tensor-parallel-size" not in argv
 
 
 def test_single_node_ray_command_dp_needs_no_cross_worker_port():
@@ -1025,6 +1069,7 @@ def test_nested_mp_uses_leader_dp_address(worker_id):
     assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
     assert _argument_value(argv, "--nnodes") == "4"
     assert _argument_value(argv, "--master-addr") == mi.worker_ip
+    assert _argument_value(argv, "--master-port") == str(mi.ports[2])
     assert _argument_value(argv, "--data-parallel-address") == mi.worker_ip
     assert _argument_value(argv, "--data-parallel-rpc-port") == str(mi.ports[1])
 

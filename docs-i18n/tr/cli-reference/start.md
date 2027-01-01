@@ -49,8 +49,9 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` değer | `docker.io`                            | GPUStack'in sistem ve çıkarım imajlarını çekeceği varsayılan konteyner kayıt deposu.<br/>GPUStack'e ait tüm iş imajlarını `gpustack` ad alanında tutun; çok seviyeli bir ad alanı gerekiyorsa `gpustack` son seviye olarak kalmalıdır, örneğin `awesome.com/amazing-group/amazing-subgroup/gpustack`. Ardından bu bayrağı (veya sunucu/worker yapılandırma anahtarı `system_default_container_registry` ya da `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` ortam değişkenini) üst yola, örneğin `awesome.com/amazing-group/amazing-subgroup` değerine ayarlayın.<br/>Varsayılan GPUStack worker, runner ve runtime imajlarını başka bir ad alanına taşımak için sunucu/worker yapılandırma anahtarı `container_namespace` değerini ayarlayın. `--image-repo` ve `--benchmark-image-repo` seçeneklerini belirli depoları geçersiz kılmak için kullanın. |
 | `--container-namespace` değer               | (boş)                                | GPUStack çalışan, çalıştırıcı, çalışma zamanı, kıyaslama ve önbellek hizmeti imajları için varsayılan ad alanı. `container_namespace` yapılandırma anahtarı veya `GPUSTACK_CONTAINER_NAMESPACE` ortam değişkeniyle de ayarlanabilir. |
 | `--image-repo` değer                        | `gpustack/gpustack`                    | GPUStack konteyneri için varsayılan imaj deposunu geçersiz kılar. Değere etiket eklemeyin; GPUStack sürüm etiketini otomatik olarak ekler.<br/>`gpustack/gpustack:<tag>` imajı `gpustack` ad alanı dışındaysa, örneğin `awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`, önce üst ad alanını içeren kayıt deposunu `--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup` ile belirtin. Ardından bu bayrağı (veya sunucu/worker yapılandırma anahtarı `image_repo` ya da `GPUSTACK_IMAGE_REPO` ortam değişkenini) `gpustack-ai/gpustack` olarak ayarlayın. |
-| `--gateway-mode` değer                      | `auto`                                 | Ağ geçidinin çalışma modu. Seçenekler: embedded, in-cluster, external, disabled veya auto (varsayılan). |
+| `--gateway-mode` değer                      | `auto`                                 | Ağ geçidinin çalışma modu. Seçenekler: embedded, incluster, external, disabled veya auto (varsayılan). |
 | `--gateway-kubeconfig` değer                | (boş)                                | Ağ geçidi için kubeconfig dosyasının yolu. Yalnızca external gateway-mode için kullanılır. |
+| `--gateway-upstream-server-address` değer            | (boş)                                | Harici ağ geçidinin `gpustack` upstream’i ve soğuk başlatma giriş upstream’leri için GPUStack sunucularına erişirken kullandığı, virgülle ayrılmış `host:port` adresleri (ör. `10.0.0.10:8080,10.0.0.11:8080`). Ya IP adresleri ya da aynı portu paylaşan tam DNS adları (ör. `lb.internal:8080`) kullanın. Belirtilmezse varsayılan değer `<advertise-address>:<api-port>` olur. `--gateway-mode=external` ile birden fazla sunucu çalıştırıldığında zorunludur. |
 | `--gateway-namespace` değer                 | `higress-system`                       | Ağ geçidi bileşeninin dağıtıldığı ad alanı. |
 | `--trusted-proxy-cidrs` değer               | (empty)                                | Ağ geçidinin önünde dağıtılan proxy'lerin CIDR ağları (birden çok ağ için bayrağı yineleyin). İstemci IP çözümlemesi `X-Forwarded-For` listesini bu proxy'ler üzerinden sağdan sola tarar; ayarlanmadığında yalnızca ağ geçidinin kendi gözlemlediği adres kullanılır, böylece istemcinin gönderdiği yönlendirme başlıkları kaynak adresi taklit edemez. Yalnızca öndeki proxy `X-Forwarded-For` başlığını kendisi ekliyorsa alt ağı belirtin. |
 | `--service-discovery-name` değer            | (boş)                                | DNS'teki servis keşfi servisinin adı. Yalnızca servis keşfi kullanılan Kubernetes dağıtımlarında geçerlidir. |
@@ -58,6 +59,12 @@ gpustack start [OPTIONS]
 | `--disable-tracing`                         | `False`                              | GPUStack tarafından yönetilen iz dışa aktarımını ve gömülü Tempo'yu devre dışı bırakır. |
 | `--trace-otlp-endpoint` değer               | (boş)                                | İzleri harici bir alıcıya aktarmak için OTLP/gRPC `host:port` adresi. Ayarlandığında gömülü Tempo'yu geçersiz kılar. |
 | `--log-otlp-endpoint` değer                 | (boş)                                | Yapılandırılmış günlük toplama ve dışa aktarmayı etkinleştirmek için tam OTLP/HTTP günlük URL'si (ör. `http://<collector-host>:4318/v1/logs`). |
+
+!!! note "Harici Higress Ağ Geçidi"
+
+    - İki GPUStack örneği aynı harici Higress ağ geçidini paylaşmamalıdır. `gpustack-upstreams` yolları ad alanına göre izole edilse de `McpBridge`, model giriş adları ve `WasmPlugin` CR kaynakları ağ geçidi genelinde ortaktır.
+    - Higress `EnvoyFilter` CRD'sini kurun ve GPUStack'e ağ geçidi ad alanındaki `EnvoyFilter` kaynaklarını yönetme izni verin. GPUStack, ağ geçidi rotalarını ve eklentilerini yayımlamadan önce dahili başlık filtresini doğrular.
+    - `gpustack-internal-headers` `EnvoyFilter` kaynağı ağ geçidi dinleyicisinin tamamına uygulanır; bu nedenle GPUStack ile aynı harici Higress ağ geçidini paylaşan diğer rotalar özel IP isteklerinden `x-envoy-internal` başlığını artık almaz.
 
 ### Sunucu seçenekleri { #server-options }
 
@@ -71,6 +78,7 @@ gpustack start [OPTIONS]
 | `--database-port` değer                          | `5432`                                           | Yerleşik PostgresSQL veritabanının portu. |
 | `--metrics-port` değer                           | `10161`                                          | Sunucu metriklerinin yayımlanacağı port. |
 | `--disable-metrics`                              | `False`                                          | Sunucu metriklerini devre dışı bırakır. |
+| `--trace-ingest-port` değer                      | `30082`                                          | Kimliği doğrulanmış Worker'lardan izleri alan trace-ingest işleminin dahili HTTP portu. |
 | `--usage-ingest-port` değer                       | `30081`                                          | Ağ geçidi kullanım alma servisinin bağlandığı port. |
 | `--usage-ingest-address` değer                    | (boş)                                            | Alma servisi bu ana makinenin dışında çalıştığında ağ geçidinin kullanım raporlarını gönderdiği `host:port` (örneğin Kubernetes'te bir Service). Belirtilmezse gömülü ağ geçidi için loopback servisi, aksi halde API sunucusu kullanılır. |
 | `--disable-usage-ingest`                         | `False`                                          | Ağ geçidi kullanım raporlarını ayrı bir alma servisi yerine API sunucusunda işler. |
@@ -94,7 +102,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | Çapraz kaynak isteklerinde çerezlere ve kimlik bilgilerine izin verir. |
 | `--allow-origins` değer                          | `["*"]`                                          | Çapraz kaynak isteklerinde izin verilen kaynaklar. Birden çok kaynak için bayrağı tekrarlayın. Örnek: `--allow-origins https://example.com --allow-origins https://api.example.com` |
 | `--allow-methods` değer                          | `["GET", "POST"]`                                | Çapraz kaynak isteklerinde izin verilen HTTP yöntemleri. Birden çok yöntem için bayrağı tekrarlayın. Örnek: `--allow-methods GET --allow-methods POST` |
-| `--allow-headers` değer                          | `["Authorization", "Content-Type", "X-API-Key"]` | Çapraz kaynak isteklerinde izin verilen HTTP istek başlıkları. Birden çok başlık için bayrağı tekrarlayın. Örnek: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
+| `--allow-headers` değer                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | Çapraz kaynak isteklerinde izin verilen HTTP istek başlıkları. Birden çok başlık için bayrağı tekrarlayın. Örnek: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
 | `--oidc-issuer` değer                            | (boş)                                          | OpenID Connect veren kuruluş URL'si. |
 | `--oidc-client-id` değer                         | (boş)                                          | OpenID Connect istemci kimliği. |
 | `--oidc-client-secret` değer                     | (boş)                                          | OpenID Connect istemci sırrı. |
@@ -113,8 +121,8 @@ gpustack start [OPTIONS]
 | `--saml-idp-logout-url` değer                    | (boş)                                          | SAML kimlik sağlayıcısının Single Logout uç noktası URL'si. |
 | `--saml-sp-slo-url` değer                        | (boş)                                          | SAML servis sağlayıcısının Single Logout Service geri çağrı URL'si (örneğin `<server-url>/auth/saml/logout/callback`). |
 | `--saml-security` değer                          | (boş)                                          | JSON biçiminde SAML güvenlik ayarları. |
-| `--cas-server-url` değer                         | (boş)                                          | CAS (Central Authentication Service) sunucusunun temel URL'si, örneğin `https://cas.example.com/cas`. Ayarlanması CAS girişini etkinleştirir. |
-| `--cas-callback-url` değer                       | (boş)                                          | CAS sunucusuna kaydedilmiş CAS geri çağrı URL'si. Ayarlanmazsa `<server-url>/auth/cas/callback` kullanılır. |
+| `--cas-server-url` değer                         | (boş)                                          | CAS (Central Authentication Service) sunucusunun temel URL'si, örneğin `https://cas.example.com/cas`. Ayarlanması CAS girişini etkinleştirir ve `--cas-callback-url` veya `--server-external-url` ayarlanmasını gerektirir. |
+| `--cas-callback-url` değer                       | (boş)                                          | CAS sunucusuna kaydedilmiş CAS geri çağrı URL'si. CAS etkinleştirildiğinde `--server-external-url` ayarlanmadığı sürece gereklidir (ayarlandığında varsayılan olarak `<server-external-url>/auth/cas/callback` kullanılır). |
 | `--cas-validate-endpoint` değer                  | `/p3/serviceValidate`                            | `--cas-server-url` değerine göre CAS bilet doğrulama uç noktası. CAS 3.0 öncesi sunucularda `/serviceValidate` kullanın (öznitelikler desteklenmez). |
 | `--cas-username-attribute` değer                 | (boş)                                          | GPUStack kullanıcı adı olarak kullanılacak CAS XML öznitelik adı. Ayarlanmazsa CAS `cas:user` öğesi kullanılır. |
 | `--cas-full-name-attribute` değer                | (boş)                                          | Kullanıcının tam adı olarak kullanılacak CAS XML öznitelik adı. |
@@ -129,6 +137,7 @@ gpustack start [OPTIONS]
 | `--trusted-hosts` değer                          | (boş)                                          | Ters proxy arkasındaki `the X-Forwarded-Host` başlığı için izin listesi. Ayarlanmazsa `--server-external-url` üzerinden türetilir. İkisi de ayarlanmazsa tüm ana makinelere güvenmek için `*` kullanılır (sunucuya yalnızca güvenilir bir proxy üzerinden erişilemiyorsa önerilmez). |
 | `--saml-sp-attribute-prefix` değer               | (boş)                                          | --external-auth-\* ile belirtilen öznitelikleri almak için SAML servis sağlayıcısı öznitelik öneki. |
 | `--gateway-concurrency` değer                    | `16`                                             | Yerleşik ağ geçidinin eş zamanlı bağlantı sayısı. |
+| `--gateway-watch-isolation` değer                    | `auto`                                           | Sunucunun `/v2` API rotasını çıkarım Wasm filtrelerinin dışında tutar; böylece uzun süre açık Watch akışları eski Wasm VM'leri sabitlemez. Seçenekler: auto (varsayılan: ağ geçidi Higress >= 2.2.8 ise açık), on, off. |
 | `--disable-builtin-observability`                | `False`                                          | Yerleşik Grafana ve Prometheus servislerini devre dışı bırakır. |
 | `--trace-query-url` value | (boş) | Dağıtım ayrıntılarından Tempo'yu sorgulamak için HTTP(S) temel URL'si. |
 | `--log-query-url` değer | (boş) | `/v2/system/logs` ve platform tanılama araçları üzerinden aktarılan sistem günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. HTTPS kimlik doğrulaması için `GPUSTACK_LOG_QUERY_AUTHORIZATION` ayarlayın. |
@@ -183,6 +192,10 @@ Yukarıdaki komut satırı parametreleri dışında kalan ortam değişkenleri i
 
 ## Yapılandırma dosyası { #config-file }
 
+!!! warning "Ağ geçidi kullanım raporlarının kimlik doğrulaması"
+
+    Sunucuyu, `gpustack-token-usage` modülünü ve oluşturulan yapılandırmayı birlikte güncelleyin. Özel modül URL’si kullandığınızda da 1.9.0 veya sonraki bir sürümü kullanın. Rapor kimlik bilgilerini yalnızca `report_header_add` içine koyun, `header_add` veya harici kimlik doğrulama başlıklarına eklemeyin. Farklı sürümler birlikte kullanılırsa yeniden denemeler tükendiğinde kullanım kayıtları kaybolabilir. Geri almak için çıkarım trafiğini durdurun, dahili raporlama uç noktasına dış erişimi engelleyin ve üç bileşeni birlikte geri yükleyin. Veritabanı geçişi gerekmez.
+
 GPUStack sunucusu veya worker başlatılırken başlangıç seçeneklerini YAML biçimindeki bir yapılandırma dosyasında belirtebilirsiniz. Aşağıda
 eksiksiz bir örnek verilmiştir:
 
@@ -222,7 +235,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

@@ -1,6 +1,6 @@
 """Finite, authorized observations for native model monitoring."""
 
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Set, Tuple
 
 from pydantic import (
     BaseModel,
@@ -98,16 +98,27 @@ class MetricSeries(BaseModel):
     points: List[Tuple[FiniteFloat, Optional[FiniteFloat]]] = Field(
         default_factory=list
     )
+    # A verified quantile outside the histogram's resolution is a null point with
+    # a bound: above the last finite bucket, or inside the first one.
     lower_bounds: Optional[List[Tuple[FiniteFloat, FiniteFloat]]] = None
+    upper_bounds: Optional[List[Tuple[FiniteFloat, FiniteFloat]]] = None
+
+    @property
+    def censored(self) -> Set[float]:
+        """Timestamps whose quantile is known only as a bound."""
+        return {
+            at for at, _ in [*(self.lower_bounds or []), *(self.upper_bounds or [])]
+        }
 
     @model_validator(mode='after')
     def validate_bounds(self):
-        if not self.lower_bounds:
+        bounds = [*(self.lower_bounds or []), *(self.upper_bounds or [])]
+        if not bounds:
             return self
         points = dict(self.points)
-        for timestamp, bound in self.lower_bounds or []:
+        for timestamp, bound in bounds:
             if self.statistic not in ('p50', 'p95', 'p99') or bound < 0:
-                raise ValueError('Only quantiles may carry nonnegative lower bounds')
+                raise ValueError('Only quantiles may carry nonnegative bounds')
             if timestamp not in points or points[timestamp] is not None:
                 raise ValueError('A censored point cannot also be an exact observation')
         return self
@@ -115,8 +126,9 @@ class MetricSeries(BaseModel):
     @model_serializer(mode='wrap')
     def serialize_bounds(self, handler):
         result = handler(self)
-        if not self.lower_bounds:
-            result.pop('lower_bounds', None)
+        for field in ('lower_bounds', 'upper_bounds'):
+            if not getattr(self, field):
+                result.pop(field, None)
         return result
 
 
@@ -126,22 +138,33 @@ class MetricSummary(BaseModel):
     value: Optional[FiniteFloat]
     sample_count: Optional[FiniteFloat] = None
     lower_bound: Optional[FiniteFloat] = None
+    upper_bound: Optional[FiniteFloat] = None
+
+    @property
+    def observed(self) -> bool:
+        """Whether the summary holds a value or a verified bound."""
+        return any(
+            value is not None
+            for value in (self.value, self.lower_bound, self.upper_bound)
+        )
 
     @model_validator(mode='after')
     def validate_bound(self):
-        if self.lower_bound is not None and (
-            self.value is not None
-            or self.lower_bound < 0
-            or self.statistic not in ('p50', 'p95', 'p99')
-        ):
-            raise ValueError('A quantile lower bound cannot be an exact observation')
+        for bound in (self.lower_bound, self.upper_bound):
+            if bound is not None and (
+                self.value is not None
+                or bound < 0
+                or self.statistic not in ('p50', 'p95', 'p99')
+            ):
+                raise ValueError('A quantile bound cannot be an exact observation')
         return self
 
     @model_serializer(mode='wrap')
     def serialize_bound(self, handler):
         result = handler(self)
-        if self.lower_bound is None:
-            result.pop('lower_bound', None)
+        for field in ('lower_bound', 'upper_bound'):
+            if getattr(self, field) is None:
+                result.pop(field, None)
         return result
 
 
@@ -161,6 +184,26 @@ class ModelMetric(BaseModel):
     series: List[MetricSeries] = Field(default_factory=list)
     summaries: List[MetricSummary] = Field(default_factory=list)
     coverage: Optional[MetricCoverage] = None
+
+    @property
+    def observed(self) -> bool:
+        """Whether any summary or trend point holds a value or a verified bound."""
+        return any(summary.observed for summary in self.summaries) or any(
+            line.censored or any(value is not None for _, value in line.points)
+            for line in self.series
+        )
+
+    @property
+    def has_lower_bounds(self) -> bool:
+        return any(summary.lower_bound is not None for summary in self.summaries) or (
+            any(line.lower_bounds for line in self.series)
+        )
+
+    @property
+    def has_upper_bounds(self) -> bool:
+        return any(summary.upper_bound is not None for summary in self.summaries) or (
+            any(line.upper_bounds for line in self.series)
+        )
 
 
 class ModelMetrics(BaseModel):

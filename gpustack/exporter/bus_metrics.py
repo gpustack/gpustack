@@ -13,6 +13,56 @@ from gpustack.server.bus import event_bus
 from gpustack.utils.name import metric_name
 
 
+def _aggregate_bus_snapshot(
+    snapshot: Dict[str, list],
+    events_sum: Dict[Tuple[str, str, str, str], int],
+) -> Dict[Tuple[str, str], list]:
+    """Aggregate subscriber metrics per ``(topic, source)`` into one bucket per key."""
+    # Bucket layout: [count, depth_max, capacity, full, saturation_max, latest_keys_max]
+    buckets: Dict[Tuple[str, str], list] = {}
+    for topic, subs in snapshot.items():
+        for sub in subs:
+            # A subscriber attached to auxiliary topics (e.g. worker_status)
+            # is accounted once under its primary topic so counters stay
+            # aligned with unsubscribe retirement and never reset on detach.
+            if sub.topic != topic:
+                continue
+            source = sub.source or ""
+            key = (topic, source)
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = [0, 0, 0, False, 0.0, 0]
+                buckets[key] = bucket
+            qsize = sub.queue.qsize()
+            maxsize = sub.queue.maxsize
+            bucket[0] += 1
+            if qsize > bucket[1]:
+                bucket[1] = qsize
+            if maxsize > bucket[2]:
+                bucket[2] = maxsize
+            if maxsize > 0 and qsize > 0:
+                if qsize >= maxsize:
+                    bucket[3] = True
+                sat = qsize / maxsize
+                if sat > bucket[4]:
+                    bucket[4] = sat
+            latest_by_key = sub.latest_by_key
+            if latest_by_key:
+                latest_len = len(latest_by_key)
+                if latest_len > bucket[5]:
+                    bucket[5] = latest_len
+            # Copy the items only when non-empty: ``enqueue`` mutates
+            # ``event_counts`` on the event loop while ``/metrics`` collects
+            # from the scrape thread, so iterating the live dict can raise
+            # "dictionary changed size during iteration".
+            event_counts = sub.event_counts
+            if event_counts:
+                for (kind, event_type_name), c in list(event_counts.items()):
+                    ekey = (topic, source, kind.value, event_type_name)
+                    events_sum[ekey] = events_sum.get(ekey, 0) + c
+    return buckets
+
+
 class BusMetricsCollector(Collector):
     """Expose event-bus health as Prometheus metrics.
 
@@ -83,57 +133,24 @@ class BusMetricsCollector(Collector):
         # Copy in case subscribe/unsubscribe races with collection.
         snapshot = {topic: list(subs) for topic, subs in event_bus.subscribers.items()}
 
-        # Aggregate per (topic, source) so subscribers sharing a label set
-        # (notably source="streaming", one per open watch stream) collapse to
-        # a single series instead of emitting duplicate lines.
-        count: Dict[Tuple[str, str], int] = {}
-        depth_max: Dict[Tuple[str, str], int] = {}
-        capacity: Dict[Tuple[str, str], int] = {}
-        full: Dict[Tuple[str, str], bool] = {}
-        saturation_max: Dict[Tuple[str, str], float] = {}
-        latest_keys_max: Dict[Tuple[str, str], int] = {}
         # Seed with the counts of already-unsubscribed subscribers so the
         # counter never drops when a subscriber departs. list() copies in
         # case unsubscribe folds a new entry in mid-collection.
         events_sum: Dict[Tuple[str, str, str, str], int] = dict(
             list(event_bus.retired_event_counts.items())
         )
+        # Aggregate per (topic, source) so subscribers sharing a label set
+        # (notably source="streaming", one per open watch stream) collapse to
+        # a single series instead of emitting duplicate lines.
+        buckets = _aggregate_bus_snapshot(snapshot, events_sum)
 
-        for topic, subs in snapshot.items():
-            for sub in subs:
-                key = (topic, sub.source or "")
-                qsize = sub.queue.qsize()
-                maxsize = sub.queue.maxsize
-                count[key] = count.get(key, 0) + 1
-                depth_max[key] = max(depth_max.get(key, 0), qsize)
-                capacity[key] = max(capacity.get(key, 0), maxsize)
-                full[key] = full.get(key, False) or sub.queue.full()
-                saturation_max[key] = max(
-                    saturation_max.get(key, 0.0),
-                    qsize / maxsize if maxsize else 0.0,
-                )
-                latest_keys_max[key] = max(
-                    latest_keys_max.get(key, 0), len(sub.latest_by_key)
-                )
-                # Copy the items: ``enqueue`` mutates ``event_counts`` on the
-                # event loop while ``/metrics`` collects from the scrape thread,
-                # so iterating the live dict can raise "dictionary changed size
-                # during iteration".
-                for (kind, event_type_name), c in list(sub.event_counts.items()):
-                    ekey = (topic, sub.source or "", kind.value, event_type_name)
-                    events_sum[ekey] = events_sum.get(ekey, 0) + c
-
-        for (topic, source), n in count.items():
-            subscribers.add_metric([topic, source], n)
-            queue_depth.add_metric([topic, source], depth_max[(topic, source)])
-            queue_capacity.add_metric([topic, source], capacity[(topic, source)])
-            queue_full.add_metric(
-                [topic, source], 1.0 if full[(topic, source)] else 0.0
-            )
-            queue_saturation.add_metric(
-                [topic, source], saturation_max[(topic, source)]
-            )
-            latest_keys.add_metric([topic, source], latest_keys_max[(topic, source)])
+        for (topic, source), bucket in buckets.items():
+            subscribers.add_metric([topic, source], bucket[0])
+            queue_depth.add_metric([topic, source], bucket[1])
+            queue_capacity.add_metric([topic, source], bucket[2])
+            queue_full.add_metric([topic, source], 1.0 if bucket[3] else 0.0)
+            queue_saturation.add_metric([topic, source], bucket[4])
+            latest_keys.add_metric([topic, source], bucket[5])
 
         for (topic, source, kind, event_type_name), total in events_sum.items():
             events.add_metric([topic, source, kind, event_type_name], total)

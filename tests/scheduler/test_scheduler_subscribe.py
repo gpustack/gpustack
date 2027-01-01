@@ -43,6 +43,78 @@ def test_periodic_scheduling_waits_until_the_manifest_is_retired(state, workload
     assert scheduler._should_schedule(instance)
 
 
+def test_a_new_scheduler_places_what_its_predecessor_left_analyzing():
+    """A placement cut short by a Server that went away is taken up as soon as
+    a scheduler starts, not after the instance has sat still for minutes."""
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    instance = new_model_instance(7, 'left', 1, state='analyzing')
+    instance.worker_id = None
+    instance.created_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    instance.updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+    assert not scheduler._should_schedule(instance)
+    assert scheduler._should_schedule(instance, taking_over=True)
+
+
+@pytest.mark.asyncio
+async def test_the_takeover_scan_evaluates_what_its_predecessor_left_analyzing():
+    """The evaluation re-reads the replica before placing it, and that check
+    has to accept the same replica the takeover scan picked."""
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    instance = new_model_instance(7, 'left', 1, state='analyzing')
+    instance.worker_id = None
+    instance.created_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    instance.updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace()
+
+    with (
+        patch("gpustack.scheduler.scheduler.async_session", session),
+        patch.object(ModelInstance, "all", AsyncMock(return_value=[instance])),
+        patch.object(ModelInstance, "one_by_id", AsyncMock(return_value=instance)),
+        patch(
+            "gpustack.scheduler.scheduler.Model.one_by_id", AsyncMock(return_value=None)
+        ) as read_model,
+    ):
+        await scheduler._enqueue_pending_instances(taking_over=True)
+
+    read_model.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_startup_scan_is_a_takeover():
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    forever = asyncio.Event()
+
+    async def fake_subscribe(*args, **kwargs):
+        await forever.wait()
+        if False:
+            yield  # pragma: no cover
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.ModelInstance.subscribe",
+            side_effect=fake_subscribe,
+        ),
+        patch.object(scheduler, "_schedule_cycle", AsyncMock()),
+        patch.object(
+            scheduler, "_enqueue_pending_instances", AsyncMock()
+        ) as mock_enqueue,
+        patch("gpustack.scheduler.scheduler.AsyncIOScheduler"),
+    ):
+        task = asyncio.create_task(scheduler.start())
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if mock_enqueue.await_count:
+                break
+        try:
+            mock_enqueue.assert_awaited_once_with(taking_over=True)
+        finally:
+            await _stop_task(task)
+
+
 async def _stop_task(task: asyncio.Task) -> None:
     if not task.done():
         task.cancel()
@@ -453,15 +525,21 @@ async def test_recovery_claim_rechecks_the_row_under_lock(
         scheduling.Model,
         'one_by_id',
         AsyncMock(
-            return_value=new_model(
-                1, 'router-model', huggingface_repo_id='a/b', backend='vLLM'
+            return_value=scheduling.Model(
+                id=1,
+                name='router-model',
+                cluster_id=1,
+                source='local_path',
+                local_path='/nonexistent/router-model',
+                backend='vLLM',
+                replicas=1,
             )
         ),
     )
     workers = AsyncMock(
         side_effect=[failure, []] if failed_read == 'workers' else None, return_value=[]
     )
-    monkeypatch.setattr(scheduling.Worker, 'all', workers)
+    monkeypatch.setattr(scheduling.Worker, 'all_by_fields', workers)
     monkeypatch.setattr(ModelInstance, 'all', AsyncMock(return_value=[row]))
     monkeypatch.setattr(
         scheduling, 'prioritize_workers_with_model_files', AsyncMock(return_value=[])
@@ -663,7 +741,14 @@ async def test_failed_router_placement_keeps_legacy_worker_binding(config, statu
     instance.updated_at = datetime.now(timezone.utc) - timedelta(minutes=4)
     before = instance.model_dump()
     runner = Scheduler(config)
-    worker = SimpleNamespace(id=2, status=status)
+    worker = SimpleNamespace(
+        id=2,
+        name='worker-2',
+        cluster_id=None,
+        state=scheduling.WorkerStateEnum.READY,
+        labels={},
+        status=status,
+    )
     model = new_model(1, 'test', huggingface_repo_id='org/repo')
     update = AsyncMock()
 
@@ -685,7 +770,10 @@ async def test_failed_router_placement_keeps_legacy_worker_binding(config, statu
         ),
         patch.object(ModelInstance, 'all', AsyncMock(return_value=[instance])),
         patch.object(ModelInstance, 'one_by_id', AsyncMock(return_value=instance)),
-        patch.object(scheduling.Worker, 'all', AsyncMock(return_value=[worker])),
+        patch.object(
+            scheduling.Worker, 'all_by_fields', AsyncMock(return_value=[worker])
+        ),
+        patch.object(scheduling.Worker, 'all_by_ids', AsyncMock(return_value=[worker])),
         patch.object(scheduling.Model, 'one_by_id', AsyncMock(return_value=model)),
     ):
         await runner._enqueue_pending_instances()

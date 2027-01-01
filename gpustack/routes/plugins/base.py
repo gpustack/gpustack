@@ -112,6 +112,11 @@ class RouteReconcileContext:
     the LB plugin renders the main-path rewrite from its own candidates,
     so plugins read this only when the LB module is unavailable."""
 
+    schedule_reconcile: Optional[Callable[[int, float], None]] = None
+    """Optional callback ``(route_id, delay_seconds)`` scheduling a follow-up
+    reconcile pass once an asynchronous gateway propagation window has
+    elapsed."""
+
 
 @dataclass
 class RouteGatewayEntry:

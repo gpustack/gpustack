@@ -57,6 +57,10 @@ from gpustack.schemas.cache_services import (
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.cache_provider_manager import CacheProviderManager
+from gpustack.worker.exporter import (
+    normalize_local_metrics_path,
+    validate_local_metrics_target,
+)
 from gpustack.worker.provisioning import run_provisioning
 from gpustack.worker.port_reservations import WorkerPortReservations
 from gpustack.worker.cache_service_logs import (
@@ -180,7 +184,56 @@ class CacheServiceManager:
         self._last_start_attempt = {}
         self._start_tokens: Dict[int, threading.Event] = {}
         self._last_health_check: Dict[int, datetime] = {}
+        self._metrics_targets: Dict[int, Tuple[int, str]] = {}
         self._logs = CacheServiceLogManager(cfg.log_dir)
+
+    def get_metrics_scrape_target(self, instance_id: int) -> Optional[Tuple[int, str]]:
+        """Return ``(port, path)`` on loopback for a running cache service
+        instance owned by this worker, or None when unavailable."""
+        with self._start_lock:
+            return self._metrics_targets.get(instance_id)
+
+    @staticmethod
+    def _normalize_metrics_path(path: Optional[str]) -> Optional[str]:
+        return normalize_local_metrics_path(path, default="/metrics")
+
+    def _resolve_metrics_scrape_target(
+        self,
+        instance: CacheServiceInstance,
+        cache_service: CacheServicePublic,
+    ) -> Optional[Tuple[int, str]]:
+        if instance.worker_id != self._worker_id:
+            return None
+        provider, _ = self._provider_catalog.lookup(cache_service.provider_name)
+        if provider is None:
+            return None
+        metrics = provider.metrics_for(cache_service.provider_version)
+        if metrics is None:
+            return None
+        metrics_port_name = provider.metrics_port_name(instance.component or "")
+        if not metrics_port_name:
+            return None
+        port = (instance.ports or {}).get(metrics_port_name)
+        path = self._normalize_metrics_path(metrics.path)
+        if path is None:
+            return None
+        return validate_local_metrics_target((port, path))
+
+    def _update_metrics_scrape_target(
+        self,
+        instance: CacheServiceInstance,
+        cache_service: CacheServicePublic,
+    ) -> None:
+        target = self._resolve_metrics_scrape_target(instance, cache_service)
+        with self._start_lock:
+            if target is None:
+                self._metrics_targets.pop(instance.id, None)
+            else:
+                self._metrics_targets[instance.id] = target
+
+    def _clear_metrics_scrape_target(self, instance_id: int) -> None:
+        with self._start_lock:
+            self._metrics_targets.pop(instance_id, None)
 
     async def watch_cache_service_instances_event(self):
         """
@@ -276,6 +329,7 @@ class CacheServiceManager:
         """
         with self._start_lock:
             self._cache_service_instance_by_instance_id[instance.id] = instance
+            self._metrics_targets.pop(instance.id, None)
             cancelled = self._start_tokens.setdefault(instance.id, threading.Event())
             self._starting.add(instance.id)
         try:
@@ -326,7 +380,7 @@ class CacheServiceManager:
             metrics_name = provider.metrics_port_name(component)
             metrics_port = ports.get(metrics_name) if metrics_name else None
             params = self._build_template_params(
-                cache_service, provider, port, metrics_port
+                cache_service, provider, component_spec, port, metrics_port
             )
             # The same ports by the names the component gave them. One the
             # configuration did not ask for resolves empty, so a flag
@@ -501,6 +555,7 @@ class CacheServiceManager:
             else:
                 with self._start_lock:
                     self._cache_service_instance_by_instance_id.pop(instance.id, None)
+                    self._metrics_targets.pop(instance.id, None)
                 self._release_ports(instance.id)
                 self._logs.remove(instance.id)
         self._release_start(instance.id)
@@ -852,9 +907,32 @@ class CacheServiceManager:
         return env
 
     @staticmethod
+    def _bind_host(
+        provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
+        resolved_fields: Dict[str, Any],
+    ) -> str:
+        """Bind address for the component's service listener.
+
+        Node-local attach endpoints serve only co-located engines on this
+        worker's host network, so they stay on loopback unless peer-to-peer
+        reads are enabled and remote peers must dial the port. Non-attach
+        components (such as a cluster-wide P2P coordinator) and cluster-wide
+        providers keep listening on all interfaces.
+        """
+        if provider.attach_locality != "node_local":
+            return "0.0.0.0"
+        if component_spec is not None and not component_spec.attach_endpoint:
+            return "0.0.0.0"
+        if to_bool(str(resolved_fields.get("enable_p2p", ""))):
+            return "0.0.0.0"
+        return "127.0.0.1"
+
+    @staticmethod
     def _build_template_params(
         cache_service: CacheServicePublic,
         provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
         port: Optional[int],
         metrics_port: Optional[int],
     ) -> Dict[str, Any]:
@@ -864,16 +942,19 @@ class CacheServiceManager:
         declared fields carrying configured values (falling back to
         declared defaults). The platform keys win over a same-named field.
         """
+        field_values = (
+            cache_service.config.fields if cache_service.config else None
+        ) or {}
+        resolved_fields = resolved_field_values(provider.fields, field_values)
         params: Dict[str, Any] = {
-            "host": "0.0.0.0",
+            "host": CacheServiceManager._bind_host(
+                provider, component_spec, resolved_fields
+            ),
             "port": port,
             "metrics_port": metrics_port,
             "service_id": cache_service.id,
         }
-        field_values = (
-            cache_service.config.fields if cache_service.config else None
-        ) or {}
-        for name, value in resolved_field_values(provider.fields, field_values).items():
+        for name, value in resolved_fields.items():
             if isinstance(value, bool):
                 value = str(value).lower()
             params.setdefault(name, value)
@@ -993,6 +1074,7 @@ class CacheServiceManager:
             return ports
 
     def _release_ports(self, instance_id: int):
+        self._clear_metrics_scrape_target(instance_id)
         self._port_reservations.release_cache(instance_id)
 
     def sync_cache_service_instances_state(self):
@@ -1037,6 +1119,9 @@ class CacheServiceManager:
                 self._last_start_attempt.pop(stale_id, None)
             for stale_id in local_ids - listed_ids:
                 self._last_health_check.pop(stale_id, None)
+                self._metrics_targets.pop(stale_id, None)
+            for stale_id in set(self._metrics_targets) - listed_ids:
+                self._metrics_targets.pop(stale_id, None)
         if not instances_page.items:
             return
 
@@ -1051,6 +1136,7 @@ class CacheServiceManager:
                 if instance.id in self._starting:
                     continue
             if instance.state == CacheServiceStateEnum.PENDING:
+                self._clear_metrics_scrape_target(instance.id)
                 self._start_stale_pending_instance(instance)
                 continue
             if instance.state not in (
@@ -1058,6 +1144,7 @@ class CacheServiceManager:
                 CacheServiceStateEnum.RUNNING,
                 CacheServiceStateEnum.UNREACHABLE,
             ):
+                self._clear_metrics_scrape_target(instance.id)
                 continue
             try:
                 cache_service = self._get_parent_service(
@@ -1086,6 +1173,7 @@ class CacheServiceManager:
             self._stop_cache_service_instance(instance)
             return
         with self._start_lock:
+            self._metrics_targets.pop(instance_id, None)
             token = self._start_tokens.get(instance_id)
             if token is not None:
                 token.set()
@@ -1160,6 +1248,7 @@ class CacheServiceManager:
             WorkloadStatusStateEnum.UNHEALTHY,
             WorkloadStatusStateEnum.INACTIVE,
         ]:
+            self._clear_metrics_scrape_target(instance.id)
             # An unhealthy container can still hold an idle log stream open.
             # Recovery must reach teardown after a bounded writer stop, as it
             # does for model instances, without waiting for another log line.
@@ -1181,6 +1270,7 @@ class CacheServiceManager:
             WorkloadStatusStateEnum.PENDING,
             WorkloadStatusStateEnum.INITIALIZING,
         ):
+            self._clear_metrics_scrape_target(instance.id)
             message = (
                 getattr(workload, "state_message", None)
                 or "Waiting for container initialization."
@@ -1210,6 +1300,7 @@ class CacheServiceManager:
             return
         now = datetime.now(timezone.utc)
         if ready:
+            self._update_metrics_scrape_target(instance, cache_service)
             updates = {}
             if (
                 instance.state != CacheServiceStateEnum.RUNNING
@@ -1235,6 +1326,7 @@ class CacheServiceManager:
                 self._update_cache_service_instance(instance.id, **updates)
             return
 
+        self._clear_metrics_scrape_target(instance.id)
         if instance.state == CacheServiceStateEnum.RUNNING:
             self._update_cache_service_instance(
                 instance.id,
@@ -1390,6 +1482,7 @@ class CacheServiceManager:
             instance: The cache service instance to stop.
         """
         with self._start_lock:
+            self._metrics_targets.pop(instance.id, None)
             token = self._start_tokens.get(instance.id)
             if token is not None:
                 token.set()

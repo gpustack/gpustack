@@ -113,7 +113,7 @@ def workload_api(workload_app, monkeypatch):
     workload_app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
+@pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
 @pytest.mark.parametrize("cluster_id", [1, 2, None])
 @pytest.mark.parametrize("owner_id", [10, 20, None])
 def test_system_instance_api_requires_both_bindings(
@@ -124,16 +124,60 @@ def test_system_instance_api_requires_both_bindings(
     api.parent.return_value = SimpleNamespace(
         id=100, cluster_id=cluster_id, owner_principal_id=owner_id
     )
-    path = "/v2/model-instances" + ("" if method == "POST" else "/2")
+    path = "/v2/model-instances/2"
     with TestClient(api.app) as client:
         response = client.request(
             method, path, json={**PAYLOAD, "state_message": "runtime report"}
         )
     allowed = cluster_id == 1 and owner_id == 10
     assert response.status_code == (200 if allowed else 404), response.text
-    assert api.create.await_count == int(allowed and method == "POST")
     assert api.save.await_count == int(allowed and method == "PUT")
     assert api.delete.await_count == int(allowed and method == "DELETE")
+
+
+@pytest.mark.parametrize("kind", ["worker", "cluster"])
+def test_service_accounts_cannot_create_model_instances(workload_api, kind):
+    api = workload_api
+    if kind == "cluster":
+        api.ctx.user.worker = None
+        api.ctx.user.cluster = SimpleNamespace(id=1)
+    with TestClient(api.app) as client:
+        response = client.post(
+            "/v2/model-instances",
+            json={**PAYLOAD, "worker_id": 12, "state": "scheduled"},
+        )
+    assert response.status_code == 403, response.text
+    api.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("target_worker_id", [12, None])
+def test_worker_cannot_delete_other_workers_instance_in_same_cluster(
+    workload_api, target_worker_id
+):
+    api = workload_api
+    api.lookup.return_value = _row(
+        cluster_id=1, owner_id=10, worker_id=target_worker_id
+    )
+    with TestClient(api.app) as client:
+        response = client.delete("/v2/model-instances/2")
+    assert response.status_code == 403, response.text
+    api.delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_cluster_registration_token_cannot_mutate_model_instances(workload_api, method):
+    api = workload_api
+    api.ctx.user.worker = None
+    api.ctx.user.cluster = SimpleNamespace(id=1)
+    with TestClient(api.app) as client:
+        response = client.request(
+            method,
+            "/v2/model-instances/2",
+            json={**PAYLOAD, "state_message": "forged"},
+        )
+    assert response.status_code == 403, response.text
+    api.save.assert_not_awaited()
+    api.delete.assert_not_awaited()
 
 
 @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
