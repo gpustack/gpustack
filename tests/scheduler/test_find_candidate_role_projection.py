@@ -15,6 +15,7 @@ import pytest
 
 from gpustack.policies.resource_view import ResourceView
 
+from gpustack.utils.command import find_last_parameter
 from gpustack.scheduler import scheduler
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.model_sets import ModelSpec
@@ -1679,3 +1680,130 @@ async def test_pd_role_scale_out_defers_band_for_unresolved_mixed_card_vgpu_sibl
     )
     assert kept_cands == [cand_48]
     assert post_msgs == []
+
+
+async def _place_with_backend(session, model, role=None):
+    return await scheduler.find_candidate(
+        session,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [_worker()],
+        [],
+        role=role,
+        backend_families={},
+        families_by_owner={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version,command,parameters,fraction,context",
+    [
+        (None, None, [], "0.62", "4096"),
+        ("v1", None, ["--mem_fraction_static 0.71"], "0.71", "4096"),
+        ("v1", "serve {{model_path}}", [], "0.55", None),
+    ],
+)
+async def test_sglang_inherited_memory_flags_are_selector_only(
+    harness, version, command, parameters, fraction, context
+):
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    model = _model(
+        backend=BackendEnum.SGLANG,
+        backend_version=version,
+        run_command=command,
+        backend_parameters=parameters,
+        env={"OPTIONS": "--mem_fraction_static 0.62"},
+    )
+    definition = InferenceBackend(
+        backend_name="SGLang",
+        default_version="v1",
+        version_configs=VersionConfigDict(
+            root={
+                "v1": {
+                    "entrypoint": "sglang --mem-fraction-static=0.55",
+                    "run_command": "serve {{model_path}} {{OPTIONS}} --context-length=4096",
+                }
+            }
+        ),
+    )
+    with patch(
+        "gpustack.scheduler.evaluator.load_backend_definition", return_value=definition
+    ):
+        await _place_with_backend(SimpleNamespace(exec=AsyncMock()), model)
+    _, selector = _selected(harness)
+    flags = selector.model.backend_parameters
+    assert (
+        find_last_parameter(flags, ["mem-fraction-static", "mem_fraction_static"])
+        == fraction
+    )
+    assert find_last_parameter(flags, ["context-length"]) == context
+    assert model.backend_parameters == parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frozen", [True, False])
+async def test_sglang_group_and_placement_use_the_same_entrypoint(harness, frozen):
+    from gpustack.scheduler.group_capacity import GroupCapacity
+
+    model = _model(
+        backend=BackendEnum.SGLANG,
+        roles=[RoleSpec(name="decode", backend_parameters=["--kv-cache-dtype=fp8"])],
+    )
+    session = SimpleNamespace(exec=AsyncMock())
+    if frozen:
+        model._frozen_pd_mode = PDModeEnum.CUSTOM
+        model._frozen_pd_entrypoints = {
+            "decode": ["serve", "--mem_fraction_static", "0.6"]
+        }
+    capacity = GroupCapacity(
+        SimpleNamespace(),
+        model,
+        [],
+        [],
+        session=session,
+        resource_view=ResourceView([]),
+    )
+    definition = SimpleNamespace(default_entrypoint="serve --mem-fraction-static=0.7")
+    with patch(
+        "gpustack.scheduler.evaluator.load_backend_definition", return_value=definition
+    ) as load:
+        await capacity._eligible_for("decode")
+        await _place_with_backend(session, model, role="decode")
+        if frozen:
+            load.assert_not_awaited()
+    _, selector = _selected(harness)
+    flags = selector.model.backend_parameters
+    assert capacity._projected["decode"].model.backend_parameters == flags
+    assert find_last_parameter(flags, ["disaggregation-mode"]) == "decode"
+    assert find_last_parameter(flags, ["kv-cache-dtype"]) == "fp8"
+    assert find_last_parameter(
+        flags, ["mem-fraction-static", "mem_fraction_static"]
+    ) == ("0.6" if frozen else "0.7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fraction", [None, "NaN", "1e999", "1e308", "-0.5"])
+async def test_sglang_invalid_fraction_refuses_automatic_reservation(harness, fraction):
+    from gpustack.policies.candidate_selectors import SGLangResourceFitSelector
+
+    model = _model(
+        backend=BackendEnum.SGLANG,
+        env={"FRACTION": fraction} if fraction is not None else {},
+    )
+    definition = SimpleNamespace(
+        default_entrypoint="serve --mem-fraction-static={{FRACTION}}"
+    )
+    with (
+        patch(
+            "gpustack.scheduler.evaluator.load_backend_definition",
+            return_value=definition,
+        ),
+        patch.object(scheduler, "SGLangResourceFitSelector", SGLangResourceFitSelector),
+    ):
+        candidate, messages = await _place_with_backend(
+            SimpleNamespace(exec=AsyncMock()), model
+        )
+    assert candidate is None
+    assert "--mem-fraction-static must resolve to a number" in messages[0]

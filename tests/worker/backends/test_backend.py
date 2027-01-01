@@ -22,6 +22,7 @@ from gpustack.schemas.cache_services import CacheConfigSnapshot
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
+    ComputedResourceClaim,
     DisaggregationSpec,
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
@@ -114,6 +115,7 @@ def _capture_observable_engine_launch(
     local_trace_proxy=False,
     trace_tls=False,
     disable_tracing=False,
+    resource_claim=None,
 ):
     cls, backend, version, recipe = _ENGINE_SETUP[engine]
     server = cls.__new__(cls)
@@ -149,7 +151,14 @@ def _capture_observable_engine_launch(
     )
     server._model_path = "/models/llm"
     server._worker = types.SimpleNamespace(id=1, ip="192.168.50.10")
-    instance = new_model_instance(1, "llm-1", 1, worker_id=1, gpu_indexes=[0])
+    instance = new_model_instance(
+        1,
+        "llm-1",
+        1,
+        worker_id=1,
+        gpu_indexes=[0],
+        computed_resource_claim=resource_claim,
+    )
     instance.port = 40000
     instance.ports = [40000]
     instance.mounted_loras = mounted_loras
@@ -205,6 +214,31 @@ def _capture_observable_engine_launch(
     ):
         server._start()
     return launch, instance_update.get("injected_backend_parameters") or []
+
+
+@pytest.mark.parametrize(
+    "explicit", [None, "--mem-fraction-static", "--mem_fraction_static"]
+)
+def test_sglang_launch_uses_persisted_fraction_unless_explicit(tmp_path, explicit):
+    claim = ComputedResourceClaim(
+        vram={0: 18 * 1024**3},
+        vram_utilization=0.75,
+        vram_utilization_reason="shared GPU",
+    )
+    restored = ComputedResourceClaim.model_validate_json(claim.model_dump_json())
+    assert restored == claim
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        parameters=[explicit, "0.6"] if explicit else [],
+        resource_claim=restored,
+    )
+    args = launch["command_args"]
+    flag = explicit or "--mem-fraction-static"
+    assert (
+        args.count("--mem-fraction-static") + args.count("--mem_fraction_static") == 1
+    )
+    assert args[args.index(flag) + 1] == ("0.6" if explicit else "0.75")
 
 
 @pytest.mark.parametrize("engine", _ENGINE_SETUP)

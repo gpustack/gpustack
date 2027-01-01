@@ -111,12 +111,16 @@ Varsayılan olarak GPUStack, model meta verilerine dayalı olarak model örneği
 
 Gerektiğinde GPUStack, geniş bağlamlı modeller için çeşitli parametreleri de otomatik olarak ayarlar. Ortak SGLang parametreleri şunları içerir:
 
-- `--mem-fraction-static` (varsayılan: `0.9`): GPU başına ayrılabilir VRAM oranı. Zamanlayıcı bu değeri kaynak eşleştirme ve aday seçimi için kullanır. Modelin `backend_parameters`'sini kullanarak bunu geçersiz kılabilirsiniz.
+- `--mem-fraction-static` — GPUStack varsayılan oranı seçilen GPU’ların bellek kapasitesine, paralellik düzenine ve CUDA Graph ayarlarına göre hesaplar. Oranı sabitlemek için `backend_parameters` içinde `--mem-fraction-static` değerini belirtin. Arka ucun giriş noktasında veya sürümün başlatma komutunda belirtilen oran da sabittir. Dağıtım parametreleri önceliklidir. Worker üzerinde yerel bir `--config` dosyası kullanıldığında GPUStack oranı otomatik olarak düşürmez.
 - `--context-length`: Model bağlam uzunluğu. UI'daki dağıtım değerlendirmesi sırasında GPUStack, model mimarisine ve kullanılabilir GPU belleğine göre `131072`'ye kadar kaynak farkındalıklı bir varsayılan değer otomatik olarak önerir (modelin yerel sınırı `<= 131072` ise ve bellek yeterliyse yerel sınırı kullanır; aksi halde `131072`, `65536`, `32768`, `16384` ve `8192` standart kademelerinden aşağı doğru seçer) ve inceleyip özelleştirebilmeniz için bu parametreyi önceden doldurur. CLI/API üzerinden `--context-length` belirtilmeden dağıtıldığında SGLang, modelin yerel maksimum bağlam uzunluğunu kullanır.
 - `--tp-size`: Tensör paralel boyutu. Açıkça sağlanmadığında, GPUStack bu parametreyi seçilen GPU'lara göre çıkarır ve ayarlar.
 - `--pp-size`: Boru hattı paralel boyutu. Çok düğümlü dağıtımlarda GPUStack, modele ve küme yapılandırmasına göre `--tp-size` ve `--pp-size` kombinasyonunu belirler.
 - Çok düğümlü bağımsız değişkenler: `--nnodes`, `--node-rank`, `--dist-init-addr`. Dağıtılmış çıkarım etkinleştirildiğinde GPUStack, çok düğümlü iletişimi başlatmak için bu bağımsız değişkenleri enjekte eder.
 - GPU bellek dengesi: Tensör paralelliğinde, herhangi bir GPU'nun boş VRAM'i bir diğerininkinin %90'ının altındaysa SGLang başlamayı reddeder; bu, farklı Worker'lar için de geçerlidir. Otomatik zamanlama bu tür Worker'ları yalnızca bu denetim kapalıyken birleştirir. Kapatmak için modelin `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` ortam değişkenini ayarlayın.
+
+Standart başlatma komutunu kullanan dil modellerinde GPUStack önce tüm yerleşimleri varsayılan oranlarla dener. Hiçbiri uygun değilse seçilen tüm GPU'larda ayrılabilecek en yüksek oranı virgülden sonra üç basamağa aşağı yuvarlayarak dener. Başlangıçtaki bellek bütçesi, modeli ve belirtilen bağlam uzunluğunda iki isteğin KV önbelleğini karşılamalıdır. Uzunluk belirtilmemişse 8192 belirteç ile modelin kendi üst sınırından küçük olanı kullanılır.
+
+Örneğin 24 GiB belleğe sahip bir GPU'da 18 GiB ayrılabiliyorsa `0.75` oranı SGLang için başlangıçta 13,5 GiB sağlar. Yeniden başlatıldığında daha fazla bellek boş olabileceğinden GPUStack 18 GiB ayırır. Örneğin `computed_resource_claim` alanında `vram_utilization` oranı, `vram_utilization_reason` ise oranın neden düşürüldüğünü gösterir.
 
 Daha fazla ayrıntı için lütfen [SGLang belgelerine](https://docs.sglang.ai/index.html) bakın.
 
@@ -180,7 +184,7 @@ GPUStack'te birden fazla çalışan arasında dağıtılmış SGLang çıkarım�
 
 Otomatik planlamalı aday seçimi aşağıdaki koşulları dikkate alır:
 
-- Katılımcı GPU'lar `--mem-fraction-static` gereksinimini karşılar (varsayılan 0.9).
+- Katılan tüm GPU'lar toplam VRAM kapasitelerinin aynı `--mem-fraction-static` oranını ayırabilmelidir.
 - Tek düğümlü çoklu GPU veya çok düğümlü çoklu GPU senaryolarında, toplam etkin tahsis edilebilir VRAM, modelin gereksinimlerini karşılamalıdır.
 - Model paralelliği gereksinimleri karşılanmalıdır (örneğin, tensör paralel boyutuna bölünebilen toplam dikkat kafası sayısı), aksi takdirde aday reddedilir.
 
