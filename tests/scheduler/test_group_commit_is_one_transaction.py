@@ -332,8 +332,13 @@ async def test_a_group_is_not_placed_where_the_policy_refuses_a_member():
     service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
     members = await _schedule_group_with(_Holds("kept for others"), service)
     assert [member.worker_id for member in members] == [None, None]
-    assert "kept for others" in members[0].state_message
-    service.batch_update.assert_not_awaited()
+    assert [member.state for member in members] == [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.PENDING,
+    ]
+    assert all("kept for others" in member.state_message for member in members)
+    service.batch_update.assert_awaited_once_with(members)
+    service.update.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1040,3 +1045,243 @@ async def test_bound_pd_revision_coalesces_forming_group_siblings(monkeypatch):
     batch_mock.assert_awaited_once()
     assert [item.id for item in enqueued] == [1]
     assert all(row.state == ModelInstanceStateEnum.ANALYZING for row in rows.values())
+
+
+@pytest.mark.asyncio
+async def test_forming_group_failure_resets_all_gpu_siblings_and_logs_info(caplog):
+    from gpustack.scheduler import scheduler as scheduler_mod
+
+    model = _model()
+    model.disaggregation = DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL, topology="epd")
+    model.roles = [
+        RoleSpec(name="encoder", replicas=1),
+        RoleSpec(name="prefill", replicas=1),
+        RoleSpec(name="decode", replicas=1),
+        RoleSpec(name="router", replicas=1),
+    ]
+    encoder = _instance().model_copy(
+        update={
+            "id": 1,
+            "name": "llm-encoder-0",
+            "group_id": "g1",
+            "role": "encoder",
+            "state": ModelInstanceStateEnum.ANALYZING,
+            "state_message": "Evaluating resource requirements",
+        }
+    )
+    prefill = encoder.model_copy(
+        update={"id": 2, "name": "llm-prefill-0", "role": "prefill"}
+    )
+    decode = encoder.model_copy(
+        update={"id": 3, "name": "llm-decode-0", "role": "decode"}
+    )
+    router = encoder.model_copy(
+        update={
+            "id": 4,
+            "name": "llm-router-0",
+            "role": "router",
+            "worker_id": 7,
+            "state": ModelInstanceStateEnum.RUNNING,
+            "state_message": "Serving",
+        }
+    )
+    members = [encoder, prefill, decode, router]
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    runner = Scheduler.__new__(Scheduler)
+    runner._config = SimpleNamespace()
+    module = "gpustack.scheduler.scheduler."
+    with (
+        patch(module + "is_group_forming", return_value=True),
+        patch(
+            module + "schedule_group",
+            AsyncMock(return_value=(None, ["Insufficient VRAM for encoder"])),
+        ),
+        patch(
+            module + "_lock_scheduling_instances",
+            AsyncMock(return_value=members),
+        ),
+        patch(module + "ModelInstanceService", return_value=service),
+        caplog.at_level("INFO", logger=scheduler_mod.__name__),
+    ):
+        assert await runner._try_schedule_group(
+            AsyncMock(), model, encoder, [], members
+        )
+
+    gpu_members = [encoder, prefill, decode]
+    service.batch_update.assert_awaited_once_with(gpu_members)
+    service.update.assert_not_awaited()
+    assert [m.state for m in gpu_members] == [ModelInstanceStateEnum.PENDING] * 3
+    assert [m.worker_id for m in gpu_members] == [None, None, None]
+    expected_msg = (
+        "The group could not be placed.\nDetails:\nInsufficient VRAM for encoder"
+    )
+    assert [m.state_message for m in gpu_members] == [expected_msg] * 3
+    assert router.state == ModelInstanceStateEnum.RUNNING
+    assert router.worker_id == 7
+    assert router.state_message == "Serving"
+    info_records = [
+        rec for rec in caplog.records if "Group llm not placeable:" in rec.getMessage()
+    ]
+    assert len(info_records) == 1
+    assert info_records[0].levelname == "INFO"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_in_turn_serializes_encoder_prefill_and_decode():
+    import asyncio
+    from weakref import WeakValueDictionary
+
+    runner = Scheduler.__new__(Scheduler)
+    runner._evaluation_locks = WeakValueDictionary()
+    active = 0
+    max_active = 0
+    order = []
+
+    async def fake_eval(instance, retry_now=False, taking_over=False):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        order.append(instance.role)
+        await asyncio.sleep(0.01)
+        active -= 1
+
+    runner._evaluate_instance = AsyncMock(side_effect=fake_eval)
+    instances = [
+        _instance().model_copy(update={"id": idx, "role": role})
+        for idx, role in enumerate(("encoder", "prefill", "decode"), start=1)
+    ]
+
+    await asyncio.gather(*(runner._evaluate_in_turn(inst, False) for inst in instances))
+
+    assert max_active == 1
+    assert set(order) == {"encoder", "prefill", "decode"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "states,expected_call",
+    [
+        (
+            [
+                ModelInstanceStateEnum.ANALYZING,
+                ModelInstanceStateEnum.ERROR,
+                ModelInstanceStateEnum.ERROR,
+            ],
+            "update",
+        ),
+        ([ModelInstanceStateEnum.ERROR] * 3, "rollback"),
+    ],
+)
+async def test_fail_forming_group_preserves_non_retryable_siblings(
+    states, expected_call
+):
+    from gpustack.scheduler.scheduler import _fail_forming_group
+
+    model = _model()
+    model.roles = [
+        RoleSpec(name="encoder", replicas=1),
+        RoleSpec(name="prefill", replicas=1),
+        RoleSpec(name="decode", replicas=1),
+    ]
+    rows = [
+        _instance().model_copy(
+            update={
+                "id": idx,
+                "name": f"llm-{role}-0",
+                "group_id": "g1",
+                "role": role,
+                "state": state,
+                "state_message": f"initial-{role}",
+            }
+        )
+        for idx, (role, state) in enumerate(
+            zip(("encoder", "prefill", "decode"), states), start=1
+        )
+    ]
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    session = SimpleNamespace(rollback=AsyncMock())
+    with patch(
+        "gpustack.scheduler.scheduler.ModelInstanceService", return_value=service
+    ):
+        await _fail_forming_group(session, model, rows[0], rows, [], ["no capacity"])
+
+    if expected_call == "update":
+        service.update.assert_awaited_once_with(rows[0])
+        service.batch_update.assert_not_awaited()
+        session.rollback.assert_not_awaited()
+        assert rows[0].state == ModelInstanceStateEnum.PENDING
+        assert rows[1].state == ModelInstanceStateEnum.ERROR
+        assert rows[1].state_message == "initial-prefill"
+        assert rows[2].state == ModelInstanceStateEnum.ERROR
+        assert rows[2].state_message == "initial-decode"
+    else:
+        service.update.assert_not_awaited()
+        service.batch_update.assert_not_awaited()
+        session.rollback.assert_awaited_once()
+        assert [row.state for row in rows] == [ModelInstanceStateEnum.ERROR] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_id,state",
+    [
+        (None, ModelInstanceStateEnum.SCHEDULED),
+        (7, ModelInstanceStateEnum.ANALYZING),
+    ],
+)
+async def test_fail_forming_group_preserves_placed_or_scheduled_sibling(
+    worker_id, state
+):
+    from gpustack.scheduler.scheduler import _fail_forming_group
+
+    model = _model()
+    model.roles = [
+        RoleSpec(name="encoder", replicas=1),
+        RoleSpec(name="prefill", replicas=1),
+        RoleSpec(name="decode", replicas=1),
+    ]
+    encoder = _instance().model_copy(
+        update={
+            "id": 1,
+            "name": "llm-encoder-0",
+            "group_id": "g1",
+            "role": "encoder",
+            "state": ModelInstanceStateEnum.ANALYZING,
+            "state_message": "Evaluating resource requirements",
+        }
+    )
+    prefill = encoder.model_copy(
+        update={
+            "id": 2,
+            "name": "llm-prefill-0",
+            "role": "prefill",
+            "worker_id": worker_id,
+            "state": state,
+            "state_message": "Kept",
+        }
+    )
+    decode = encoder.model_copy(
+        update={
+            "id": 3,
+            "name": "llm-decode-0",
+            "role": "decode",
+            "state": ModelInstanceStateEnum.PENDING,
+            "state_message": "Waiting",
+        }
+    )
+    rows = [encoder, prefill, decode]
+    service = SimpleNamespace(update=AsyncMock(), batch_update=AsyncMock())
+    session = SimpleNamespace(rollback=AsyncMock())
+    with patch(
+        "gpustack.scheduler.scheduler.ModelInstanceService", return_value=service
+    ):
+        await _fail_forming_group(session, model, encoder, rows, [], ["no capacity"])
+
+    service.batch_update.assert_awaited_once_with([encoder, decode])
+    service.update.assert_not_awaited()
+    session.rollback.assert_not_awaited()
+    assert encoder.state == ModelInstanceStateEnum.PENDING
+    assert decode.state == ModelInstanceStateEnum.PENDING
+    assert prefill.state == state
+    assert prefill.worker_id == worker_id
+    assert prefill.state_message == "Kept"

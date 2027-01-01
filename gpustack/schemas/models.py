@@ -2125,6 +2125,7 @@ class RoleEffectiveModel(ModelBase):
     id: Optional[int] = None
     # PD metadata reads can honor the deployment opt-out after replacing env.
     _deployment_skip_model_evaluation: Optional[bool] = PrivateAttr(default=None)
+    _role_name: Optional[str] = PrivateAttr(default=None)
 
     # Deliberately left unhashable, which is what `Model` is too — SQLModel
     # sets `__hash__ = None` on a table class the same way pydantic does for
@@ -2395,6 +2396,7 @@ def role_effective_model(model, role_name: Optional[str]):
         return model
 
     projected = RoleEffectiveModel.model_validate(model)
+    projected._role_name = role.name
     for name in FROZEN_PD_ATTRS:
         if hasattr(model, name):
             setattr(projected, name, getattr(model, name))

@@ -9,6 +9,7 @@ from transformers import PretrainedConfig
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.config import Config
 from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.utils import is_encoder_only_model
 from gpustack.schemas.models import (
     get_backend,
     ModelInstance,
@@ -1710,22 +1711,26 @@ class ScheduleCandidatesSelector(ABC):
         """
         if not tp_size:
             return None
-        if self._model_params.is_attention_free():
-            if message := self._check_state_space_tp_size(tp_size):
-                return message
-        for num_attention_heads in self._model_params.num_attention_heads_per_layer or [
-            self._num_attention_heads
-        ]:
-            if (
-                type(num_attention_heads) is int
-                and num_attention_heads > 0
-                and num_attention_heads % tp_size != 0
-            ):
-                return (
-                    f"Total number of attention heads ({num_attention_heads})"
-                    " must be divisible by tensor parallel size "
-                    f"({tp_size})."
-                )
+        encoder_only = is_encoder_only_model(self._model)
+        if not encoder_only:
+            if self._model_params.is_attention_free():
+                if message := self._check_state_space_tp_size(tp_size):
+                    return message
+            for (
+                num_attention_heads
+            ) in self._model_params.num_attention_heads_per_layer or [
+                self._num_attention_heads
+            ]:
+                if (
+                    type(num_attention_heads) is int
+                    and num_attention_heads > 0
+                    and num_attention_heads % tp_size != 0
+                ):
+                    return (
+                        f"Total number of attention heads ({num_attention_heads})"
+                        " must be divisible by tensor parallel size "
+                        f"({tp_size})."
+                    )
         if (
             self._should_check_vision_tp_divisibility()
             and self._vision_num_attention_heads
@@ -1738,7 +1743,8 @@ class ScheduleCandidatesSelector(ABC):
             )
 
         if (
-            self._model_params.vocab_size
+            not encoder_only
+            and self._model_params.vocab_size
             and self._model_params.vocab_size % tp_size != 0
         ):
             return (
@@ -1771,7 +1777,8 @@ class ScheduleCandidatesSelector(ABC):
     def _missing_attention_heads(self) -> bool:
         """Whether LLM tensor-parallel checks lack a positive head count per layer."""
         if (
-            is_omni_model(self._model, backend_family=self._backend_family)
+            is_encoder_only_model(self._model)
+            or is_omni_model(self._model, backend_family=self._backend_family)
             or self._model_params.is_attention_free()
         ):
             return False

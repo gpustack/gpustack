@@ -21,6 +21,7 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.utils import (
     get_ram_claim_from_model_env,
     get_vram_claim_from_model_env,
+    is_encoder_only_model,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -404,6 +405,8 @@ def estimate_offloaded_lookup_from_config(
         return LookupTableEstimate()
     if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
         return LookupTableEstimate()
+    if is_encoder_only_model(model):
+        return LookupTableEstimate()
     kind, table_config = detect_lookup_table_source_from_config(config)
     if kind is None:
         return LookupTableEstimate()
@@ -556,6 +559,8 @@ async def estimate_offloaded_lookup_tables(
     ):
         return LookupTableEstimate()
     if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return LookupTableEstimate()
+    if is_encoder_only_model(model):
         return LookupTableEstimate()
 
     config_kind, table_config = detect_lookup_table_source_from_config(config)
@@ -851,14 +856,14 @@ def _store_lookup_tensors(
     return tensors
 
 
-async def _try_read_lookup_tensors(
+async def try_read_safetensors_tensors(
     model: Model,
+    pattern: str,
     token: Optional[str],
     workers: Optional[List[Worker]],
     *,
     require_index: bool = False,
 ) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[Exception]]:
-    pattern = get_lookup_table_tensor_pattern()
     try:
         # A timed-out read keeps running and caches its result for later passes.
         tensors = await asyncio.wait_for(
@@ -870,11 +875,27 @@ async def _try_read_lookup_tensors(
         return tensors, None
     except Exception as exc:
         logger.debug(
-            "Failed to read lookup table safetensors headers for %s: %r",
+            "Failed to read safetensors headers for %s: %r",
             model.name,
             exc,
         )
         return None, exc
+
+
+async def _try_read_lookup_tensors(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+    *,
+    require_index: bool = False,
+) -> Tuple[Optional[Dict[str, Dict[str, Any]]], Optional[Exception]]:
+    return await try_read_safetensors_tensors(
+        model,
+        get_lookup_table_tensor_pattern(),
+        token,
+        workers,
+        require_index=require_index,
+    )
 
 
 async def _read_lookup_tensors(

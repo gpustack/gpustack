@@ -128,7 +128,7 @@ from gpustack.utils.version import (
 )
 from gpustack.validation.pd.effective import (
     PDRoleConflict,
-    argument_groups,
+    needs_default_encoder_parallelism,
     role_parameter_rows,
 )
 from gpustack.validation.pd.pairing import (
@@ -345,44 +345,18 @@ def _engine_role_names(topology: Optional[str]) -> tuple:
     return EPD_ENGINE_ROLES if topology == "epd" else ("prefill", "decode")
 
 
-_ENCODER_PARALLELISM_FLAGS = {
-    "tensor-parallel-size",
-    "tp",
-    "tp-size",
-    "data-parallel-size",
-    "dp",
-    "dp-size",
-    "data-parallel-size-local",
-    "dpl",
-    "pipeline-parallel-size",
-    "pp",
-    "pp-size",
-    "prefill-context-parallel-size",
-    "pcp",
-}
-
-
 def _default_encoder_parallelism(
     model: ModelSpecBase, spec: RoleSpec, role: PDResolvedRole
 ) -> None:
     """Keep the default Encoder on one GPU when the operator leaves sizing open."""
-    selector = spec.gpu_selector or model.gpu_selector
-    if role.run_command or (
-        selector and (selector.gpu_ids or selector.gpus_per_replica)
+    if needs_default_encoder_parallelism(
+        model,
+        spec,
+        run_command=role.run_command,
+        backend_parameters=role.backend_parameters,
+        entrypoint=role.entrypoint,
+        tokenized=True,
     ):
-        return
-    flags = {
-        flag.lstrip("-")
-        for flag, _ in argument_groups(
-            [*(role.entrypoint or []), *role.backend_parameters], tokenized=True
-        )
-    }
-    if spec.default_suppressions:
-        flags.update(
-            flag.lstrip("-").replace("_", "-")
-            for flag in spec.default_suppressions.backend_parameters
-        )
-    if flags.isdisjoint(_ENCODER_PARALLELISM_FLAGS):
         role.backend_parameters.extend(("--tensor-parallel-size", "1"))
         role.parameter_sources["--tensor-parallel-size"] = "recipe"
 

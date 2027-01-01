@@ -51,6 +51,7 @@ from gpustack.policies.utils import (
     estimate_model_vram,
     get_model_ram_claim,
     group_workers_by_gpu_type,
+    is_encoder_only_model,
     ram_not_enough,
     sort_workers_by_gpu_count,
     estimate_diffusion_model_vram,
@@ -595,6 +596,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             self._param_mem_fraction_static = float(mem_fraction_static)
 
     def _check_tp_size_divisibility(self, tp_size: int) -> Optional[str]:
+        if is_encoder_only_model(self._model):
+            return super()._check_tp_size_divisibility(tp_size)
         return sglang_attention_tp_error(
             tp_size, *self._attention_sizes
         ) or super()._check_tp_size_divisibility(tp_size)
@@ -877,6 +880,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 if lookup_estimate.vram_bytes
                 else {}
             )
+            if (
+                is_encoder_only_model(self._model)
+                and self._pretrained_config is not None
+            ):
+                estimate_kwargs["pretrained_config"] = self._pretrained_config
             self._vram_claim = await estimate_model_vram(
                 self._model, self._config.huggingface_token, workers, **estimate_kwargs
             )

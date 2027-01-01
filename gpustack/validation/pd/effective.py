@@ -4,9 +4,35 @@ import re
 import shlex
 from typing import Dict, List, Optional, Set, Tuple
 
-from gpustack.schemas.models import ModelSpecBase, RoleSpec, role_effective_env
+from gpustack.schemas.models import (
+    BackendEnum,
+    ModelSpecBase,
+    PDModeEnum,
+    RoleNameEnum,
+    RoleSpec,
+    find_role,
+    role_effective_env,
+)
 from gpustack.schemas.pd_mode_resolution import PDResolutionReason
 from gpustack.utils.command import flatten_to_argv, is_parameter_key
+
+ENCODER_PARALLELISM_FLAGS = frozenset(
+    {
+        "tensor-parallel-size",
+        "tp",
+        "tp-size",
+        "data-parallel-size",
+        "dp",
+        "dp-size",
+        "data-parallel-size-local",
+        "dpl",
+        "pipeline-parallel-size",
+        "pp",
+        "pp-size",
+        "prefill-context-parallel-size",
+        "pcp",
+    }
+)
 
 NIXL_SIDE_CHANNEL_ENV = (
     'VLLM_NIXL_SIDE_CHANNEL_HOST',
@@ -174,3 +200,65 @@ def resolve_environment(
         values[key] = value
         sources[key] = 'role' if key in (role.env or {}) else 'deployment'
     return values, sources
+
+
+def needs_default_encoder_parallelism(
+    model: ModelSpecBase,
+    spec: RoleSpec,
+    *,
+    run_command: Optional[str],
+    backend_parameters: Optional[List[str]],
+    entrypoint: Optional[List[str]] = None,
+    tokenized: bool = False,
+) -> bool:
+    """Whether an E/P/D vLLM encoder should default to single-GPU TP=1."""
+    selector = spec.gpu_selector or model.gpu_selector
+    if run_command or (selector and (selector.gpu_ids or selector.gpus_per_replica)):
+        return False
+    groups = argument_groups(
+        [*(entrypoint or []), *(backend_parameters or [])],
+        tokenized=tokenized,
+    )
+    flags = {flag.lstrip("-") for flag, _ in groups if flag}
+    flags.update(flag.lstrip("-") for flag in suppressed_parameters(spec))
+    return flags.isdisjoint(ENCODER_PARALLELISM_FLAGS)
+
+
+def apply_default_vllm_encoder_parallelism(
+    parent_model: ModelSpecBase,
+    projected: ModelSpecBase,
+    role_name: Optional[str],
+    backend_family: Optional[str],
+) -> None:
+    """Apply the unbound vLLM E/P/D single-GPU encoder default during evaluation/placement.
+
+    Bound deployments already carry the resolved role parameters from
+    PDDeploymentPlan and are left unchanged.
+    """
+    if (
+        role_name != RoleNameEnum.ENCODER.value
+        or backend_family not in (BackendEnum.VLLM, BackendEnum.CUSTOM)
+        or getattr(parent_model, "_frozen_pd_engine_roles", None)
+    ):
+        return
+    disaggregation = parent_model.disaggregation
+    if disaggregation is None or disaggregation.topology != "epd":
+        return
+    mode = disaggregation.mode
+    mode_value = mode.value if isinstance(mode, PDModeEnum) else str(mode or "")
+    if not mode_value.startswith("vllm-"):
+        return
+    spec = find_role(parent_model, role_name)
+    if spec is None:
+        return
+    if needs_default_encoder_parallelism(
+        parent_model,
+        spec,
+        run_command=projected.run_command,
+        backend_parameters=projected.backend_parameters,
+        tokenized=False,
+    ):
+        projected.backend_parameters = [
+            *(projected.backend_parameters or []),
+            "--tensor-parallel-size=1",
+        ]
