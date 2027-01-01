@@ -78,6 +78,14 @@ def test_plugins_in_registration_order(clean_registry):
     assert [p.name for p in route_plugins()] == ["first", "second"]
 
 
+def test_fallback_builtin_registers_before_lb():
+    # The fallback mapper declaration must be pending in the shared
+    # collector before lb's restricted flush writes the mapper CR, so an
+    # LB opt-out transitions the CR before the EnvoyFilter is deleted.
+    names = [plugin.name for plugin in route_plugins()]
+    assert names.index("fallback") < names.index("lb")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "sections,expected",

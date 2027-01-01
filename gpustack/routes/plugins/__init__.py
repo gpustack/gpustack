@@ -50,8 +50,13 @@ __all__ = [
 # registry itself stays free of plugin names. Externally shipped
 # (enterprise) plugins register via the ``gpustack.route_plugins``
 # entry-point group instead; see registry._load_entry_point_plugins.
+#
+# Ordering matters for the shared mapper CR: fallback must declare its
+# modelMapping rules before lb's restricted flush runs, so an LB opt-out
+# writes the mapper rule and strips the LB rule in one CR update before
+# the EnvoyFilter is deleted.
+from gpustack.routes.plugins import fallback  # noqa: E402,F401
 from gpustack.routes.plugins import lb  # noqa: E402,F401
 from gpustack.routes.plugins import least_load  # noqa: E402,F401
 from gpustack.routes.plugins import session_affinity  # noqa: E402,F401
 from gpustack.routes.plugins import decision_service  # noqa: E402,F401
-from gpustack.routes.plugins import fallback  # noqa: E402,F401

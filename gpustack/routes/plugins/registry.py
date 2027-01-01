@@ -101,11 +101,13 @@ def _load_entry_point_plugins() -> None:
 
 def route_plugins() -> List[RoutePlugin]:
     """All registered plugins in registration order (built-ins first —
-    the package imports them — then entry-point plugins). No priority
-    ordering: no consumer's behaviour depends on cross-plugin order
-    (payload sections, CR names and Envoy fields are disjoint by the
-    framework's rules), so the knob would be decorative. Reintroduce
-    one only when a real ordering requirement appears."""
+    the package imports them — then entry-point plugins). Built-ins use a
+    deliberate narrow order: fallback runs before lb so its modelMapping
+    declaration is already in the shared collector when lb performs its
+    restricted CR flush. Otherwise there is no priority knob (payload
+    sections, CR names and Envoy fields are disjoint by the framework's
+    rules); reintroduce one only when another real ordering requirement
+    appears."""
     global _entry_points_loaded
     if not _entry_points_loaded:
         _entry_points_loaded = True

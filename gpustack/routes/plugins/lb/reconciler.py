@@ -2,13 +2,15 @@
 
 Called from ``sync_gateway`` (the per-route reconcile on ModelRoute
 events) right after ``sync_model_route_mapper``: when the route has an
-enabled LB policy, this writes the route's matchRule — candidates plus
-modelMappers, the single owner of the main-path model rewrite — into the
-context CR (the one named gpustack-model-mapper) and the per-route
-cluster_header EnvoyFilter. When it does not, both are withdrawn, and the
-mapper's dual-attached fallback rules stay untouched; the main path has no
-separate rewrite to fall back to, so a refused render means the route does
-not serve.
+enabled LB policy and a renderable configuration, this writes the route's
+matchRule — candidates plus modelMappers, the single owner of the
+main-path model rewrite — into the context CR (the one named
+gpustack-model-mapper) and the per-route cluster_header EnvoyFilter. When
+it does not, both are withdrawn. That includes an unavailable LB module,
+an explicit ``plugins.lb.enabled: false`` opt-out, and a refused render
+(such as mixed target weights): the fallback plugin then declares the
+legacy main-path modelMapping rule, so the route still serves through the
+ingress weighted path instead of forwarding the route alias unrewritten.
 
 Candidates follow topology only: they are rebuilt from the route's
 targets and their instances, never from instance state — health and
