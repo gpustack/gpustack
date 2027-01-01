@@ -78,6 +78,7 @@ from gpustack.scheduler.pd_artifact_platform import filter_pd_artifact_workers
 from gpustack.scheduler.pd_devices import (
     MOONCAKE_SEPARATION,
     exclude_peer_devices,
+    exclusive_peer,
     peer_devices,
 )
 from gpustack.utils.model_ports import (
@@ -1513,10 +1514,12 @@ class GroupCapacity:
         worker_placed_key: tuple,
     ) -> OfferSlot:
         proj_key = self._projection_cache_key(role)
-        cache_key = (proj_key, worker.id, worker_placed_key)
-        if worker is not self._eligible[role].get(worker.id):
-            # The same memory claims can be made by different peer roles.
-            cache_key += (tuple((d.type, d.index) for d in worker.status.gpu_devices),)
+        # The same worker and claims can expose different devices after filtering.
+        devices = getattr(worker.status, "gpu_devices", None) or ()
+        visible = tuple(
+            (getattr(d, "type", None), getattr(d, "index", None)) for d in devices
+        )
+        cache_key = (proj_key, worker.id, worker_placed_key, visible)
         entry = self._worker_offer_cache.get(cache_key)
         if entry is not None:
             cached_limit, cached_offer = entry
@@ -1927,6 +1930,7 @@ def role_demands(model: Model) -> List[dict]:
                 "role": spec.name,
                 "replicas": max(int(spec.replicas or 0), 0),
                 "weight": float(per_member),
+                "exclusive_peer": exclusive_peer(model, spec.name),
             }
         )
     return demands

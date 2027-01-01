@@ -370,6 +370,36 @@ async def test_mooncake_notes_only_when_peer_limits_eligible_devices(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "vllm-ascend-mooncake"])
+async def test_cached_offers_follow_visible_devices(config, monkeypatch, mode):
+    from gpustack.utils.gpu import copy_worker_with_gpu_devices
+
+    # Exercise both per-worker reuse and idle templates across equivalent hosts.
+    monkeypatch.setattr(
+        "gpustack.scheduler.group_capacity._IDLE_PROFILE_CACHE_MIN_WORKERS", 0
+    )
+    model = _pd_model(1, 1, router=0, params=["--gpu-memory-utilization=0.2"])
+    if mode is not None:
+        model.disaggregation = DisaggregationSpec(mode=mode)
+    workers = _fleet("910Bx8", 2, cards=2)
+    cap = GroupCapacity(config, model, workers, [], resource_view=ResourceView([]))
+    backend, weights = _offline(weight_size=lambda *_: GIB)
+    with backend, weights:
+        await cap.sizing("decode", [w.id for w in workers])
+        # Keep the claims fixed and alternate which device is visible.
+        for index in (1, 0, 1):
+            for worker in workers:
+                view = copy_worker_with_gpu_devices(
+                    worker, [worker.status.gpu_devices[index]]
+                )
+                offer = await cap._worker_offer(
+                    "decode", cap._projected["decode"], view, [], 1, ()
+                )
+                assert offer.placements[0].worker.id == worker.id
+                assert offer.placements[0].gpu_indexes == [index]
+
+
+@pytest.mark.asyncio
 async def test_mooncake_retry_keeps_only_current_peer_constraint(config):
     model = _pd_model()
     model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
@@ -396,23 +426,30 @@ async def test_mooncake_retry_keeps_only_current_peer_constraint(config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "hosts,cards,pins,decode",
+    "hosts,cards,pins,prefill,decode",
     [
-        (1, 8, (None, None), 1),
-        (1, 1, (None, None), 1),
-        (1, 8, (0, 0), 1),
-        (1, 8, (0, 1), 1),
-        (1, 8, (0, None), 1),
-        (1, 8, (None, 0), 1),
-        (2, 1, (None, None), 1),
-        (1, 2, (None, None), 2),
+        (1, 8, (None, None), 1, 1),
+        (1, 1, (None, None), 1, 1),
+        (1, 8, (0, 0), 1, 1),
+        (1, 8, (0, 1), 1, 1),
+        (1, 8, (0, None), 1, 1),
+        (1, 8, (None, 0), 1, 1),
+        (2, 1, (None, None), 1, 1),
+        (1, 2, (None, None), 1, 2),
+        # Spreading the first role across both single-card workers would
+        # leave no device for the other role, even in reverse role order.
+        (2, 1, (None, None), 2, 2),
+        (2, 1, (0, None), 2, 2),
+        (2, 1, (None, 0), 2, 2),
+        (2, 1, (0, 0), 2, 2),
+        (1, 1, (None, None), 2, 2),
     ],
 )
 async def test_ascend_mooncake_separates_prefill_and_decode(
-    config, monkeypatch, hosts, cards, pins, decode
+    config, monkeypatch, hosts, cards, pins, prefill, decode
 ):
     """KV transfers need distinct endpoints even if the memory fits."""
-    model = _pd_model(decode=decode, params=["--gpu-memory-utilization=0.2"])
+    model = _pd_model(prefill, decode, params=["--gpu-memory-utilization=0.2"])
     model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     workers = _fleet("910Bx8", hosts, cards=cards)
     snapshots = {
@@ -433,12 +470,59 @@ async def test_ascend_mooncake_separates_prefill_and_decode(
         assert "Mooncake" in str(messages)
     else:
         assert placed is not None, messages
+        assert len(placed["prefill"]) == prefill
         assert len(placed["decode"]) == decode
         assert len(set(_cards(placed))) == 2
-        assert placed["prefill"][0] not in placed["decode"]
-        for role, index in zip(("prefill", "decode"), pins):
+        assert all(p not in placed["decode"] for p in placed["prefill"])
+        for spec, index in zip(model.roles[:2], pins):
             if index is not None:
-                assert placed[role] == [(workers[0].id, [index])]
+                assert placed[spec.name] == [(workers[0].id, [index])] * spec.replicas
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "slots,decode,router",
+    [
+        # Each role needs a two-slot host and a single-slot host.
+        ([2, 2, 1, 1], 3, 0),
+        ([2, 2, 1, 1], 3, 1),
+        # Prefill only asks for three slots, so the first three workers
+        # look identical to it. Decode needs all four slots on worker 1.
+        ([4, 3, 3, 2, 2], 11, 0),
+    ],
+)
+async def test_mooncake_leaves_room_for_peer_on_uneven_workers(
+    config, monkeypatch, slots, decode, router
+):
+    model = _pd_model(3, decode, router=router, params=["--gpu-memory-utilization=0.2"])
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    workers = []
+    snapshots = {}
+    for index, count in enumerate(slots, 1):
+        worker = _fleet("910Bx8", 1, cards=1)[0]
+        worker.id = index
+        worker.name = f"worker-{index}"
+        workers.append(worker)
+        # Two ports per replica. The engines fit exactly, a router cannot.
+        snapshots[index] = WorkerPortAvailability(
+            worker_id=index,
+            generation=uuid4(),
+            port_range=f"40000-{39999 + 2 * count}",
+        )
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+    placed, messages = await _place(config, model, workers, weight_size=lambda *_: GIB)
+    if router:
+        assert placed is None
+        assert "router" in str(messages)
+        return
+    assert placed is not None, messages
+    assert len(placed["prefill"]) == 3
+    assert len(placed["decode"]) == decode
+    assert all(p not in placed["decode"] for p in placed["prefill"])
+    for index, count in enumerate(slots, 1):
+        assert sum(wid == index for wid, _ in _cards(placed)) == count
 
 
 @pytest.mark.asyncio

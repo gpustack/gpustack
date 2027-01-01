@@ -18,15 +18,22 @@ MOONCAKE_SEPARATION = (
 )
 
 
+def exclusive_peer(
+    model: Union[Model, ModelSpec], role: Optional[str]
+) -> Optional[str]:
+    """Return the role that must use distinct devices, if any."""
+    pd = getattr(model, "disaggregation", None)
+    if getattr(pd, "mode", None) == PDModeEnum.VLLM_ASCEND_MOONCAKE:
+        return _PEER.get(role)
+    return None
+
+
 def peer_devices(
     model: Union[Model, ModelSpec], role: Optional[str], siblings: Iterable[object]
 ) -> Set[Tuple[int, int]]:
     """Find NPUs on the other end of this group's Mooncake transfers."""
-    pd = getattr(model, "disaggregation", None)
-    if (
-        getattr(pd, "mode", None) != PDModeEnum.VLLM_ASCEND_MOONCAKE
-        or role not in _PEER
-    ):
+    peer = exclusive_peer(model, role)
+    if peer is None:
         return set()
 
     blocked = set()
@@ -35,7 +42,7 @@ def peer_devices(
             continue
         if (
             getattr(sibling, "placement_role", None) or getattr(sibling, "role", None)
-        ) != _PEER[role]:
+        ) != peer:
             continue
         blocked.update(_devices(sibling))
     return blocked
