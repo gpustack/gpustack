@@ -48,6 +48,7 @@ class LogOptions:
     offset: Optional[int] = None  # first line to return, 0-based
     limit: int = 1000
     drain_on_stop: bool = False  # Internal preparation-to-container handoff only.
+    batch_replay: bool = False  # Internal, yield batches to a single-group merger.
 
     def url_encode(self):
         params = f"tail={self.tail}&follow={self.follow}"
@@ -648,7 +649,7 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
                     lines = (
                         read_all_lines(file, handoff)
                         if options.follow
-                        else _replay_lines(file)
+                        else _replay_lines(file, batched=options.batch_replay)
                     )
                     async for line in lines:
                         yield line
@@ -684,17 +685,20 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
         start_at = None
 
 
-async def _replay_lines(file: AsyncTextIOWrapper):
-    """Batch executor calls for finite replays while yielding complete lines."""
+async def _replay_lines(file: AsyncTextIOWrapper, *, batched: bool = False):
+    """Yield complete lines, grouped by read only for the single-group merger."""
     first = await file.readline()
     if not first:
         return
-    yield first
+    yield [first] if batched else first
 
     # The size hint limits read-ahead but allows a single long line to stay intact.
     while lines := await file.readlines(1024):
-        for line in lines:
-            yield line
+        if batched:
+            yield lines
+        else:
+            for line in lines:
+                yield line
 
 
 async def read_all_lines(

@@ -780,14 +780,13 @@ async def test_source_removed_during_planning_reports_expiration(tmp_path, failu
 
 
 @pytest.mark.asyncio
-async def test_single_replay_stops_reading_while_consumer_is_paused():
+async def test_single_replay_closes_while_a_batch_is_partly_consumed():
     events = []
 
     async def reader(path, options):
         try:
-            yield "first\n"
+            yield ["first\n", "second\n"]
             events.append("next")
-            yield "second\n"
         finally:
             events.append("closed")
 
@@ -810,3 +809,99 @@ async def test_single_replay_stops_at_reader_error(caplog):
         lines = merged_log_generator([["first", "second", "third"]], LogOptions())
         assert [line async for line in lines] == ["first\n", "second\n"]
     assert "Error reading logs: read failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_single_replay_overlaps_one_batch_and_closes_reader(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "startup.log"
+    path.write_text("ready\n" + ("x" * 2048 + "\n") * 4)
+    started, closed = asyncio.Event(), asyncio.Event()
+    reads = 0
+    original = worker_logs.AsyncTextIOWrapper.readlines
+
+    async def read_batch(file, hint):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        return await original(file, hint)
+
+    monkeypatch.setattr(worker_logs.AsyncTextIOWrapper, "readlines", read_batch)
+    stream = merged_log_generator([[str(path)]], LogOptions())
+    async with aclosing(stream) as lines:
+        assert await anext(lines) == "ready\n"
+        await asyncio.sleep(0)
+        assert reads == 1
+        assert await anext(lines) == "x" * 2048 + "\n"
+        # I/O overlaps delivery, even if a long line fills an entire batch.
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert reads == 2
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_single_replay_does_not_read_eof_before_last_line(tmp_path, monkeypatch):
+    path = tmp_path / "startup.log"
+    path.write_text("A\nB\nC\n")
+    reads = []
+    original = worker_logs.AsyncTextIOWrapper.readlines
+
+    async def read_batch(file, hint):
+        reads.append(hint)
+        return await original(file, hint)
+
+    monkeypatch.setattr(worker_logs.AsyncTextIOWrapper, "readlines", read_batch)
+    async with aclosing(merged_log_generator([[str(path)]], LogOptions())) as lines:
+        assert await anext(lines) == "A\n"
+        assert await anext(lines) == "B\n"
+        # C is still buffered. Reading the next batch now could observe EOF
+        # before the producer appends D.
+        await asyncio.sleep(0)
+        assert len(reads) == 1
+        with path.open("a") as writer:
+            writer.write("D\n")
+        assert [line async for line in lines] == ["C\n", "D\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_early", [False, True])
+async def test_single_replay_reports_failed_prefetch(
+    tmp_path, monkeypatch, caplog, close_early
+):
+    path = tmp_path / "startup.log"
+    path.write_text("A\nB\n")
+    original = worker_logs.AsyncTextIOWrapper.readlines
+    reported = asyncio.Event()
+    log_error = worker_logs.logger.error
+
+    def report(*args, **kwargs):
+        log_error(*args, **kwargs)
+        reported.set()
+
+    monkeypatch.setattr(worker_logs.logger, "error", report)
+    files = []
+
+    async def read_batch(file, hint):
+        files.append(file)
+        if len(files) == 2:
+            raise OSError("prefetch failed")
+        return await original(file, hint)
+
+    monkeypatch.setattr(worker_logs.AsyncTextIOWrapper, "readlines", read_batch)
+    async with aclosing(merged_log_generator([[str(path)]], LogOptions())) as lines:
+        assert await anext(lines) == "A\n"
+        assert await anext(lines) == "B\n"
+        # A paused client must not delay reporting the error or closing the file.
+        await asyncio.wait_for(reported.wait(), timeout=2)
+        assert files[-1].closed
+        assert caplog.text.count("prefetch failed") == 1
+        if not close_early:
+            assert await anext(lines, None) is None
+    assert files[-1].closed
+    assert caplog.text.count("prefetch failed") == 1
