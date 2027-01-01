@@ -98,6 +98,35 @@ jobs:
         run: |
           make test
 
+  e2e-utils-test:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Prepare test dependencies
+        run: |
+          DEPS_ONLY=true bash hack/install.sh
+
+      - name: Run e2e utils unit tests
+        run: |
+          uv run pytest e2e/utils/tests
+
   build:
     needs: [lint, test]
     timeout-minutes: 15

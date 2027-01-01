@@ -10,7 +10,12 @@ from gpustack.schemas.models import (
     canonical_builtin_backend_name,
     canonicalize_role_backends,
 )
-from gpustack.schemas.pd_modes import PDMode, PDPortSpec, PDRecipeFeature
+from gpustack.schemas.pd_modes import (
+    PDMode,
+    PDPortSpec,
+    PDRecipeFeature,
+    PDRouterMembershipUpdateEnum,
+)
 
 PD_EXECUTION_SCHEMA_VERSION = 1
 VLLM_KV_EVENT_WRAPPER = "gpustack-vllm-kv-events"
@@ -280,6 +285,7 @@ class PDDeploymentCandidate(BaseModel):
 class PDDeploymentResolution(BaseModel):
     status: PDResolutionStatus
     plan: Optional[PDDeploymentPlan] = None
+    membership_update: Optional[PDRouterMembershipUpdateEnum] = None
     candidates: List[PDDeploymentCandidate] = Field(default_factory=list)
     reasons: List[PDResolutionReason] = Field(default_factory=list)
     available_features: List[str] = Field(default_factory=list)

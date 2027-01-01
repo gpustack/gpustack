@@ -75,14 +75,14 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents a GPUStack API key (create one in the UI and copy it unchanged — a generated key looks like `gpustack_<access_key>_<secret_key>`) as the credential for the proxy hop:
+   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents the registration token of a cluster as the credential for the proxy hop. The command that the UI shows when you add a worker contains it. Keep it secret, because it also allows workers to join the cluster. API keys created in the UI are refused with 401. With the embedded gateway, which is the default, this port only accepts connections from inside the server container:
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -121,6 +121,10 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
 In deployment details, `Request Tracing` shows up to 20 matching platform requests from the last 24 hours initially. Organization owners and platform administrators can view traces for models they can access. Set a time range and filter by instance, HTTP status or minimum request duration. To locate a specific request, paste its exact `X-GPUStack-Request-Id`. For external Tempo, configure `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+
+Check `GET /v2/models/{id}/request-traces/capabilities`. Both `tracing_enabled` and `trace_query_configured` must be `true`. If the first is false, check trace export. If only the second is false, check the Server's Tempo query client and HTTP endpoint (`GPUSTACK_TRACE_QUERY_URL` or Helm `tracing.queryURL`). An OTLP receiver alone cannot answer queries.
+
+For [Enterprise resource pools](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces), check `pool.queue_wait` (waiting for a GPU), `pool.drain_previous` (previous requests finishing) and `pool.model_switch` (starting the next model). If switching dominates, compare instance startup logs with the pool's switch history. Without trace queries, authorized users can still inspect that history.
 
 Select **Load more** to append results using the same filters. Each click makes one search. Results are samples and may omit requests, especially during bursts. A fallback can appear under both models. A stream that disconnects after HTTP 200 can match both **2xx** and **Disconnected**. Open a request to inspect its final outcome, retries and available Router, Prefill and Decode spans. Calls made directly to an instance do not appear in the list.
 

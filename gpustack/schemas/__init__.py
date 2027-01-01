@@ -104,6 +104,7 @@ from gpustack.schemas.metrics_config import (  # noqa: F401  table registration
     MetricsConfig,
 )
 from gpustack.schemas.api_keys import ApiKey, ApiKeyCreate, ApiKeyPublic, ApiKeysPublic
+from gpustack.schemas.deleted_api_keys import DeletedApiKey
 from gpustack.schemas.system_load import SystemLoad
 from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import (
@@ -287,6 +288,7 @@ __all__ = [
     "ApiKeyCreate",
     "ApiKeyPublic",
     "ApiKeysPublic",
+    "DeletedApiKey",
     "Worker",
     "WorkerCreate",
     "WorkerUpdate",

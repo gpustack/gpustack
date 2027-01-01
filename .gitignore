@@ -115,6 +115,18 @@ ENV/
 env.bak/
 venv.bak/
 
+# e2e local test configuration (contains credentials)
+e2e/config.yaml
+e2e/config-*.yaml
+
+# internal-only QA suites and artifacts, not published
+e2e/tests/enterprise/
+e2e/tests/regression/
+e2e-ui/
+e2e-artifacts/
+test-reports/
+allure-results/
+
 # Spyder project settings
 .spyderproject
 .spyproject

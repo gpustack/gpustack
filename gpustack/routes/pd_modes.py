@@ -22,7 +22,7 @@ from gpustack.schemas.pd_mode_resolution import (
 from gpustack.schemas.pd_modes import PDMode
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.cluster_accelerators import cluster_vendors
-from gpustack.server.pd.mode_catalog import get_pd_modes, search_pd_recipes
+from gpustack.server.pd.mode_catalog import get_public_pd_modes, search_pd_recipes
 from gpustack.server.pd.mode_resolver import (
     load_pd_deployment_resolution,
     prepare_pd_preview_token,
@@ -140,7 +140,7 @@ async def list_pd_modes(
     """The catalog behind the deployment form's single PD-mode dropdown.
     Read-only and bundled with the release, like the cache-provider
     catalog."""
-    modes: List[PDMode] = get_pd_modes()
+    modes: List[PDMode] = get_public_pd_modes()
     if search:
         search = search.strip().lower()
         modes = [

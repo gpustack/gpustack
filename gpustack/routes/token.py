@@ -26,11 +26,16 @@ from gpustack.api.auth import (
     inference_scope,
     is_policy_rejection,
     verify_worker_token,
+    GATEWAY_API_KEY_ID_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
-from gpustack.security import JWTManager, AUTH_CACHE_HEADER, is_legacy_token_access_key
+from gpustack.security import (
+    JWTManager,
+    AUTH_CACHE_HEADER,
+    is_legacy_token_access_key,
+)
 from gpustack.schemas.principals import resolve_request_priority
 from gpustack.schemas.request_priority_classes import request_priority_class_values
 from gpustack.server.gateway_auth_reconciler import gateway_ref_indexable
@@ -88,6 +93,24 @@ def _priority_headers(priority: Optional[int]) -> dict:
     return {GATEWAY_REQUEST_PRIORITY_HEADER: str(priority)}
 
 
+def _api_key_id_header(api_key: Optional[ApiKey]) -> dict:
+    """The response header naming the key the caller was authenticated as.
+
+    Only for a key. A cookie session and an anonymous caller have none, and a
+    deployment token is a key row whose consumer names the user alone -- its
+    id means nothing to a usage report, so it answers without the header the
+    same way it answers without a key ref. The in-memory server-token
+    principal has no row and so no id.
+    """
+    if (
+        api_key is None
+        or api_key.id is None
+        or is_legacy_token_access_key(api_key.access_key)
+    ):
+        return {}
+    return {GATEWAY_API_KEY_ID_HEADER: str(api_key.id)}
+
+
 def _granted_class_id(api_key) -> Optional[int]:
     """The class this key names, or None when it inherits its owner's.
 
@@ -124,8 +147,10 @@ async def _caller_priority(session, user, api_key) -> Optional[int]:
     )
 
 
-async def _marker_priority(session, marker: dict) -> Optional[int]:
-    """What the caller a verified marker names is worth now.
+async def _marker_caller(
+    session, marker: dict
+) -> Tuple[Optional[int], Optional[ApiKey]]:
+    """``(priority, key)`` for the caller a verified marker names, as of now.
 
     A marker carries the caller's priority as it was when the marker was
     minted, while the bound is enforced when each request runs: a class
@@ -149,20 +174,22 @@ async def _marker_priority(session, marker: dict) -> Optional[int]:
     alone: access keys are not history, and a key deleted and recreated
     under the same one belongs to someone else. A marker from before the
     binding -- a rolling upgrade -- falls back to the access-key read,
-    checked to name the marker's own user.
+    checked to name the marker's own user. The row comes back with the
+    priority so the hit can name the key exactly as a fresh authentication
+    does; a caller without current standing answers ``(None, None)``.
     """
     consumer = marker.get("consumer")
     if not isinstance(consumer, str):
-        return None
+        return None, None
     access_key, _, tail = consumer.rpartition(".")
     if not tail.startswith("gpustack-"):
-        return None
+        return None, None
     user_id = tail[len("gpustack-") :]
     if not user_id.isdigit():
-        return None
+        return None, None
     user = await User.one_by_id(session, int(user_id))
     if user is None or not user.is_active:
-        return None
+        return None, None
     api_key = None
     if access_key:
         key_id = marker.get("key")
@@ -175,17 +202,17 @@ async def _marker_priority(session, marker: dict) -> Optional[int]:
                 or api_key.access_key != access_key
                 or api_key.user_id != user.id
             ):
-                return None
+                return None, None
         else:
             api_key = await ApiKey.one_by_fields(session, {"access_key": access_key})
             if api_key is None or api_key.user_id != user.id:
-                return None
+                return None, None
         if api_key.deleted_at is not None or (
             api_key.expires_at is not None
             and api_key.expires_at <= datetime.now(timezone.utc)
         ):
-            return None
-    return await _caller_priority(session, user, api_key)
+            return None, None
+    return await _caller_priority(session, user, api_key), api_key
 
 
 async def _resolve_caller(
@@ -281,6 +308,7 @@ async def server_auth(
                         data.get("consumer"),
                         request_model,
                     )
+                    priority, marker_key = await _marker_caller(session, data)
                     return Response(
                         status_code=200,
                         headers={
@@ -291,8 +319,12 @@ async def server_auth(
                             # request runs, and a class lowered, withdrawn
                             # or granted since the mint reaches this caller
                             # on the next request rather than at the
-                            # marker's expiry.
-                            **_priority_headers(await _marker_priority(session, data)),
+                            # marker's expiry. The key id comes off that
+                            # same re-read, so a hit names the key exactly
+                            # as the authentication that minted the marker
+                            # did.
+                            **_priority_headers(priority),
+                            **_api_key_id_header(marker_key),
                         },
                     )
                 # Model matches but the connection binding does not, so the
@@ -398,6 +430,7 @@ async def server_auth(
         "X-Mse-Consumer": consumer,
         AUTH_CACHE_HEADER: cache_token,
         **_priority_headers(priority),
+        **_api_key_id_header(api_key),
     }
     if (
         not identity_asserted

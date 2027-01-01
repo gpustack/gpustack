@@ -248,6 +248,7 @@ precedence over the URL derived from the hostname.
 | higress-core.enabled                     | true                              | Deploy Higress gateway as a sub-chart; disable if already installed       |
 | higress-core.global.ingressClass         | higress                           | Must match `gateway.ingressClassname`                                     |
 | higress-core.global.enablePluginServer   | false                             | GPUStack manages its own plugin server; keep disabled                     |
+| higress-core.global.defaultUpstreamConcurrencyThreshold | 100000             | Upstream circuit-breaker connection/request limit for Higress Pilot       |
 | higress-core.global.hub                  | (inherits global.hub)             | Override hub for higress-core images only                                 |
 | higress-core.downstream.idleTimeout      | 1800                              | Downstream idle timeout in seconds                                        |
 | higress-core.upstream.idleTimeout        | 3                                 | Upstream idle timeout in seconds                                          |
@@ -284,7 +285,7 @@ To customize parameters, use `--set key=value` or `-f your-values.yaml` during i
 
 When `worker.gpuVendors` lists one or more vendors, the chart renders a per-vendor DaemonSet (`<release>-worker-<vendor>`) for each, alongside the CPU DaemonSet (`<release>-worker`) unless `worker.cpuEnabled` is false. Each vendor DS gets the per-vendor driver mounts and an automatic PCI-presence nodeSelector label (e.g. `feature.node.kubernetes.io/pci-10de.present: "true"` for NVIDIA) based on the vendor's PCI ID. Whenever at least one GPU vendor is listed, all worker pods additionally get a required `podAntiAffinity` (topologyKey=hostname, namespaceSelector={}) so two workers can't share a node — protects the `hostNetwork: true` ports from collision across namespaces.
 
-Workers use the bundled operator's RuntimeClass when the runtime injects the vendor's driver libraries (`runtimeInjectsDriver: true`). The defaults are `nvidia` for NVIDIA, `mthreads` for Moore Threads, and `dlrt` for Denglin. CPU workers and workers that only need device injection omit `runtimeClassName`. A worker also omits the field if the operator's effective configuration has no entry for its vendor or the entry has an empty `runtimeName`.
+Workers use the bundled operator's RuntimeClass when the runtime injects the vendor's driver libraries (`runtimeInjectsDriver: true`). The defaults are `nvidia` for NVIDIA, `mthreads` for Moore Threads, `dlrt` for Denglin, and `ascend` for Ascend. CPU workers and workers that only need device injection omit `runtimeClassName`. A worker also omits the field if the operator's effective configuration has no entry for its vendor or the entry has an empty `runtimeName`.
 
 Set `global.manufacturers.<vendor>.runtimeName` to the runtime handler configured on the nodes. For example, if NVIDIA nodes use `runc` with `nvidia-container-runtime`, override the `nvidia` default with `--set global.manufacturers.nvidia.runtimeName=runc`. With this override, the NVIDIA worker requests `runc`. If RuntimeClass creation is enabled and the class is absent, the operator creates it with name and handler `runc`.
 

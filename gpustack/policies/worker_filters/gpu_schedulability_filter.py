@@ -94,11 +94,20 @@ def _worker_gpu_indexes_admitted(
     *,
     required_gpu_count: int = 0,
     eligible_gpu_indexes: Optional[List[int]] = None,
+    operator_gpu_allowlist: Optional[Mapping[int, str]] = None,
 ) -> bool:
+    if operator_gpu_allowlist is not None:
+        if len(operator_gpu_allowlist) < max(1, required_gpu_count):
+            return False
+        gpu_indexes = list(operator_gpu_allowlist)
     if not gpu_indexes and required_gpu_count <= 0:
         return not label_selector
     if not isinstance(worker, Worker) and not hasattr(worker, "status"):
-        return not label_selector and not getattr(worker, "gpu_device_configs", None)
+        return (
+            operator_gpu_allowlist is None
+            and not label_selector
+            and not getattr(worker, "gpu_device_configs", None)
+        )
     status = getattr(worker, "status", None)
     devices = getattr(status, "gpu_devices", None) if status is not None else None
     if devices is None:
@@ -125,6 +134,9 @@ def _worker_gpu_indexes_admitted(
             continue
         if gpu_type is not None and gpu.type != gpu_type:
             continue
+        expected_uuid = (operator_gpu_allowlist or {}).get(gpu.index)
+        if expected_uuid and expected_uuid != gpu.uuid:
+            return False
         if is_gpu_in_maintenance(worker, gpu):
             return False
         if label_selector and not label_matching(
@@ -154,12 +166,9 @@ def candidate_gpus_admitted(
         return False
     candidate_gpu_indexes = getattr(candidate, "gpu_indexes", None)
     candidate_gpu_type = getattr(candidate, "gpu_type", None)
+    primary_claim = getattr(candidate, "computed_resource_claim", None)
     primary_required = (
-        _required_gpu_count_from_claim(
-            getattr(candidate, "computed_resource_claim", None)
-        )
-        if has_gpu_type_selector
-        else 0
+        _required_gpu_count_from_claim(primary_claim) if has_gpu_type_selector else 0
     )
     if not _worker_gpu_indexes_admitted(
         primary,
@@ -172,6 +181,7 @@ def candidate_gpus_admitted(
             if isinstance(eligible_by_worker, Mapping)
             else None
         ),
+        operator_gpu_allowlist=getattr(primary_claim, "operator_gpu_allowlist", None),
     ):
         return False
 
@@ -180,12 +190,9 @@ def candidate_gpus_admitted(
         if sub_worker is None:
             return False
         sub_gpu_type = getattr(subordinate, "gpu_type", None) or candidate_gpu_type
+        sub_claim = getattr(subordinate, "computed_resource_claim", None)
         sub_required = (
-            _required_gpu_count_from_claim(
-                getattr(subordinate, "computed_resource_claim", None)
-            )
-            if has_gpu_type_selector
-            else 0
+            _required_gpu_count_from_claim(sub_claim) if has_gpu_type_selector else 0
         )
         if not _worker_gpu_indexes_admitted(
             sub_worker,
@@ -198,6 +205,7 @@ def candidate_gpus_admitted(
                 if isinstance(eligible_by_worker, Mapping)
                 else None
             ),
+            operator_gpu_allowlist=getattr(sub_claim, "operator_gpu_allowlist", None),
         ):
             return False
 

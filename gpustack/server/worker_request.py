@@ -24,6 +24,9 @@ from gpustack import envs
 from gpustack.api.exceptions import ErrorResponse
 from gpustack.api.responses import StreamInterrupted
 from gpustack.gateway.utils import router_header_key
+from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    RETRY_ELSEWHERE_HEADER,
+)
 from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
@@ -51,6 +54,24 @@ _DEFAULT_LOG_STREAM_IDLE_TIMEOUT = 1800
 # Only these X-GPUStack-* internal headers are legitimately sent from the
 # server to a worker host; all other X-GPUStack-* headers are stripped.
 _ALLOWED_WORKER_INTERNAL_HEADERS = (router_header_key, "x-gpustack-request-id")
+
+
+# For whoever may send a request again, which is not the client.
+GATE_HEADERS = frozenset({RETRY_ELSEWHERE_HEADER.lower()})
+
+
+def filter_headers(headers, *, internal_inference: bool = False):
+    """What a Worker may see of the headers of an inference request."""
+    excluded = ["content-length", "host", "content-type", *GATE_HEADERS]
+    allowed_internal = ("x-gpustack-request-id",) if internal_inference else None
+    if not internal_inference:
+        excluded.extend(("traceparent", "tracestate"))
+    return filter_proxy_request_headers(
+        headers,
+        extra_excluded=excluded,
+        strip_internal_prefix=True,
+        allowed_internal_headers=allowed_internal,
+    )
 
 
 def _format_exception(exc: Exception) -> str:

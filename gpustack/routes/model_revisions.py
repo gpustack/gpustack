@@ -195,7 +195,7 @@ async def get_model_revision(
     result = ModelRevisionPublic(
         **item.model_dump(exclude={"spec", "plan"}),
         spec=deployment_config_view(item.spec),
-        plan=public_pd_plan(item.plan),
+        plan=public_pd_plan(item.plan, spec=item.spec),
     )
     return result
 
@@ -260,6 +260,8 @@ async def rollback_model(
                 message="Historical deployment configuration is invalid"
             ) from None
         options = {"restart": True} if body.restart else {}
+        if request is not None:
+            options["request"] = request
         return await save_model_update(
             session,
             ctx,

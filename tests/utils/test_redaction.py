@@ -637,9 +637,54 @@ def test_runtime_settings_do_not_mask_unrelated_launch_values():
     assert redact_parameters(args, credential_env_values(env)) == args
     assert mask_env_values({**env, "COPY": "token-canary", "PORT": "1000"}) == {
         **dict.fromkeys(env, _MASK),
+        "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB": "1",
         "COPY": _MASK,
         "PORT": "1000",
     }
+
+
+_REPORTED_SETTINGS = [
+    "GPUSTACK_DISABLE_METRICS",
+    "GPUSTACK_HOST_IPC",
+    "GPUSTACK_MANUAL_DP",
+    "GPUSTACK_MODEL_RAM_CLAIM",
+    "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB",
+    "GPUSTACK_MODEL_VRAM_CLAIM",
+]
+
+
+@pytest.mark.parametrize("name", _REPORTED_SETTINGS)
+def test_settings_that_change_how_an_engine_performs_are_reported(name):
+    for value in ("1", "0.5", "68719476736", "true", "False", " on "):
+        assert mask_env_values({name: value}) == {name: value}
+    for value in (
+        "",
+        "secret-canary",
+        "sk-canary",
+        "true canary",
+        "64GiB",
+        "1\ncanary",
+        "1234567890123456789012",
+        "https://user:canary@host",
+    ):
+        assert mask_env_values({name: value}) == {name: _MASK}
+    # A number that is known to be a secret stays one.
+    env = {name: "739281", "REDIS_PASSWORD": "739281"}
+    assert mask_env_values(env) == dict.fromkeys(env, _MASK)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GPUSTACK_BACKEND_DEPS",
+        "GPUSTACK_PORT",
+        "GPUSTACK_TOKEN",
+        "GPUSTACK_HOST_IPC_TOKEN",
+        "gpustack_host_ipc_key",
+    ],
+)
+def test_other_internal_settings_stay_masked(name):
+    assert mask_env_values({name: "1"}) == {name: _MASK}
 
 
 @pytest.mark.parametrize("option", ["--auth-headers", "--http-auth-header", "--bearer"])

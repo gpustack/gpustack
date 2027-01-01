@@ -216,7 +216,7 @@ def test_owner_only_gets_own_branch_of_exact_trace(trace_client, monkeypatch, vi
         )
     client.app.state.tempo_query_client.get_json = AsyncMock(return_value=payload)
     session = SimpleNamespace(
-        exec=AsyncMock(return_value=[("own-request", 8, True, 9, 10, 200)])
+        exec=AsyncMock(return_value=[("own-request", 8, True, 9, 10, 200, None)])
     )
     client.app.dependency_overrides[get_session] = lambda: session
 
@@ -514,11 +514,12 @@ def test_platform_search_preserves_usage_for_short_trace_ids(search_client, iden
     tempo.get_json.return_value = _search_result(
         _search_entry(12, "req"), trace_id=identifier
     )
-    session.exec.return_value = [("req", 7, True, 3, 4, None)]
+    session.exec.return_value = [("req", 7, True, 3, 4, None, "/v1/chat/completions")]
     response = client.get(_TRACE_URL, params=dict(q="req", start=90, end=110))
     assert response.status_code == 200
     (row,) = response.json()["items"]
     assert row["trace_id"] == identifier.lstrip("0")
+    assert row["path"] == "/v1/chat/completions"
     assert row["status_code"] == 200
     assert row["request_metrics"]["ttft_ms"] == 7
     session.exec.assert_awaited_once()
@@ -537,7 +538,7 @@ def test_filtered_failure_cannot_inherit_successful_retry_metrics(
         if attr["key"] == "http.status_code":
             attr["value"]["stringValue"] = "503"
     tempo.get_json.return_value = _search_result(entry)
-    session.exec.return_value = [("shared", 57, True, 101, 32, 200)]
+    session.exec.return_value = [("shared", 57, True, 101, 32, 200, None)]
     response = client.get(_TRACE_URL, params={"start": 90, "end": 110, **filters})
     assert response.status_code == 200
     (row,) = response.json()["items"]
@@ -553,7 +554,7 @@ def test_sample_queries_usage_once_for_unambiguous_ids(search_client):
         _search_entry(2, "shared"),
         _search_entry(1, "shared"),
     )
-    session.exec.return_value = [("unique", 10, True, 3, 4, 200)]
+    session.exec.return_value = [("unique", 10, True, 3, 4, 200, None)]
     response = client.get(_TRACE_URL, params={"start": 90, "end": 110})
     assert response.status_code == 200
     items = response.json()["items"]
@@ -767,7 +768,7 @@ def test_interrupted_response_preserves_only_observed_first_chunk_latency(
             {"key": "gpustack.stream", "value": {"boolValue": stream}}
         )
     tempo.get_json.return_value = _search_result(entry)
-    session.exec.return_value = [("interrupted", 27, False, 9, 4, usage_status)]
+    session.exec.return_value = [("interrupted", 27, False, 9, 4, usage_status, None)]
     response = client.get(_TRACE_URL, params={"start": 90, "end": 110})
     assert response.status_code == 200
     (row,) = response.json()["items"]
@@ -902,6 +903,7 @@ def test_trace_views_use_gateway_request_metrics(
                 row.prompt_token_count,
                 row.completion_token_count,
                 row.status_code,
+                row.request_path,
             )
             for row in selected
         ]

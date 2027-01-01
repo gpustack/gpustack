@@ -132,6 +132,7 @@ Helm または外部データベースを使う場合、認証情報を読み書
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_UPSTREAM_SERVER_ADDRESS` | 外部ゲートウェイが GPUStack サーバーへの接続に使うアドレス。[`--gateway-upstream-server-address`](cli-reference/start.md) と同じです。`--gateway-mode=external` で複数のサーバーを実行する場合に設定します。 | （空） | サーバー |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | GPUStack サーバーが組み込みゲートウェイの待受ポートを確認する間隔（秒）。 | `2`       | サーバー |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | GPUStack サーバーが組み込みゲートウェイの待受ポートを確認する再試行回数。 | `300`     | サーバー |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | ゲートウェイがローカル認証する API キーを、サーバーがデータベースから再計算する間隔。ORM を介さない削除はイベントを発行しないため、公開ルートでは削除後もキーが有効であり続ける最悪時の時間を示します。 | `30`      | サーバー |
@@ -139,6 +140,7 @@ Helm または外部データベースを使う場合、認証情報を読み書
 | `GPUSTACK_GATEWAY_AUTH_MAX_CR_BYTES`               | サーバーがゲートウェイ認証プラグインに書き込むキーテーブルと公開ルートルールのバイト上限。etcd のオブジェクト上限約 1.5 MiB より小さく設定します。上限を超えたキーは、リクエストごとにサーバー経由で認証します。 | `1100000` | サーバー |
 | `GPUSTACK_GATEWAY_TLS_MIN_PROTOCOL_VERSION`        | ゲートウェイの HTTPS リスナーが受け付ける最小 TLS バージョン。`TLSv1.0`、`TLSv1.1`、`TLSv1.2`、`TLSv1.3` のいずれかで、ほかは起動時に拒否します。空の場合、TLS 1.0 と 1.1 を受け付ける Higress のデフォルトを維持します。`incluster` モードでは無視します。下記を参照。 | （空） | サーバー |
 | `GPUSTACK_GATEWAY_TLS_MAX_PROTOCOL_VERSION`        | リスナーが受け付ける最大 TLS バージョン。値と適用範囲は同じで、通常は不要です。 | （空） | サーバー |
+| `GPUSTACK_GATEWAY_UPSTREAM_CONCURRENCY_THRESHOLD`  | 組み込み Higress Pilot に `DEFAULT_UPSTREAM_CONCURRENCY_THRESHOLD` として渡されるデフォルトの上流サーキットブレーカー上限（`max_connections`、`max_pending_requests`、`max_requests`）。Higress のデフォルト `10000` から引き上げられており、2,000 台超のワーカー（各 5 本の永続 watch ストリーム）で `503 upstream_cx_overflow` が発生するのを防ぎます。値は `>= 1024` に制限されます。`incluster` モードでは Helm の `higress-core.global.defaultUpstreamConcurrencyThreshold` を使用してください。 | `100000` | サーバー |
 
 TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 指定した Ingress に書き込まれ、GPUStack が生成する
@@ -276,6 +278,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_SCHEDULER_PAIRING_AFFINITY_MAX_SCORE`      | 分離グループの片方のロールをスケールアウトする際、候補ワーカー上の反対ロールのメンバーあたりの最大スコア。KV 転送を同一ホスト内に保つための値です。実際の重みではなく**下限**で、スケジューラーはこの値と「チェーン内のほかのスコアラーの合計上限 +1」の大きい方を使います。どのスコアラーが有効でも「反対ロールのメンバー数が多い方を優先し、同数なら容量で判定」を保証します。`0` は無効指定で、下限へ引き上げません。 | `200`   | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE`    | グループの片方のロールをスケールインする際、同じワーカーにいる反対ロールのメンバーが保持スコアに与える最大寄与。余剰メンバーがすべて正常で状態・オフロードスコアが同じ場合、削除対象を決めます。**50 未満**にしてください。状態スコアラーの「starting」と「running」の差が 50 のため、それ以上では仲間の多い起動中メンバーが単独の正常メンバーを上回り、異常メンバーを先に削除できなくなります。`0` は状態と配置だけで削除対象を決めます。 | `20`    | サーバー |
 | `GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS`            | 縮小対象のグループメンバーがルーターの登録から外れた後も実行を続ける時間。プロセスの終了猶予ではなく、そのメンバーから KV キャッシュを取得中のデコードが完了するための時間で、エンジン自身では待機できません。`0` は即時削除し、ロールのないデプロイメントでは設定によらず即時削除です。 | `60`    | サーバー |
+| `GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS`           | 静的 PD ルーターの後継が起動するまで待つ時間。過ぎると中止し、後で再試行します（最小 `30`）。オートスケーリングによるルーターの置き換えを許可したデプロイメントに適用されます。それまでは元のルーターがサービスを続け、離脱する Prefill や Decode のメンバーも後継を待ちます。デフォルト値は初回のイメージ取得を見込んでいます。ほかのデプロイメントのために予約された GPU は数分間しか保持されないため、ルーターのイメージがないノードでは予約が先に失効することがあり、その場合メンバーはサービスを続けます。 | `600`   | サーバー       |
 | `GPUSTACK_SCHEDULER_GATHER_BLOCKED_DWELL_SECONDS`    | `MustGather` グループのメンバーが未配置のまま待機し、デプロイメントが `gather_blocked_scale_out` を報告するまでの時間。時間が過ぎても何も失効しません。「スケジューラー未実行」と「実行したが gather ドメイン内に配置場所がない」を区別するだけです。すべてのスケールアップは最初の状態を通るため、待機なしではすべてにマーカーが付きます。`0` は未配置メンバーがあると直ちに拒否を報告します。 | `120`   | サーバー |
 
 ### GPU インスタンス設定 { #gpu-instance-configuration }
@@ -294,9 +297,10 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | ワーカーのハートビート間隔（秒）。 | `30`    | ワーカー |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | ワーカーの状態同期間隔（秒）。 | `30`    | ワーカー |
 | `GPUSTACK_KV_TRANSFER_IFNAME`                                    | ワーカーの起動時に読み込まれ、組み込みの vLLM NIXL と SGLang NIXL のデプロイで KV 転送に使用するインターフェースを指定します。設定例には、Linux インターフェース `ens5f0`、RDMA HCA ポート `mlx5_2:1`、カンマ区切りのデバイス一覧 `ens5f0,ens6f0` があります。[KV 転送のインターフェース](user-guide/pd-disaggregation.md#the-kv-transfer-interface)を参照してください。 | （空）     | ワーカー |
-| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | ワーカー到達不能チェックのモード。選択肢：`auto`、`enabled`、`disabled`。`auto` はワーカー数が 50 を超えるとチェックを無効にします。 | `auto`  | サーバー |
+| `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | ワーカー到達不能チェックのモード。選択肢：`auto`、`enabled`、`disabled`。`auto` はワーカー数が 50 を超えるとチェックを停止しますが、到達不能と判定済みのワーカーは復旧できるよう引き続きチェックします。 | `auto`  | サーバー |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | ワーカーハートビートの猶予時間（秒）。 | `150`   | サーバー |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | モデルインスタンスの再スケジュールの猶予時間（秒）。 | `300`   | サーバー |
+| `GPUSTACK_SLEEP_HOLD_DELAY_SECONDS`                              | リソースプールでスリープに入るエンジンが、切り離された後もリクエストに応答し続ける時間（秒）。ゲートウェイは約 1 秒以内に切り離しを反映し、それまではエンジンにリクエストを送ります。モデルの切り替えはその分長くなります。`0` にすると待機しません。切り替えは速くなりますが、リクエストが HTTP 503 を受け取ることがあります。秒単位で保存する MySQL と OceanBase では、待機が最大 1 秒長くなることがあります。 | `1.5`   | サーバー         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_MAX_SIZE`                       | モデル評価キャッシュの最大サイズ。 | `1000`  | サーバー |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_TTL`                            | モデル評価キャッシュの TTL（秒）。 | `3600`  | サーバー |
 | `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`           | ワーカーの孤立ワークロードを削除するまでの猶予時間（秒）。 | `300`   | ワーカー |
@@ -327,7 +331,9 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | サービングコマンドスクリプトの自動実行を無効化。`1` または `true` にすると、パッケージのインストールなどの準備を行うスクリプトを実行しません。 | `0`     | モデル |
 | `PYPI_PACKAGES_INSTALL`                                   | モデル提供環境またはベンチマークコンテナーの起動前に追加でインストールする PyPI パッケージ。複数は空白区切りで指定します。利用可能なら `uv pip install`、なければ `pip install` を使用します。ベンチマークで使用する場合は、ベンチマークの `env` フィールドで設定します（例：`transformers` のアップグレードやトークナイザー依存パッケージのインストール）。 | （空） | モデル & ベンチマーク |
-| `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
+| `GPUSTACK_NON_MODEL_WORKLOAD`                           | モデルの重みをロードしない独立サービスに対して、アクセラレーターを割り当てないスケジューリングを有効にします（`true`、`1`、`yes`、`on`、大文字・小文字を区別しない）。[モデルをロードしないワークロード](#non-model-workloads)を参照してください。 | `false` | モデル |
+| `GPUSTACK_MODEL_CPU_CLAIM`                              | モデルをロードしないワークロードの任意の CPU コア数。有限の正数である必要があります。コンテナのリソースに使用し、GPUStack のスケジューリング容量には使用しません。 | （空） | モデル |
+| `GPUSTACK_MODEL_RAM_CLAIM`                              | スケジューラーの容量計画に使用する、ユーザーが申告した RAM 要件（バイト）。`GPUSTACK_NON_MODEL_WORKLOAD=true` の場合、既定の 2 GiB の予約量とコンテナのメモリ上限を上書きします。64 MiB（67108864 バイト）以上の整数である必要があります。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD ではアクセラレータ種別の事前確認を省略し、検証ポリシーが未設定の場合に限り P/D ペアのチェックも省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 より後に追加。`1` に設定すると、新しい vLLM MP バージョンでも複数の独立したデプロイメントで DP を手動構成できます。 | `0` | モデル |
@@ -360,6 +366,60 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 - `PYPI_PACKAGES_INSTALL` に指定した追加の PyPI パッケージのインストール。
 - パッケージインストールでの `uv pip` と `pip` の両方のサポート。
 - `PIP_INDEX_URL` と `PIP_EXTRA_INDEX_URL` によるカスタム PyPI インデックスの処理。
+
+#### モデルをロードしないワークロード { #non-model-workloads }
+
+Dynamo frontend など、モデルの重みをロードしない独立サービスでは、デプロイの
+環境変数に `GPUSTACK_NON_MODEL_WORKLOAD=true` を設定します。
+
+```yaml
+env:
+  GPUSTACK_NON_MODEL_WORKLOAD: "true"
+  GPUSTACK_MODEL_RAM_CLAIM: "4294967296"  # Optional: 4 GiB
+  GPUSTACK_MODEL_CPU_CLAIM: "1.5"  # Optional: 1.5 CPU cores
+```
+
+このモードでは、モデルアーキテクチャと重みに基づくリソース評価をスキップします。
+GPUStack は GPU を割り当てず、VRAM を予約しません。ソースファイルの確認、
+ダウンロード、マウントは引き続き行われるため、tokenizer ファイルを利用できます。
+このフラグはバックエンドバージョンのフレームワークとは独立しており、
+通常の CPU モデル推論の動作は変わりません。
+
+ローリングアップグレード中、スケジューラーは非モデルワークロードの CPU とメモリの設定に対応していると報告したワーカーにのみ、そのワークロードを割り当てます。
+該当するワーカーがない場合、対応するワーカーが利用可能になるまでインスタンスは保留状態になります。
+
+スケジューラーは、Custom 以外のバックエンドも含むすべての独立したデプロイについて、GPU タイプの選択を含むリソース要件を記録します。
+各インスタンスは以後の起動で、記録された割り当てを使用します。
+このフラグ、CPU/RAM の宣言、GPU タイプの選択を変更しても、既存の割り当ては変わりません。
+Custom 以外のバックエンドを Custom に変更し、同じインスタンスをその場で再起動した場合も同様です。
+新しいリソース設定は、インスタンスの再スケジューリング時または新規作成時に適用されます。
+非モデルワークロードのコンテナのメモリ上限には、記録された RAM 割り当てを使用します。
+これはリソース設定の整合性のみを保証し、イメージ、コマンド、その他のバックエンド設定を固定するものではありません。
+記録のない既存インスタンスは互換動作を維持します。GPUStack は現在のデプロイ設定から記録を補完しません。
+同じリソース保証を得るには再スケジューリングが必要です。
+
+非モデルワークロードでは、スケジューラーは既定で 2 GiB の RAM を予約し、コンテナのメモリ上限も 2 GiB です。
+`GPUSTACK_MODEL_RAM_CLAIM` を明示すると、この両方の値が上書きされます。
+CPU リソースは `GPUSTACK_MODEL_CPU_CLAIM` を設定した場合にのみ宣言されます。不正なリソース宣言は
+デプロイの作成時または更新時に拒否されます。
+
+CPU が明示された場合、Docker は CPU shares（相対的な重み）を使用し、Kubernetes は CPU の
+requests と limits を同じ値に設定して上限を適用します。どちらのランタイムもメモリ上限を
+適用します。Docker はさらにメモリ上限とメモリ＋swap 上限を同じ値に設定し、追加の swap 使用を
+無効にします。Kubernetes のメモリ requests と limits は同じ値で、既定では 2 GiB です。
+CPU を宣言しない場合、Pod の QoS クラスは Burstable です。CPU を宣言した場合、Pod の
+QoS クラスは他のコンテナのリソース設定にも依存します。
+[Kubernetes Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) を参照してください。
+
+非モデルモードは、カスタムバックエンドバージョン、またはイメージとコマンドを明示した **Custom**
+バックエンドを使用する独立したデプロイのみが対象です。手動の `gpu_selector.gpu_ids`、
+明示的な `gpu_selector.gpus_per_replica`、`gpu_type_selector`、
+`GPUSTACK_MODEL_VRAM_CLAIM`、`distributed_inference_across_workers=true`、
+ネイティブのマルチロール/PD デプロイは拒否されます。これらを
+使用する場合はフラグを無効にしてください。コンテナの権限と環境変数は Custom
+バックエンドの通常の動作に従います。イメージとアプリケーションを CPU 実行用に
+設定してください。コンテナは引き続き GPU デバイスにアクセスできる場合があり、
+Docker のミラーデプロイでは worker のデバイス要求を継承する場合もあります。
 
 ## GPUStack Runtime の環境変数 { #gpustack-runtime-environment-variables }
 

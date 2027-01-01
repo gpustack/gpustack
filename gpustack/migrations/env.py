@@ -12,9 +12,12 @@ from gpustack import schemas
 from gpustack.utils.db import (
     connect_with_opengauss_auth_hint,
     disable_mysql_autocommit,
+    migration_lock,
     patch_pg_version_info,
 )
 from sqlmodel import SQLModel
+
+_MIGRATION_LOCK_NAME = "gpustack.db_migration"
 
 patch_pg_version_info()
 
@@ -87,15 +90,33 @@ def run_migrations_online() -> None:
     disable_mysql_autocommit(connectable)
 
     with connect_with_opengauss_auth_hint(connectable) as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            render_as_batch=True,
-            transactional_ddl=True,
-        )
+        if connection.dialect.name == "postgresql":
+            # Hold the advisory lock on its own connection and transaction so it
+            # survives mid-upgrade commits (e.g. Alembic autocommit_block()).
+            # Open the migration connection only after acquiring the lock so
+            # REPEATABLE READ sees the version written by any preceding server.
+            with (
+                connection.begin(),
+                migration_lock(connection, _MIGRATION_LOCK_NAME),
+            ):
+                with connect_with_opengauss_auth_hint(connectable) as migration:
+                    _configure_online(migration)
+                    with context.begin_transaction():
+                        context.run_migrations()
+        else:
+            _configure_online(connection)
+            with migration_lock(connection, _MIGRATION_LOCK_NAME):
+                with context.begin_transaction():
+                    context.run_migrations()
 
-        with context.begin_transaction():
-            context.run_migrations()
+
+def _configure_online(connection) -> None:
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        render_as_batch=True,
+        transactional_ddl=True,
+    )
 
 
 if context.is_offline_mode():

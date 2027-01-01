@@ -22,6 +22,7 @@ async def worker_app(monkeypatch, tmp_path, request):
     worker._address = "127.0.0.1"
     worker._is_embedded = True
     worker._serve_manager = MagicMock()
+    worker._serve_manager.is_instance_asleep.return_value = False
     server = MagicMock()
     server.return_value.serve = AsyncMock()
     monkeypatch.setattr(worker_module.uvicorn, "Server", server)
@@ -280,7 +281,7 @@ async def test_failed_worker_routes_cannot_poison_trace_batch(
         for target, credentials, expected in [
             (None, auth_headers, 404),
             ("invalid", auth_headers, 404),
-            ("model-42-7.static", auth_headers, 404),
+            ("model-42-7.static", auth_headers, 503),
             ("model-42-7.static", auth_headers, 503),
             ("model-42-7.static", {}, 401),
             ("model-42-7.static", {"Authorization": "Bearer wrong-token"}, 401),

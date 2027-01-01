@@ -71,6 +71,12 @@ def catalog_lookup(monkeypatch):
 
     for target in ("gpustack.routes.cache_services.get_cache_provider",):
         monkeypatch.setattr(target, lookup)
+    monkeypatch.setattr(
+        cache_services_route, "fetch_worker_names", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        cache_services_route, "fetch_worker_identities", AsyncMock(return_value={})
+    )
 
 
 def _fake_lookup(provider):
@@ -924,6 +930,7 @@ def _existing_service(**overrides):
         # with no fields.
         config=None,
         cluster_id=1,
+        worker_id=None,
         owner_principal_id=ORG_PRINCIPAL,
         deleted_at=None,
         created_at=now,
@@ -2639,9 +2646,9 @@ async def test_create_redacts_secrets_for_users_and_preserves_for_system(monkeyp
     sys_result = await cache_services_route.create_cache_service(
         session=MagicMock(), ctx=_system_ctx(), cache_service_in=create_in
     )
-    assert sys_result.config["fields"]["api_token"] == "top-secret-token"
+    assert sys_result.config.fields["api_token"] == "top-secret-token"
     assert (
-        sys_result.config["l2_storages"][0]["params"]["aws_secret_access_key"]
+        sys_result.config.l2_storages[0].params["aws_secret_access_key"]
         == "s3-secret-key"
     )
 

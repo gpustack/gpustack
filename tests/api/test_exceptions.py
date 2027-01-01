@@ -355,3 +355,17 @@ async def test_user_self_update_password_rejection_omits_submitted_password():
     assert response.status_code == 422
     assert "POST /auth/update-password" in response.json()["message"]
     assert submitted_password not in response.text
+
+
+def test_a_streamed_error_that_breaks_off_is_an_http_error():
+    """Callers handle HTTPException, whatever happens to the body of the error."""
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("connection lost")
+
+    with pytest.raises(HTTPException) as error:
+        raise_if_response_error(httpx.Response(503, stream=Broken()))
+
+    assert error.value.status_code == 500
+    assert error.value.message == "connection lost"

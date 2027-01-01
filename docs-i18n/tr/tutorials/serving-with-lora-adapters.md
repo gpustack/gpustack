@@ -126,6 +126,10 @@ LoRA desteği, çıkarım arka uçlarına göre değişiklik gösterir:
 
 GPUStack bu parametreleri otomatik olarak enjekte eder; genellikle bunları `Backend Parameters` altında tekrarlamanıza gerek yoktur. Yalnızca `Advanced` → `Backend Parameters` altına bayrak ekleyerek varsayılanları geçersiz kılın (örneğin, `maxLoraRank`'i yükseltmek).
 
+!!! note
+
+    vLLM kullanırken `Backend Parameters` altında `--lora-modules` parametresini ayarladığınızda `LoRA Adapters` listesinin tamamı değiştirilir. Sunmak istediğiniz tüm adaptörleri yeni listeye ekleyin. Açıkça belirtmediğiniz sürece GPUStack `--max-loras` ve `--max-lora-rank` değerlerini ayarlamaz. [vLLM 0.35.0](https://docs.vllm.ai/en/v0.35.0/configuration/engine_args/#max-lora-rank) sürümünde varsayılan üst derece sınırı 16'dır. Herhangi bir adaptörün derecesi 16'yı aşıyorsa `--max-lora-rank` parametresini, en yüksek adaptör derecesinden düşük olmayan ve vLLM tarafından desteklenen bir değere açıkça ayarlayın.
+
 Tüm ayrıntılar ve sınırlamalar için her bir arka ucun resmi belgelerine bakın:
 
 - vLLM: [LoRA Adaptörleri](https://docs.vllm.ai/en/stable/features/lora/)

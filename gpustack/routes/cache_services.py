@@ -21,6 +21,11 @@ from gpustack.api.tenant import (
     tenant_list_conditions,
 )
 from gpustack.routes.models import assert_cluster_belongs_to_org
+from gpustack.routes.worker_identity import (
+    fetch_worker_identities,
+    fetch_worker_names,
+    resolve_worker_name,
+)
 from gpustack.schemas.cache_providers import (
     ASCEND_DEFAULT_VARIANT,
     CPU_BACKEND,
@@ -136,26 +141,32 @@ def _provider_name_of(cache_service) -> Optional[str]:
     return getattr(cache_service, "provider_name", None)
 
 
-def _detached_public(cache_service) -> CacheServicePublic:
+def _detached_public(
+    cache_service, worker_name: Optional[str] = None
+) -> CacheServicePublic:
     """A public copy nothing else holds a reference into.
 
     The dump-then-validate pair is the deep copy: validating from attributes
     passes nested objects through by reference, and redacting one of those
     would write the placeholder onto the row itself — and onto the event
-    payload every other stream subscriber sees. The dump would warn on every
-    call: the enum-typed columns deliberately store plain strings (no DB enum
-    casts), so ORM rows carry str values the validation coerces.
+    payload every other stream subscriber sees.
     """
     data = (
-        cache_service.model_dump(warnings=False)
+        cache_service.model_dump()
         if hasattr(cache_service, "model_dump")
         else cache_service
     )
-    return CacheServicePublic.model_validate(data).model_copy(deep=True)
+    public = CacheServicePublic.model_validate(data, from_attributes=True).model_copy(
+        deep=True
+    )
+    public.worker_name = worker_name
+    return public
 
 
 def _redacted_for_user(
-    cache_service, provider: Optional[CacheProvider]
+    cache_service,
+    provider: Optional[CacheProvider],
+    worker_name: Optional[str] = None,
 ) -> CacheServicePublic:
     """A detached copy of the service with declared password-typed values
     replaced by the placeholder. Detached because redaction must never
@@ -173,8 +184,8 @@ def _redacted_for_user(
     them.
     """
     if provider is None:
-        return _redacted_blindly(cache_service)
-    public = _detached_public(cache_service)
+        return _redacted_blindly(cache_service, worker_name=worker_name)
+    public = _detached_public(cache_service, worker_name=worker_name)
     for params, name in _secret_param_slots(provider, public):
         if params.get(name):
             params[name] = SECRET_PLACEHOLDER
@@ -382,7 +393,9 @@ def _every_config_value(
     return slots
 
 
-def _redacted_blindly(cache_service) -> CacheServicePublic:
+def _redacted_blindly(
+    cache_service, worker_name: Optional[str] = None
+) -> CacheServicePublic:
     """A detached copy with every configured value replaced by the
     placeholder.
 
@@ -390,7 +403,7 @@ def _redacted_blindly(cache_service) -> CacheServicePublic:
     secrets is what the declaration says, so with none in hand the only answer
     that cannot disclose one is to mask them all.
     """
-    public = _detached_public(cache_service)
+    public = _detached_public(cache_service, worker_name=worker_name)
     for params, name in _every_config_value(public):
         if params.get(name) not in (None, ""):
             params[name] = SECRET_PLACEHOLDER
@@ -431,6 +444,86 @@ def _reject_placeholder_secrets(
             )
 
 
+def _worker_id_of(cache_service) -> Optional[int]:
+    if isinstance(cache_service, dict):
+        return cache_service.get("worker_id")
+    return getattr(cache_service, "worker_id", None)
+
+
+async def _resolve_event_worker_name(
+    worker_id: Optional[int], session=None
+) -> Optional[str]:
+    if worker_id is None:
+        return None
+    try:
+        return await resolve_worker_name(worker_id, session=session)
+    except Exception as e:
+        logger.warning(
+            f"Could not resolve worker name for streamed cache service "
+            f"(worker_id={worker_id}): {type(e).__name__}"
+        )
+        return None
+
+
+async def _hydrate_cache_service_event(event) -> None:
+    if event.type == EventType.DELETED:
+        return
+    row = event.data
+    if isinstance(row, dict) and is_id_only(row):
+        return
+    worker_name = await _resolve_event_worker_name(_worker_id_of(row))
+    if isinstance(row, CacheServicePublic):
+        event.data = row.model_copy(update={"worker_name": worker_name})
+    elif isinstance(row, dict):
+        event.data = {**row, "worker_name": worker_name}
+    else:
+        event.data = _detached_public(row, worker_name=worker_name)
+
+
+async def _redact_and_hydrate_cache_service_event(event) -> None:
+    # A config diff carries both credential-bearing snapshots.
+    event.changed_fields = {
+        key: value
+        for key, value in (event.changed_fields or {}).items()
+        if key in CacheServicePublic.model_fields
+        and not CacheServicePublic.model_fields[key].exclude
+        and key != "config"
+    }
+    if event.type == EventType.DELETED and is_id_only(event.data):
+        return
+    # One read per event, which a cache service's own change rate
+    # makes cheap; the stream has no session of its own to reuse.
+    #
+    # Neither failure mode is acceptable on its own: raising ends
+    # the stream for every subscriber over one event's lookup, and
+    # carrying on without the declaration streams the very values
+    # this transform exists to mask. So a failed read masks
+    # everything the configuration carries — a reader sees
+    # placeholders where it cannot be told which values are
+    # secrets, and the next event redacts properly.
+    row = event.data
+    # If both redaction paths fail, the formatter sends an ID-only
+    # DELETED event and drops ID-only CREATED and UPDATED events.
+    event.data = {"id": event.id}
+    worker_id = _worker_id_of(row)
+    worker_name: Optional[str] = None
+    try:
+        async with async_session() as session:
+            provider = await get_cache_provider(session, _provider_name_of(row))
+            if event.type != EventType.DELETED and worker_id is not None:
+                worker_name = await _resolve_event_worker_name(
+                    worker_id, session=session
+                )
+        event.data = _redacted_for_user(row, provider, worker_name=worker_name)
+    except Exception as e:
+        logger.warning(
+            f"Could not read the cache provider catalog while "
+            f"redacting a streamed cache service; masking every "
+            f"configured value for this event: {type(e).__name__}"
+        )
+        event.data = _redacted_blindly(row)
+
+
 @router.get("", response_model=CacheServicesPublic)
 async def get_cache_services(
     ctx: TenantContextDep,
@@ -461,49 +554,11 @@ async def get_cache_services(
         fields["provider_name"] = provider_name
 
     if params.watch:
-        event_transform = None
-        if not _system_caller(ctx):
-
-            async def redact_event(event):
-                # A config diff carries both credential-bearing snapshots.
-                event.changed_fields = {
-                    key: value
-                    for key, value in (event.changed_fields or {}).items()
-                    if key in CacheServicePublic.model_fields
-                    and not CacheServicePublic.model_fields[key].exclude
-                    and key != "config"
-                }
-                if event.type == EventType.DELETED and is_id_only(event.data):
-                    return
-                # One read per event, which a cache service's own change rate
-                # makes cheap; the stream has no session of its own to reuse.
-                #
-                # Neither failure mode is acceptable on its own: raising ends
-                # the stream for every subscriber over one event's lookup, and
-                # carrying on without the declaration streams the very values
-                # this transform exists to mask. So a failed read masks
-                # everything the configuration carries — a reader sees
-                # placeholders where it cannot be told which values are
-                # secrets, and the next event redacts properly.
-                row = event.data
-                # If both redaction paths fail, the formatter sends an ID-only
-                # DELETED event and drops ID-only CREATED and UPDATED events.
-                event.data = {"id": event.id}
-                try:
-                    async with async_session() as session:
-                        provider = await get_cache_provider(
-                            session, _provider_name_of(row)
-                        )
-                    event.data = _redacted_for_user(row, provider)
-                except Exception as e:
-                    logger.warning(
-                        f"Could not read the cache provider catalog while "
-                        f"redacting a streamed cache service; masking every "
-                        f"configured value for this event: {type(e).__name__}"
-                    )
-                    event.data = _redacted_blindly(row)
-
-            event_transform = redact_event
+        event_transform = (
+            _hydrate_cache_service_event
+            if _system_caller(ctx)
+            else _redact_and_hydrate_cache_service_event
+        )
         return StreamingResponse(
             tenant_streaming(
                 CacheService,
@@ -525,6 +580,9 @@ async def get_cache_services(
             page=params.page,
             per_page=params.perPage,
         )
+        worker_names = await fetch_worker_names(
+            session, (getattr(item, "worker_id", None) for item in result.items)
+        )
         if not _system_caller(ctx):
             providers = {
                 provider.name.lower(): provider
@@ -532,7 +590,17 @@ async def get_cache_services(
             }
             result.items = [
                 _redacted_for_user(
-                    item, providers.get((item.provider_name or "").lower())
+                    item,
+                    providers.get((item.provider_name or "").lower()),
+                    worker_name=worker_names.get(getattr(item, "worker_id", None)),
+                )
+                for item in result.items
+            ]
+        else:
+            result.items = [
+                _detached_public(
+                    item,
+                    worker_name=worker_names.get(getattr(item, "worker_id", None)),
                 )
                 for item in result.items
             ]
@@ -595,8 +663,21 @@ async def get_cache_service_instances_of_service(
         session, {"cache_service_id": cache_service.id}
     )
     instances = sorted(instances, key=lambda instance: instance.worker_id)
+    worker_identities = await fetch_worker_identities(
+        session, (instance.worker_id for instance in instances)
+    )
     items = [
-        CacheServiceInstancePublic.model_validate(instance) for instance in instances
+        CacheServiceInstancePublic.model_validate(
+            instance, from_attributes=True
+        ).model_copy(
+            update={
+                "worker_name": worker_identities.get(instance.worker_id, (None, None))[
+                    0
+                ],
+                "worker_ip": worker_identities.get(instance.worker_id, (None, None))[1],
+            }
+        )
+        for instance in instances
     ]
     return CacheServiceInstancesPublic(
         items=items,
@@ -888,10 +969,13 @@ async def get_cache_service(
     assert_resource_visible(
         ctx, cache_service, not_found_message="Cache service not found"
     )
+    worker_id = getattr(cache_service, "worker_id", None)
+    worker_names = await fetch_worker_names(session, [worker_id])
+    worker_name = worker_names.get(worker_id)
     if _system_caller(ctx):
-        return cache_service
+        return _detached_public(cache_service, worker_name=worker_name)
     provider = await get_cache_provider(session, cache_service.provider_name)
-    return _redacted_for_user(cache_service, provider)
+    return _redacted_for_user(cache_service, provider, worker_name=worker_name)
 
 
 def _validate_resource_claims(service, provider) -> None:
@@ -1496,7 +1580,7 @@ async def _validate_cache_service_placement(
     session,
     cache_service_in: CacheServiceCreate,
     provider: Optional[CacheProvider] = None,
-) -> None:
+) -> Optional[Worker]:
     """Enforce the placement contract.
 
     A replicas-topology service may pin one instance to an explicitly
@@ -1518,7 +1602,7 @@ async def _validate_cache_service_placement(
                     "the cluster's workers"
                 )
             )
-        return
+        return None
     if cache_service_in.worker_id:
         worker = await Worker.one_by_id(session, cache_service_in.worker_id)
         if worker is None or worker.deleted_at is not None:
@@ -1529,6 +1613,8 @@ async def _validate_cache_service_placement(
             raise BadRequestException(
                 message="The selected worker does not belong to the selected cluster"
             )
+        return worker
+    return None
 
 
 def _validate_required_fields(
@@ -1700,7 +1786,9 @@ async def create_cache_service(
     _validate_cache_service_l2_storage(cache_service_in, provider)
     _validate_cache_service_worker_selector(cache_service_in)
     _reject_placeholder_secrets(cache_service_in, provider)
-    await _validate_cache_service_placement(session, cache_service_in, provider)
+    worker = await _validate_cache_service_placement(
+        session, cache_service_in, provider
+    )
     await _resolve_and_validate_provider_version(
         session, cache_service_in, provider, omitted_version=omitted_version
     )
@@ -1718,9 +1806,10 @@ async def create_cache_service(
             message=f"Failed to create cache service: {e}"
         )
 
+    worker_name = getattr(worker, "name", None) if worker is not None else None
     if _system_caller(ctx):
-        return cache_service
-    return _redacted_for_user(cache_service, provider)
+        return _detached_public(cache_service, worker_name=worker_name)
+    return _redacted_for_user(cache_service, provider, worker_name=worker_name)
 
 
 @router.put("/{id}", response_model=CacheServicePublic)
@@ -1844,8 +1933,11 @@ async def update_cache_service(
     # Restore resolved every placeholder above; anything still carrying
     # the literal sentinel would be stored as the secret itself.
     _reject_placeholder_secrets(cache_service_in, provider)
+    worker = None
     if provider is not None:
-        await _validate_cache_service_placement(session, cache_service_in, provider)
+        worker = await _validate_cache_service_placement(
+            session, cache_service_in, provider
+        )
 
     try:
         await cache_service.update(session, cache_service_in)
@@ -1854,9 +1946,15 @@ async def update_cache_service(
             message=f"Failed to update cache service: {e}"
         )
 
+    worker_id = getattr(cache_service, "worker_id", None)
+    if worker is not None and worker.id == worker_id:
+        worker_name = getattr(worker, "name", None)
+    else:
+        worker_names = await fetch_worker_names(session, [worker_id])
+        worker_name = worker_names.get(worker_id)
     if is_system:
-        return cache_service
-    return _redacted_for_user(cache_service, provider)
+        return _detached_public(cache_service, worker_name=worker_name)
+    return _redacted_for_user(cache_service, provider, worker_name=worker_name)
 
 
 async def _models_referencing_cache_service(

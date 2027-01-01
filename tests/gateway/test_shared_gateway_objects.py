@@ -25,6 +25,12 @@ from gpustack.gateway.utils import (
 from gpustack.schemas.config import GatewayModeEnum
 
 
+@pytest.fixture(autouse=True)
+def upstream_names(monkeypatch):
+    """The route that names all upstreams is an object of its own."""
+    monkeypatch.setattr(utils, "_name_upstreams", AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_concurrent_model_updates_preserve_other_bridge_entries():
     tunnel = "192.0.2.1:30079"

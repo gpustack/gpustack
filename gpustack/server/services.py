@@ -1,7 +1,17 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union, Set
+from typing import (
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from cachetools import LRUCache
 from sqlalchemy import delete, event as sa_event, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +28,7 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.deleted_api_keys import DELETED_API_KEY_RETENTION, DeletedApiKey
 from gpustack.schemas.benchmark import (
     Benchmark,
     BenchmarkStateEnum,
@@ -90,6 +101,7 @@ from gpustack.server.cache_services import (
     resolve_instance_cache_config_safe,
 )
 from gpustack.server.cache_service_resources import cache_ram_by_worker
+from gpustack.server.coordinator.leadership import leader_epoch
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
     invalidate_worker_gpu_configs,
@@ -297,7 +309,15 @@ class UserService:
         # table from the model. That is exactly why the cache is what's left:
         # losing this loop leaves every key of a deleted user authenticating
         # from its cached entry for the rest of the TTL.
-        apikeys = await APIKeyService(self.session).get_by_user_id(user.id)
+        #
+        # The same rows are what a usage report still in flight resolves by,
+        # so each gets its tombstone first, in this transaction: the delete's
+        # commit takes the rows and keeps the copies. The tombstone table has
+        # no foreign keys, so the cascade cannot reach them. The read covers
+        # both foreign keys the cascade follows -- the key's user, and the
+        # principal it acts as (an Org is a principal too).
+        apikeys = await APIKeyService(self.session).get_by_principal_id(user.id)
+        await DeletedApiKeyService(self.session).record(apikeys)
         result = await user.delete(self.session)
         await delete_cache_by_key(self.get_by_id, user.id)
         await delete_cache_by_key(self._get_user_accessible_model_scopes, user.id)
@@ -783,6 +803,31 @@ class APIKeyService:
             self.session.expunge(result)
         return results
 
+    async def get_by_principal_id(self, principal_id: int) -> List[ApiKey]:
+        """The keys deleting ``principal_id`` cascades away from ``api_keys``.
+
+        Both foreign keys into ``principals`` carry ``ON DELETE CASCADE``:
+        the key's user, and the principal it acts as -- an Org is a
+        principal too, and its keys name it as owner. Detached like
+        ``get_by_user_id``, for callers that read the rows after the cascade
+        has taken them.
+        """
+        results = await ApiKey.all_by_fields(
+            self.session,
+            fields={},
+            extra_conditions=[
+                or_(
+                    ApiKey.user_id == principal_id,
+                    ApiKey.owner_principal_id == principal_id,
+                )
+            ],
+        )
+        if results is None:
+            return []
+        for result in results:
+            self.session.expunge(result)
+        return results
+
     async def update(self, api_key: ApiKey, source: Union[dict, SQLModel, None] = None):
         result = await api_key.update(self.session, source)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
@@ -792,6 +837,92 @@ class APIKeyService:
         result = await api_key.delete(self.session)
         await delete_cache_by_key(self.get_by_access_key, api_key.access_key)
         return result
+
+
+class DeletedApiKeyService:
+    """Writes and purges the tombstones of deleted API keys.
+
+    ``record`` runs in the caller's transaction and does not commit: the
+    hard delete that follows commits both, so a key is never removed without
+    its identity being kept for the usage reports still in flight, nor left
+    with a tombstone while it is still there.
+
+    Every ``DELETE`` names one row a plain read has just found, by primary
+    key, and the ids go in ascending order. Under InnoDB's REPEATABLE READ a
+    ``DELETE`` that matches nothing takes a gap lock, and a multi-row
+    ``IN (...)`` over a large share of the table is planned as a scan that
+    locks every row it passes, tombstones other transactions have not
+    committed yet included; the tombstone ``INSERT`` of a concurrent delete
+    then waits on those locks. The UI's batch delete sends one request per
+    key in parallel, so either could deadlock it, and MySQL would abort the
+    request with the key still live. A plain read takes no lock, a single-id
+    equality is an index lookup that locks that row alone, and one order
+    keeps two deletes of overlapping rows from waiting on each other.
+    """
+
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    async def record(self, api_keys: Iterable[ApiKey]) -> int:
+        """Copy each key's identity into ``deleted_api_keys``; return the count.
+
+        A tombstone already under the same id is replaced. Ids are the keys'
+        own, and a database that reuses one (SQLite without AUTOINCREMENT,
+        MySQL before 8.0 after a restart) means the newer key is the one
+        in-flight reports name. Every write also purges the tombstones past
+        ``DELETED_API_KEY_RETENTION``.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        api_keys = list(api_keys)
+        await self._drop_tombstones_under([api_key.id for api_key in api_keys])
+        for api_key in api_keys:
+            self.session.add(
+                DeletedApiKey(
+                    id=api_key.id,
+                    access_key=api_key.access_key,
+                    name=api_key.name,
+                    is_custom=api_key.is_custom,
+                    user_id=api_key.user_id,
+                    owner_principal_id=api_key.owner_principal_id,
+                    deleted_at=now,
+                )
+            )
+        await self.purge(now)
+        return len(api_keys)
+
+    async def _drop_tombstones_under(self, ids: List[int]) -> int:
+        """Delete the tombstones under ``ids`` that exist; none when none do."""
+        if not ids:
+            return 0
+        existing = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(DeletedApiKey.id.in_(ids))
+            )
+        ).all()
+        return await self._delete(existing)
+
+    async def purge(self, now: Optional[datetime] = None) -> int:
+        """Delete the tombstones past their retention; return how many went."""
+        if now is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        expired = (
+            await self.session.exec(
+                select(DeletedApiKey.id).where(
+                    DeletedApiKey.deleted_at < now - DELETED_API_KEY_RETENTION
+                )
+            )
+        ).all()
+        return await self._delete(expired)
+
+    async def _delete(self, ids: List[int]) -> int:
+        """``DELETE`` one id per statement, in ascending order; nothing when empty."""
+        deleted = 0
+        for id in sorted(ids):
+            result = await self.session.exec(
+                delete(DeletedApiKey).where(DeletedApiKey.id == id)
+            )
+            deleted += int(result.rowcount or 0)
+        return deleted
 
 
 class ClusterService:
@@ -1497,7 +1628,7 @@ class ModelService:
         except Exception:
             await self.session.rollback()
             raise
-        await service._invalidate_instances(locked)
+        await service.invalidate_instances(locked)
         if source:
             await Model._invalidate_cached_all()
             await delete_cache_by_key(self.get_by_id, model.id)
@@ -1929,6 +2060,7 @@ class ModelInstanceService:
             servers.group_recovery = None
             servers.recovery_backend = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             servers.maintenance_pending_worker_ids = []
             fields['model_config_snapshot'] = None
             candidate.model_config_snapshot = None
@@ -2549,6 +2681,7 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
@@ -2594,11 +2727,15 @@ class ModelInstanceService:
             servers.sglang_routing_plan = plan
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
-            from gpustack.server.controllers import model_spec_digest
+            from gpustack.server.controllers import (
+                matches_model_spec,
+                model_spec_digest,
+            )
 
-            target = await model_spec_digest(self.session, model)
-            source['spec_digest'] = target
-            configuration_changed = instance.spec_digest != target
+            source['spec_digest'] = await model_spec_digest(self.session, model)
+            configuration_changed = not await matches_model_spec(
+                self.session, model, instance.spec_digest
+            ) or await self._draft_model_changed(instance, model)
             if configuration_changed:
                 # Every old task has stopped; preparation can reserve a new layout.
                 source.update(
@@ -2649,6 +2786,20 @@ class ModelInstanceService:
                     update={"ram": max(0, (claim.ram or 0) - ROUTER_DEFAULT_MEMORY)}
                 )
         return source, None
+
+    async def _draft_model_changed(self, instance: ModelInstance, model: Model) -> bool:
+        """Whether other draft weights are to be fetched than the instance has.
+
+        They are fetched even while speculative decoding is off, when they are
+        no part of what the engine is started with.
+        """
+        from gpustack.utils.model_source import get_draft_model_source
+
+        wanted = await get_draft_model_source(self.session, model)
+        own = instance.draft_model_source
+        return (own and own.model_source_index) != (
+            wanted and wanted.model_source_index
+        )
 
     async def _managed_restart_configuration(
         self,
@@ -2874,16 +3025,128 @@ class ModelInstanceService:
             ):
                 servers = instance.distributed_servers.model_copy(deep=True)
                 servers.stop_requested = True
+                servers.stop_epoch = None
                 source["distributed_servers"] = servers
+            elif (
+                "distributed_servers" not in source
+                and instance.distributed_servers is not None
+                and instance.distributed_servers.stop_epoch is not None
+            ):
+                # As above: a teardown does not wait for what a drain waits for.
+                source["distributed_servers"] = instance.distributed_servers.model_copy(
+                    update={"stop_epoch": None}
+                )
             if instance.draining_since is None:
                 source["draining_since"] = now
             if source:
                 await instance.update(self.session, source, auto_commit=False)
         if auto_commit:
             await self.session.commit()
-            await self._invalidate_instances(instances)
+            await self.invalidate_instances(instances)
 
-    async def _invalidate_instances(self, instances: List[ModelInstance]) -> None:
+    async def stop_drained(self, instance_ids: Iterable[int]) -> List[int]:
+        """Stop replicas whose drain is over, keeping each row until it is gone.
+
+        The row holds the devices and ports, so it goes only after the owning
+        Workers report the runtime absent. A Worker that is lost, or that
+        cannot report, is retired the way an explicit teardown retires it.
+
+        Only the leader decides this, and each replica is told once: the order
+        stays as it is, with the epoch it was given in, until the replica is gone.
+
+        Args:
+            instance_ids: Draining instances to stop.
+
+        Returns:
+            The ids whose rows no longer exist.
+        """
+        absent, locked = [], []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if instance is None:
+                absent.append(instance_id)
+            elif instance.draining_since is not None:
+                locked.append(instance)
+        epoch = await leader_epoch(self.session) if locked else None
+        if locked and epoch is None:
+            logger.warning(
+                "Not stopping replicas %s: this server no longer leads",
+                [row.name for row in locked],
+            )
+            await self.session.rollback()
+            return absent
+        for row in locked:
+            servers = None
+            if get_model_instance_workloads(row) is not None:
+                if not row.distributed_servers.stop_requested:
+                    servers = row.distributed_servers.model_copy(deep=True)
+                    servers.stop_requested = True
+            elif model_instance_legacy_stop(row) is None:
+                members = member_worker_ids(row)
+                workers = await Worker.all_by_ids(self.session, members, refresh=True)
+                if members and len(workers) == len(set(members)):
+                    if all(worker.system_principal_id for worker in workers):
+                        servers = await self._legacy_stop_servers(row)
+            if servers is not None:
+                servers.stop_epoch = epoch
+                await row.update(
+                    self.session, {"distributed_servers": servers}, auto_commit=False
+                )
+        pending = await self.pending_stop_instances(locked, retire_unreachable=True)
+        await self.session.commit()
+        await self.invalidate_instances(locked)
+        pending_ids = {instance.id for instance in pending}
+        stopped = [i for i in locked if i.id not in pending_ids]
+        ids = {instance.name: instance.id for instance in stopped}
+        deleted = await self.batch_delete(stopped, retire_unreachable=True)
+        return absent + [ids[name] for name in deleted]
+
+    async def resume_drained(
+        self, instance_ids: Iterable[int], *, auto_commit: bool = True
+    ) -> List[ModelInstance]:
+        """Return draining replicas to service that nobody asked to stop yet.
+
+        The deployment then has more replicas than it needs if a replacement was
+        created meanwhile, and its next reconcile removes the one that serves
+        least.
+
+        Args:
+            instance_ids: Draining instances to keep.
+            auto_commit: Leave the commit, and ``invalidate_instances`` after
+                it, to the caller when False.
+
+        Returns:
+            The instances that serve again.
+        """
+        resumed = []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if (
+                instance is None
+                or instance.draining_since is None
+                # A sleeping engine that drains is being removed for its devices.
+                or instance.sleep_status is not None
+                or model_instance_legacy_stop(instance) is not None
+                or (
+                    get_model_instance_workloads(instance) is not None
+                    and instance.distributed_servers.stop_requested
+                )
+            ):
+                continue
+            await instance.update(
+                self.session, {"draining_since": None}, auto_commit=False
+            )
+            resumed.append(instance)
+        if auto_commit:
+            await self.session.commit()
+            await self.invalidate_instances(resumed)
+        return resumed
+
+    async def invalidate_instances(self, instances: List[ModelInstance]) -> None:
         await ModelInstance._invalidate_cached_all()
         for model_id in {instance.model_id for instance in instances}:
             await delete_cache_by_key(self.get_running_instances, model_id)

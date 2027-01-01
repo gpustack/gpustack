@@ -4,7 +4,7 @@ import io
 import re
 import time
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Annotated, AsyncIterator, List, Optional
 
 import aiohttp
@@ -53,6 +53,7 @@ from gpustack.observability.trace_search import (
     MAX_SAMPLE_SIZE,
     search_platform_requests,
 )
+from gpustack.observability.tracing import PUBLIC_INFERENCE_PATHS
 from gpustack.schemas.model_usage_details import (
     ModelUsageDetails,
     USAGE_STATUS_ERROR,
@@ -157,11 +158,13 @@ async def _populate_request_metrics(
         usage.prompt_token_count,
         usage.completion_token_count,
         usage.status_code,
+        usage.request_path,
     ).where(
         usage.model_id == model_id,
         usage.request_id.in_(candidates.keys()),
     )
     metrics = {}
+    paths = defaultdict(set)
     for (
         request_id,
         ttft,
@@ -169,7 +172,9 @@ async def _populate_request_metrics(
         input_tokens,
         output_tokens,
         status,
+        path,
     ) in await session.exec(statement):
+        paths[request_id].add(path)
         # TraceQL can hide a successful retry. A request-level usage row
         # cannot describe an attempt with a different outcome.
         # A gateway fallback can report multiple observations under one ID.
@@ -188,6 +193,10 @@ async def _populate_request_metrics(
 
     for request_id, row in candidates.items():
         row.request_metrics = metrics.get(request_id)
+        if row.path is None and len(paths[request_id]) == 1:
+            (path,) = paths[request_id]
+            if path in PUBLIC_INFERENCE_PATHS:
+                row.path = path
 
 
 @router.get("/capabilities")

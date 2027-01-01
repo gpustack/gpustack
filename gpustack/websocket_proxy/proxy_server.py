@@ -319,6 +319,11 @@ async def _handle_http(
     host_value = f"{url_host}:{port}" if port != 80 else url_host
     filtered_headers.append(('host', host_value))
 
+    # Model-routed inference traffic returns 503 on tunnel unavailability so
+    # the gateway LB can re-select a healthy peer; generic proxy traffic keeps
+    # 502 Bad Gateway semantics.
+    upstream_error_status = 503 if routed_by_header else 502
+
     try:
         target_url = f"tcp://{url_host}:{port}"
         connection = await asyncio.wait_for(
@@ -328,7 +333,7 @@ async def _handle_http(
         logger.exception(
             f"[Proxy] Error connecting to target {host}:{port}, error: {e}"
         )
-        await client_connection.send_error(502, str(e))
+        await client_connection.send_error(upstream_error_status, str(e))
         return
 
     try:
@@ -340,7 +345,9 @@ async def _handle_http(
                 wait_for_complete_response,
                 stall_policy=stall_policy if routed_by_header else None,
                 expect_body=method != "HEAD",
+                empty_response_status=503 if routed_by_header else None,
             ),
+            initial_send_error_status=upstream_error_status,
         )
 
     except HTTPException as e:
@@ -534,11 +541,41 @@ async def _report_stall(
         logger.debug(f"[Proxy] Failed to report stall to client: {e}")
 
 
+async def _report_empty_response(
+    client_writer: IOConnection, status_code: int, expect_body: bool = True
+) -> None:
+    """Send an error status when the tunnel closes before upstream headers arrive."""
+    reason = "Service Unavailable" if status_code == 503 else "Bad Gateway"
+    body = f"{reason}: Upstream closed before response".encode()
+    head = (
+        f"HTTP/1.1 {status_code} {reason}\r\n"
+        f"Content-Type: text/plain\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode()
+    await client_writer.write(head + body if expect_body else head)
+
+
+async def _send_missing_connection_manager_error(
+    client_connection: AsyncIOConnection, routed_by_header: bool
+) -> None:
+    if routed_by_header:
+        await client_connection.send_error(
+            503, "Service Unavailable: No connection manager available"
+        )
+    else:
+        await client_connection.send_error(
+            502, "Bad Gateway: No connection manager available"
+        )
+
+
 async def wait_for_complete_response(  # noqa: C901
     remote_reader: IOConnection,
     client_writer: IOConnection,
     stall_policy: Optional[StallPolicy] = None,
     expect_body: bool = True,
+    empty_response_status: Optional[int] = None,
 ) -> None:
     """Wait for complete HTTP response from WebSocket tunnel and forward to client.
 
@@ -603,6 +640,15 @@ async def wait_for_complete_response(  # noqa: C901
                 # headers alone still reaches the client.
                 if head is not None and not headers_sent:
                     await client_writer.write(head)
+                    headers_sent = True
+                elif (
+                    head is None
+                    and not headers_sent
+                    and empty_response_status is not None
+                ):
+                    await _report_empty_response(
+                        client_writer, empty_response_status, expect_body=expect_body
+                    )
                     headers_sent = True
                 break
             pending_data += chunk
@@ -877,8 +923,8 @@ class HTTPSProxyServer:
                 logger.debug(
                     f"[Proxy] No connection manager available for target: {target_ip}"
                 )
-                await client_connection.send_error(
-                    502, "Bad Gateway: No connection manager available"
+                await _send_missing_connection_manager_error(
+                    client_connection, routed_by_header
                 )
                 return
 

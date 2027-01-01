@@ -21,6 +21,9 @@ from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
     Model,
+    ModelInstanceSleepStatus,
+    SleepPhaseEnum,
+    SleepReasonEnum,
     SourceEnum,
     PlacementStrategyEnum,
 )
@@ -471,6 +474,69 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+@pytest.mark.parametrize(
+    "sleep, expected_ram",
+    [
+        (None, 10),
+        (ModelInstanceSleepStatus(current_level="L2", locked_ram_bytes=0), 10),
+        (ModelInstanceSleepStatus(current_level="L1", locked_ram_bytes=500), 510),
+    ],
+)
+def test_a_sleeping_engine_keeps_its_devices_and_holds_its_weights(sleep, expected_ram):
+    instance = _instance(1)
+    instance.sleep_status = sleep
+    allocated = ResourceView([instance]).allocated(1, "cuda")
+    assert allocated.ram == expected_ram
+    assert allocated.vram == {0: 20}
+
+
+@pytest.mark.parametrize(
+    "phase, residual, reason, expected",
+    [
+        (SleepPhaseEnum.ASLEEP, 3, SleepReasonEnum.POOL, 3),
+        # Not measured yet, or about to use all of it.
+        (SleepPhaseEnum.ASLEEP, None, SleepReasonEnum.POOL, 20),
+        (SleepPhaseEnum.FALLING_ASLEEP, 3, SleepReasonEnum.POOL, 20),
+        (SleepPhaseEnum.WAKING, 3, SleepReasonEnum.POOL, 20),
+        # Its GPU stays its own.
+        (SleepPhaseEnum.ASLEEP, 3, SleepReasonEnum.WARM_CACHE, 20),
+    ],
+)
+def test_only_a_sleeper_of_a_pool_leaves_its_gpu_to_others(
+    phase, residual, reason, expected
+):
+    instance = _instance(1)
+    instance.sleep_status = ModelInstanceSleepStatus(
+        phase=phase, reason=reason, residual_vram_bytes=residual
+    )
+    assert ResourceView([instance]).allocated(1, "cuda").vram == {0: expected}
+
+
+@pytest.mark.parametrize(
+    "claim, residual, expected",
+    [
+        ({0: 20}, 3, {0: 3}),
+        ({0: 20}, 30, {0: 20}),
+        ({2: 20, 0: 20}, 7, {0: 3, 2: 4}),
+        ({0: 10, 1: 30}, 20, {0: 5, 1: 15}),
+        ({0: 10, 1: 30}, 50, {0: 10, 1: 30}),
+        ({0: 0, 1: 30}, 7, {0: 0, 1: 7}),
+        ({0: 10, 1: 30}, 0, {0: 0, 1: 0}),
+    ],
+)
+def test_a_pool_sleeper_accounts_for_its_total_residual_once(claim, residual, expected):
+    instance = _instance(1)
+    instance.gpu_indexes = list(claim)
+    instance.computed_resource_claim.vram = claim
+    instance.sleep_status = ModelInstanceSleepStatus(
+        phase=SleepPhaseEnum.ASLEEP,
+        reason=SleepReasonEnum.POOL,
+        residual_vram_bytes=residual,
+    )
+
+    assert ResourceView([instance]).allocated(1, "cuda").vram == expected
 
 
 def test_vram_holders_lists_every_instance_on_a_gpu():

@@ -1,3 +1,5 @@
+{{- define "gpustack.serverStatefulSet" -}}
+{{- with .chart -}}
 {{- if .Values.server.enabled }}
 {{- /*
 Bootstrap admin password delivery. A pinned password is injected as an env var
@@ -139,6 +141,13 @@ spec:
             - name: GPUSTACK_TRACE_ADVERTISE_ENDPOINT
               value: {{ .Values.tracing.advertiseEndpoint | quote }}
             {{- end }}
+            {{- with $.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with $.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           envFrom:
             {{- if .Values.worker.enabled }}
             - secretRef:
@@ -291,4 +300,10 @@ spec:
           requests:
             storage: {{ .Values.server.dataVolume.size | default "10Gi" }}
   {{- end }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{- if .Values.server.renderStatefulSet }}
+{{- include "gpustack.serverStatefulSet" (dict "chart" .) }}
 {{- end }}

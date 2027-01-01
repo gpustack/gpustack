@@ -228,6 +228,7 @@ async def test_mcp_bridge_registers_ingest_service_and_prunes_it_when_disabled(
     monkeypatch.setattr(
         "gpustack.gateway.gw_client.NetworkingHigressIoV1Api", lambda _: api
     )
+    monkeypatch.setattr("gpustack.gateway.utils._name_upstreams", AsyncMock())
 
     await ensure_mcp_resources(cfg, api_client=MagicMock())
 
@@ -252,6 +253,8 @@ async def test_worker_trace_route_is_exact_and_removed_when_ingest_is_disabled(
     monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     cfg = _cfg(tmp_path)
     bridge = _bridge_api(None)
+    bridge.ingress_api = AsyncMock()
+    bridge.ingress_api.read_namespaced_ingress.return_value = None
     monkeypatch.setattr(gateway.gw_client, "NetworkingHigressIoV1Api", lambda _: bridge)
     await gateway.ensure_mcp_resources(cfg, api_client=MagicMock())
     registries = bridge.create_mcpbridge.await_args.kwargs["body"].spec.registries

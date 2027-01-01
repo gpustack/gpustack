@@ -52,6 +52,7 @@ async def test_create_with_cluster_id_passes_the_guard(monkeypatch):
     resolve = AsyncMock(return_value=(1, SimpleNamespace(id=1)))
     monkeypatch.setattr(models_routes, "_resolve_target_org", resolve)
     monkeypatch.setattr(models_routes, "_check_model_create", AsyncMock())
+    monkeypatch.setattr(models_routes, "assert_cluster_belongs_to_org", AsyncMock())
 
     async def fake_persist(session, model_in, target_org_id, created_by=None):
         return SimpleNamespace(id=7)

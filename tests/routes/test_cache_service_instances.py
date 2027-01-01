@@ -22,10 +22,18 @@ from gpustack.schemas.cache_services import (
     CacheServiceInstanceUpdate,
     CacheServiceStateEnum,
 )
+from gpustack.schemas.common import Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.bus import Event, EventType
 
 ORG_PRINCIPAL = 42
+
+
+@pytest.fixture(autouse=True)
+def _stub_worker_identities(monkeypatch):
+    monkeypatch.setattr(
+        instances_route, "fetch_worker_identities", AsyncMock(return_value={})
+    )
 
 
 def _user_ctx(principal_id: int = ORG_PRINCIPAL) -> TenantContext:
@@ -65,6 +73,7 @@ def _patch_session(monkeypatch):
 
 
 def _instance_row(**overrides):
+    now = datetime(2026, 1, 1)
     fields = dict(
         id=21,
         name="svc-a1b2c",
@@ -72,9 +81,18 @@ def _instance_row(**overrides):
         worker_id=5,
         cluster_id=3,
         state=CacheServiceStateEnum.RUNNING,
+        created_at=now,
+        updated_at=now,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+def _empty_page():
+    return SimpleNamespace(
+        items=[],
+        pagination=Pagination(page=1, perPage=100, total=0, totalPage=0),
+    )
 
 
 # ---- list scoping ----
@@ -83,7 +101,7 @@ def _instance_row(**overrides):
 @pytest.mark.asyncio
 async def test_list_scopes_org_users_to_their_services(monkeypatch):
     _patch_session(monkeypatch)
-    paginated = AsyncMock(return_value="page")
+    paginated = AsyncMock(return_value=_empty_page())
     monkeypatch.setattr(
         instances_route.CacheServiceInstance, "paginated_by_query", paginated
     )
@@ -92,7 +110,8 @@ async def test_list_scopes_org_users_to_their_services(monkeypatch):
         ctx=_user_ctx(), params=_params(), cache_service_id=9
     )
 
-    assert result == "page"
+    assert result.items == []
+    assert result.pagination.total == 0
     call_kwargs = paginated.await_args.kwargs
     assert call_kwargs["fields"] == {"cache_service_id": 9}
     # One derived condition: cache_service_id IN (caller's services).
@@ -105,7 +124,7 @@ async def test_list_scopes_org_users_to_their_services(monkeypatch):
 @pytest.mark.asyncio
 async def test_list_scopes_cluster_system_to_its_cluster(monkeypatch):
     _patch_session(monkeypatch)
-    paginated = AsyncMock(return_value="page")
+    paginated = AsyncMock(return_value=_empty_page())
     monkeypatch.setattr(
         instances_route.CacheServiceInstance, "paginated_by_query", paginated
     )
@@ -125,7 +144,7 @@ async def test_list_scopes_cluster_system_to_its_cluster(monkeypatch):
 async def test_list_unscoped_for_platform_system(monkeypatch):
     """The legacy platform-level system principal keeps the full bypass."""
     _patch_session(monkeypatch)
-    paginated = AsyncMock(return_value="page")
+    paginated = AsyncMock(return_value=_empty_page())
     monkeypatch.setattr(
         instances_route.CacheServiceInstance, "paginated_by_query", paginated
     )
@@ -360,7 +379,8 @@ async def test_system_instance_access_requires_cluster_and_parent_owner(
         endpoint = instances_route.update_cache_service_instance
         kwargs["instance_in"] = _update_in(port=40001)
     if cluster_id == 3 and owner_id == ORG_PRINCIPAL:
-        assert await endpoint(**kwargs) is instance
+        result = await endpoint(**kwargs)
+        assert result.id == instance.id
         assert instance.update.await_count == int(write)
     else:
         with pytest.raises(NotFoundException):
@@ -433,7 +453,7 @@ async def test_get_by_id_serves_system_callers(monkeypatch):
         session=MagicMock(), ctx=_system_ctx(scoped_cluster_id=3), id=21
     )
 
-    assert result is instance
+    assert result.id == instance.id
 
 
 @pytest.mark.asyncio
@@ -538,7 +558,7 @@ async def test_update_allows_system_writeback(monkeypatch):
     )
 
     instance.update.assert_awaited_once()
-    assert result is instance
+    assert result.id == instance.id
 
 
 @pytest.mark.asyncio
