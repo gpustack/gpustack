@@ -1356,9 +1356,11 @@ async def validate_model_in(
     )
     manual_dp = _validate_manual_dp_config(effective, backend_family=family)
     # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only stops an unchanged deployment.
+    # deciding whether a request only stops an unchanged deployment. What the
+    # engine can read back is judged below, once the request is known not to
+    # be only stopping the deployment.
     if not generic_custom:
-        validate_and_normalize_lora_list(model_in)
+        normalize_lora_list(model_in)
 
     from gpustack.validation.volume_mounts import (
         has_configured_volume_mounts,
@@ -1596,7 +1598,7 @@ def _validate_lora_sources(model: ModelSpecBase) -> None:
             )
 
 
-def validate_and_normalize_lora_list(
+def normalize_lora_list(
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
 ) -> None:
     """Normalize each lora_name to the stored "<base>:<short>" form.

@@ -43,7 +43,9 @@ from gpustack.schemas.principals import (
 )
 from gpustack.server.cache import get_cache_by_key_sync, set_cache_by_key_sync
 from gpustack.server.lora_model_routes import (
+    _require_route_name,
     cleanup_orphan_lora_routes,
+    lora_route_savepoint,
     create_lora_model_routes,
     is_primary_route,
     reconcile_lora_model_routes,
@@ -100,6 +102,49 @@ async def _deploy_with_lora(
     )
     await session.commit()
     return model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_name", ["qwen3:a=b", "qwen3:a b", "qwen3:a,b"])
+@pytest.mark.asyncio
+async def test_an_adapter_name_the_route_schema_cannot_hold_is_refused(
+    session, adapter_name
+):
+    # The route name is '<base>:<lora>'; a name the schema cannot hold used to
+    # fail deep in the write and come back as a generic 500.
+    with pytest.raises(BadRequestException) as exc_info:
+        await _deploy_with_lora(session, ORG_A_ID, adapter_name=adapter_name)
+
+    assert "cannot be used as a model route" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_adapter_name_gets_its_route(session):
+    model = await _deploy_with_lora(session, ORG_A_ID)
+
+    assert await _lora_route(session, model) is not None
+
+
+@pytest.mark.asyncio
+async def test_adding_an_adapter_the_route_schema_cannot_hold_is_refused(session):
+    # An update reaches the same function when the deployment has a route, so
+    # the name is judged there rather than on the request.
+    model = await _deploy_with_lora(session, ORG_A_ID)
+    model.lora_list = [
+        *model.lora_list,
+        LoraListEntry(lora_name="qwen3:a=b", lora_repo_name="org/adapter2"),
+    ]
+    await model.save(session)
+
+    # reconcile_lora_model_routes reaches the same function for an added
+    # adapter; calling it directly keeps this about the name, not the route
+    # the deployment happens to have.
+    with pytest.raises(BadRequestException) as exc_info:
+        await create_lora_model_routes(
+            session, model, access_policy=model.access_policy, generic_proxy=False
+        )
+
+    assert "cannot be used as a model route" in exc_info.value.message
 
 
 async def _lora_route(session: AsyncSession, model: Model) -> ModelRoute:
@@ -307,6 +352,25 @@ async def test_startup_isolates_an_adapter_name_conflict(session, conflicting_or
             assert by_name["new:adapter1"] == taken.id
         else:
             assert set(by_name) == {"primary:v1", "new:adapter1", "new:extra"}
+
+
+@pytest.mark.asyncio
+async def test_a_background_savepoint_skips_a_name_it_cannot_route(session, caplog):
+    # A row written before this check existed keeps a name no route can hold.
+    # The scan wraps each deployment in a savepoint, so it has to be skipped
+    # and logged there instead of aborting every other deployment.
+    with caplog.at_level("WARNING"):
+        async with lora_route_savepoint(session, 7):
+            _require_route_name("qwen3:a=b")
+
+    assert "qwen3:a=b" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_background_savepoint_still_raises_anything_else(session):
+    with pytest.raises(ValueError):
+        async with lora_route_savepoint(session, 7):
+            raise ValueError("a real failure")
 
 
 @pytest.mark.asyncio

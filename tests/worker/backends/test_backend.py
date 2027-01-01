@@ -4411,6 +4411,34 @@ def test_sglang_lora_probe_preserves_existing_argv(tmp_path, value):
     assert _arg_value(arguments, '--lora-paths') == f'a={adapter}'
 
 
+def test_sglang_renders_a_name_holding_the_separator_as_json(tmp_path):
+    # SGLang reads '<name>=<path>', so a name holding '=' would be cut short.
+    # The JSON form carries it whole, and SGLang has read it that way since
+    # 0.5.1, the oldest runner shipped here.
+    adapter = _write_adapter_config(tmp_path / "a", {"r": 24})
+    arguments = []
+    extend_sglang_mounted_lora_arguments(
+        arguments,
+        [_lora("base:a=b", adapter)],
+        backend_parameters=None,
+    )
+    assert json.loads(_arg_value(arguments, "--lora-paths")) == {
+        "lora_name": "a=b",
+        "lora_path": adapter,
+    }
+
+
+def test_sglang_keeps_the_plain_form_for_an_ordinary_name(tmp_path):
+    adapter = _write_adapter_config(tmp_path / "a", {"r": 24})
+    arguments = []
+    extend_sglang_mounted_lora_arguments(
+        arguments,
+        [_lora("base:adapter1", adapter)],
+        backend_parameters=None,
+    )
+    assert _arg_value(arguments, "--lora-paths") == f"adapter1={adapter}"
+
+
 def test_sglang_respects_user_max_lora_rank(tmp_path):
     adapter = _write_adapter_config(tmp_path / "a", {"r": 64})
     arguments = []

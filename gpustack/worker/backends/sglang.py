@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from typing import Dict, List, Optional, Tuple
@@ -303,7 +304,14 @@ def extend_sglang_mounted_lora_arguments(
     extend_args_no_exist(arguments, "--enable-lora")
     arguments.append("--lora-paths")
     for name, path in modules:
-        arguments.append(f"{name}={path}")
+        # An entry is '<name>=<path>', so a name holding '=' would be cut
+        # short. The JSON form carries it whole, and SGLang has read it that
+        # way since 0.5.1, the oldest runner shipped here. Every other name
+        # keeps the plain form.
+        if "=" in name:
+            arguments.append(json.dumps({"lora_name": name, "lora_path": path}))
+        else:
+            arguments.append(f"{name}={path}")
     extend_args_no_exist(
         arguments,
         ("--max-loras-per-batch", str(max(len(modules) + 1, 2))),
