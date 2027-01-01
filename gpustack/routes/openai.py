@@ -2,6 +2,7 @@ import json
 import re
 import random
 import asyncio
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Coroutine, List, Optional, Tuple, Union, Dict
 import aiohttp
@@ -449,10 +450,14 @@ async def proxy_request_by_model(
         model_route = await model_route_service.get_by_name(model_name)
         request.state.model_route_id = model_route.id if model_route else None
 
-        mutate_request(request, model_name, body_json, form_data)
-
         held = await _held_by_gate(
-            session, request, model, endpoint, body_json, form_data
+            session,
+            request,
+            model,
+            endpoint,
+            body_json,
+            form_data,
+            model_name=model_name,
         )
         if held is not None:
             return held
@@ -460,6 +465,13 @@ async def proxy_request_by_model(
             session, model, target.overridden_model_name
         )
         instance, rank_endpoint = await _select_managed_endpoint(session, instance)
+        mutate_request(
+            request,
+            model_name,
+            body_json,
+            form_data,
+            served_model_name=instance.model_name,
+        )
         span.set_attribute("gpustack.model_instance_id", instance.id)
         span.set_attribute("gpustack.model_instance_name", instance.name)
         lookup_worker_id = (
@@ -989,8 +1001,13 @@ async def _held_by_gate(
     endpoint: str,
     body_json: Optional[dict],
     form_data: Optional[aiohttp.FormData],
+    model_name: Optional[str] = None,
 ) -> Optional[Response]:
     """Hand an admitted cold start to the independently running Activator.
+
+    When ``model_name`` is provided, the request payload is rewritten via
+    ``mutate_request`` only after all guards pass and the request is held for
+    cold start. Pass ``None`` to skip payload rewriting.
 
     Returns:
         None where a replica serves, or nothing starts the deployment. Nor does a
@@ -1015,6 +1032,8 @@ async def _held_by_gate(
     )
     if await cold_start.is_limited(caller):
         return None
+    if model_name is not None:
+        mutate_request(request, model_name, body_json, form_data)
     if form_data is not None:
         parts = form_data()
         body, content_type = await parts.as_bytes(), parts.headers["Content-Type"]
@@ -1114,16 +1133,32 @@ async def get_running_instance(
     return await load_balancer.get_instance(running_instances)
 
 
+def _replace_form_field(form_data: aiohttp.FormData, name: str, value: str) -> None:
+    # aiohttp.FormData has no public field removal API and serializes `_fields`
+    # on `__call__()`, so replace matching entries in place before adding.
+    form_data._fields[:] = [
+        field
+        for field in form_data._fields
+        if not (isinstance(field[0], Mapping) and field[0].get("name") == name)
+    ]
+    form_data.add_field(name, value)
+
+
 def mutate_request(
     request: Request,
     model_name: str,
     body_json: Optional[dict],
     form_data: Optional[aiohttp.FormData],
+    served_model_name: Optional[str] = None,
 ):
     model: Model = request.state.model
-    override = getattr(request.state, "overridden_model_name", None) or model.name
+    override = (
+        getattr(request.state, "overridden_model_name", None)
+        or served_model_name
+        or model.name
+    )
     if model_name != override:
         if body_json is not None:
             body_json["model"] = override
         elif form_data is not None:
-            form_data.add_field("model", override)
+            _replace_form_field(form_data, "model", override)

@@ -104,6 +104,7 @@ def _stub_pipeline(monkeypatch):
         id=11,
         name="qwen3-instance",
         model_id=1,
+        model_name="qwen3",
         worker_id=1,
         port=9000,
         worker_ip="10.0.0.1",

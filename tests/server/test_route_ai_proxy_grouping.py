@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +10,7 @@ from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
 from gpustack.schemas.models import (
     LoraListEntry,
+    ModelInstance,
     ModelInstanceStateEnum,
     RoleNameEnum,
     RoleSpec,
@@ -95,7 +96,7 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
         captured["name"] = name
         captured["kwargs"] = dict(spec_diff.keywords)
 
-    async def fake_services(session, model):
+    async def fake_services(session, model, instances=None):
         destinations = (
             destinations_by_override.get(None, [])
             if destinations_by_override is not None
@@ -103,6 +104,14 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
         )
         return {registry.get_service_name() for _, _, registry in destinations}
 
+    instance_patch = (
+        nullcontext()
+        if isinstance(ModelInstance.all_by_field, AsyncMock)
+        else patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[]),
+        )
+    )
     with (
         patch(
             "gpustack.server.controllers.Model.one_by_id",
@@ -112,6 +121,7 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
             "gpustack.server.controllers.ModelRouteTarget.all_by_field",
             AsyncMock(return_value=targets),
         ),
+        instance_patch,
         patch(
             "gpustack.server.controllers.calculate_model_ai_proxy_services",
             fake_services,
@@ -1175,6 +1185,10 @@ async def test_sync_model_ai_proxy_skips_unchanged_cached_spec(monkeypatch):
         AsyncMock(return_value=[target]),
     )
     monkeypatch.setattr(
+        "gpustack.server.controllers.ModelInstance.all_by_field",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
         "gpustack.server.controllers.calculate_model_ai_proxy_services",
         AsyncMock(return_value={"model-42-0.static"}),
     )
@@ -1266,6 +1280,9 @@ async def test_a_failed_write_is_not_taken_for_the_state_of_the_gateway(monkeypa
     monkeypatch.setattr(prefix + "Model.one_by_id", AsyncMock(return_value=_model()))
     monkeypatch.setattr(
         prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[_target(1)])
+    )
+    monkeypatch.setattr(
+        prefix + "ModelInstance.all_by_field", AsyncMock(return_value=[])
     )
     monkeypatch.setattr(
         prefix + "cluster_registration_tokens", AsyncMock(return_value=["tok"])
@@ -1437,6 +1454,10 @@ async def test_a_plain_priority_target_still_reads_the_live_seed(monkeypatch):
         patch(
             "gpustack.server.controllers.ModelRouteTarget.all_by_field",
             AsyncMock(return_value=[_target(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[]),
         ),
         patch(
             "gpustack.server.controllers.calculate_model_ai_proxy_services",

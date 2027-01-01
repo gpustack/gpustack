@@ -6600,20 +6600,116 @@ async def ensure_route_generic_proxy_router_config(
     )
 
 
-def model_served_names(model: Model) -> Set[str]:
-    """Every name a deployment serves: its own, and each LoRA adapter's.
+def _is_routable_running_instance(
+    instance: ModelInstance,
+    *,
+    include_draining: bool,
+) -> bool:
+    if (
+        instance.deleted_at is not None
+        or instance.state != ModelInstanceStateEnum.RUNNING
+        or is_resting(instance)
+    ):
+        return False
+    if include_draining:
+        if not accepts_routed_requests(instance):
+            return False
+    elif not fills_place(instance):
+        return False
+    if get_model_instance_workloads(instance) is not None:
+        return bool(
+            model_instance_endpoints(instance, include_draining=include_draining)
+        )
+    return bool(instance.worker_ip and instance.port is not None)
 
-    The LoRA names are the ``<base>:<lora>`` form the LoRA child route's
-    target carries as its ``overridden_model_name``, which is what the
-    gateway's own rewrite writes into the request body — so they are the
-    names the deployment's ai-proxy entry has to map to themselves.
+
+def _servable_running_instances(
+    model: Model,
+    instances: Optional[Sequence[ModelInstance]],
+    *,
+    include_draining: bool = False,
+) -> List[ModelInstance]:
+    running = [
+        instance
+        for instance in (instances or ())
+        if _is_routable_running_instance(instance, include_draining=include_draining)
+    ]
+    return servable_instances(model, running)
+
+
+def _lora_suffix(lora_name: Optional[str], known_bases: Iterable[str]) -> str:
+    if not lora_name:
+        return ""
+    for base in sorted(known_bases, key=len, reverse=True):
+        prefix = f"{base}:"
+        if lora_name.startswith(prefix):
+            return lora_name[len(prefix) :].strip()
+    return lora_name.strip()
+
+
+def model_served_names(
+    model: Model,
+    instances: Optional[Sequence[ModelInstance]] = None,
+) -> Set[str]:
+    """Every name a deployment serves: active base names and LoRA routes.
+
+    The LoRA names are the ``<base>:<lora>`` form a LoRA child route's target
+    carries as its ``overridden_model_name``, so ai-proxy passes them through
+    verbatim rather than rewriting them to the base model via ``*``. When
+    non-deleted routable servable RUNNING instances exist (including draining
+    replicas finishing in-flight traffic), base names come from those
+    traffic-serving instances (falling back to ``model.name`` only for an
+    instance with an empty or unset ``model_name``) so a renamed ``model.name``
+    is not identity-mapped past ``*`` while every running engine still serves
+    its launch-time name. Configured LoRA suffixes under both running base names
+    and ``model.name`` are included alongside ``mounted_loras`` so requests
+    for an unmounted adapter pass through to the engine (404) instead of
+    silently falling through ``*`` to the base model.
     """
-    names = {model.name}
-    names.update(
-        lora_route_name_for(model.name, entry.lora_name)
-        for entry in normalized_lora_list(model)
+    running = _servable_running_instances(model, instances, include_draining=True)
+    base_names = (
+        {instance.model_name or model.name for instance in running}
+        if running
+        else {model.name}
     )
+    known_bases = base_names | {model.name}
+    names: Set[str] = set(base_names)
+    lora_entries = normalized_lora_list(model)
+    lora_suffixes = [
+        suffix
+        for entry in lora_entries
+        if (suffix := _lora_suffix(entry.lora_name, known_bases))
+    ]
+    for base_name in known_bases:
+        names.update(lora_route_name_for(base_name, suffix) for suffix in lora_suffixes)
+    for instance in running:
+        for mounted in instance.mounted_loras or ():
+            if mounted_name := (mounted.lora_name or "").strip():
+                names.add(mounted_name)
     return names
+
+
+def model_ai_proxy_base_name(
+    model: Model,
+    instances: Optional[Sequence[ModelInstance]] = None,
+) -> str:
+    """Fallback ``modelMapping`` target for a deployment's ai-proxy entry.
+
+    Prefers non-draining servable RUNNING instances when any exist (falling
+    back to draining servable replicas while in-flight requests drain). When
+    every selected instance resolves to the same served name, use it so
+    unmapped aliases and renamed deployment names still reach those engines;
+    otherwise fall back to ``model.name``.
+    """
+    running = _servable_running_instances(
+        model, instances, include_draining=False
+    ) or _servable_running_instances(model, instances, include_draining=True)
+    if not running:
+        return model.name
+    running_names = {instance.model_name or model.name for instance in running}
+    if len(running_names) == 1:
+        return next(iter(running_names))
+    return model.name
 
 
 _AI_PROXY_DIGEST_SECONDS = 300
@@ -6668,11 +6764,19 @@ async def sync_model_ai_proxy(
     # routes.
     if model is not None and model.deleted_at is None:
         if referenced_targets:
-            service_names = await calculate_model_ai_proxy_services(session, model)
+            ai_proxy_instances = await ModelInstance.all_by_field(
+                session, "model_id", model.id
+            )
+            service_names = await calculate_model_ai_proxy_services(
+                session, model, instances=ai_proxy_instances
+            )
             if service_names:
                 # The engine dialect and priority direction must describe the same
                 # running generation, even when priority translation is disabled.
-                execution_model = await serving_model(session, model) or model
+                execution_model = (
+                    await serving_model(session, model, instances=ai_proxy_instances)
+                    or model
+                )
                 backend_families = await load_model_backend_families(
                     session, execution_model
                 )
@@ -6697,8 +6801,8 @@ async def sync_model_ai_proxy(
                     request_priority_target=mcp_handler.request_priority_target(
                         execution_model, backend_families, backend_seeds
                     ),
-                    base_model_name=model.name,
-                    served_names=model_served_names(model),
+                    base_model_name=model_ai_proxy_base_name(model, ai_proxy_instances),
+                    served_names=model_served_names(model, ai_proxy_instances),
                 )
                 group.service_names.update(service_names)
 
@@ -7028,6 +7132,7 @@ async def _load_model_destination_inputs(
     *,
     include_draining: bool = False,
     running_only: bool = True,
+    instances: Optional[List[ModelInstance]] = None,
 ) -> Tuple[
     Optional[mcp_handler.McpBridgeRegistry],
     List[ModelInstance],
@@ -7044,7 +7149,8 @@ async def _load_model_destination_inputs(
     if cluster_registry is not None:
         return cluster_registry, [], {}
 
-    instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    if instances is None:
+        instances = await ModelInstance.all_by_field(session, "model_id", model.id)
     # Ingress destinations stay RUNNING-only, but an ai-proxy rule may cover a
     # starting or recovering instance as soon as its registry is resolvable:
     # the route ingress is written before the plugin match rule, and a request
@@ -7100,6 +7206,8 @@ async def _load_model_destination_inputs(
 async def calculate_model_ai_proxy_services(
     session: AsyncSession,
     model: Model,
+    *,
+    instances: Optional[List[ModelInstance]] = None,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
     deployment's upstream credentials, including instances on maintenance or
@@ -7114,7 +7222,11 @@ async def calculate_model_ai_proxy_services(
     tunnel proxy would answer 401/403.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
-        session, model, include_draining=True, running_only=False
+        session,
+        model,
+        include_draining=True,
+        running_only=False,
+        instances=instances,
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}
@@ -7154,7 +7266,8 @@ async def calculate_model_destinations(
     return mcp_handler.model_instances_registry_list(
         instances,
         workers,
-        downstream_model_name=downstream_model_name,
+        downstream_model_name=overridden_model_name,
+        fallback_model_name=model.name,
     )
 
 
@@ -9755,6 +9868,7 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         # In particular, worker_inference_path signals a change in serving
         # reachability that can affect routing even with the same replica count.
         related_fields = [
+            "name",
             "state",
             "ready_replicas",
             "replicas",
