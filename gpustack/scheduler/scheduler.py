@@ -119,6 +119,12 @@ from gpustack.policies.worker_filters.gpu_schedulability_filter import (
 )
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
+from gpustack.scheduler.pd_devices import (
+    MOONCAKE_SEPARATION,
+    conflicts_after_lock,
+    exclude_peer_devices,
+    peer_devices,
+)
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
@@ -2951,6 +2957,8 @@ def _describe_post_lock_failure(
             )
     if not set(candidates).issubset(identities):
         return "candidate keys do not match locked instances"
+    if conflicts_after_lock(model, rows, candidates):
+        return MOONCAKE_SEPARATION
     return None
 
 
@@ -4397,6 +4405,28 @@ def _pd_role_placed_gpu_memory_bands(
     return _band_gpu_memory_sizes(sizes)
 
 
+def _filter_mooncake_peer_devices(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    group_id: Optional[str],
+    workers: List[Worker],
+    model_instances: List[ModelInstance],
+) -> Tuple[List[Worker], List[str]]:
+    """Keep scale-out placements off NPUs used by the opposite role."""
+    if group_id is None:
+        return workers, []
+    model_id = getattr(model, "id", None)
+    siblings = (
+        mi
+        for mi in model_instances
+        if getattr(mi, "group_id", None) == group_id
+        and getattr(mi, "model_id", None) == model_id
+    )
+    if blocked := peer_devices(model, role, siblings):
+        return exclude_peer_devices(workers, blocked)
+    return workers, []
+
+
 def _filter_pd_role_gpu_memory_homogeneity(
     model: Union[Model, ModelSpec],
     role: Optional[str],
@@ -4831,12 +4861,15 @@ async def find_candidate(
     )
     await end_read_transaction(session, enabled=release_read_tx)
     workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
+    workers, peer_messages = _filter_mooncake_peer_devices(
+        model, role, group_id, workers, model_instances
+    )
     workers, placed_gpu_memory_bands, gpu_memory_messages = (
         _filter_pd_role_gpu_memory_homogeneity(
             model, role, group_id, cpu_only, workers, all_workers, model_instances
         )
     )
-    platform_messages = platform_messages + gpu_memory_messages
+    platform_messages = platform_messages + peer_messages + gpu_memory_messages
     anchors = [
         spec.name
         for spec in (model.roles or [])

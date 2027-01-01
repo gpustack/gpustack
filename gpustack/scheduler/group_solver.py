@@ -64,6 +64,7 @@ class RoleDemand:
     replicas: int
     weight: float = 0.0
     cluster_wide: bool = False
+    exclusive_peer: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -865,6 +866,11 @@ async def _fit_in_domain(
     request -- and the whole cluster otherwise, so a tight domain is not
     rejected over a router that had somewhere else to go.
     """
+    # The two ordinary orders already measure each role on the empty domain.
+    # Keep those counts local to this solve for breaking ties on a packed retry.
+    opening_slots: Optional[Dict[str, Dict[int, int]]] = (
+        {} if len(roles) == 2 and roles[0].exclusive_peer else None
+    )
     first = await _fit_roles_in_domain(
         domain,
         layer,
@@ -874,15 +880,35 @@ async def _fit_in_domain(
         attendant_worker_ids=attendant_worker_ids,
         preference=preference,
         cluster_worker_ids=cluster_worker_ids,
+        opening_slots=opening_slots,
     )
-    if not isinstance(first, GroupInfeasible) or not domain.descendant_worker_ids():
+    if not isinstance(first, GroupInfeasible):
         return first
-    for alt_roles in _alternate_role_orders(roles, first.role):
+    worker_count = len(domain.descendant_worker_ids())
+    if not worker_count:
+        return first
+    orders = _alternate_role_orders(roles, first.role)
+    retries = [(order, False) for order in orders]
+    if (
+        orders
+        and len(roles) == 2
+        and roles[0].exclusive_peer == first.role
+        and worker_count > 1
+    ):
+        # With mutually exclusive devices, spreading either role over all
+        # workers can strand its peer. Try packing the first role in each
+        # order, only after the usual spread attempts have failed.
+        retries.extend(
+            (order, True) for order in (tuple(roles), *orders) if order[0].replicas > 1
+        )
+    for alt_roles, pack_first in retries:
         retry = await _fit_roles_in_domain(
             domain,
             layer,
             alt_roles,
             capacity,
+            opening_slots=opening_slots,
+            pack_first=pack_first,
             attendants=attendants,
             attendant_worker_ids=attendant_worker_ids,
             preference=preference,
@@ -890,6 +916,9 @@ async def _fit_in_domain(
         )
         if isinstance(retry, GroupPlacement):
             return retry
+        # Packing may fit every accelerator but leave no room for the router.
+        if pack_first and retry.available > first.available:
+            first = retry
     return first
 
 
@@ -1005,6 +1034,8 @@ async def _fit_roles_in_domain(
     attendant_worker_ids: Optional[Sequence[int]] = None,
     preference: Optional[Dict[int, int]] = None,
     cluster_worker_ids: Sequence[int] = (),
+    opening_slots: Optional[Dict[str, Dict[int, int]]] = None,
+    pack_first: bool = False,
 ) -> object:
     worker_ids = domain.descendant_worker_ids()
     total = sum(r.replicas for r in roles)
@@ -1029,7 +1060,15 @@ async def _fit_roles_in_domain(
 
     for role in roles:
         slots = await capacity(role.role, worker_ids, placed)
-        share = _share_out(slots, role.replicas, placed, preference)
+        pack_against = None
+        if not placed and opening_slots is not None:
+            if pack_first:
+                pack_against = opening_slots[roles[1].role]
+            else:
+                opening_slots[role.role] = slots.copy()
+        share = _share_out(
+            slots, role.replicas, placed, preference, pack_against=pack_against
+        )
         if share is None:
             unmeasured = len([w for w in worker_ids if w not in slots])
             return GroupInfeasible(
@@ -1141,6 +1180,8 @@ def _share_out(
     replicas: int,
     placed: Sequence[object] = (),
     preference: Optional[Dict[int, int]] = None,
+    *,
+    pack_against: Optional[Dict[int, int]] = None,
 ) -> Optional[List[Tuple[int, int]]]:
     """Hand ``replicas`` placements to the workers with the most room first.
 
@@ -1171,7 +1212,9 @@ def _share_out(
     if sum(slots.values()) < replicas:
         return None
 
-    load: Dict[int, int] = {}
+    # Only the first role of a packed retry gets these counts. For equal
+    # room, avoid the worker that can fit more members of the other role.
+    load: Dict[int, int] = pack_against.copy() if pack_against is not None else {}
     for entry in placed:
         worker_id = getattr(entry, "worker_id", None)
         if worker_id is not None:
@@ -1201,6 +1244,9 @@ def _share_out(
         )
     ]
 
+    if pack_against is not None:
+        return _pack_role(ranked, slots, replicas)
+
     # One at a time around the ranked workers, not "fill the first, then the
     # next". Greedy filling is what produces the all-P-here/all-D-there split:
     # the first role exhausts the roomiest workers, and the second has nowhere
@@ -1225,3 +1271,26 @@ def _share_out(
             # because the alternative is an infinite loop.
             return None
     return [(worker_id, taken[worker_id]) for worker_id in ranked if worker_id in taken]
+
+
+def _pack_role(
+    ranked: Sequence[int], slots: Dict[int, int], replicas: int
+) -> Optional[List[Tuple[int, int]]]:
+    """Fill the roomiest workers, leaving as many untouched for the peer as possible."""
+    taken = []
+    left = replicas
+    for index, worker_id in enumerate(ranked):
+        if slots[worker_id] < left:
+            taken.append((worker_id, slots[worker_id]))
+            left -= slots[worker_id]
+            continue
+        # A partially filled device can still be unusable by the peer.
+        # Finish on the tightest fit, keeping the original rank among ties.
+        if taken and slots[worker_id] > left:
+            worker_id = min(
+                (w for w in ranked[index:] if slots[w] >= left),
+                key=slots.__getitem__,
+            )
+        taken.append((worker_id, left))
+        return taken
+    return None

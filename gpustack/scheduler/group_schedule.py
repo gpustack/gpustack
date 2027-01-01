@@ -280,6 +280,7 @@ async def _commit_group_placement(
                 stand_in(
                     candidate,
                     role_effective_model(model, role),
+                    role=role,
                     backend_family=get_backend_family(
                         model, backend_families, find_role(model, role)
                     ),
@@ -367,6 +368,7 @@ async def _solve_and_verify_group_placement(
             if any(wid not in capacity._port_snapshots for wid in chosen_ids):
                 if batch_idx == 0:
                     await _probe_next_batch(())
+                capacity.reset_peer_notes()
                 continue
 
         by_instance, commit_messages = await _commit_group_placement(
@@ -386,6 +388,7 @@ async def _solve_and_verify_group_placement(
                 if lazy_port_probe and newly_probed and attempt + 1 < max_attempts:
                     if batch_idx == 0:
                         await _probe_next_batch(())
+                    capacity.reset_peer_notes()
                     continue
                 return None, None, [error]
         return placement, by_instance, []
@@ -574,9 +577,13 @@ async def cache_instances_in(
 
 
 def stand_in(
-    candidate, model: Optional[Model] = None, *, backend_family: Optional[str] = None
+    candidate,
+    model: Optional[Model] = None,
+    *,
+    backend_family: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> object:
     """Share the capacity counter's resource and backend policy projection."""
     from gpustack.scheduler.offer_slot import _stand_in_for
 
-    return _stand_in_for(candidate, model, backend_family=backend_family)
+    return _stand_in_for(candidate, model, backend_family=backend_family, role=role)

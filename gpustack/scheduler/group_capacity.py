@@ -75,6 +75,12 @@ from gpustack.policies.resource_view import ResourceView, worker_cpu_millicores
 from gpustack.utils.unit import cores_to_millicores
 from gpustack.scheduler.offer_slot import OfferSlot, _stand_in_for, count_offer_slots
 from gpustack.scheduler.pd_artifact_platform import filter_pd_artifact_workers
+from gpustack.scheduler.pd_devices import (
+    MOONCAKE_SEPARATION,
+    exclude_peer_devices,
+    exclusive_peer,
+    peer_devices,
+)
 from gpustack.utils.model_ports import (
     PDPortScopeUnsupportedError,
     port_accelerator_counts,
@@ -437,7 +443,7 @@ class GroupCapacity:
         already_placed: Sequence[object],
         one_gpu_size: bool,
     ) -> Dict[int, int]:
-        eligible = await self._eligible_for(role)
+        eligible, translated = await self._placement_inputs(role, already_placed)
         # No early return when nothing is eligible. An empty `eligible` is
         # not a gap in what we know — it is the filter chain having excluded
         # every worker on purpose, which is a measured zero and exactly the
@@ -452,7 +458,6 @@ class GroupCapacity:
         # single-instance path answered the same question with "Matched 0/3
         # workers by label selector".
         projected = self._projected[role]
-        translated = self._translate(already_placed)
         instances = self._model_instances + translated
         placed_by_worker = _placed_by_worker(translated)
         limit = self._limit_for(role)
@@ -840,6 +845,12 @@ class GroupCapacity:
     # is for the per-worker lines on a fleet where dozens are equally full, and
     # a refusal nobody reads to the end explains nothing.
     _MAX_NOTES = 6
+
+    def reset_peer_notes(self) -> None:
+        """A new solver attempt can place the peer on a different worker."""
+        for notes in self._notes.values():
+            if MOONCAKE_SEPARATION in notes:
+                notes.remove(MOONCAKE_SEPARATION)
 
     def _remember_notes(self, role: str, notes: Sequence[str]) -> None:
         """Keep each distinct explanation once, in the order first seen.
@@ -1379,6 +1390,7 @@ class GroupCapacity:
                 _stand_in_for(
                     offers[index],
                     self._projected[role].model,
+                    role=role,
                     backend_family=getattr(
                         self._projected[role], "backend_family", None
                     ),
@@ -1502,7 +1514,12 @@ class GroupCapacity:
         worker_placed_key: tuple,
     ) -> OfferSlot:
         proj_key = self._projection_cache_key(role)
-        cache_key = (proj_key, worker.id, worker_placed_key)
+        # The same worker and claims can expose different devices after filtering.
+        devices = getattr(worker.status, "gpu_devices", None) or ()
+        visible = tuple(
+            (getattr(d, "type", None), getattr(d, "index", None)) for d in devices
+        )
+        cache_key = (proj_key, worker.id, worker_placed_key, visible)
         entry = self._worker_offer_cache.get(cache_key)
         if entry is not None:
             cached_limit, cached_offer = entry
@@ -1729,6 +1746,16 @@ class GroupCapacity:
         self._eligible[role] = {w.id: w for w in kept}
         return self._eligible[role]
 
+    async def _placement_inputs(self, role, already_placed):
+        eligible = await self._eligible_for(role)
+        translated = self._translate(already_placed)
+        blocked = peer_devices(self._model, role, translated)
+        if blocked:
+            workers, notes = exclude_peer_devices(eligible.values(), blocked)
+            self._remember_notes(role, notes)
+            eligible = {w.id: w for w in workers}
+        return eligible, translated
+
     async def commit(
         self,
         role: str,
@@ -1753,9 +1780,9 @@ class GroupCapacity:
         candidate the selector offers, computed with the first already
         standing in. Anything else hands out the same cards twice.
         """
-        eligible = await self._eligible_for(role)
+        eligible, translated = await self._placement_inputs(role, already_placed)
         projected = self._projected[role]
-        instances = self._model_instances + self._translate(already_placed)
+        instances = self._model_instances + translated
 
         wanted: Dict[int, int] = {}
         for worker_id in worker_ids:
@@ -1903,6 +1930,7 @@ def role_demands(model: Model) -> List[dict]:
                 "role": spec.name,
                 "replicas": max(int(spec.replicas or 0), 0),
                 "weight": float(per_member),
+                "exclusive_peer": exclusive_peer(model, spec.name),
             }
         )
     return demands
