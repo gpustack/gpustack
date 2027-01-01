@@ -885,7 +885,7 @@ class SGLangServer(InferenceServer):
             and (claim.vram_utilization or 0) > 0
             and find_last_parameter(
                 [*(entrypoint or []), *arguments, *user_backend_parameters],
-                ["mem-fraction-static"],
+                ["mem-fraction-static", "mem_fraction_static"],
                 tokenized=True,
             )
             is None

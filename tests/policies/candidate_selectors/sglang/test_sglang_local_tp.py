@@ -695,6 +695,24 @@ async def test_bound_attention_uses_role_command_and_entrypoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters, expected", [([], 0.62), (["--mem_fraction_static=0.7"], 0.7)]
+)
+async def test_local_tp_and_memory_share_one_version_lookup(
+    config, monkeypatch, catalog, parameters, expected
+):
+    version = catalog.return_value[0].version_configs.root[VERSION]
+    version.run_command = COMMAND + " --mem-fraction-static=0.62"
+    candidate, messages, _ = await _select(
+        config, monkeypatch, [2, 2], backend_version="", backend_parameters=parameters
+    )
+    assert candidate, messages
+    catalog.assert_awaited_once()
+    assert candidate.parallelism == {"tp": 2, "pp": 2, "dp": 1}
+    assert candidate.computed_resource_claim.vram_utilization == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version_template", [False, True])
 @pytest.mark.parametrize("widths", [[1, 1], [2, 2], [1, 1, 1]])
 async def test_indirect_local_tp_matches_pipeline_workers(

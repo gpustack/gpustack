@@ -2533,6 +2533,7 @@ class ComputedResourceClaim(BaseModel):
     """CPU reserved by a PD Router on its assigned Worker."""
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
+    vram_utilization_reason: Optional[str] = None
     cpu: Optional[float] = None
     non_model_workload: Optional[bool] = None
     """True declares container CPU and uses ram as its memory limit;

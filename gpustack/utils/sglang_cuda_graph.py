@@ -11,7 +11,6 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.version import version_in_range
 
-
 _PHASE_OPTIONS = {
     f"--cuda-graph-{field}-{phase}"
     for field in ("max-bs", "bs", "backend")
@@ -30,6 +29,12 @@ _MEMORY_OPTIONS = _PHASE_OPTIONS | {
     "--piecewise-cuda-graph-max-tokens",
     "--disaggregation-mode",
     "--mem-fraction-static",
+    "--mem_fraction_static",
+    "--context-length",
+    "--context_length",
+    "--kv-cache-dtype",
+    "--kv_cache_dtype",
+    "--config",
     "--chunked-prefill-size",
     "--max-prefill-tokens",
     "--max-running-requests",

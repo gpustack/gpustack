@@ -110,12 +110,16 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 
 需要时，GPUStack 还会为长上下文模型自动设置若干参数。常用 SGLang 参数包括：
 
-- `--mem-fraction-static`（默认：`0.9`）：每个 GPU 可分配的 VRAM 比例。调度器使用此值进行资源匹配和候选选择。可通过模型的 `backend_parameters` 覆盖。
+- `--mem-fraction-static` — GPUStack 根据所选 GPU 的显存容量、并行布局和 CUDA Graph 配置计算默认比例。如需固定比例，可在 `backend_parameters` 中指定 `--mem-fraction-static`。后端入口或版本启动命令中指定的比例也会生效，部署参数优先。使用 Worker 本地的 `--config` 文件时，GPUStack 不自动降低比例。
 - `--context-length`：模型上下文长度。在 UI 部署评估阶段，GPUStack 会根据模型架构与可用显存自动推荐最高不超过 `131072` 的默认上下文长度（若模型原生上限不超过 `131072` 且显存满足则优先采用原生上限，否则按 `131072`、`65536`、`32768`、`16384`、`8192` 档位向下选择）并预填到后端参数中，供确认或自定义。通过 CLI/API 部署且未指定 `--context-length` 时，SGLang 将使用模型的原生最大上下文长度。
 - `--tp-size`：张量并行大小。未显式提供时，GPUStack 根据所选 GPU 推导并设置此参数。
 - `--pp-size`：流水线并行大小。多节点部署中，GPUStack 根据模型和集群配置确定 `--tp-size` 与 `--pp-size` 的组合。
 - 多节点参数：`--nnodes`、`--node-rank`、`--dist-init-addr`。启用分布式推理时，GPUStack 注入这些参数以初始化多节点通信。
 - GPU 显存均衡：使用张量并行时，只要任意一张 GPU 的空闲显存低于其他 GPU 的 90%，SGLang 就会拒绝启动，跨 Worker 时也是如此。只有关闭该检查后，自动调度才会组合这样的 Worker。如需关闭，请设置模型环境变量 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`。
+
+对于使用标准启动命令的语言模型，GPUStack 会先按各自的默认比例尝试所有调度方案。若均不满足要求，再尝试所有参与 GPU 都能预留的最高比例，向下取到小数点后三位。预计启动显存必须能容纳模型和两路请求的 KV 缓存。每路按指定的上下文长度计算，未指定时取 8192 个 token 或模型原生上限中的较小值。
+
+例如，24 GiB 的 GPU 还可分配 18 GiB，比例为 `0.75` 时，SGLang 的启动预算为 13.5 GiB。考虑到重启时空闲显存可能增加，GPUStack 预留 18 GiB。实例的 `computed_resource_claim` 通过 `vram_utilization` 记录比例，通过 `vram_utilization_reason` 记录降低比例的原因。
 
 更多详情参见 [SGLang 文档](https://docs.sglang.ai/index.html)。
 
@@ -179,7 +183,7 @@ SGLang `0.5.23` 使用 `sglang-router` `0.3.2`，默认采用旧版 `cache_aware
 
 自动调度的候选选择考虑以下条件：
 
-- 参与 GPU 满足 `--mem-fraction-static` 要求（默认 0.9）。
+- 所有参与 GPU 均能按相同的 `--mem-fraction-static` 比例从各自的总显存中预留空间。
 - 在单节点多 GPU 或多节点多 GPU 场景中，有效可分配 VRAM 总量必须满足模型需求。
 - 必须满足模型并行要求（例如注意力头总数可被张量并行大小整除），否则候选会被拒绝。
 

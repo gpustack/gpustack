@@ -107,12 +107,16 @@ By default, GPUStack estimates the VRAM requirement for the model instance based
 
 When needed, GPUStack also sets several parameters automatically for large-context models. Common SGLang parameters include:
 
-- `--mem-fraction-static` (default: `0.9`): The per-GPU allocatable VRAM fraction. The scheduler uses this value for resource matching and candidate selection. You can override it via the model's `backend_parameters`.
+- `--mem-fraction-static` — GPUStack calculates the default from the selected GPUs' capacity, parallelism and CUDA Graph settings. Set `--mem-fraction-static` in `backend_parameters` to keep a fixed fraction. A value in the backend entrypoint or version command also fixes the fraction. Deployment parameters take precedence. GPUStack skips automatic reductions when a Worker-local `--config` file is used.
 - `--context-length`: Model context length. During deployment evaluation in the UI, GPUStack automatically recommends a resource-aware default up to `131072` (using the model's native limit when `<= 131072` and memory allows, or stepping down through standard tiers `131072`, `65536`, `32768`, `16384`, and `8192` based on model architecture and available GPU memory) and pre-populates this parameter so you can review or customize it. When deploying via CLI/API without specifying `--context-length`, SGLang uses the model's native maximum context length.
 - `--tp-size`: Tensor parallel size. When not explicitly provided, GPUStack infers and sets this parameter based on the selected GPUs.
 - `--pp-size`: Pipeline parallel size. In multi-node deployments, GPUStack determines a combination of `--tp-size` and `--pp-size` according to the model and cluster configuration.
 - Multi-node arguments: `--nnodes`, `--node-rank`, `--dist-init-addr`. When distributed inference is enabled, GPUStack injects these arguments to initialize multi-node communication.
 - GPU memory balance: With tensor parallelism, SGLang refuses to start when the free VRAM of any GPU is below 90% of that of another, including across workers. Automatic scheduling only combines such workers when the check is off, which you can do by setting the model environment variable `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`.
+
+For language models using the standard launch command, GPUStack tries all placements at their defaults first. If none fits, it tries the largest fraction the selected GPUs can all reserve, rounded down to three decimal places. The estimated startup budget must cover the model and KV cache for two requests at the configured context length, or 8,192 tokens per request if unset (less if the model has a smaller native limit).
+
+On a 24 GiB GPU with 18 GiB allocatable, a fraction of `0.75` gives SGLang a 13.5 GiB startup budget. GPUStack reserves 18 GiB because more memory may be free after a restart. The instance's `computed_resource_claim` records the fraction in `vram_utilization` and the reason for a reduction in `vram_utilization_reason`.
 
 For more details, please refer to [SGLang documentation](https://docs.sglang.ai/index.html).
 
@@ -176,7 +180,7 @@ You can enable distributed SGLang inference across multiple workers in GPUStack.
 
 Auto-scheduling candidate selection considers the following conditions:
 
-- Participating GPUs satisfy the `--mem-fraction-static` requirement (default 0.9).
+- All participating GPUs can reserve the same `--mem-fraction-static` fraction of their total VRAM.
 - In single-node multi-GPU or multi-node multi-GPU scenarios, the total effective allocatable VRAM must meet the model's requirement.
 - Model parallelism requirements must be met (e.g., total number of attention heads divisible by the tensor parallel size), otherwise the candidate is rejected.
 

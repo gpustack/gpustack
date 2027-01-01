@@ -3,7 +3,7 @@ import shlex
 from collections import defaultdict
 from copy import copy
 from dataclasses import replace
-from math import prod
+from math import isfinite, prod
 from typing import (
     AbstractSet,
     Dict,
@@ -76,7 +76,18 @@ from gpustack.utils.command import (
     find_last_parameter,
     sglang_diffusion_width,
 )
-from gpustack.utils.context_length import placement_parallelism
+from gpustack.utils.context_length import (
+    DEFAULT_CONCURRENCY_MARGIN,
+    FALLBACK_CONTEXT_LENGTH,
+    candidate_per_gpu_reserved_vram,
+    estimate_available_kv_bytes_per_gpu,
+    estimate_request_kv_cache_bytes_per_gpu,
+    get_context_length_param_aliases,
+    is_context_length_applicable,
+    placement_parallelism,
+    resolve_kv_cache_dtype_from_parameters,
+)
+from gpustack.utils.template import render
 from gpustack.utils.gpu import copy_worker_with_gpu_devices
 from gpustack.utils.sglang_cuda_graph import (
     resolve_cuda_graphs,
@@ -389,7 +400,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._messages = []
         self._event_collector = EventCollector(self._model, logger)
 
-        self._param_mem_fraction_static = 0
+        self._fallback_pools: List[List[Worker]] = []
+        self._fallback_source: Optional["SGLangResourceFitSelector"] = None
         self._mem_fraction_static_by_gpu_type = {"*": 0}
         self._fractions_by_capacity: Dict[str, Dict[int, float]] = {}
         self._layout_calculators: Dict[str, MemFractionStaticCalculator] = {}
@@ -467,6 +479,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         ):
             self._model = _project_standalone_command_parallelism(self._model)
 
+        self._param_mem_fraction_static = self._configured_mem_fraction()
         parallelism = self._parallelism_gpu_sizes(self._model)
         world_size = prod(parallelism.values()) if parallelism else None
         self._set_gpu_count(world_size, list(parallelism))
@@ -588,11 +601,25 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 message + " Consider adjusting your tp-size value."
             )
 
-        mem_fraction_static = find_last_parameter(
-            self._model.backend_parameters, ["mem-fraction-static"]
+    def _configured_mem_fraction(self) -> Optional[float]:
+        value = find_last_parameter(
+            self._model.backend_parameters,
+            ["mem-fraction-static", "mem_fraction_static"],
         )
-        if mem_fraction_static:
-            self._param_mem_fraction_static = float(mem_fraction_static)
+        if value is None:
+            return None
+        # An unresolved explicit fraction cannot be priced as an automatic one.
+        try:
+            fraction = float(render(value, self._model.env or {}))
+        except ValueError:
+            raise ValueError(
+                "--mem-fraction-static must resolve to a number before scheduling."
+            ) from None
+        if not 0 <= fraction <= 1:
+            raise ValueError(
+                "--mem-fraction-static must resolve to a number in [0, 1]."
+            )
+        return fraction
 
     def _check_tp_size_divisibility(self, tp_size: int) -> Optional[str]:
         return sglang_attention_tp_error(
@@ -645,7 +672,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     f"SGLang needs {local_ranks} GPUs on each of its {actual} nodes."
                 )
                 return False
-        return super()._fits_parallelism(candidate)
+        if not super()._fits_parallelism(candidate):
+            return False
+        if self._fallback_source is None:
+            return True
+        return self._fallback_source._fits_shared_budget(candidate)
 
     def _fraction(self, gpu_type: Optional[str], capacity: int) -> float:
         """The smallest total capacity in a replica determines its launch fraction."""
@@ -709,9 +740,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self, candidate: ModelInstanceScheduleCandidate
     ) -> List[int]:
         """Use the same pre-launch free bytes for TP balance and rank budgets."""
-        workers = {worker.id: worker for worker in self._evaluated_workers}
         members = [(candidate.worker, candidate.gpu_type, candidate.gpu_indexes)] + [
-            (workers[member.worker_id], member.gpu_type, member.gpu_indexes)
+            (self._workers_by_id[member.worker_id], member.gpu_type, member.gpu_indexes)
             for member in candidate.subordinate_workers or []
         ]
         free = []
@@ -881,6 +911,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._model, self._config.huggingface_token, workers, **estimate_kwargs
             )
         self._evaluated_workers = workers
+        self._workers_by_id = {w.id: w for w in workers}
         # Reserve one full table set per worker, assuming local DP sharing.
         # Pinned and file-backed storage use the same budget. File-backed tables
         # may use less resident RAM; dynamic residency and reclaimable page cache
@@ -915,9 +946,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 "SGLang sizes --mem-fraction-static using each candidate's smallest GPU and TP/PP layout."
             )
         elif max_mem_fraction_static != 0 and not self._is_diffusion:
+            required_vram = self._vram_claim / max_mem_fraction_static
+            if not isfinite(required_vram):
+                self._add_message(
+                    "--mem-fraction-static is too small to fit the model."
+                )
+                return []
             default_msg_list.append(
                 f"With --mem-fraction-static={max_mem_fraction_static}, "
-                f"all GPUs combined need to provide at least {byte_to_gib(int(self._vram_claim / max_mem_fraction_static))} GiB of allocatable VRAM "
+                "all GPUs combined need to provide at least "
+                f"{byte_to_gib(int(required_vram))} GiB of allocatable VRAM "
                 f"and {gpu_utilization_requirement(max_mem_fraction_static)}."
             )
         self._event_collector.add(
@@ -926,14 +964,37 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             str(default_msg_list),
         )
 
+        sort_workers_by_gpu_count(workers)
+        candidates = self._find_candidates(workers)
+        if any(not c.overcommit for c in candidates):
+            return candidates
+
+        if (
+            self._param_mem_fraction_static is None
+            and not self._model.run_command
+            and find_last_parameter(self._model.backend_parameters, ["config"]) is None
+            and is_context_length_applicable(self._model, self._backend_family)
+        ):
+            reduced = self._find_shared_gpu_candidates(workers)
+            if reduced:
+                self._reserved_vram = max(
+                    sum(candidate_per_gpu_reserved_vram(c)) for c in reduced
+                )
+                self._record_gpu_count_result(reduced)
+                return reduced
+
+        self._set_messages()
+        return candidates
+
+    def _find_candidates(
+        self, workers: List[Worker]
+    ) -> List[ModelInstanceScheduleCandidate]:
         candidate_functions = [
             self.find_manual_gpu_selection_candidates,
             self.find_single_worker_single_gpu_full_offloading_candidates,
             self.find_single_worker_multi_gpu_full_offloading_candidates,
             self.find_multi_worker_multi_gpu_candidates,
         ]
-
-        sort_workers_by_gpu_count(workers)
 
         for candidate_func in candidate_functions:
 
@@ -946,8 +1007,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
             candidates = self._filter_launchable_candidates(candidate_func(workers))
 
-            if len(candidates) == 1 and candidates[0].overcommit:
-                self._set_messages()
+            if self._fallback_source is not None:
+                candidates = [c for c in candidates if not c.overcommit]
 
             if candidates:
                 for candidate in candidates:
@@ -962,7 +1023,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._record_gpu_count_result(candidates)
                 return candidates
 
-        self._set_messages()
         return []
 
     def _filter_launchable_candidates(
@@ -993,6 +1053,177 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     )
                 self._add_message(format_sglang_smg_ram_message(rejected, self))
         return candidates
+
+    def _fraction_limits(self, workers: List[Worker], gpu_type: str, default: float):
+        """Index local GPUs and compatible worker pools by their limiting share."""
+        local = defaultdict(dict)
+        whole = {}
+        selected = self._selected_gpu_indexes_by_gpu_type_and_worker.get(gpu_type)
+        width = self._gpu_count
+        if not width and self._model.distributed_inference_across_workers:
+            width = sum(len(w.status.gpu_devices) for w in workers)
+        for worker in workers:
+            free = self.get_worker_allocatable_resource(worker, gpu_type).vram
+            # The limiting GPU must support its shard even at the widest layout.
+            # Round its share down at the same precision as the default.
+            ranks = width or len(worker.status.gpu_devices)
+            shares = []
+            for gpu in worker.status.gpu_devices:
+                if selected and gpu.index not in selected.get(worker.name, []):
+                    continue
+                if not gpu.memory or not gpu.memory.total:
+                    continue
+                available = free.get(gpu.index, 0)
+                share = (available * 1000 // gpu.memory.total) / 1000
+                shares.append(share)
+                if (
+                    0 < share < default
+                    and int(available * share) * ranks >= self._vram_claim
+                ):
+                    local[share][worker.id] = worker
+            whole[worker.id] = min(shares, default=0)
+
+        distributed = defaultdict(list)
+        if (
+            not local
+            or selected
+            or not self._model.distributed_inference_across_workers
+        ):
+            return local, distributed
+
+        # Similarity depends on allocatable bytes, independent of the fraction.
+        # A placement can use a subset of a pool. Retry when another whole
+        # worker joins, starting at the highest share with enough workers.
+        eligible = [
+            worker
+            for worker in workers
+            if whole[worker.id]
+            and self._can_span_workers(len(worker.status.gpu_devices))
+        ]
+        for pool in self._worker_pools(eligible, gpu_type):
+            needed = max(2, self._gpu_count // len(pool[0].status.gpu_devices))
+            limits = sorted((whole[w.id] for w in pool), reverse=True)
+            for share in set(limits[needed - 1 :]) & local.keys():
+                distributed[share].append(pool)
+        return local, distributed
+
+    def _find_shared_gpu_candidates(
+        self, workers: List[Worker]
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Try the largest feasible share first, keeping default failure details."""
+        result = []
+        best = 0
+        for gpu_type, group in group_workers_by_gpu_type(workers).items():
+            default = self._mem_fraction_static_by_gpu_type.get(gpu_type)
+            if not default or gpu_type is None:
+                continue
+            # Capacity tiers and inferred TP/PP can have different defaults.
+            limit = (
+                1
+                if gpu_type in self._layout_calculators
+                or gpu_type in self._fractions_by_capacity
+                else default
+            )
+            local, distributed = self._fraction_limits(group, gpu_type, limit)
+            trial = copy(self)
+            trial._messages = []
+            trial._event_collector = EventCollector(self._model)
+            # A trial uses one fixed share. Keep the original calculators on
+            # the source to check each proposed layout against its own default.
+            trial._evaluated_workers = group
+            trial._layout_calculators = {}
+            trial._fractions_by_capacity = {}
+            trial._fallback_source = self
+            for fraction in sorted(local, reverse=True):
+                if fraction < best:
+                    break
+                trial._mem_fraction_static_by_gpu_type = {gpu_type: fraction}
+                trial._fallback_pools = distributed[fraction]
+                # A manual placement may span multiple selected workers.
+                pool = (
+                    group
+                    if self._selected_gpu_workers and self._gpu_count > 1
+                    else list(local[fraction].values())
+                )
+                fits = trial._find_candidates(pool)
+                if not fits:
+                    continue
+                if fraction > best:
+                    result.clear()
+                    best = fraction
+                result.extend(fits)
+                break
+        return result
+
+    def _fits_shared_budget(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        # Price the actual ranks before accepting a trial. A different GPU tier
+        # or inferred layout can have a lower default, even no graph budget.
+        members = [candidate, *(candidate.subordinate_workers or [])]
+        workers = [
+            candidate.worker,
+            *(self._workers_by_id[m.worker_id] for m in members[1:]),
+        ]
+        gpu_type = candidate.gpu_type
+        minimum = min(
+            self._get_worker_vram_totals(worker, gpu_type)[index]
+            for worker, member in zip(workers, members)
+            for index in member.gpu_indexes
+        )
+        default = self._layout_fraction(
+            self._layout_calculators.get(gpu_type),
+            workers,
+            [len(m.gpu_indexes) for m in members],
+            minimum,
+            self._fraction(gpu_type, minimum),
+        )
+        claim = candidate.computed_resource_claim
+        fraction = claim.vram_utilization
+        if fraction >= default:
+            return False
+        candidate.estimated_vram_claim = self._vram_claim
+        candidate.usable_vram_per_gpu = min(
+            self._usable_vram_per_gpu(candidate), default=None
+        )
+        if not self._has_kv_capacity(candidate):
+            return False
+        claim.vram_utilization_reason = (
+            f"Reduced --mem-fraction-static from {default} to {fraction} "
+            "to fit the GPUs' remaining VRAM."
+        )
+        return True
+
+    def _has_kv_capacity(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        """Keep the normal context floor and concurrency margin even on shared GPUs."""
+        parameters = self._model.backend_parameters
+        available, tp, pp = estimate_available_kv_bytes_per_gpu(
+            candidate, parameters, self._backend_family, env=self._model.env
+        )
+        if available is None or available <= 0:
+            return False
+        explicit = find_last_parameter(
+            parameters, get_context_length_param_aliases(self._backend_family)
+        )
+        if explicit is None:
+            native = self._model_params.derived_max_seq_len or FALLBACK_CONTEXT_LENGTH
+            context = min(native, FALLBACK_CONTEXT_LENGTH)
+        else:
+            value = render(explicit, self._model.env or {})
+            if not value.isdecimal():
+                return False
+            context = int(value)
+        required = estimate_request_kv_cache_bytes_per_gpu(
+            self._pretrained_config,
+            context,
+            tp_size=tp,
+            pp_size=pp,
+            kv_cache_dtype=resolve_kv_cache_dtype_from_parameters(parameters),
+            backend_family=self._backend_family,
+            env=self._model.env,
+            backend_parameters=parameters,
+        )
+        return (
+            required is not None and required * DEFAULT_CONCURRENCY_MARGIN <= available
+        )
 
     def _compute_ram_claim(
         self, vram_claim: Dict[int, int], static_ram: Optional[int] = None
@@ -1032,7 +1263,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         for gpu_type, group in group_workers_by_gpu_type(workers).items():
             if selected and gpu_type not in selected:
                 continue
-            if self._param_mem_fraction_static > 0:
+            if self._param_mem_fraction_static is not None:
                 self._mem_fraction_static_by_gpu_type[gpu_type] = (
                     self._param_mem_fraction_static
                 )
@@ -1423,7 +1654,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def _can_relax_estimate(self) -> bool:
         """Only a single manual replica can fall back on an estimated budget."""
         return (
-            not self._param_mem_fraction_static
+            self._param_mem_fraction_static is None
             and self._model.replicas == 1
             and self._validation.mode == "strict"
         )
@@ -2661,14 +2892,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> Iterator[Tuple[List[Worker], Optional[int], float, Optional[int], bool]]:
         """Rank a router host only after pricing the group's actual layout."""
         can_host = defaultdict(dict)
-        ratio = self._min_allocatable_ratio(gpu_type)
-        eligible = [
-            w for w in workers if self._worker_gpus_meet_ratio(w, gpu_type, ratio)
-        ]
-        pools = self._worker_pools(eligible, gpu_type)
-        if gpu_type in self._layout_calculators and len(eligible) < len(workers):
-            # Inferred pipelines may also fit Workers below the initial threshold.
-            pools.extend(self._worker_pools(workers, gpu_type))
+        pools = self._fallback_pools
+        if self._fallback_source is None:
+            ratio = self._min_allocatable_ratio(gpu_type)
+            eligible = [
+                w for w in workers if self._worker_gpus_meet_ratio(w, gpu_type, ratio)
+            ]
+            pools = self._worker_pools(eligible, gpu_type)
+            if gpu_type in self._layout_calculators and len(eligible) < len(workers):
+                # Inferred pipelines may also fit Workers below the initial threshold.
+                pools.extend(self._worker_pools(workers, gpu_type))
         for pool in pools:
             for ranked, minimum, fraction, target in self._ranked_worker_options(
                 pool, gpu_type
@@ -2730,6 +2963,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         if engine_only:
             return [engine_only]
+        # Only the default pass reports shortfalls. Do not rank rejected pools again.
+        if self._fallback_source is not None:
+            return []
 
         workers_combination = []
         if best:
@@ -3120,7 +3356,7 @@ class MemFractionStaticCalculator:
             )
             return 0
 
-        # Positive user fractions bypass the calculator in cal_mem_fraction_static.
+        # Explicit fractions bypass the calculator in cal_mem_fraction_static.
         if find_last_parameter(self._argv, ["mem-fraction-static"], tokenized=True):
             return 0
 

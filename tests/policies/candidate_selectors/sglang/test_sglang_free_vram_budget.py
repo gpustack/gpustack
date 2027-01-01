@@ -4,7 +4,8 @@ Free VRAM decides whether a model fits. A placement reserves the fraction of the
 whole card, the most SGLang can take after the other instances have left.
 """
 
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -130,6 +131,261 @@ def _selector(
 
 async def _select(config, workers, *args, **kwargs):
     return await _selector(config, workers, *args, **kwargs).select_candidates(workers)
+
+
+@pytest.mark.asyncio
+async def test_shared_gpu_uses_largest_fitting_fraction(config):
+    worker = _worker(load=linux_nvidia_1_4090_24gx1, total=24 * GIB)
+    selector = _selector(config, [worker], {"a": [0.25]}, 8 * GIB, None)
+    (candidate,) = await selector.select_candidates([worker])
+    assert selector.get_resource_claim().vram == 18 * GIB
+    claim = candidate.computed_resource_claim
+    assert claim.vram_utilization == 0.75
+    assert claim.vram == {0: 18 * GIB}
+    assert candidate.usable_vram_per_gpu == 13.5 * GIB
+    assert "0.847" in claim.vram_utilization_reason
+    assert "0.75" in claim.vram_utilization_reason
+
+
+@pytest.mark.asyncio
+async def test_idle_worker_keeps_default_before_shared_gpu_fallback(config):
+    workers = _workers_of({"a": (1, 24), "b": (1, 24)})
+    candidates = await _select(config, workers, {"a": [0.25]}, 8 * GIB, None)
+
+    (candidate,) = candidates
+    assert candidate.worker.name == "b"
+    assert candidate.computed_resource_claim.vram_utilization == 0.847
+    assert candidate.computed_resource_claim.vram_utilization_reason is None
+
+
+@pytest.mark.parametrize(
+    "claim,parameters",
+    [
+        (8 * GIB, ["--mem-fraction-static=0.85"]),
+        (8 * GIB, ["--mem_fraction_static", "0.85"]),
+        (8 * GIB, ["--mem-fraction-static=0"]),
+        (8 * GIB, ["--mem-fraction-static=1e-310"]),
+        (8 * GIB, ["--config /models/sglang.yaml"]),
+        (8 * GIB, ["--mem-fraction-static=0.5 --mem_fraction_static=0.85"]),
+        (14 * GIB, []),  # weights alone exceed the 13.5 GiB startup budget
+        (13 * GIB + 500 * 1024**2, []),  # fits, but leaves almost no KV cache
+        (8 * GIB, ["--context-length=131072"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_fallback_on_override_or_insufficient_kv(config, claim, parameters):
+    worker = _worker(load=linux_nvidia_1_4090_24gx1, total=24 * GIB)
+    assert not await _select(
+        config, [worker], {"a": [0.25]}, claim, None, parameters=parameters
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nodes", [1, 2])
+@pytest.mark.parametrize("manual", [False, True])
+async def test_shared_ranks_use_one_fraction_and_reserve_for_restart(
+    config, nodes, manual
+):
+    workers = _workers_of({name: (2, 24) for name in "ab"[:nodes]})
+    used = {w.name: [0.20, 0.25] for w in workers}
+    candidates = await _select(
+        config,
+        workers,
+        used,
+        16 * GIB,
+        None,
+        parameters=[f"--tp-size={2 * nodes}"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers)) if manual else None,
+    )
+
+    (candidate,) = candidates
+    assert _placement(candidate) == {
+        w.name: {0: 18 * GIB, 1: 18 * GIB} for w in workers
+    }
+    assert candidate.usable_vram_per_gpu == 13.5 * GIB
+    for member in [candidate, *(candidate.subordinate_workers or [])]:
+        assert member.computed_resource_claim.vram_utilization == 0.75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_shared_fraction_uses_selected_capacity_default(config, manual):
+    workers = _workers_of({"small": (1, 24), "large": (1, 80)})
+    pins = (
+        GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=1) if manual else None
+    )
+    [candidate] = await _select(
+        config,
+        workers,
+        {"large": [0.2]},
+        30 * GIB,
+        None,
+        parameters=["--tp=1"],
+        backend_version="1.0.0",
+        gpu_selector=pins,
+    )
+    assert candidate.worker.name == "large"
+    claim = candidate.computed_resource_claim
+    assert claim.vram_utilization == 0.8
+    assert "from 0.817 to 0.8 " in claim.vram_utilization_reason
+
+
+@pytest.mark.asyncio
+async def test_shared_fraction_cannot_exceed_inferred_graph_budget(config):
+    workers = _workers_of({"a": (4, 16)})
+    candidates = await _select(
+        config,
+        workers,
+        {"a": [0.25] * 4},
+        2 * GIB,
+        None,
+        parameters=["--attn-dp-size=4", "--cuda-graph-max-bs-decode=598"],
+        backend_version="1.0.0",
+    )
+    assert not candidates
+
+
+@pytest.mark.asyncio
+async def test_shared_gpu_with_no_kv_room_can_still_shard(config):
+    worker = _worker(total=24 * GIB)
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    candidates = await _select(
+        config, [worker], {"a": [0.25, 0.25]}, 13 * GIB + 500 * 1024**2, None
+    )
+    (candidate,) = candidates
+    assert candidate.computed_resource_claim.vram == {0: 18 * GIB, 1: 18 * GIB}
+
+
+@pytest.mark.asyncio
+async def test_default_across_workers_beats_a_lower_fraction_on_one(config):
+    workers = _workers_of({"a": (1, 24), "b": (1, 24), "large": (1, 64)})
+    candidates = await _select(config, workers, {"large": [0.25]}, 25 * GIB, None)
+    (candidate,) = candidates
+    assert set(_placement(candidate)) == {"a", "b"}
+    assert candidate.computed_resource_claim.vram_utilization_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("used_b", [0.24, 0.25], ids=["distinct", "tied"])
+async def test_shared_workers_keep_the_tightest_rank_across_nodes(
+    config, manual, used_b
+):
+    # The best pair fits at 0.75 even though the whole pool only fits at 0.72.
+    workers = _workers_of({"a": (1, 24), "b": (1, 24), "c": (1, 24)})
+    selector = _selector(
+        config,
+        workers,
+        {"a": [0.28], "b": [used_b], "c": [0.25]},
+        16 * GIB,
+        None,
+        parameters=["--tp=2"],
+        gpu_selector=(
+            GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2)
+            if manual
+            else None
+        ),
+    )
+    (candidate,) = await selector.select_candidates(workers)
+    assert _placement(candidate) == {"b": {0: 18 * GIB}, "c": {0: 18 * GIB}}
+    assert candidate.usable_vram_per_gpu == 13.5 * GIB
+    assert not candidate.overcommit
+    assert selector.get_messages() == []
+
+
+@pytest.mark.asyncio
+async def test_shared_workers_respect_vram_balance(config):
+    workers = _workers_of({"a": (1, 24), "b": (1, 24)})
+    selector = _selector(
+        config, workers, {"b": [0.25]}, 16 * GIB, None, parameters=["--tp=2"]
+    )
+    assert not await selector.select_candidates(workers)
+
+
+@pytest.mark.asyncio
+async def test_shared_gpu_chooses_best_type_and_rounds_down(config):
+    workers = _workers_of({"a": (1, 24), "b": (1, 24)})
+    workers[1].status.gpu_devices[0].type = "rocm"
+    (candidate,) = await _select(
+        config, workers, {"a": [0.3], "b": [0.2501]}, 8 * GIB, None
+    )
+    assert candidate.worker.name == "b"
+    assert candidate.computed_resource_claim.vram_utilization == 0.749
+    assert _placement(candidate) == {"b": {0: int(24 * GIB * 0.749)}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [1, 2])
+async def test_manual_insufficient_kv_preserves_overcommit_policy(config, replicas):
+    workers = _workers_of({"a": (1, 24)})
+    candidates = await _select(
+        config,
+        workers,
+        {"a": [0.25]},
+        13 * GIB + 500 * 1024**2,
+        None,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers)),
+        replicas=replicas,
+    )
+    if replicas == 1:
+        (candidate,) = candidates
+        assert candidate.overcommit
+        assert candidate.computed_resource_claim.vram_utilization == 0.847
+        assert candidate.computed_resource_claim.vram_utilization_reason is None
+    else:
+        assert not candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native,parameters,fits",
+    [
+        (32768, [], False),
+        (4096, [], True),
+        (32768, ["--context_length=4096"], True),
+        (32768, ["--context-length={{LENGTH}}"], True),
+        (4096, ["--context-length={{UNKNOWN}}"], False),
+        (32768, ["--context-length=4096", "--context-length=8192"], False),
+    ],
+)
+async def test_shared_fraction_requires_room_for_two_contexts(
+    config, monkeypatch, native, parameters, fits
+):
+    # 32 layers x 8 KV heads x 128 x 2 bytes x K,V = 128 KiB/token.
+    # 1 GiB of KV space fits two 4096-token requests or a single 8192.
+    metadata = SimpleNamespace(
+        max_position_embeddings=native,
+        num_hidden_layers=32,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        hidden_size=4096,
+        torch_dtype="float16",
+    )
+    workers = _workers_of({"a": (1, 24)})
+    selector = _selector(
+        config, workers, {"a": [0.25]}, int(12.5 * GIB), None, parameters=parameters
+    )
+    selector._model.env["LENGTH"] = "4096"
+    monkeypatch.setattr(
+        selector, "_load_pretrained_config", AsyncMock(return_value=metadata)
+    )
+    assert bool(await selector.select_candidates(workers)) is fits
+
+
+@pytest.mark.asyncio
+async def test_explicit_run_command_fraction_sizes_the_claim(config):
+    workers = _workers_of({"a": (1, 24)})
+    (candidate,) = await _select(
+        config,
+        workers,
+        {"a": [0.25]},
+        8 * GIB,
+        None,
+        run_command="--mem-fraction-static=0.6",
+    )
+    assert candidate.computed_resource_claim.vram_utilization == 0.6
+    assert candidate.computed_resource_claim.vram_utilization_reason is None
+    assert _placement(candidate) == {"a": {0: int(24 * GIB * 0.6)}}
 
 
 @pytest.mark.parametrize(
