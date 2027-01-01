@@ -1641,6 +1641,59 @@ def test_model_usage_middleware_records_completion_with_logprobs(
     assert (metric.input_token, metric.output_token) == (2, 1)
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"document": {"text": "a", "multi_modal": None}}, id="text"),
+        pytest.param(
+            {
+                "document": {
+                    "text": None,
+                    "multi_modal": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "https://example.com/doc-1.png"},
+                        }
+                    ],
+                }
+            },
+            id="multimodal",
+        ),
+        pytest.param({}, id="without-return-documents"),
+    ],
+)
+def test_model_usage_middleware_records_rerank_documents(monkeypatch, document):
+    from fastapi.responses import Response
+    from gpustack.schemas.model_usage import OperationEnum
+
+    collect = AsyncMock()
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", collect)
+    app = FastAPI()
+    app.add_middleware(middlewares.ModelUsageMiddleware)
+    app.add_middleware(middlewares.RequestTimeMiddleware)
+    payload = {
+        "id": "rerank-1",
+        "model": "jina-reranker-m0",
+        "usage": {"prompt_tokens": 7, "total_tokens": 7},
+        "results": [{"index": 0, "relevance_score": 0.9, **document}],
+    }
+    raw = json.dumps(payload).encode()
+
+    @app.post("/v1/rerank")
+    async def rerank(request: Request):
+        request.state.user = _USER
+        request.state.model = SimpleNamespace(id=1, name="jina-reranker-m0")
+        return Response(content=raw, media_type="application/json")
+
+    response = TestClient(app).post("/v1/rerank")
+    assert response.status_code == 200
+    assert response.content == raw
+    collect.assert_awaited_once()
+    (metric,) = collect.await_args.args[0]
+    assert metric.operation == OperationEnum.RERANK
+    assert (metric.input_token, metric.output_token) == (7, 0)
+
+
 @pytest.mark.asyncio
 async def test_model_usage_middleware_skips_usage_when_content_type_missing(
     monkeypatch,
