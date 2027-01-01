@@ -499,12 +499,14 @@ async def test_openai_completed_events_count_one_image_each(captured_metrics):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("padding", ["", " \t"])
 async def test_completed_images_with_usage_are_decoded_once_per_event(
-    captured_metrics, monkeypatch
+    captured_metrics, monkeypatch, padding
 ):
     # The terminal event and its usage share the same base64 image payload.
     events = [_openai_completed(), _openai_completed("image_edit.completed")]
-    upstream = _SSEStream(events)
+    frames = [padding + json.dumps(event) + padding for event in events]
+    upstream = _SSEStream(frames)
     upstream.chunks = [b"".join(upstream.chunks)]
     loads = Mock(wraps=json.loads)
     monkeypatch.setattr(
@@ -516,11 +518,9 @@ async def test_completed_images_with_usage_are_decoded_once_per_event(
     )
 
     assert chunks == upstream.chunks
-    assert [args[0] for args, _ in loads.call_args_list] == [
-        json.dumps(event) for event in events
-    ]
+    assert [args[0] for args, _ in loads.call_args_list] == frames
     (metric,) = captured_metrics
-    assert metric.image_count == 2
+    assert metric.media_count == 2
     assert metric.completed is True
 
 
@@ -537,7 +537,7 @@ async def test_non_json_whitespace_preserves_image_count_but_not_usage(
 
     assert chunks == upstream.chunks
     (metric,) = captured_metrics
-    assert metric.image_count == 1
+    assert metric.media_count == 1
     assert metric.completed is False
 
 

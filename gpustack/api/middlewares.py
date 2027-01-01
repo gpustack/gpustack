@@ -926,13 +926,18 @@ def _scan_image_event(request: Request, data: str, *, has_usage: bool) -> Any:
     ):
         return None
 
-    # Image tracking tolerates malformed frames and strips whitespace that
-    # JSON may reject. Only share a decode when both paths read identical data.
-    if not has_usage or data[0].isspace() or data[-1].isspace():
+    if not has_usage:
         _track_streamed_images(request, data)
         return None
 
-    payload = json.loads(data)
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        # Only image tracking tolerates non-JSON whitespace. Count the image
+        # if stripping helps, then preserve the usage parser's original error.
+        if data[0].isspace() or data[-1].isspace():
+            _track_streamed_images(request, data)
+        raise
     _track_image_payload(request, payload)
     return payload
 
