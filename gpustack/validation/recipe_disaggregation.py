@@ -14,6 +14,7 @@ from gpustack.schemas.recipes import (
     RecipeVariant,
 )
 from gpustack.server.pd.mode_catalog import PDModeCatalogError, load_pd_mode_catalog
+from gpustack.server.pd.motor_config import HYBRID_FALLBACK_FEATURE
 from gpustack.utils.recipes import encoder_parameters
 
 
@@ -135,6 +136,11 @@ def validate_recipe_disaggregation(variant: RecipeVariant) -> None:
     ):
         raise ValueError(
             f"{variant.name}: unsupported or duplicate disaggregation feature."
+        )
+    if pd.readiness == "all" and HYBRID_FALLBACK_FEATURE in pd.features:
+        raise ValueError(
+            f"{variant.name}: disaggregation.readiness='all' cannot be combined with "
+            "hybrid_fallback."
         )
     if pd.kv_load_failure_policy == "recompute" and not any(
         "kv_load_failure_policy" in (role.connector or {})

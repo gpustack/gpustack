@@ -25,6 +25,7 @@ from gpustack.schemas.models import (
     role_effective_model,
 )
 from gpustack.server.pd.mode_catalog import get_pd_mode, load_pd_mode_catalog
+from gpustack.server.pd.motor_config import HYBRID_FALLBACK_FEATURE
 from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 from gpustack.utils.pd_router_command import (
     IGW_POLICY_MODES,
@@ -280,6 +281,13 @@ def validate_roles(  # noqa: C901
 
     if disaggregation is None:
         return
+    if (
+        disaggregation.readiness == "all"
+        and HYBRID_FALLBACK_FEATURE in disaggregation.features
+    ):
+        raise BadRequestException(
+            message="disaggregation.readiness='all' cannot be combined with hybrid_fallback."
+        )
 
     counts = {name: names.count(name) for name in allowed}
     if counts[RoleNameEnum.PREFILL.value] != 1:

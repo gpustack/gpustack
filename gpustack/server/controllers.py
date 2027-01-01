@@ -188,6 +188,7 @@ from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.hub import is_mmproj_file
 from gpustack.server.pd import membership as pd_membership
 from gpustack.server.pd.membership import outcome_for as membership_outcome_for
+from gpustack.server.pd.motor_config import motor_hybrid_fallback_enabled
 from gpustack.server.cache_services import (
     report_cache_warnings,
     resolve_instance_cache_config_safe,
@@ -3081,7 +3082,7 @@ def _role_dependencies(model: Model, role: RoleSpec) -> List[str]:
 def _dependencies_ready(
     model: Model, role: RoleSpec, members: List[ModelInstance]
 ) -> bool:
-    """Whether every role `role` depends on has at least one RUNNING member.
+    """Whether `role` has enough RUNNING peers to start.
 
     RUNNING rather than merely created, because what the dependent needs is
     the *address*, and an instance only has one once its worker has assigned
@@ -3097,6 +3098,12 @@ def _dependencies_ready(
         and member.role
         and member.draining_since is None
     }
+    if (
+        role.name == RoleNameEnum.ROUTER.value
+        and role.dependencies is None
+        and motor_hybrid_fallback_enabled(model)
+    ):
+        return any(name in running for name in required)
     return all(name in running for name in required)
 
 
@@ -4767,14 +4774,13 @@ def upstream_registration_ready(model: Model) -> bool:
 
     The predicate has exactly one definition::
 
-        Model.state == RUNNING  <=>  every role has >=1 ready
+        Model.state == RUNNING  <=>  role readiness is satisfied
                                      AND the upstream registration succeeded
 
     Registration is a *precondition* of RUNNING rather than a consequence of
     it — deriving "group ready, therefore register" the other way round is a
-    self-cycle. Every role gets a ready member, the server then tries to
-    register the router upstream, and only a successful registration flips the
-    group to RUNNING.
+    self-cycle. The server reconciles the router upstream before deriving the
+    group state, and only a successful registration flips the group to RUNNING.
 
     A model with no router role has no upstream to register, so the predicate
     is vacuously true: a plain deployment and a role-less model are servable
@@ -4817,10 +4823,10 @@ def is_model_servable(model: Model) -> bool:
     nothing else does. That holds because `state` was defined to answer
     exactly this question and running-but-worse-than-asked-for is expressed
     beside it, in `degradations`, rather than inside it — a role-less model
-    with 2 of 3 replicas up is RUNNING with `ratio_unmet`, not PARTIAL. So
-    PARTIAL keeps a single meaning everywhere: members are up and the
-    deployment still cannot serve, which for a group is a role at zero and
-    for a role-less model cannot happen at all.
+    with 2 of 3 replicas up is RUNNING with `ratio_unmet`. PARTIAL means
+    members are up and the deployment still cannot serve. This can happen
+    when a group has unmet readiness or its router is waiting for membership
+    registration.
 
     For a role-less model this is equivalent to `ready_replicas > 0`, which
     `derive_model_state` is what makes true.
@@ -5420,6 +5426,7 @@ async def _degradation_reasons(
     model: Model,
     instances: Sequence[ModelInstance],
     *,
+    runtime_model: Model,
     state: ModelStateEnum,
     ready_replicas: int,
     role_status: Optional[Dict[str, RoleStatus]],
@@ -5433,13 +5440,11 @@ async def _degradation_reasons(
     looks at neither the cache nor the ratio -- which is the whole reason they
     are a separate list rather than a state.
 
-    `state` is taken rather than re-derived, and only the ratio reads it.
+    The ratio and hybrid fallback markers describe deployments that are serving.
     Cache degradation comes from running instances' startup snapshots;
     placement and configuration markers can apply before the deployment serves.
 
-    Returns the reasons and a possibly-extended `state_message`: one of them
-    (the cache) carries a detail worth putting in front of the user, and
-    threading it back is cheaper than a second pass to recover it.
+    Returns the reasons and a possibly-extended `state_message`.
     """
     reasons: List[str] = []
 
@@ -5447,6 +5452,13 @@ async def _degradation_reasons(
         model, state=state, ready_replicas=ready_replicas, role_status=role_status
     ):
         reasons.append(DegradationReasonEnum.RATIO_UNMET.value)
+
+    if state == ModelStateEnum.RUNNING:
+        unavailable_role = _hybrid_fallback_unavailable_role(runtime_model, role_status)
+        if unavailable_role is not None:
+            reasons.append(DegradationReasonEnum.HYBRID_FALLBACK.value)
+            detail = f"serving in hybrid fallback mode ({unavailable_role} unavailable)"
+            state_message = "; ".join(m for m in (state_message, detail) if m)
 
     if cache_not_injected:
         # A resolved cache the instance could not attach to only makes it
@@ -5561,6 +5573,19 @@ def _requires_every_member(model: Model) -> bool:
     return disaggregation.readiness == "all"
 
 
+def _hybrid_fallback_unavailable_role(
+    model: Model, role_status: Optional[Dict[str, RoleStatus]]
+) -> Optional[str]:
+    """The sole unavailable engine role when Motor can use its peer."""
+    if role_status is None or not motor_hybrid_fallback_enabled(model):
+        return None
+    prefill = role_status.get(RoleNameEnum.PREFILL.value)
+    decode = role_status.get(RoleNameEnum.DECODE.value)
+    if prefill is None or decode is None or bool(prefill.ready) == bool(decode.ready):
+        return None
+    return RoleNameEnum.DECODE.value if prefill.ready else RoleNameEnum.PREFILL.value
+
+
 def derive_model_state(
     model: Model,
     *,
@@ -5592,24 +5617,20 @@ def derive_model_state(
     both depend on.
     """
     if role_status is not None:
-        # A group is servable when every role has at least one ready member,
-        # not when every role is fully staffed: requiring the latter would
-        # make a 2P3D deployment unservable for the whole duration of a
-        # scale-up (F7 3.1). Falling short of the declared ratio while every
-        # role is covered is a degradation, not a lifecycle value.
-        #
-        # `readiness: all` is the other answer to the same question, for a
-        # deployment sized so that a partial group is worse than no group --
-        # a ratio tuned to a known load degrades into queueing rather than
-        # into reduced throughput. It moves the shortfall from `degradations`
-        # into `state`, which is a real behaviour change: the endpoint stops
-        # accepting traffic during a scale-up instead of serving through it.
-        # Hence per-deployment and defaulting to the forgiving one.
+        # By default each role needs one ready member. With Motor hybrid
+        # fallback, a ready Prefill or Decode member can serve both stages.
+        # `readiness: all` requires every requested replica before serving.
         require_full = _requires_every_member(model)
+        fallback_role = (
+            None
+            if require_full
+            else _hybrid_fallback_unavailable_role(model, role_status)
+        )
         roles_missing = sorted(
             name
             for name, status in role_status.items()
-            if (status.ready < status.desired if require_full else status.ready == 0)
+            if name != fallback_role
+            and (status.ready < status.desired if require_full else status.ready == 0)
         )
         if not roles_missing and upstream_registration_ready(model):
             return ModelStateEnum.RUNNING, None
@@ -6444,6 +6465,10 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         and membership
         and not membership.ok
         and router_role is not None
+        and (
+            ready_by_role.get(router_role.name, 0) > 0
+            or not motor_hybrid_fallback_enabled(runtime_model)
+        )
         and _dependencies_ready(runtime_model, router_role, instances)
     ):
         state_message = (
@@ -6466,6 +6491,7 @@ async def sync_model_status(session: AsyncSession, model: Model) -> bool:  # noq
         session,
         model,
         instances,
+        runtime_model=runtime_model,
         state=state,
         ready_replicas=ready_replicas,
         role_status=role_status,

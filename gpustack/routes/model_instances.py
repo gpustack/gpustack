@@ -446,6 +446,7 @@ async def get_motor_router_launch_config(
     from gpustack.config.config import get_global_config
     from gpustack.schemas.motor import MotorMembershipState
     from gpustack.server.pd.motor_config import (
+        HYBRID_FALLBACK_FEATURE,
         coordinator_config,
         launch_fence,
         management_key,
@@ -502,6 +503,7 @@ async def get_motor_router_launch_config(
             tuning=parse_motor_parameters(
                 config.plan.roles["router"].backend_parameters
             ),
+            hybrid_fallback=HYBRID_FALLBACK_FEATURE in config.plan.features,
         )
         key = management_key(get_global_config().jwt_secret_key, instance)
     except ValueError as error:

@@ -15,7 +15,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.schemas.motor import MotorConductorEndpoint, MotorMembershipState
 from gpustack.api.exceptions import ConflictException
 from gpustack.schemas.models import Model, ModelInstance, role_effective_model
-from gpustack.server.pd.motor_config import launch_fence, management_key
+from gpustack.server.pd.motor_config import (
+    HYBRID_FALLBACK_FEATURE,
+    launch_fence,
+    management_key,
+)
 from gpustack.utils.command import find_last_int_parameter
 from gpustack.utils.motor_kv_conductor import motor_kv_event_port
 from gpustack.utils.motor_parameters import validate_motor_engine_parameters
@@ -53,7 +57,13 @@ def fingerprint(value) -> str:
 
 
 def desired_sources(
-    model, router, instances, worker_ips, *, affinity: bool
+    model,
+    router,
+    instances,
+    worker_ips,
+    *,
+    affinity: bool,
+    hybrid_fallback: bool = False,
 ) -> Dict[str, Dict]:
     """Build one Motor endpoint per ready P/D engine of this frozen generation."""
     sources = {}
@@ -98,13 +108,16 @@ def desired_sources(
                 endpoint,
             ]
         )
+        dispatch_capabilities = ["prefill_handoff_decode"]
+        if hybrid_fallback:
+            dispatch_capabilities.append("decode_colocation")
         sources[identity] = {
             "job_name": f"gpustack-{engine.id}",
             "model_name": model.name,
             "role": engine.role,
             "status": "active",
             "engine_type": "vllm",
-            "dispatch_capabilities": ["prefill_handoff_decode"],
+            "dispatch_capabilities": dispatch_capabilities,
             "parallel_config": {"tp_size": tp, "dp_size": 1},
             "enable_multi_endpoints": True,
             "endpoints": {host: {"0": endpoint}},
@@ -269,6 +282,7 @@ class Reservation:
     desired_fingerprint: str
     desired: List[Dict]
     key: str = field(default='', repr=False)
+    hybrid_fallback: bool = False
 
 
 async def control_ready(
@@ -364,15 +378,28 @@ async def _control_inputs(session, model_id: int, router_id: int):
     ips = await router_worker_ips(session, model.cluster_id)
     features = projected.disaggregation.features
     affinity = "kv_event_routing" in features
+    hybrid_fallback = HYBRID_FALLBACK_FEATURE in features
     if affinity and _conductor_moved(router, members, ips):
         raise _ConductorMoved(router.id)
-    return router, desired_sources(projected, router, members, ips, affinity=affinity)
+    sources = desired_sources(
+        projected,
+        router,
+        members,
+        ips,
+        affinity=affinity,
+        hybrid_fallback=hybrid_fallback,
+    )
+    return router, sources, hybrid_fallback
 
 
 class _ConductorMoved(Exception):
     def __init__(self, router_id: int) -> None:
         super().__init__("Motor Router is switching to its replacement KV Conductor")
         self.router_id = router_id
+
+
+class _RouterAddressUnknown(ValueError):
+    pass
 
 
 def _conductor_moved(router, members, ips) -> bool:
@@ -406,7 +433,9 @@ async def reserve_membership(
 ) -> Reservation:
     """Commit allocated identities before issuing network requests."""
     try:
-        router, sources = await _control_inputs(session, model_id, router_id)
+        router, sources, hybrid_fallback = await _control_inputs(
+            session, model_id, router_id
+        )
     except _ConductorMoved as moved:
         await _restart_motor_on_conductor_move(session, moved.router_id)
         raise  # unreachable
@@ -422,6 +451,7 @@ async def reserve_membership(
         fingerprint(sources),
         desired,
         management_key(root, router),
+        hybrid_fallback=hybrid_fallback,
     )
     await session.commit()
     return result
@@ -430,7 +460,7 @@ async def reserve_membership(
 async def confirm_membership(session, reserved: Reservation) -> bool:
     """Fence remote observations against changes in the active group."""
     try:
-        router, sources = await _control_inputs(
+        router, sources, _ = await _control_inputs(
             session, reserved.model_id, reserved.router_id
         )
     except _ConductorMoved as moved:
@@ -472,8 +502,16 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
     model_id = model.id
     lock = _control_locks.setdefault(model_id, asyncio.Lock())
     ready = bool(router_ids)
+    any_readable = False
+    reason = (
+        "Waiting for Motor membership confirmation"
+        if router_ids
+        else "Waiting for Motor Router startup"
+    )
+    unreadable_router_ids = []
     async with lock:
         for router_id in router_ids:
+            router_running = False
             try:
                 async with AsyncSession(bind=bind, expire_on_commit=False) as control:
                     reserved = await reserve_membership(
@@ -487,10 +525,13 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                         or launch_fence(router) != reserved.fence
                     ):
                         raise ValueError("Motor Router launch moved before control")
+                    router_running = router.state == "running"
                     host, proxy, proxy_token = await dial(control, router)
                     await control.commit()
                     if not host:
-                        raise ValueError("Motor Router address is not known yet")
+                        raise _RouterAddressUnknown(
+                            "Motor Router address is not known yet"
+                        )
                     port = reserved.fence["named_ports"]["management"]["base"]
                     async with aiohttp.ClientSession(
                         connector=create_worker_tcp_connector(force_close=True)
@@ -504,10 +545,16 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                             proxy=proxy,
                             proxy_token=proxy_token,
                         )
+                        any_readable = True
                         roles = {member["role"] for member in reserved.desired}
+                        roles_ready = (
+                            bool(roles)
+                            if reserved.hybrid_fallback
+                            else roles == {"prefill", "decode"}
+                        )
                         observed = (
                             observed
-                            and roles == {"prefill", "decode"}
+                            and roles_ready
                             and await control_ready(
                                 client,
                                 base,
@@ -518,12 +565,25 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                         )
                     if not observed or not await confirm_membership(control, reserved):
                         ready = False
+                        required_roles = (
+                            "Prefill or Decode"
+                            if reserved.hybrid_fallback
+                            else "Prefill and Decode"
+                        )
+                        reason = (
+                            "Waiting for Motor readiness with confirmed "
+                            f"{required_roles} membership"
+                        )
             except (
                 ValueError,
                 ConflictException,
                 aiohttp.ClientError,
                 TimeoutError,
             ) as exc:
+                if router_running and isinstance(
+                    exc, (aiohttp.ClientError, TimeoutError, _RouterAddressUnknown)
+                ):
+                    unreadable_router_ids.append(router_id)
                 logger.warning(
                     "Motor membership reconciliation deferred for model %s Router %s: %s: %s",
                     model_id,
@@ -542,14 +602,17 @@ async def reconcile_motor_router(session, model, instances, dial) -> None:
                     "".join(traceback.format_tb(exc.__traceback__)),
                 )
                 ready = False
+    if unreadable_router_ids:
+        reason = "Motor Router management endpoint is unreachable"
     pd_membership.record(
         model_id,
         pd_membership.MembershipOutcome(
             ok=ready,
-            reason=(
-                None
-                if ready
-                else "Waiting for Motor Prefill/Decode membership confirmation"
-            ),
+            reason=None if ready else reason,
+            unreadable=bool(unreadable_router_ids),
+            unreadable_router_ids=unreadable_router_ids,
         ),
+        # Motor readiness may stay false even when its management API is healthy.
+        explain_persistent_failure=False,
+        reset_restart_budget=any_readable,
     )

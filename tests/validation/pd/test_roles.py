@@ -105,6 +105,35 @@ def test_minimal_pd_group_is_accepted():
     )
 
 
+@pytest.mark.parametrize(
+    "readiness,features,is_valid",
+    [
+        ("all", ["hybrid_fallback"], False),
+        ("any_per_role", ["hybrid_fallback"], True),
+        ("all", [], True),
+    ],
+)
+def test_motor_hybrid_fallback_requires_any_per_role_readiness(
+    readiness, features, is_valid
+):
+    deployment = _model(
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode"),
+            RoleSpec(name="router", backend="MindIE-Motor"),
+        ],
+        disaggregation=DisaggregationSpec(
+            mode=PDModeEnum.VLLM_ASCEND_MOONCAKE, readiness=readiness, features=features
+        ),
+    )
+
+    if is_valid:
+        validate_roles(deployment)
+    else:
+        with rejects("readiness='all' cannot be combined with hybrid_fallback"):
+            validate_roles(deployment)
+
+
 def test_stopped_pd_group_is_accepted():
     # replicas is the on/off switch, so zero is a stopped group, not an error.
     validate_roles(

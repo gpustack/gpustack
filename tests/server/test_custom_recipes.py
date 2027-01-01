@@ -1270,6 +1270,15 @@ async def test_epd_export_import_renders_the_same_deployment(backend, mode, rout
             "speculative",
         ),
         ({"features": ["unsupported"]}, [], "feature"),
+        (
+            {
+                "mode": "vllm-ascend-mooncake",
+                "features": ["hybrid_fallback"],
+                "readiness": "all",
+            },
+            [{"name": "router", "backend": "MindIE-Motor"}],
+            "readiness='all' cannot be combined with hybrid_fallback",
+        ),
         ({"vendor": "ascend"}, [], "vendor"),
         ({}, [{"name": "router", "extended_kv_cache": {"enabled": True}}], "local KV"),
         ({"mode": "custom"}, [], "managed PD mode"),

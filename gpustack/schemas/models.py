@@ -1220,6 +1220,9 @@ class DegradationReasonEnum(str, Enum):
     # over a path that handles tunnelled hosts. A marker on the row would be a
     # second, staler copy of that answer.
     RATIO_UNMET = "ratio_unmet"
+    HYBRID_FALLBACK = "hybrid_fallback"
+    """The Coordinator is serving both stages on the surviving engine role."""
+
     # No prefill and decode member share a host, so no request's KV can avoid
     # the network. Placement-only and knowable at admission, unlike the
     # bandwidth markers above which need traffic to have happened.
