@@ -89,25 +89,60 @@ class CIDRRegistry:
         # Track all CIDRs per client for rebuild purposes
         self._client_cidrs: Dict[uuid.UUID, List[str]] = {}
 
+    def _evict_previous_owner(
+        self, prefix: str, previous_owner: Optional[uuid.UUID], current_owner: uuid.UUID
+    ) -> None:
+        if previous_owner is None or previous_owner == current_owner:
+            return
+        previous_cidrs = self._client_cidrs.get(previous_owner)
+        if previous_cidrs is None:
+            return
+        remaining = [item for item in previous_cidrs if item != prefix]
+        if remaining:
+            self._client_cidrs[previous_owner] = remaining
+        else:
+            del self._client_cidrs[previous_owner]
+
     def insert(self, cidr: str, client_id: uuid.UUID) -> None:
         """Insert a CIDR for a client."""
         node = self._tree.add(cidr)
+        prefix = node.prefix
+        previous_owner = node.data.get("client_id")
         node.data["client_id"] = client_id
+        self._evict_previous_owner(prefix, previous_owner, client_id)
 
-        if client_id not in self._client_cidrs:
-            self._client_cidrs[client_id] = []
-        if cidr not in self._client_cidrs[client_id]:
-            self._client_cidrs[client_id].append(cidr)
+        client_cidrs = self._client_cidrs.setdefault(client_id, [])
+        if prefix not in client_cidrs:
+            client_cidrs.append(prefix)
 
     def remove_client(self, client_id: uuid.UUID) -> None:
         """Remove all CIDRs associated with a client."""
         if client_id in self._client_cidrs:
             del self._client_cidrs[client_id]
-        self._rebuild()
+            self._rebuild()
 
     def update_client(self, client_id: uuid.UUID, cidrs: List[str]) -> None:
         """Update all CIDRs for a client."""
-        self._client_cidrs[client_id] = list(cidrs)
+        validation_tree = radix.Radix()
+        normalized_cidrs: List[str] = []
+        seen = set()
+        for cidr in cidrs:
+            prefix = validation_tree.add(cidr).prefix
+            if prefix not in seen:
+                seen.add(prefix)
+                normalized_cidrs.append(prefix)
+
+        for prefix in normalized_cidrs:
+            node = self._tree.search_exact(prefix)
+            if node is not None:
+                self._evict_previous_owner(
+                    prefix, node.data.get("client_id"), client_id
+                )
+
+        if normalized_cidrs:
+            self._client_cidrs[client_id] = normalized_cidrs
+        else:
+            self._client_cidrs.pop(client_id, None)
         self._rebuild()
 
     def find_exact(self, cidr: str) -> Optional[uuid.UUID]:
