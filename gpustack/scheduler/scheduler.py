@@ -205,7 +205,9 @@ from gpustack.scheduler.calculator import (
     get_diffusers_model_index_with_workers,
 )
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
+from gpustack.validation.pd.effective import apply_default_vllm_encoder_parallelism
 from gpustack.validation.pd.parameters import DIFFER
+from gpustack.validation.pd.roles import EPD_ENGINE_ROLES
 from gpustack.validation.pd.environment import (
     PDPairingError,
     environment_pairing_factors,
@@ -449,7 +451,7 @@ class Scheduler:
     ):
         """Serialize PD members' shared model metadata reads and writes."""
         options = {"taking_over": True} if taking_over else {}
-        if getattr(instance, "role", None) not in ("prefill", "decode"):
+        if instance.role not in EPD_ENGINE_ROLES:
             await self._evaluate_instance(instance, retry_now, **options)
             return
         lock = self._evaluation_locks.get(instance.model_id)
@@ -865,20 +867,8 @@ class Scheduler:
         group_instances = locked
         model_instance = next(row for row in locked if row.id == model_instance.id)
         if by_instance is None:
-            if not _retry_failed_placement(model_instance, all_workers):
-                logger.debug(
-                    "Group %s not placeable: %s", model.name, _join_messages(messages)
-                )
-                return True
-            # All-or-nothing: not one member is placed, and the reason
-            # is put on the instance that triggered the solve so it surfaces
-            # somewhere rather than only in the log.
-            model_instance.state_message = (
-                "The group could not be placed.\nDetails:\n" + _join_messages(messages)
-            )
-            await ModelInstanceService(session).update(model_instance)
-            logger.debug(
-                "Group %s not placeable: %s", model.name, _join_messages(messages)
+            await _fail_forming_group(
+                session, model, model_instance, group_instances, all_workers, messages
             )
             return True
 
@@ -2473,6 +2463,47 @@ def _router_cpu_retry_pending(instance: Optional[ModelInstance]) -> bool:
 
 def _is_unassigned_recovering_router(instance: ModelInstance) -> bool:
     return router_cpu_rejection(instance) is not None and instance.worker_id is None
+
+
+async def _fail_forming_group(
+    session: AsyncSession,
+    model: Model,
+    model_instance: ModelInstance,
+    group_instances: List[ModelInstance],
+    all_workers: List[Worker],
+    messages: List[str],
+) -> None:
+    """Reset retryable unplaced forming-group GPU members with the group refusal."""
+    joined = _join_messages(messages)
+    failure_message = "The group could not be placed.\nDetails:\n" + joined
+    retryable_states = (
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.ANALYZING,
+        ModelInstanceStateEnum.SCHEDULED,
+    )
+    targets = [
+        row
+        for row in group_instances
+        if row.state in retryable_states
+        and (
+            row.id == model_instance.id
+            or (
+                row.worker_id is None and not role_takes_no_accelerator(model, row.role)
+            )
+        )
+    ]
+    failed: List[ModelInstance] = []
+    for row in targets:
+        if _retry_failed_placement(row, all_workers):
+            row.state_message = failure_message
+            failed.append(row)
+    if len(failed) == 1:
+        await ModelInstanceService(session).update(failed[0])
+    elif failed:
+        await ModelInstanceService(session).batch_update(failed)
+    else:
+        await session.rollback()
+    logger.info("Group %s not placeable: %s", model.name, joined)
 
 
 def _retry_failed_placement(instance: ModelInstance, workers: List[Worker]) -> bool:
@@ -4862,7 +4893,9 @@ async def find_candidate(
     # Apply the role's overrides once, here. Every filter, selector and scorer
     # below is constructed from `model` and reads Model-level fields directly;
     # none of them knows about roles. A role-less model comes back unchanged.
-    model = role_effective_model(model, role)
+    parent_model = model
+    model = role_effective_model(parent_model, role)
+    apply_default_vllm_encoder_parallelism(parent_model, model, role, backend_family)
     model = _instance_scheduling_model(model, instance, backend_family=backend_family)
 
     # Filter workers.

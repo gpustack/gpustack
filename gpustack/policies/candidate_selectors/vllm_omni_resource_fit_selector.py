@@ -34,6 +34,7 @@ from gpustack.policies.utils import (
     estimate_model_vram,
     get_ram_claim_from_model_env,
     group_workers_by_gpu_type,
+    is_encoder_only_model,
     sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.scheduler.calculator import (
@@ -679,8 +680,14 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         self._set_omni_arguments(await omni_placement_model(self._model))
         await self._load_omni_metadata(workers)
 
+        estimate_kwargs = (
+            {"pretrained_config": self._pretrained_config}
+            if is_encoder_only_model(self._model)
+            and self._pretrained_config is not None
+            else {}
+        )
         self._vram_claim = await estimate_model_vram(
-            self._model, self._config.huggingface_token, workers
+            self._model, self._config.huggingface_token, workers, **estimate_kwargs
         )
         self._ram_claim = max(int(self._vram_claim * 0.1), 2 * 1024**3)
         declared_ram = get_ram_claim_from_model_env(self._model)

@@ -59,6 +59,7 @@ from gpustack.policies.event_recorder.recorder import quiet_selector_info_logs
 from gpustack.policies.lookup_table import reuse_lookup_tensors
 from gpustack.policies.utils import (
     group_workers_by_gpu_memory_size,
+    is_encoder_only_model,
     reuse_model_weight_sizes,
     worker_largest_gpu_memory,
 )
@@ -84,6 +85,7 @@ from gpustack.utils.model_instance_workers import (
     bound_sglang_pd_launch,
     validate_sglang_dpa_version,
 )
+from gpustack.validation.pd.effective import apply_default_vllm_encoder_parallelism
 from gpustack.validation.scheduler import EngineValidation
 
 logger = logging.getLogger(__name__)
@@ -1419,6 +1421,7 @@ class GroupCapacity:
             projected.sglang_local_tp_stages,
             _canonical_value(bound_sglang_pd_launch(model)),
             isinstance(model, RoleEffectiveModel),
+            is_encoder_only_model(model),
             replicas > 1,
             replicas if has_gpu_selector else None,
             overrides,
@@ -1643,6 +1646,7 @@ class GroupCapacity:
         family = get_backend_family(
             self._model, self._families, find_role(self._model, role)
         )
+        apply_default_vllm_encoder_parallelism(self._model, model, role, family)
         # Count offers with the same role-specific memory budget as placement.
         stages = None
         if family == BackendEnum.SGLANG and not cpu_only:

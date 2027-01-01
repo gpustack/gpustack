@@ -38,6 +38,7 @@ from gpustack.policies.utils import (
     get_model_ram_claim,
     get_computed_ram_claim,
     get_ram_claim_from_model_env,
+    is_encoder_only_model,
     sort_workers_by_gpu_count,
 )
 from gpustack.schemas.models import (
@@ -412,6 +413,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             if lookup_estimate.vram_bytes
             else {}
         )
+        if is_encoder_only_model(self._model) and self._pretrained_config is not None:
+            estimate_kwargs["pretrained_config"] = self._pretrained_config
         self._vram_claim = await estimate_model_vram(
             self._model, self._config.huggingface_token, workers, **estimate_kwargs
         )

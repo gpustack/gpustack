@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import logging
+import math
 import os
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -21,6 +23,7 @@ from gpustack.schemas.models import (
     Model,
     CategoryEnum,
     RoleEffectiveModel,
+    RoleNameEnum,
     role_takes_no_accelerator,
     is_image_or_video_model,
     SourceEnum,
@@ -33,6 +36,10 @@ from gpustack.schemas.workers import Worker, GPUDevicesStatus, GPUDeviceStatus
 from pydantic import BaseModel
 
 from gpustack.server.services import ModelFileService
+from gpustack.utils.command import (
+    _iter_param_pairs,
+    find_bool_parameter,
+)
 from gpustack.utils.hub import get_model_weight_size, get_diffusion_model_weight_size
 from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
@@ -486,12 +493,251 @@ def _normalize_weight_size(value: Any) -> int:
     return value
 
 
+ENCODER_TENSOR_PATTERN = (
+    r"^(?:(?:model|thinker|transformer)\.)?(?:"
+    r"visual|visual_encoder|vision|vision_tower|vision_model|vision_encoder|"
+    r"vision_embed_tokens|vision_projector|multi_modal_projector|"
+    r"multimodal_projector|mm_projector|mm_input_projection|embed_vision|"
+    r"vpm|resampler|mlp1|aligner|audio_tower|audio_encoder|audio_projector"
+    r")(?:\.|$)"
+)
+
+
+def is_encoder_only_model(model: Any) -> bool:
+    """Return True when the model loads only multimodal encoder weights.
+
+    A projected ``RoleEffectiveModel`` for the ``encoder`` role is always
+    treated as encoder-only. Explicit ``ec_role="ec_producer"`` is likewise
+    treated as encoder-only to match vLLM E/P/D recipes.
+    """
+    if (
+        isinstance(model, RoleEffectiveModel)
+        and model._role_name == RoleNameEnum.ENCODER.value
+    ):
+        return True
+    params = getattr(model, "backend_parameters", None)
+    if not params:
+        return False
+    if find_bool_parameter(
+        params,
+        ["encoder-only", "encoder_only"],
+        negative_param_names=["no-encoder-only", "no_encoder_only"],
+        last_wins=True,
+    ) or find_bool_parameter(
+        params,
+        ["mm-encoder-only", "mm_encoder_only"],
+        negative_param_names=["no-mm-encoder-only", "no_mm_encoder_only"],
+        last_wins=True,
+    ):
+        return True
+    has_dotted = False
+    dotted_role: Optional[str] = None
+    json_raw: Optional[str] = None
+    for key, value in _iter_param_pairs(params, tokenized=False):
+        prefix, dot, attr = key.partition(".")
+        norm_prefix = prefix.replace("_", "-")
+        if dot and norm_prefix == "ec-transfer-config":
+            has_dotted = True
+            if attr == "ec_role":
+                dotted_role = value
+        elif not dot and norm_prefix == "ec-transfer-config" and value is not None:
+            json_raw = value
+    # Dotted fields are assembled into a separate object appended after JSON
+    # arguments in vLLM, so any dotted key overrides JSON regardless of order.
+    if has_dotted:
+        return dotted_role == "ec_producer"
+    if json_raw is not None:
+        try:
+            cfg = json.loads(json_raw)
+        except (ValueError, TypeError):
+            return False
+        return isinstance(cfg, dict) and cfg.get("ec_role") == "ec_producer"
+    return False
+
+
+def _sum_safetensors_tensor_bytes(
+    tensors: Optional[Dict[str, Dict[str, Any]]],
+) -> int:
+    if not tensors:
+        return 0
+    total = 0
+    for tensor in tensors.values():
+        offsets = tensor.get("data_offsets") if isinstance(tensor, dict) else None
+        if (
+            not isinstance(offsets, (list, tuple))
+            or len(offsets) != 2
+            or type(offsets[0]) is not int
+            or type(offsets[1]) is not int
+            or not 0 <= offsets[0] <= offsets[1]
+        ):
+            return 0
+        total += offsets[1] - offsets[0]
+    return total
+
+
+def _dtype_element_bytes(dtype_value: Any) -> float:
+    dtype = str(dtype_value).removeprefix("torch.").lower()
+    if dtype in ("float32", "fp32", "f32", "float"):
+        return 4.0
+    if dtype in ("float8", "fp8", "f8", "int8", "uint8") or any(
+        token in dtype for token in ("fp8", "float8", "int8")
+    ):
+        return 1.0
+    if dtype in ("int4", "uint4", "fp4", "nf4"):
+        return 0.5
+    return 2.0
+
+
+def _estimate_encoder_weight_size_from_config(pretrained_config: Any) -> int:
+    vision_config = _get_config_value(pretrained_config, "vision_config")
+    if not vision_config:
+        thinker_config = _get_config_value(pretrained_config, "thinker_config")
+        vision_config = _get_config_value(thinker_config, "vision_config")
+    if not vision_config:
+        return 0
+
+    depth = _get_config_int(vision_config, "depth") or _get_config_int(
+        vision_config, "num_hidden_layers"
+    )
+    hidden = _get_config_int(vision_config, "hidden_size") or _get_config_int(
+        vision_config, "embed_dim"
+    )
+    if not depth or depth <= 0 or not hidden or hidden <= 0:
+        return 0
+
+    intermediate = _get_config_int(vision_config, "intermediate_size")
+    if not intermediate or intermediate <= 0:
+        mlp_ratio = _get_config_value(vision_config, "mlp_ratio")
+        if (
+            isinstance(mlp_ratio, (int, float))
+            and not isinstance(mlp_ratio, bool)
+            and math.isfinite(mlp_ratio)
+            and mlp_ratio > 0
+        ):
+            intermediate = int(hidden * mlp_ratio)
+        else:
+            intermediate = 4 * hidden
+
+    act = str(
+        _get_config_value(vision_config, "hidden_act")
+        or _get_config_value(vision_config, "hidden_activation")
+        or ""
+    ).lower()
+    mlp_matrices = 3 if any(k in act for k in ("silu", "swiglu", "geglu", "glu")) else 2
+    block_params = depth * (4 * hidden * hidden + mlp_matrices * hidden * intermediate)
+
+    in_chans = (
+        _get_config_int(vision_config, "in_chans")
+        or _get_config_int(vision_config, "in_channels")
+        or _get_config_int(vision_config, "num_channels")
+        or 3
+    )
+    patch = _get_config_int(vision_config, "patch_size") or 14
+    temporal = _get_config_int(vision_config, "temporal_patch_size") or 1
+    patch_params = in_chans * temporal * patch * patch * hidden
+
+    merge = _get_config_int(vision_config, "spatial_merge_size") or 1
+    merged_dim = hidden * merge * merge
+    out_hidden = _get_config_int(vision_config, "out_hidden_size")
+    if not out_hidden or out_hidden <= 0:
+        text_cfg = _get_config_value(pretrained_config, "text_config") or (
+            pretrained_config
+        )
+        out_hidden = _get_config_int(text_cfg, "hidden_size") or hidden
+    projector_params = merged_dim * merged_dim + merged_dim * out_hidden
+
+    dtype = (
+        _get_config_value(vision_config, "dtype")
+        or _get_config_value(vision_config, "torch_dtype")
+        or _get_config_value(pretrained_config, "dtype")
+        or _get_config_value(pretrained_config, "torch_dtype")
+        or "bfloat16"
+    )
+    return int(
+        (block_params + patch_params + projector_params) * _dtype_element_bytes(dtype)
+    )
+
+
+async def _estimate_encoder_weight_size(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+    pretrained_config: Any = None,
+) -> int:
+    # Imported lazily because lookup_table imports policies.utils at module load.
+    from gpustack.policies.lookup_table import try_read_safetensors_tensors
+
+    tensors, _ = await try_read_safetensors_tensors(
+        model,
+        ENCODER_TENSOR_PATTERN,
+        token,
+        workers,
+        require_index=False,
+    )
+    size = _sum_safetensors_tensor_bytes(tensors)
+    if size > 0:
+        return size
+    return _estimate_encoder_weight_size_from_config(pretrained_config)
+
+
+async def _lookup_model_weight_size(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+    session: Optional[AsyncSession],
+    timeout_in_seconds: int = 15,
+) -> int:
+    try:
+        if (
+            model.source == SourceEnum.HUGGING_FACE
+            or model.source == SourceEnum.MODEL_SCOPE
+        ):
+            return _normalize_weight_size(
+                await _get_remote_model_weight_size(
+                    model, token, timeout_in_seconds, is_diffusion=False
+                )
+            )
+        if model.source == SourceEnum.LOCAL_PATH:
+            cached_size = await _get_cached_model_size(session, model)
+            if cached_size:
+                return _normalize_weight_size(cached_size)
+            return _normalize_weight_size(
+                await get_local_model_weight_size(
+                    model.local_path, workers, is_diffusion=False
+                )
+            )
+    except asyncio.TimeoutError:
+        logger.warning(f"Timeout when getting weight size for model {model.name}")
+    except Exception as e:
+        logger.warning(f"Cannot get weight size for model {model.name}: {e}")
+    return 0
+
+
+async def _try_estimate_encoder_vram(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+    pretrained_config: Any = None,
+) -> Optional[int]:
+    if is_image_or_video_model(model):
+        return None
+    encoder_weight_size = _normalize_weight_size(
+        await _estimate_encoder_weight_size(
+            model, token, workers, pretrained_config=pretrained_config
+        )
+    )
+    if encoder_weight_size > 0:
+        return int(encoder_weight_size * 1.2) + 512 * 1024**2
+    return None
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
     workers: Optional[List[Worker]] = None,
     session: Optional[AsyncSession] = None,
     offloaded_weights: int = 0,
+    pretrained_config: Any = None,
 ) -> int:
     """
     Estimate the vram requirement in bytes heuristically.
@@ -505,6 +751,11 @@ async def estimate_model_vram(
     Formula for LLM models:
 
         VRAM = WEIGHT_SIZE * 1.2 + RESERVED_FOOTPRINT
+
+    Formula for encoder-only models (falls back to ``pretrained_config`` when
+    safetensors headers are unavailable):
+
+        VRAM = ENCODER_WEIGHT_SIZE * 1.2 + 512 MiB
 
     Reference for the 20% overhead: https://blog.eleuther.ai/transformer-math/#total-inference-memory
 
@@ -520,43 +771,33 @@ async def estimate_model_vram(
         # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
         return env_vram_claim
 
+    encoder_only = is_encoder_only_model(model)
     cached_vram = _CACHED_ESTIMATE_VRAM.get()
     if (
-        cached_vram is not None
+        not encoder_only
+        and cached_vram is not None
         and cached_vram[0] == getattr(model, "model_source_key", None)
         and cached_vram[1] > 0
     ):
         return cached_vram[1]
 
+    if encoder_only:
+        encoder_vram = await _try_estimate_encoder_vram(
+            model, token, workers, pretrained_config=pretrained_config
+        )
+        if encoder_vram is not None:
+            return encoder_vram
+
     weight_size = 0
-    timeout_in_seconds = 15
-
-    try:
-        if is_image_or_video_model(model):
+    if is_image_or_video_model(model):
+        try:
             return await estimate_diffusion_model_vram(model, token, workers, session)
-        elif (
-            model.source == SourceEnum.HUGGING_FACE
-            or model.source == SourceEnum.MODEL_SCOPE
-        ):
-            weight_size = await _get_remote_model_weight_size(
-                model, token, timeout_in_seconds, is_diffusion=False
-            )
-        elif model.source == SourceEnum.LOCAL_PATH:
-            # Try to get cached size from ModelFile first
-            cached_size = await _get_cached_model_size(session, model)
-            if cached_size:
-                weight_size = cached_size
-            else:
-                # Fall back to querying workers
-                weight_size = await get_local_model_weight_size(
-                    model.local_path, workers, is_diffusion=False
-                )
-    except asyncio.TimeoutError:
-        logger.warning(f"Timeout when getting weight size for model {model.name}")
-    except Exception as e:
-        logger.warning(f"Cannot get weight size for model {model.name}: {e}")
-
-    weight_size = _normalize_weight_size(weight_size)
+        except asyncio.TimeoutError:
+            logger.warning(f"Timeout when getting weight size for model {model.name}")
+        except Exception as e:
+            logger.warning(f"Cannot get weight size for model {model.name}: {e}")
+    else:
+        weight_size = await _lookup_model_weight_size(model, token, workers, session)
 
     # Reference: https://blog.eleuther.ai/transformer-math/#total-inference-memory
     if not 0 <= offloaded_weights <= weight_size:

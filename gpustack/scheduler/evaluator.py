@@ -101,6 +101,7 @@ from gpustack.schemas.models import (
     ModelSpecBase,
     SGLangRoutingPlan,
     BackendEnum,
+    RoleNameEnum,
     SourceEnum,
     find_role,
     get_backend_family,
@@ -3731,6 +3732,8 @@ async def _collect_role_context_length_entries(
     any_explicit = False
     for role in group_model.roles or []:
         if role_takes_no_accelerator(group_model, role.name):
+            continue
+        if role.name == RoleNameEnum.ENCODER.value:
             continue
         if int(role.replicas or 0) <= 0:
             continue
