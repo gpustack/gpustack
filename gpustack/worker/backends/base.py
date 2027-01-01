@@ -2392,15 +2392,38 @@ exec "$@"
         )
         role = getattr(self._model_instance, "role", None)
         if role in frozen:
-            return frozen[role] or default
+            return self._render_entrypoint(frozen[role] or default)
         if self.inference_backend:
-            return (
+            return self._render_entrypoint(
                 self.inference_backend.get_container_entrypoint(
                     self._model.backend_version
                 )
                 or default
             )
         return default
+
+    def _render_entrypoint(
+        self, entrypoint: Optional[List[str]]
+    ) -> Optional[List[str]]:
+        """Render `{{name}}` in an entrypoint the way the run command is rendered.
+
+        A version can declare its parallelism in the entrypoint instead of the
+        run command (`sglang serve --tp={{gpu_count}}`). Nothing rendered that
+        channel, so the token reached the engine verbatim and the container
+        died on the literal argument while the same token in the run command
+        rendered.
+        """
+        if not entrypoint:
+            return entrypoint
+        variables = self._template_variables()
+        rendered_parts: List[str] = []
+        for part in entrypoint:
+            rendered = render(part, variables, context="container entrypoint")
+            # Only a missing value falls back to the token as written. A
+            # placeholder that resolves to an empty string means empty, and
+            # `or part` would put the unrendered `{{name}}` back.
+            rendered_parts.append(part if rendered is None else rendered)
+        return rendered_parts
 
     def _render_frozen_run_command(
         self,
