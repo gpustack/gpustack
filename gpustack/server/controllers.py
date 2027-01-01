@@ -7183,6 +7183,50 @@ async def _worker_still_unreachable(session, worker: Worker) -> bool:
     )
 
 
+def _worker_proxy_ready_change(
+    changed_fields: Dict[str, Any],
+) -> Optional[Tuple[Optional[bool], Optional[bool]]]:
+    proxy_ready_changed = changed_fields.get("proxy_ready")
+    if (
+        not proxy_ready_changed
+        or not isinstance(proxy_ready_changed, (list, tuple))
+        or len(proxy_ready_changed) != 2
+    ):
+        return None
+    old_ready = changed_scalar(proxy_ready_changed[0])
+    new_ready = changed_scalar(proxy_ready_changed[1])
+    if (old_ready is not False) == (new_ready is not False):
+        return None
+    return (old_ready, new_ready)
+
+
+def _build_worker_route_changed_fields(
+    worker: Worker,
+    *,
+    event_type: EventType,
+    maintenance_path: bool,
+    address_changes: Dict[str, Any],
+    proxy_address_changed: Optional[Tuple[Any, Any]],
+    proxy_ready_changed: Optional[Tuple[Optional[bool], Optional[bool]]],
+    proxy_mode_changed: Optional[Tuple[Any, Any]],
+) -> Dict[str, Any]:
+    worker_changed_fields: Dict[str, Any] = {}
+    if maintenance_path:
+        worker_changed_fields["worker_inference_path"] = (
+            None,
+            maintenance_inference_path_unavailable(worker),
+        )
+    if address_changes or event_type == EventType.DELETED:
+        worker_changed_fields["worker_address"] = (None, address_changes)
+    if proxy_address_changed is not None:
+        worker_changed_fields["worker_proxy_address"] = proxy_address_changed
+    if proxy_ready_changed is not None:
+        worker_changed_fields["worker_proxy_ready"] = proxy_ready_changed
+    if proxy_mode_changed is not None:
+        worker_changed_fields["worker_proxy_mode"] = proxy_mode_changed
+    return worker_changed_fields
+
+
 class WorkerController:
     _PARENT_NOTIFY_DEBOUNCE_SECONDS = 1.0
     _PARENT_NOTIFY_MAX_RETRIES = 3
@@ -7867,6 +7911,7 @@ class WorkerController:
         proxy_address_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "proxy_address", None
         )
+        proxy_ready_changed = _worker_proxy_ready_change(changed_fields or {})
         address_changes = {
             field: changed_fields[field]
             for field in ("ip", "advertise_address", "port")
@@ -7879,6 +7924,7 @@ class WorkerController:
             or state_changed is not None
             or "unreachable" in (changed_fields or {})
             or proxy_address_changed is not None
+            or proxy_ready_changed is not None
             or proxy_mode_changed is not None
             or bool(address_changes)
             or event.type == EventType.DELETED
@@ -7921,20 +7967,15 @@ class WorkerController:
                 # are reconciled before route targets learn of the change; on
                 # cross-instance stateless delivery the event arrives bare,
                 # which ``notify_model_route_target`` also treats as eligible.
-                worker_changed_fields = {}
-                if maintenance_path:
-                    worker_changed_fields["worker_inference_path"] = (
-                        None,
-                        maintenance_inference_path_unavailable(worker),
-                    )
-                if address_changes or event.type == EventType.DELETED:
-                    worker_changed_fields["worker_address"] = (None, address_changes)
-                if proxy_address_changed is not None:
-                    worker_changed_fields["worker_proxy_address"] = (
-                        proxy_address_changed
-                    )
-                if proxy_mode_changed is not None:
-                    worker_changed_fields["worker_proxy_mode"] = proxy_mode_changed
+                worker_changed_fields = _build_worker_route_changed_fields(
+                    worker,
+                    event_type=event.type,
+                    maintenance_path=maintenance_path,
+                    address_changes=address_changes,
+                    proxy_address_changed=proxy_address_changed,
+                    proxy_ready_changed=proxy_ready_changed,
+                    proxy_mode_changed=proxy_mode_changed,
+                )
                 for model in models:
                     copied_model = Model(**model.model_dump())
                     await event_bus.publish(
@@ -9760,6 +9801,7 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "replicas",
             "native_anthropic_api",
             "worker_proxy_address",
+            "worker_proxy_ready",
             "worker_proxy_mode",
             "worker_address",
             "worker_inference_path",

@@ -3147,3 +3147,116 @@ def test_worker_registry_skips_disallowed_addresses(address, port):
         proxy_mode=ModelInstanceProxyModeEnum.WORKER,
     )
     assert _worker_reserve_proxy_registry(worker) is None
+
+
+def test_ai_proxy_retains_worker_mode_service_when_proxy_not_ready():
+    from gpustack.gateway.utils import (
+        _worker_reserve_proxy_registry,
+        model_instance_prefix,
+        model_instance_registry,
+        model_instances_ai_proxy_service_names,
+        model_instances_registry_list,
+        prospective_model_instance_service_names,
+    )
+    from gpustack.schemas.config import ModelInstanceProxyModeEnum
+    from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum
+    from gpustack.schemas.workers import Worker
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+    from tests.routes.test_worker_proxy import rank_instance
+
+    worker = Worker(
+        id=7,
+        cluster_id=1,
+        name="worker-7",
+        hostname="worker-7",
+        ip="10.0.0.7",
+        ifname="eth0",
+        port=10150,
+        worker_uuid="uuid-7",
+        proxy_mode=ModelInstanceProxyModeEnum.WORKER,
+        proxy_ready=False,
+    )
+    instance = ModelInstance(
+        id=11,
+        name="m-11",
+        model_id=1,
+        model_name="m",
+        cluster_id=1,
+        worker_id=7,
+        worker_name="worker-7",
+        worker_ip="10.0.0.7",
+        port=40000,
+        state=ModelInstanceStateEnum.RUNNING,
+    )
+
+    assert _worker_reserve_proxy_registry(worker) is None
+    assert model_instance_registry(instance, worker=worker) is None
+    assert model_instances_ai_proxy_service_names([instance], {7: worker}) == {
+        f"{model_instance_prefix(instance)}.static"
+    }
+
+    rank = rank_instance.__wrapped__()
+    rank_endpoints = model_instance_endpoints(rank)
+    assert rank_endpoints
+    rank_workers = {
+        endpoint.worker_id: Worker(
+            id=endpoint.worker_id,
+            cluster_id=rank.cluster_id,
+            name=f"worker-{endpoint.worker_id}",
+            hostname=f"worker-{endpoint.worker_id}",
+            ip=f"10.0.0.{endpoint.worker_id}",
+            ifname="eth0",
+            port=10150,
+            worker_uuid=f"uuid-{endpoint.worker_id}",
+            proxy_mode=ModelInstanceProxyModeEnum.WORKER,
+            proxy_ready=False,
+        )
+        for endpoint in rank_endpoints
+    }
+    expected = {f"{endpoint.registry_name}.static" for endpoint in rank_endpoints}
+    assert model_instances_registry_list([rank], rank_workers) == []
+    assert prospective_model_instance_service_names([rank], rank_workers) == expected
+    assert model_instances_ai_proxy_service_names([rank], rank_workers) == expected
+
+    # Security validation and deleted-worker filtering still apply when
+    # require_proxy_ready=False.
+    invalid_worker = worker.model_copy(update={"advertise_address": "169.254.169.254"})
+    assert (
+        _worker_reserve_proxy_registry(invalid_worker, require_proxy_ready=False)
+        is None
+    )
+    assert model_instances_ai_proxy_service_names([instance], {7: invalid_worker}) == (
+        set()
+    )
+    invalid_port_worker = worker.model_copy(update={"port": 0})
+    assert (
+        _worker_reserve_proxy_registry(invalid_port_worker, require_proxy_ready=False)
+        is None
+    )
+    assert (
+        model_instances_ai_proxy_service_names([instance], {7: invalid_port_worker})
+        == set()
+    )
+    deleted_worker = worker.model_copy(update={"deleted_at": "2026-12-31T00:00:00Z"})
+    deleted_rank_workers = {
+        wid: w.model_copy(update={"deleted_at": "2026-12-31T00:00:00Z"})
+        for wid, w in rank_workers.items()
+    }
+    assert (
+        prospective_model_instance_service_names([rank], deleted_rank_workers) == set()
+    )
+    # Legacy instances ignore deleted workers and fall back to instance fields.
+    assert model_instances_ai_proxy_service_names([instance], {7: deleted_worker}) == {
+        f"{model_instance_prefix(instance)}.static"
+    }
+    portless_worker = worker.model_copy(update={"port": None})
+    assert model_instances_ai_proxy_service_names([instance], {7: portless_worker}) == {
+        f"{model_instance_prefix(instance)}.static"
+    }
+    invalid_portless_worker = worker.model_copy(
+        update={"port": None, "advertise_address": "169.254.169.254"}
+    )
+    assert (
+        model_instances_ai_proxy_service_names([instance], {7: invalid_portless_worker})
+        == set()
+    )

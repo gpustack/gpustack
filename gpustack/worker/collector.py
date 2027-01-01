@@ -58,12 +58,14 @@ class WorkerStatusCollector:
         worker_ifname_getter: Callable[[], str],
         worker_id_getter: Callable[[], int],
         worker_uuid_getter: Callable[[], str],
+        proxy_ready_getter: Optional[Callable[[], Optional[bool]]] = None,
     ):
         self._cfg = cfg
         self._worker_ip_getter = worker_ip_getter
         self._worker_ifname_getter = worker_ifname_getter
         self._worker_id_getter = worker_id_getter
         self._worker_uuid_getter = worker_uuid_getter
+        self._proxy_ready_getter = proxy_ready_getter
         self._gpu_devices = cfg.get_gpu_devices()
         self._system_info = cfg.get_system_info()
         if self._gpu_devices and self._system_info:
@@ -147,6 +149,10 @@ class WorkerStatusCollector:
             PD_FROZEN_BACKEND_FAMILY,
             PD_SGLANG_TOKENIZER_ONLY,
         ]
+        raw_proxy_ready = (
+            self._proxy_ready_getter() if self._proxy_ready_getter is not None else None
+        )
+        proxy_ready = None if raw_proxy_ready is None else bool(raw_proxy_ready)
 
         # If disable_worker_metrics is set, set metrics_port to -1
         metrics_port = self._cfg.worker_metrics_port
@@ -165,6 +171,7 @@ class WorkerStatusCollector:
             status=status,
             worker_uuid=self._worker_uuid_getter(),
             proxy_mode=self._cfg.proxy_mode,
+            proxy_ready=proxy_ready,
         )
 
     def _inject_topology_facts(self, status: WorkerStatus):

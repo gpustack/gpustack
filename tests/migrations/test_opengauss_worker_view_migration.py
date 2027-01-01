@@ -44,6 +44,11 @@ def _run_migration(connection, fn):
             "v2_4_0_worker_view_migration",
             "gpu_device_configs",
         ),
+        (
+            "*_v2_4_0_database_changes.py",
+            "v2_4_0_worker_proxy_ready_view_migration",
+            "proxy_ready",
+        ),
     ],
 )
 @pytest.mark.parametrize("opengauss", [True, False])
@@ -101,6 +106,74 @@ def test_worker_column_migration_drops_view_before_alter_on_opengauss(
 
     drop_col_event = ("drop_column", "workers", column_name)
     assert events.count(drop_col_event) == 1
+    if opengauss:
+        assert events.count(drop_event) == 1
+        assert events.index(drop_event) < events.index(drop_col_event)
+    else:
+        assert drop_event not in events
+
+
+@pytest.mark.parametrize("opengauss", [True, False])
+def test_v24_incremental_proxy_ready_migration_drops_view_once_on_opengauss(
+    monkeypatch, opengauss
+):
+    """When ``workers.gpu_device_configs`` already exists and only
+    ``workers.proxy_ready`` is missing, openGauss must still drop
+    ``gpu_devices_view`` exactly once before altering ``workers``.
+    """
+    module = _load_migration(
+        "*_v2_4_0_database_changes.py",
+        "v2_4_0_incremental_proxy_ready_view_migration",
+    )
+    columns = {"gpu_device_configs"}
+    events = []
+
+    mock_op = MagicMock()
+    mock_op.execute.side_effect = lambda stmt: events.append(("execute", str(stmt)))
+
+    def _add_column(table, column):
+        events.append(("add_column", table, column.name))
+        if table == "workers":
+            columns.add(column.name)
+
+    def _drop_column(table, col):
+        events.append(("drop_column", table, col))
+        if table == "workers":
+            columns.remove(col)
+
+    mock_op.add_column.side_effect = _add_column
+    mock_op.drop_column.side_effect = _drop_column
+
+    monkeypatch.setattr(module, "op", mock_op)
+    monkeypatch.setattr(module, "is_opengauss", lambda bind: opengauss)
+    monkeypatch.setattr(module, "table_exists", lambda table: table == "workers")
+    monkeypatch.setattr(
+        module,
+        "column_exists",
+        lambda table, col: table == "workers" and col in columns,
+    )
+
+    module.upgrade()
+    module.upgrade()
+
+    drop_event = ("execute", worker_after_drop_view_stmt_postgres)
+    add_event = ("add_column", "workers", "proxy_ready")
+    assert events.count(add_event) == 1
+    assert ("add_column", "workers", "gpu_device_configs") not in events
+    if opengauss:
+        assert events.count(drop_event) == 1
+        assert events.index(drop_event) < events.index(add_event)
+    else:
+        assert drop_event not in events
+
+    events.clear()
+    columns.discard("gpu_device_configs")
+    module.downgrade()
+    module.downgrade()
+
+    drop_col_event = ("drop_column", "workers", "proxy_ready")
+    assert events.count(drop_col_event) == 1
+    assert ("drop_column", "workers", "gpu_device_configs") not in events
     if opengauss:
         assert events.count(drop_event) == 1
         assert events.index(drop_event) < events.index(drop_col_event)

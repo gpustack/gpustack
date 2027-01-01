@@ -1349,8 +1349,11 @@ def _is_valid_worker_endpoint(address: Optional[str], port: Optional[int]) -> bo
 
 
 def _worker_reserve_proxy_registry(
-    worker: Worker, name_override: Optional[str] = None
-) -> McpBridgeRegistry:
+    worker: Worker,
+    name_override: Optional[str] = None,
+    *,
+    require_proxy_ready: bool = True,
+) -> Optional[McpBridgeRegistry]:
     """Build an McpBridgeRegistry entry for a worker in DIRECT or WORKER proxy mode.
 
     Uses ``worker.advertise_address`` when available, otherwise falls back to
@@ -1358,8 +1361,12 @@ def _worker_reserve_proxy_registry(
     and the host:port pair is encoded in the domain field; for hostnames the
     type is ``dns`` and the port is carried separately.
 
-    Returns ``None`` if the worker has no resolvable address or port.
+    Returns ``None`` if the worker has no resolvable address or port, or if
+    ``require_proxy_ready`` is True and a ``WORKER``-mode proxy listener has
+    not yet reported ready.
     """
+    if require_proxy_ready and not worker.is_worker_proxy_ready():
+        return None
     address = worker.advertise_address or worker.ip
     if not _is_valid_worker_endpoint(address, worker.port):
         return None
@@ -2687,8 +2694,9 @@ def _prospective_registry_service_name(
 ) -> Optional[str]:
     """Resolve an endpoint's ai-proxy service name from its worker's proxy identity.
 
-    Retains service names across maintenance and disconnected tunnel states so
-    ai-proxy does not strip upstream credentials during withdrawal or recovery.
+    Retains service names across maintenance, disconnected tunnel states, and
+    unready ``WORKER``-mode proxy listeners so ai-proxy does not strip upstream
+    credentials during withdrawal or recovery.
     """
     worker = (workers or {}).get(endpoint.worker_id)
     if worker is None or worker.deleted_at is not None:
@@ -2697,7 +2705,9 @@ def _prospective_registry_service_name(
     if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
         return f"{name}.static"
     if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
-        registry = _worker_reserve_proxy_registry(worker, name)
+        registry = _worker_reserve_proxy_registry(
+            worker, name, require_proxy_ready=False
+        )
         return registry.get_service_name() if registry is not None else None
     address = worker.advertise_address or worker.ip
     if not _is_valid_worker_endpoint(address, endpoint.port):
@@ -2711,9 +2721,9 @@ def _legacy_ai_proxy_service_name(
 ) -> Optional[str]:
     """Resolve a legacy instance's ai-proxy service name.
 
-    Retains credentials across maintenance, disconnected tunnels, and
-    pre-port scheduling or initialization states while preserving host and
-    port security validation.
+    Retains credentials across maintenance, disconnected tunnels, unready
+    ``WORKER``-mode proxy listeners, and pre-port scheduling or initialization
+    states while preserving host and port security validation.
     """
     worker = (
         (workers or {}).get(model_instance.worker_id)
@@ -2727,7 +2737,9 @@ def _legacy_ai_proxy_service_name(
         if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
             return f"{name}.static"
         if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
-            registry = _worker_reserve_proxy_registry(worker, name)
+            registry = _worker_reserve_proxy_registry(
+                worker, name, require_proxy_ready=False
+            )
             if registry is not None:
                 return registry.get_service_name()
             address = worker.advertise_address or worker.ip
@@ -2775,9 +2787,10 @@ def model_instances_ai_proxy_service_names(
 
     Unlike ``model_instances_registry_list`` (which governs live routing and
     McpBridge upstreams), this retains service names across maintenance,
-    disconnected tunnel workers, draining teardown, and pre-port legacy
-    initialization so upstream credential injection is not stripped while
-    requests may still reach or begin reaching an instance.
+    disconnected tunnel workers, unready ``WORKER``-mode proxy listeners,
+    draining teardown, and pre-port legacy initialization so upstream
+    credential injection is not stripped while requests may still reach or
+    begin reaching an instance.
     """
     names: Set[str] = set()
     for model_instance in model_instances:

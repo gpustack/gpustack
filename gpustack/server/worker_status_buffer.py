@@ -175,6 +175,7 @@ _STATUS_REPORT_NON_TELEMETRY_FIELDS = frozenset(
         "state_message",
         "machine_id",
         "proxy_mode",
+        "proxy_ready",
     }
 )
 _CORE_STATUS_UPDATE_STMT = (
@@ -303,6 +304,13 @@ heartbeat_retry_buffer: Dict[int, datetime.datetime] = {}
 # Buffer to store worker status updates: {worker_id: input_dict}
 worker_status_flush_buffer: Dict[int, dict] = {}
 worker_status_flush_buffer_lock = asyncio.Lock()
+worker_status_flush_event = asyncio.Event()
+pending_proxy_ready_workers: Set[int] = set()
+
+
+def request_worker_status_flush() -> None:
+    """Wake the periodic status flusher immediately for urgent transitions."""
+    worker_status_flush_event.set()
 
 
 async def flush_heartbeats():
@@ -678,6 +686,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:  # noqa: C901
                     raw_worker_system_reserved_text_column().label("system_reserved"),
                     Worker.machine_id,
                     Worker.proxy_mode,
+                    Worker.proxy_ready,
                 )
                 .where(Worker.id.in_(ordered_ids))
                 .order_by(Worker.id)
@@ -886,7 +895,14 @@ async def flush_worker_status_to_db():
     Flush both worker heartbeats and status updates to the database periodically.
     """
     while True:
-        await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        try:
+            await asyncio.wait_for(
+                worker_status_flush_event.wait(),
+                timeout=FLUSH_INTERVAL_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            pass
+        worker_status_flush_event.clear()
 
         await flush_heartbeats()
         await flush_worker_status()

@@ -312,6 +312,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("inference_backends", "backend_family"): "VARCHAR(255)",
         ("benchmarks", "env"): "JSON",
         ("workers", "gpu_device_configs"): "JSON",
+        ("workers", "proxy_ready"): "BOOL" if dialect.name == "mysql" else "BOOLEAN",
         ("models", "pd_revision_state"): "JSON",
         ("models", "scheduler_validation"): "VARCHAR(6)",
         ("models", "volume_mounts"): "JSON",

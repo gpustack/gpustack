@@ -1,5 +1,6 @@
 import os
 import logging
+import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -48,6 +49,8 @@ class WorkerManager:
     _clientset: Optional[ClientSet] = None
     _registration_client: WorkerRegistrationClient
     _status_client: WorkerStatusClient
+    _status_sync_seq: int = 0
+    _last_identity_callback_seq: int = 0
 
     def __init__(
         self,
@@ -62,6 +65,10 @@ class WorkerManager:
         self._on_identity_update = on_identity_update
         self.trace_proxy_enabled = False
         self.last_status_sync_monotonic: Optional[float] = None
+        self._status_sync_lock = threading.Lock()
+        self._identity_callback_lock = threading.Lock()
+        self._status_sync_seq = 0
+        self._last_identity_callback_seq = 0
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -80,34 +87,52 @@ class WorkerManager:
         """
         if self._status_client is None:
             return
-        try:
-            workerStatus = self._collector.timed_collect(self._clientset)
-        except Exception as e:
-            logger.error(f"Failed to collect status for worker: {e}")
-            return
-        try:
-            identity = self._status_client.create(workerStatus, include_identity=True)
-            self.last_status_sync_monotonic = time.monotonic()
-        except Exception as e:
-            logger.error(f"Failed to update worker status: {e}")
-            status_code = (
-                getattr(e, "status_code", None)
-                if isinstance(e, HTTPException)
-                else (
-                    e.response.status_code
-                    if isinstance(e, httpx.HTTPStatusError)
-                    else None
+        identity = None
+        identity_rejected = False
+        sync_seq = 0
+        with self._status_sync_lock:
+            try:
+                workerStatus = self._collector.timed_collect(self._clientset)
+            except Exception as e:
+                logger.error(f"Failed to collect status for worker: {e}")
+                return
+            try:
+                identity = self._status_client.create(
+                    workerStatus, include_identity=True
                 )
-            )
-            if status_code in (401, 403, 404) and self._on_identity_update is not None:
+                self.last_status_sync_monotonic = time.monotonic()
+                self._status_sync_seq += 1
+                sync_seq = self._status_sync_seq
+            except Exception as e:
+                logger.error(f"Failed to update worker status: {e}")
+                status_code = (
+                    getattr(e, "status_code", None)
+                    if isinstance(e, HTTPException)
+                    else (
+                        e.response.status_code
+                        if isinstance(e, httpx.HTTPStatusError)
+                        else None
+                    )
+                )
+                identity_rejected = status_code in (401, 403, 404)
+                if not identity_rejected:
+                    return
+                self._status_sync_seq += 1
+                sync_seq = self._status_sync_seq
+        if self._on_identity_update is None:
+            return
+        with self._identity_callback_lock:
+            if sync_seq < self._last_identity_callback_seq:
+                return
+            self._last_identity_callback_seq = sync_seq
+            if identity_rejected:
                 try:
                     self._on_identity_update(None)
                 except Exception as cb_err:
                     logger.debug(
                         f"Failed to refresh worker identity after rejection: {cb_err}"
                     )
-            return
-        if self._on_identity_update is not None:
+                return
             try:
                 self._on_identity_update(identity)
             except Exception as e:

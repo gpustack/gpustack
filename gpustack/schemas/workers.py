@@ -21,7 +21,7 @@ from sqlmodel import (
     Integer,
     ForeignKey,
 )
-from sqlalchemy import String
+from sqlalchemy import Boolean, String
 from gpustack import envs
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import (
@@ -479,6 +479,9 @@ class WorkerStatusStored(BaseModel):
     proxy_mode: Optional[ModelInstanceProxyModeEnum] = Field(
         default=ModelInstanceProxyModeEnum.WORKER,
     )
+    proxy_ready: Optional[bool] = Field(
+        default=None, sa_column=Column(Boolean, nullable=True)
+    )
 
 
 class WorkerStatusPublic(WorkerStatusStored):
@@ -664,6 +667,20 @@ class WorkerBase(WorkerCreate):
         if self.proxy_mode != ModelInstanceProxyModeEnum.TUNNEL:
             return None
         return self.proxy_address
+
+    def is_worker_proxy_ready(self, *, via_worker_proxy: bool = False) -> bool:
+        """Whether the worker's HTTP proxy listener is ready to accept traffic.
+
+        Returns ``True`` when the configured serving path does not use the
+        worker HTTP proxy (unless ``via_worker_proxy=True``) or for legacy
+        workers that do not report ``proxy_ready`` (``None``).
+        """
+        if (
+            not via_worker_proxy
+            and self.proxy_mode != ModelInstanceProxyModeEnum.WORKER
+        ):
+            return True
+        return self.proxy_ready is not False
 
     def get_dial_address(self) -> Optional[str]:
         """The host the SERVER dials to reach this worker directly.
