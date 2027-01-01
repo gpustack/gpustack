@@ -30,6 +30,13 @@ is `<hub>/<image>` again:
 - `templates/gateway-api-injector-configmap.yaml`: `gatewayImage` in the
   sidecar injector values.
 
+One additional edit exposes graceful-shutdown fields on the gateway pod:
+
+- `values.yaml` and `templates/_pod.tpl`: optional `gateway.lifecycle` and
+  `gateway.terminationGracePeriodSeconds` values rendered into the gateway
+  PodSpec. Upstream leaves both unset; GPUStack uses them for connection
+  draining during rollouts.
+
 `tests/charts/test_chart_render.py` asserts that the rendered gateway,
 controller and pilot images use the mirror repositories and that the injector
 image equals the gateway workload's image.
@@ -47,9 +54,9 @@ final-newline normalization.
    `curl -sSL https://higress.io/helm-charts/higress-core-<version>.tgz | tar xz`.
 2. Record the version, archive name and SHA-256 in the table above
    (`shasum -a 256` on the downloaded file).
-3. Re-apply the three edits and check the result against a pristine copy of the
+3. Re-apply the listed edits and check the result against a pristine copy of the
    archive: `diff -rq -w higress-core <pristine>/higress-core` should list only
-   the three files above.
+   the files above.
 4. Bump `version` for `higress-core` in `../Chart.yaml`, and `HIGRESS_VERSION`
    in `pack/Dockerfile` and `higress_version` in `gpustack/cmd/images.py`.
    `HIGRESS_APISERVER_VERSION` in `pack/Dockerfile` is versioned separately:

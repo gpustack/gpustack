@@ -1226,6 +1226,45 @@ def test_bundled_higress_log_collection_preserves_custom_format(
     )
 
 
+def test_bundled_gateway_graceful_shutdown_defaults():
+    docs = render()
+    gateway = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "higress-gateway"
+    )
+    pod = gateway["spec"]["template"]["spec"]
+    assert pod["terminationGracePeriodSeconds"] == 600
+    container = pod["containers"][0]
+    assert "lifecycle" not in pod
+    assert container["lifecycle"] == {
+        "preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 15"]}}
+    }
+    env = container_env(docs, "Deployment", "higress-gateway")
+    assert env["EXIT_ON_ZERO_ACTIVE_CONNECTIONS"] == "true"
+    assert env["MINIMUM_DRAIN_DURATION"] == "15s"
+
+
+def test_bundled_gateway_graceful_shutdown_is_configurable():
+    docs = render(
+        "--set",
+        "higress-core.gateway.terminationGracePeriodSeconds=120",
+        "--set-string",
+        "higress-core.gateway.env.EXIT_ON_ZERO_ACTIVE_CONNECTIONS=false,"
+        "higress-core.gateway.env.MINIMUM_DRAIN_DURATION=30s",
+    )
+    gateway = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "higress-gateway"
+    )
+    pod = gateway["spec"]["template"]["spec"]
+    assert pod["terminationGracePeriodSeconds"] == 120
+    env = container_env(docs, "Deployment", "higress-gateway")
+    assert env["EXIT_ON_ZERO_ACTIVE_CONNECTIONS"] == "false"
+    assert env["MINIMUM_DRAIN_DURATION"] == "30s"
+
+
 @pytest.mark.parametrize(
     "setting,containers",
     [

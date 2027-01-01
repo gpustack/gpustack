@@ -238,6 +238,7 @@ Higress ゲートウェイ（Envoy）はすべてのクライアント推論ト�
 
 - **上限に達する前にメモリを監視する。** 同梱の Prometheus はゲートウェイの Envoy 統計を収集するため、`envoy_server_memory_allocated` と `envoy_server_memory_heap_size` にアラートを設定してください（Higress が別の名前空間にある場合は `gateway.namespace` を参照）。`container_memory_working_set_bytes` は kubelet/cAdvisor の指標で、クラスター単位の Prometheus でのみ取得できます。通常運用でメモリが limit に近づき続けるなら、`higress-core.gateway.resources.limits.memory` を引き上げてください。最初の OOMKill を待ってはいけません。
 - **可用性のために最低 2 レプリカを維持する。** ゲートウェイ Deployment のデフォルトは `2` レプリカ（`higress-core.gateway.replicas`）で、ローリング再起動や単一 Pod の障害で全トラフィックが止まりません。レプリカを増やしても、設定と接続の負荷に対する Pod あたりのメモリは減りません（各レプリカがルート全体を保持するため）。ただしリクエストは分散されるので、各 Pod で処理中の大きなリクエストは減ります（下記参照）。`higress-core.gateway.service.externalTrafficPolicy` は `Local` である点に注意: LoadBalancer/NodePort サービスでは、外部 LB が `healthCheckNodePort` に対してヘルスチェックを行う必要があります。さもないとゲートウェイ Pod のいないノードがトラフィックを破棄します。
+- **シャットダウン前に長時間ストリームをドレインする。** 同梱ゲートウェイのデフォルトは `higress-core.gateway.env.EXIT_ON_ZERO_ACTIVE_CONNECTIONS=true`、`MINIMUM_DRAIN_DURATION=15s`、15 秒の `preStop` スリープ、および `terminationGracePeriodSeconds=600` です。`preStop` の遅延により、SIGTERM の前に Service/EndpointSlice の更新が伝播します。その後、プロキシエージェントはグレースピリオド内でアクティブ接続のドレインを待ちます。グレースピリオドには `preStop` の遅延とプロキシのドレイン時間の両方が含まれるため、より長い SSE ストリームを処理する場合は増やし、より速いロールアウトが必要な場合は減らしてください。接続ベースのドレインではなく固定時間でシャットダウンする場合は、`EXIT_ON_ZERO_ACTIVE_CONNECTIONS=false` を設定し、`terminationGracePeriodSeconds` を最長リクエストをカバーするように調整してください。外部の Higress インストール（`higress-core.enabled=false`）にも同等の値を適用してください。
 - **OOM 対策の手段はメモリ limit です。** サブチャートには CPU 使用率ベースの HPA が付属しています。リクエスト負荷の平滑化には役立ちますが、OOM は**防げません**。ゲートウェイのメモリは CPU ではなく接続数とリクエストサイズに依存するためです。オートスケーリングを有効にしても、メモリ limits には必ず余裕を持たせてください。
 - **HPA は `replicas` を上書きします。** `higress-core.gateway.autoscaling.enabled=true` にすると Deployment は `replicas` を使わなくなり、サブチャートの `autoscaling.minReplicas` のデフォルトは `1` なので、HPA を有効にするだけではゲートウェイが 1 Pod まで縮小されます。HPA を有効にするなら `autoscaling.minReplicas` を必ず `2` 以上に設定してください。
 
@@ -392,6 +393,9 @@ global:
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | ゲートウェイのリソース。limits はサブチャートのデフォルトより引き上げ済み。[Higress ゲートウェイのリソースサイジング](#sizing-the-higress-gateway)を参照。 |
 | `higress-core.gateway.autoscaling.enabled` | `false`              | ゲートウェイの CPU ベース HPA。OOM は防げないため、メモリ limits は別途適正に設定すること。 |
 | `higress-core.gateway.autoscaling.minReplicas` | `1`                      | HPA 有効時の最小レプリカ数。HPA は `replicas` を上書きするため、2 以上に設定してください。 |
+| `higress-core.gateway.env` | `EXIT_ON_ZERO_ACTIVE_CONNECTIONS=true`、`MINIMUM_DRAIN_DURATION=15s` | ゲートウェイプロキシのドレイン設定。[グレースフルシャットダウン](#sizing-the-higress-gateway)を参照。 |
+| `higress-core.gateway.lifecycle` | `preStop` 15 秒スリープ | オプションのゲートウェイライフサイクルフック。デフォルトでは SIGTERM を遅延してエンドポイントの更新を伝播させます。 |
+| `higress-core.gateway.terminationGracePeriodSeconds` | `600` | ゲートウェイ Pod のグレースピリオド。`preStop` とアクティブ接続のドレインを含みます。 |
 | `worker.serverURL`                     | `""`                     | ワーカーが登録するサーバーアドレス。空ならクラスター内サーバー Service を使用。ゲートウェイ経由のルーティングは避ける。 |
 | `worker.enabled`                       | `false`                  | ワーカー DaemonSet を生成。 |
 | `worker.gpuVendors`                    | `[nvidia]`               | GPU ベンダー。各ベンダーの DaemonSet に加えて CPU DaemonSet を作成。 |
