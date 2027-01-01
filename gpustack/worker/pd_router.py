@@ -464,6 +464,9 @@ def render_router(
     overrides = argument_groups(parameters or [])
     suppressed = suppressed or set()
     replaced = suppressed | {name for name, _ in overrides if name}
+    native_sglang = router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+    if native_sglang and any(name == "--tokenizer-path" for name, _ in overrides):
+        replaced.add("--no-tokenizer")
 
     if router.peers.json_args:
         # Both representations must use the same endpoints and ordering.
@@ -471,11 +474,9 @@ def render_router(
             role: _unique_peer_addresses(role, peers.get(role) or [])
             for role in router.peers.required_roles
         }
-    if router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS:
-        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
-
+    if native_sglang:
         peer_args = (
-            [] if "--worker-urls" in replaced else render_sglang_worker_urls(peers)
+            [] if "--worker-urls" in replaced else _native_sglang_peer_args(peers)
         )
     else:
         peer_args = _router_peer_args(router, peers, "prefill", replaced)
@@ -529,6 +530,18 @@ def render_router(
         metrics=router.capabilities.metrics,
         models_endpoint=router.capabilities.models_endpoint,
     )
+
+
+def _native_sglang_peer_args(peers: PeerMap) -> List[str]:
+    from gpustack.worker.sglang_pd_router import (
+        SGLangPeerNotReady,
+        render_sglang_worker_urls,
+    )
+
+    try:
+        return render_sglang_worker_urls(peers)
+    except SGLangPeerNotReady as exc:
+        raise RouterPeersUnavailable(str(exc)) from exc
 
 
 def _require_peer_addresses(peers: PeerMap, role: str) -> Sequence[PeerAddress]:
@@ -594,9 +607,7 @@ def _render_router_override(
 
     lists = {}
     if flag == "--worker-urls" and "worker_urls" in requested:
-        from gpustack.worker.sglang_pd_router import render_sglang_worker_urls
-
-        lists["{{worker_urls}}"] = render_sglang_worker_urls(peers)[1:]
+        lists["{{worker_urls}}"] = _native_sglang_peer_args(peers)[1:]
 
     for role in ("prefill", "decode"):
         spec = getattr(router.peers, role) or {}
@@ -677,6 +688,60 @@ def managed_router_health_path(model, role_name: Optional[str]) -> Optional[str]
         return None
     router = _managed_router(model, role_name)
     return router.health_path if router is not None else None
+
+
+def _log_unresolved_router_version(model, mode_name: str, router) -> None:
+    """Warn once at router launch when version-based selection fell back."""
+    if getattr(model, "_frozen_pd_mode", None) is not None or router is None:
+        return
+    from gpustack.schemas.models import find_role
+    from gpustack.schemas.pd_modes import (
+        _normalize_router_version,
+        pd_model_backend_selection,
+    )
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.utils.version import version_in_range
+
+    base_mode = get_pd_mode(mode_name)
+    if base_mode is None or not base_mode.router_variants:
+        return
+    version, _ = pd_model_backend_selection(model)
+    entrypoint = shlex.join(router.entrypoint or [])
+    if version:
+        normalized = _normalize_router_version(version)
+        if any(
+            version_in_range(normalized, variant.backend_versions) is None
+            for variant in base_mode.router_variants
+        ):
+            logger.warning(
+                "Could not parse backend version %r for PD mode '%s'; "
+                "defaulting managed router launch to '%s'. Pin a numeric "
+                "backend_version, runner image_name, or explicit router "
+                "run_command if this image expects another router.",
+                version,
+                mode_name,
+                entrypoint,
+            )
+        return
+    router_role = find_role(model, "router")
+    inherited_model = (
+        None
+        if router_role and (getattr(router_role, "backend", None) or "").strip()
+        else model
+    )
+    opaque_image = (getattr(router_role, "image_name", None) or "").strip() or (
+        getattr(inherited_model, "image_name", None) or ""
+    ).strip()
+    if opaque_image:
+        logger.warning(
+            "Could not derive SGLang version from custom image %r for PD mode "
+            "'%s'; defaulting managed router launch to '%s'. Pin a versioned "
+            "runner tag or explicit router run_command if this image expects "
+            "another router.",
+            opaque_image,
+            mode_name,
+            entrypoint,
+        )
 
 
 def apply_managed_router(
@@ -790,6 +855,7 @@ def apply_managed_router(
             )
         )
     else:
+        _log_unresolved_router_version(model, mode_name, mode.router)
         plan = render_router(
             mode,
             variables,

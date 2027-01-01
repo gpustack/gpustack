@@ -14,6 +14,7 @@ def _model(mode='sglang-mooncake', attention=True):
         'sg',
         huggingface_repo_id='org/model',
         backend='SGLang',
+        backend_version='0.5.23',
         disaggregation=DisaggregationSpec(mode=mode),
         backend_parameters=['--tp=2']
         + (['--dp=2', '--enable-dp-attention'] if attention else []),
@@ -51,6 +52,30 @@ def test_catalog_ports_are_combined_outside_native_sglang_layout(
         assert len(source.call_args.args) == 1
         assert source.call_args.kwargs == {}
         assert combined == native[:-1] + catalog + native[-1:]
+
+
+@pytest.mark.parametrize('mode', ['sglang-mooncake', 'sglang-nixl'])
+@pytest.mark.parametrize(
+    'version,image,prometheus',
+    [
+        ('1.0.0', None, False),
+        (None, None, False),
+        (None, 'mirror/runner:cuda13.0-sglang1.0.0', False),
+        ('0.5.23', None, True),
+        (None, 'mirror/runner:cuda12.8-sglang0.5.23', True),
+    ],
+)
+def test_planless_sglang_router_only_reserves_prometheus_for_legacy(
+    mode, version, image, prometheus
+):
+    model = _model(mode, attention=False)
+    model.backend_version = version
+    model.image_name = image
+
+    requests = model_port_requests(model, 'router', [0], backend_family='SGLang')
+
+    metrics_band = [request for request in requests if request[0] == 'prometheus']
+    assert metrics_band == ([('prometheus', 1, None)] if prometheus else [])
 
 
 def test_catalog_band_sorting_is_owned_by_common_composition():

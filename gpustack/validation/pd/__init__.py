@@ -60,7 +60,7 @@ async def validate_pd_config(
     from gpustack.validation.pd.common import effective_model_spec
     from gpustack.utils.pd_router_launch import resolve_router_launch
     from gpustack.schemas.models import find_role
-    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import pd_mode_for_model
     from gpustack.schemas.pd_modes import PDRouterProtocolEnum
 
     effective = effective_model_spec(model_in, stored)
@@ -83,7 +83,7 @@ async def validate_pd_config(
         backend_families=backend_families,
     )
     if effective.disaggregation and find_role(effective, 'router'):
-        mode = get_pd_mode(effective.disaggregation.mode.value)
+        mode = pd_mode_for_model(effective)
         has_default = bool(
             mode
             and mode.router

@@ -210,8 +210,10 @@ def test_managed_sglang_router_request_logging(
     create_custom_workload, options, json_logs
 ):
     image = "gpustack/runner:cuda13.0-sglang0.5.22"
+    mode = get_pd_mode("sglang-mooncake")
+    mode = mode.model_copy(update={"router": mode.router_for_version("0.5.22")})
     plan = render_router(
-        get_pd_mode("sglang-mooncake"),
+        mode,
         {
             "worker_ip": "10.0.0.1",
             "port": 40006,

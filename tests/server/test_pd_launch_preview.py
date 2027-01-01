@@ -660,6 +660,44 @@ def test_sglang_pd_launch_preview_for_gateway_and_native_router():
     assert "--port" not in sgl_router
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pytest.param([], id="default"),
+        pytest.param(["--tokenizer-path=/models/tokenizer.json"], id="equals"),
+        pytest.param(["--tokenizer-path", "/models/tokenizer.json"], id="split"),
+    ],
+)
+def test_native_sglang_router_launch_preview_respects_explicit_tokenizer(parameters):
+    draft = ModelSpecBase(
+        name="sglang-nixl-tokenizer",
+        source="local_path",
+        local_path="/models/sglang",
+        backend="SGLang",
+        backend_version="1.0.0",
+        disaggregation={"mode": "sglang-nixl", "topology": "pd"},
+        roles=[
+            {"name": "prefill"},
+            {"name": "decode"},
+            {
+                "name": "router",
+                "backend": "sgl-router",
+                "backend_parameters": parameters,
+            },
+        ],
+    )
+    result = resolve_pd_deployment(
+        draft, {"nvidia"}, {}, {"SGLang": [_sglang_runner("1.0.0")]}
+    )
+    assert result.status == "satisfied", result.reasons
+    _assert_no_templates(result.plan)
+    router = result.plan.roles["router"]
+    assert "--no-tokenizer" in router.required_args
+    assert ("--no-tokenizer" in router.launch_preview) is not bool(parameters)
+    if parameters:
+        assert router.launch_preview[-len(parameters) :] == parameters
+
+
 def test_custom_jinja_run_command_launch_preview_strips_templates():
     draft = ModelSpecBase(
         name="custom-pd",

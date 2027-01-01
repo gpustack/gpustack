@@ -149,6 +149,20 @@ def test_a_role_declaring_nothing_inherits_everything():
     assert router.image_name == "model/image"
 
 
+@pytest.mark.parametrize("backend", [None, "SGLang"])
+def test_blank_role_version_and_image_are_unset(backend):
+    role = RoleSpec(name="router", backend=backend, backend_version="", image_name="  ")
+    model = _model(roles=[role])
+    assert role.backend_version is None
+    assert role.image_name is None
+
+    role.backend_version = " "
+    role.image_name = ""
+    projected = role_effective_model(model, "router")
+    assert projected.backend_version == (None if backend else model.backend_version)
+    assert projected.image_name == (None if backend else model.image_name)
+
+
 @pytest.mark.parametrize(
     "mode,role_env,expected",
     [

@@ -1,9 +1,18 @@
 from importlib.resources import files
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from gpustack.schemas.models import BackendEnum, PDModeEnum
+from gpustack.schemas.models import (
+    BackendEnum,
+    DisaggregationSpec,
+    Model,
+    PDModeEnum,
+    RoleSpec,
+    SourceEnum,
+    role_effective_model,
+)
 from gpustack.schemas.pd_modes import (
     PDInjectTargetEnum,
     PDKVLeaseTargetEnum,
@@ -16,6 +25,8 @@ from gpustack.schemas.pd_modes import (
     PDRouter,
     PDRouterProtocolEnum,
     PDTensorParallelPairingEnum,
+    pd_model_backend_selection,
+    pd_model_backend_version,
 )
 from gpustack.server.pd.mode_catalog import (
     PDModeCatalogError,
@@ -28,6 +39,7 @@ from gpustack.server.pd.mode_catalog import (
     load_pd_mode_catalog,
     load_pd_modes,
     parse_pd_mode_catalog,
+    pd_mode_for_model,
     search_pd_recipes,
 )
 
@@ -642,7 +654,7 @@ def test_router_capabilities_default_to_absent():
 def test_router_peer_styles_and_prometheus_band():
     nixl = get_pd_mode(PDModeEnum.VLLM_NIXL.value)
     ascend = get_pd_mode(PDModeEnum.VLLM_ASCEND_MOONCAKE.value)
-    sglang = get_pd_mode(PDModeEnum.SGLANG_MOONCAKE.value)
+    sglang = get_pd_mode(PDModeEnum.SGLANG_MOONCAKE.value).router_for_version("0.5.23")
     custom = get_pd_mode(PDModeEnum.CUSTOM.value)
 
     assert nixl.router.peers.style == PDPeerStyleEnum.REPEATED_FLAG
@@ -694,8 +706,8 @@ def test_router_peer_styles_and_prometheus_band():
     # value. `peer.ports.` and not `ports.`: the latter is the deployment scope
     # and means the router's own band of that name, so it renders verbatim into
     # the address and a two-prefill group cannot be expressed correctly.
-    assert "{{peer.ports.bootstrap}}" in sglang.router.peers.prefill["value"]
-    assert "{{ports.bootstrap}}" not in sglang.router.peers.prefill["value"]
+    assert "{{peer.ports.bootstrap}}" in sglang.peers.prefill["value"]
+    assert "{{ports.bootstrap}}" not in sglang.peers.prefill["value"]
 
     # custom supplies nothing: image, command and ports are the user's.
     assert custom.router.protocol == PDRouterProtocolEnum.USER_PROVIDED
@@ -1136,11 +1148,12 @@ def test_the_sglang_recipes_declare_membership_without_a_flag_to_launch():
     restart the router does not need.
     """
     for name in (PDModeEnum.SGLANG_MOONCAKE.value, PDModeEnum.SGLANG_NIXL.value):
-        mode = next(m for m in load_pd_modes() if m.name == name)
-        api = mode.router.membership_api
+        mode = get_pd_mode(name)
+        router = mode.router_for_version("0.5.23")
+        api = router.membership_api
         assert api.available is True, name
         assert api.requires_args == [], name
-        assert mode.router.membership_api_usable is True, name
+        assert router.membership_api_usable is True, name
         # `{id}`, not `{url}`: from v0.5.7 a member's id is a UUID the registry
         # mints, and the address form answers 400. The id comes off the probe
         # because nothing on this side can construct it.
@@ -1159,10 +1172,10 @@ def test_membership_api_round_trips_through_serialization():
     survive the dump is a field the UI never sees."""
     for mode in load_pd_modes():
         dumped = mode.model_dump(mode="json")
-        assert "membership_api" in dumped["router"]
-        assert PDMode.model_validate(dumped).router.membership_api == (
-            mode.router.membership_api
-        )
+        reloaded = PDMode.model_validate(dumped)
+        assert {
+            scope: router.membership_api for scope, router in reloaded.all_routers()
+        } == {scope: router.membership_api for scope, router in mode.all_routers()}
 
 
 def test_every_shipped_router_classifies_its_invocation():
@@ -1227,7 +1240,7 @@ def test_a_membership_body_may_only_name_a_band_the_mode_allocates():
         m for m in load_pd_modes() if m.name == PDModeEnum.SGLANG_MOONCAKE.value
     )
     dumped = shipped.model_dump(mode="json")
-    dumped["router"]["membership_api"]["body"][
+    dumped["router_variants"][0]["router"]["membership_api"]["body"][
         "bootstrap_port"
     ] = "{{peer.ports.bootstrp}}"
 
@@ -1290,6 +1303,62 @@ def test_declaring_the_control_plane_where_no_net_device_is_injected_fails():
 
     with pytest.raises(PDModeCatalogError, match="changes nothing"):
         parse_pd_mode_catalog(document)
+
+
+def test_control_plane_accepts_net_device_in_any_router_variant_and_names_mode_only():
+    mode_name = PDModeEnum.VLLM_MOONCAKE.value
+    base_router = {
+        "membership_update": "restart",
+        "protocol": "same_dispatch",
+        "image": "{{runner_image}}",
+        "entrypoint": ["sgl-router"],
+        "connection_args": ["--host", "{{worker_ip}}", "--port", "{{port}}"],
+        "peers": {"style": "sglang_worker_urls"},
+        "health_path": "/readyz",
+    }
+    variant_with_nic = {
+        "backend_versions": "<1.0.0",
+        "router": {
+            **base_router,
+            "connection_args": [
+                "--host",
+                "{{worker_ip}}",
+                "--port",
+                "{{port}}",
+                "--nic",
+                "{{net_device}}",
+            ],
+        },
+    }
+    document = _document(
+        [
+            {
+                "name": mode_name,
+                "transport": "Mooncake",
+                "backends": list(_SHIPPED_BACKENDS[mode_name]),
+                "gpu_filters": {"vendor": "nvidia"},
+                "net_device_plane": "control",
+                "router": base_router,
+                "router_variants": [variant_with_nic],
+            }
+        ]
+    )
+    catalog = parse_pd_mode_catalog(document)
+    assert catalog.mode(mode_name).net_device_plane == PDNetDevicePlaneEnum.CONTROL
+
+    routerless = _document(
+        [
+            {
+                "name": mode_name,
+                "backends": list(_SHIPPED_BACKENDS[mode_name]),
+                "net_device_plane": "control",
+            }
+        ]
+    )
+    with pytest.raises(
+        PDModeCatalogError, match=f"'{mode_name}' declares net_device_plane"
+    ):
+        parse_pd_mode_catalog(routerless)
 
 
 def test_the_plane_round_trips_through_serialization():
@@ -1478,14 +1547,346 @@ def test_nvidia_mooncake_metrics_follow_the_sender_and_keep_ascend_capabilities_
     [
         ("vllm-nixl", "dynamic"),
         ("vllm-mooncake", "restart"),
-        ("sglang-mooncake", "dynamic"),
-        ("sglang-nixl", "dynamic"),
+        ("sglang-mooncake", "restart"),
+        ("sglang-nixl", "restart"),
         ("vllm-ascend-mooncake", "dynamic"),
         ("custom", "manual"),
     ],
 )
 def test_catalog_declares_membership_update_policy(name, policy):
     assert get_pd_mode(name).router.membership_update == policy
+
+
+_SGLANG_MODES = [PDModeEnum.SGLANG_MOONCAKE, PDModeEnum.SGLANG_NIXL]
+_LEGACY_RUNNER = "gpustack/runner:cuda12.8-sglang0.5.23"
+_NATIVE_RUNNER = "gpustack/runner:cuda13.0-sglang1.0.0"
+_OPAQUE_RUNNER = "registry.example.com/custom-sglang:latest"
+_DIGEST = "@sha256:" + "a" * 64
+
+
+def _sglang_model(name, **overrides):
+    return Model(
+        name="sglang-disaggregated",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        owner_principal_id=1,
+        backend=BackendEnum.SGLANG.value,
+        disaggregation=DisaggregationSpec(mode=name),
+        **overrides,
+    )
+
+
+def _assert_sglang_router(router, legacy):
+    if legacy:
+        assert router.entrypoint == ["python3", "-m", "sglang_router.launch_router"]
+        assert router.membership_update == "dynamic"
+        assert router.membership_api_usable
+        assert router.membership_api.probe == "GET /workers"
+        assert router.health_path == "/health"
+        assert router.port_names == ["prometheus"]
+        assert router.peers.style == PDPeerStyleEnum.REPEATED_FLAG
+    else:
+        assert router.entrypoint == ["sgl-router"]
+        assert {
+            "--model-id",
+            "--no-tokenizer",
+            "--host",
+            "--port",
+        } <= set(router.connection_args)
+        assert router.membership_update == "restart"
+        assert not router.membership_api.available
+        assert router.health_path == "/readyz"
+        assert router.port_names == []
+        assert router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+@pytest.mark.parametrize(
+    "overrides,version,legacy",
+    [
+        pytest.param({}, None, False, id="auto"),
+        pytest.param({"backend_version": "1.0.0"}, "1.0.0", False, id="1.0"),
+        pytest.param({"backend_version": "0.5.23"}, "0.5.23", True, id="0.5"),
+        pytest.param(
+            {"backend_version": "1.0.0rc1"}, "1.0.0rc1", False, id="native-rc"
+        ),
+        pytest.param(
+            {"backend_version": "1.0.0-rc1"}, "1.0.0-rc1", False, id="native-rc-alias"
+        ),
+        pytest.param(
+            {"backend_version": "1.0.0.dev0"}, "1.0.0.dev0", False, id="native-dev"
+        ),
+        pytest.param(
+            {"backend_version": "0.5.23rc1"}, "0.5.23rc1", True, id="legacy-rc"
+        ),
+        pytest.param(
+            {"backend_version": "0.5.23-patched-custom"},
+            "0.5.23-patched-custom",
+            True,
+            id="patched-version",
+        ),
+        pytest.param(
+            {"backend_version": "0.5.23", "image_name": _NATIVE_RUNNER},
+            "1.0.0",
+            False,
+            id="image-over-version",
+        ),
+        pytest.param(
+            {"image_name": _NATIVE_RUNNER + _DIGEST}, "1.0.0", False, id="1.0-digest"
+        ),
+        pytest.param(
+            {"image_name": _LEGACY_RUNNER + _DIGEST}, "0.5.23", True, id="0.5-digest"
+        ),
+        pytest.param(
+            {"image_name": "registry.example.com:5000/mirror/" + _LEGACY_RUNNER},
+            "0.5.23",
+            True,
+            id="mirrored-runner",
+        ),
+        pytest.param(
+            {"image_name": _OPAQUE_RUNNER},
+            None,
+            False,
+            id="opaque-image",
+        ),
+        pytest.param(
+            {
+                "image_name": _OPAQUE_RUNNER,
+                "roles": [RoleSpec(name="prefill", backend_version="0.5.23")],
+            },
+            None,
+            False,
+            id="opaque-image-over-engine-version",
+        ),
+        pytest.param(
+            {
+                "image_name": _OPAQUE_RUNNER,
+                "roles": [RoleSpec(name="prefill", image_name=_LEGACY_RUNNER)],
+            },
+            None,
+            False,
+            id="opaque-image-over-engine-image",
+        ),
+        pytest.param(
+            {"image_name": "gpustack/runner:cuda13.0-vllm0.11.0"},
+            None,
+            False,
+            id="other-service-image",
+        ),
+        pytest.param(
+            {
+                "image_name": _LEGACY_RUNNER,
+                "roles": [RoleSpec(name="router", image_name=_OPAQUE_RUNNER)],
+            },
+            None,
+            False,
+            id="opaque-router-overrides-model-image",
+        ),
+        pytest.param(
+            {
+                "image_name": _LEGACY_RUNNER,
+                "roles": [RoleSpec(name="router", image_name=_NATIVE_RUNNER)],
+            },
+            "1.0.0",
+            False,
+            id="router-image-over-model-image",
+        ),
+        pytest.param(
+            {
+                "backend_version": "0.5.23",
+                "roles": [RoleSpec(name="router", backend_version="1.0.0")],
+            },
+            "1.0.0",
+            False,
+            id="router-version-over-model-version",
+        ),
+        pytest.param(
+            {
+                "roles": [
+                    RoleSpec(name="decode", backend_version="1.0.0"),
+                    RoleSpec(name="prefill", backend_version="0.5.23"),
+                ]
+            },
+            "0.5.23",
+            True,
+            id="prefill-version-over-decode-version",
+        ),
+        pytest.param(
+            {
+                "roles": [
+                    RoleSpec(name="prefill", backend_version="1.0.0"),
+                    RoleSpec(name="decode", image_name=_LEGACY_RUNNER),
+                ]
+            },
+            "0.5.23",
+            True,
+            id="engine-image-over-engine-version",
+        ),
+        pytest.param(
+            {
+                "backend_version": "1.0.0",
+                "roles": [RoleSpec(name="prefill", image_name=_LEGACY_RUNNER)],
+            },
+            "1.0.0",
+            False,
+            id="model-version-over-engine-image",
+        ),
+    ],
+)
+def test_sglang_planless_router_selection(mode_name, overrides, version, legacy):
+    model = _sglang_model(mode_name, **overrides)
+    mode = get_pd_mode(mode_name.value)
+    router = pd_mode_for_model(model).router
+    assert pd_model_backend_version(model) == version
+    assert router is mode.router_for_model(model)
+    assert router is mode.router_for_version(version)
+    _assert_sglang_router(router, legacy=legacy)
+    assert mode.router.entrypoint == ["sgl-router"]
+
+
+@pytest.mark.parametrize(
+    "version,legacy", [("0.5.23", True), ("1.0.0", False), (None, False)]
+)
+def test_sglang_planless_router_selection_with_disaggregation_dict(version, legacy):
+    model = SimpleNamespace(
+        disaggregation={"mode": "sglang-nixl"}, backend_version=version
+    )
+
+    _assert_sglang_router(pd_mode_for_model(model).router, legacy=legacy)
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+@pytest.mark.parametrize(
+    "model_fields,router_version,prefill_version,version",
+    [
+        ({"image_name": _LEGACY_RUNNER}, "1.0.0", None, "1.0.0"),
+        ({"image_name": _NATIVE_RUNNER}, "0.5.23", None, "0.5.23"),
+        ({"backend_version": "0.5.23"}, None, None, None),
+        ({"image_name": _LEGACY_RUNNER}, None, "1.0.0", "1.0.0"),
+    ],
+)
+def test_sglang_independent_router_version_selection(
+    mode_name, model_fields, router_version, prefill_version, version
+):
+    from gpustack.validation.pd.roles import validate_roles
+
+    model = _sglang_model(
+        mode_name,
+        **model_fields,
+        roles=[
+            RoleSpec(name="prefill", backend_version=prefill_version),
+            RoleSpec(name="decode"),
+            RoleSpec(
+                name="router",
+                backend=BackendEnum.SGLANG.value,
+                backend_version=router_version,
+            ),
+        ],
+    )
+    validate_roles(model)
+
+    projected = role_effective_model(model, "router")
+    assert projected.image_name is None
+    assert projected.backend_version == router_version
+    assert pd_model_backend_selection(model) == (version, None)
+    assert pd_model_backend_selection(projected) == (version, None)
+    _assert_sglang_router(pd_mode_for_model(model).router, legacy=version == "0.5.23")
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+@pytest.mark.parametrize("role_name", ["router", "prefill"])
+def test_sglang_router_selection_preserves_deployment_version_after_role_projection(
+    mode_name, role_name
+):
+    model = _sglang_model(
+        mode_name,
+        backend_version="0.5.23",
+        roles=[
+            RoleSpec(name="router"),
+            RoleSpec(name="prefill", backend_version="1.0.0"),
+        ],
+    )
+
+    projected = role_effective_model(model, role_name)
+
+    assert pd_model_backend_selection(projected) == ("0.5.23", None)
+    assert pd_mode_for_model(projected).router is pd_mode_for_model(model).router
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+def test_sglang_router_selection_returns_the_engine_role_image_source(mode_name):
+    model = _sglang_model(
+        mode_name,
+        roles=[RoleSpec(name="prefill", image_name=_LEGACY_RUNNER + _DIGEST)],
+    )
+    assert pd_model_backend_selection(model) == ("0.5.23", _LEGACY_RUNNER + _DIGEST)
+
+
+@pytest.mark.parametrize("mode_name", _SGLANG_MODES)
+@pytest.mark.parametrize("topology", ["pd", "epd"])
+@pytest.mark.parametrize("recipe_router", ["SGLang Model Gateway", "sgl-router"])
+def test_sglang_recipe_pins_its_router(mode_name, topology, recipe_router):
+    catalog = load_pd_mode_catalog()
+    spec = next(
+        recipe.mode_spec
+        for recipe in catalog.recipes[mode_name.value]
+        if recipe.topology == topology and recipe.router == recipe_router
+    )
+    legacy = recipe_router == "SGLang Model Gateway"
+    model = _sglang_model(mode_name, backend_version="1.0.0" if legacy else "0.5.23")
+
+    model._frozen_pd_mode = spec
+
+    _assert_sglang_router(spec.router, legacy=legacy)
+    assert spec.router_variants == []
+    assert "router_variants" not in spec.model_dump(mode="json")
+    assert ("encoder" in spec.roles) == (topology == "epd")
+    assert pd_mode_for_model(model) is spec
+
+
+@pytest.mark.parametrize(
+    "range_spec",
+    ["", " ", "invalid", ">=0.5.0,<bad", "<1.0.0,"],
+)
+def test_sglang_router_variants_reject_invalid_ranges(range_spec):
+    mode = get_pd_mode(PDModeEnum.SGLANG_MOONCAKE.value).model_dump()
+    mode["router_variants"][0]["backend_versions"] = range_spec
+    with pytest.raises(ValueError, match="invalid backend_versions range"):
+        PDMode.model_validate(mode)
+
+
+@pytest.mark.parametrize(
+    "mutation,error",
+    [
+        ("drift", "differ in router_variants"),
+        ("metric", r"router_variants\[0\].*kv_expired_metric"),
+        ("invocation", r"router_variants\[0\].*no entrypoint"),
+        ("port", "references a port band nothing in this mode allocates"),
+        ("ambiguous_recipe", "requires an explicit router_spec"),
+    ],
+)
+def test_sglang_router_variants_are_validated_by_catalog(mutation, error):
+    document = yaml.safe_load(
+        files("gpustack.assets").joinpath("pd-modes.yaml").read_text(encoding="utf-8")
+    )
+    mooncake = next(m for m in document["modes"] if m["name"] == "sglang-mooncake")
+    variant = mooncake["router_variants"][0]
+    if mutation == "drift":
+        variant["backend_versions"] = "<0.6.0"
+    elif mutation == "metric":
+        variant["router"]["capabilities"]["kv_expired_metric"] = True
+    elif mutation == "invocation":
+        variant["router"]["command"] = variant["router"].pop("entrypoint")
+        variant["router"].pop("connection_args")
+        variant["router"].pop("tunable_args")
+        variant["router"].pop("ports")
+    elif mutation == "port":
+        mooncake["router"]["connection_args"].append("{{ports.prometheus}}")
+    elif mutation == "ambiguous_recipe":
+        mooncake["recipes"][0].pop("router_spec")
+
+    with pytest.raises(PDModeCatalogError, match=error):
+        parse_pd_mode_catalog(document)
 
 
 def test_dynamic_membership_requires_a_launched_api():

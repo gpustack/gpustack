@@ -39,7 +39,7 @@ def test_sglang_epd_uses_its_own_encoder_and_preserves_pd_transport(mode):
     )
     assert '--language-only' in spec.roles['prefill'].args
     assert '{{ports.encoder_bootstrap}}' in spec.roles['prefill'].args
-    assert spec.router == original.router
+    assert spec.router == original.router_for_version('0.5.23')
 
     deployment = ModelCreate(
         name='vision',

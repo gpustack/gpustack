@@ -24,6 +24,7 @@ from pydantic import (
     Field as PydanticField,
     PositiveInt,
     PrivateAttr,
+    ValidationInfo,
     field_serializer,
     field_validator,
     model_validator,
@@ -83,7 +84,11 @@ from gpustack.schemas.common import (
     pydantic_column_type,
     str_enum_column_type,
 )
-from gpustack.schemas.pd_modes import PDMode, PDRouterMembershipUpdateEnum
+from gpustack.schemas.pd_modes import (
+    PDMode,
+    PDRouterMembershipUpdateEnum,
+    pd_model_backend_selection,
+)
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.links import (
     ModelInstanceDraftModelFileLink,
@@ -805,6 +810,13 @@ class RoleDefaultSuppressions(BaseModel):
     env: List[str] = Field(default_factory=list)
 
 
+def _normalize_role_launch_override(role_name: Optional[str], value: Any) -> Any:
+    # KV Conductor validates its launch fields as part of the Motor contract.
+    if role_name != RoleNameEnum.KV_CONDUCTOR and isinstance(value, str):
+        return value if value.strip() else None
+    return value
+
+
 class RoleSpec(BaseModel):
     """One role of a multi-role deployment.
 
@@ -839,6 +851,12 @@ class RoleSpec(BaseModel):
     backend_version: Optional[str] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = None
+
+    @field_validator("backend_version", "image_name", mode="before")
+    @classmethod
+    def normalize_launch_override(cls, value: Any, info: ValidationInfo) -> Any:
+        """Treat blank version and image inputs as unset."""
+        return _normalize_role_launch_override(info.data.get("name"), value)
 
     @field_validator("run_command", mode="before")
     @classmethod
@@ -2121,6 +2139,10 @@ class RoleEffectiveModel(ModelBase):
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
 
     _rendered_router_parameters: Optional[List[str]] = PrivateAttr(default=None)
+    # Router selection uses deployment inputs even in per-role launch views.
+    _pd_router_backend_selection: Optional[Tuple[Optional[str], Optional[str]]] = (
+        PrivateAttr(default=None)
+    )
 
     id: Optional[int] = None
     # PD metadata reads can honor the deployment opt-out after replacing env.
@@ -2400,7 +2422,7 @@ def role_effective_model(model, role_name: Optional[str]):
             setattr(projected, name, getattr(model, name))
     # A bound Runner is pinned in image_name just like a user image. Only
     # the current role can establish its provenance, even if peers use the same tag.
-    if role.image_name:
+    if _normalize_role_launch_override(role.name, role.image_name):
         runner = projected._frozen_pd_runner_roles.get(role.name)
         projected._frozen_pd_runner_image = runner.pull_reference if runner else None
     if projected.disaggregation is not None:
@@ -2410,12 +2432,19 @@ def role_effective_model(model, role_name: Optional[str]):
             if deployment_flag is None
             else deployment_flag
         )
+        if projected._frozen_pd_mode is None and projected.disaggregation.mode in (
+            PDModeEnum.SGLANG_MOONCAKE,
+            PDModeEnum.SGLANG_NIXL,
+        ):
+            projected._pd_router_backend_selection = pd_model_backend_selection(model)
     for field in _ROLE_OVERRIDE_FIELDS:
         value = (
             role_effective_env(role, projected.env)
             if field == "env"
             else getattr(role, field, None)
         )
+        if field in ("backend_version", "image_name"):
+            value = _normalize_role_launch_override(role.name, value)
         independent_backend = role.backend is not None and field in ROLE_BACKEND_FIELDS
         if value is None and not independent_backend:
             continue

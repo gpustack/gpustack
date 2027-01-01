@@ -218,6 +218,32 @@ def _uses_builtin_nixl_device(model, instance) -> bool:
     ) in ("prefill", "decode")
 
 
+def _pd_runner_image_spec(model, role: Optional[str]):
+    spec = role_effective_model(model, role) if role else model
+    if (
+        role != RoleNameEnum.ROUTER
+        or not spec.disaggregation
+        or getattr(model, "_frozen_pd_mode", None) is not None
+        or spec.image_name
+        or (spec.backend_version or "").strip()
+    ):
+        return spec
+
+    from gpustack.schemas.pd_modes import pd_model_backend_selection
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    mode = get_pd_mode(spec.disaggregation.mode.value)
+    if mode and mode.router_variants:
+        # Resolve the runner against the same version/image that selected
+        # its command, including a fallback supplied by an engine role.
+        version, image = pd_model_backend_selection(model)
+        if version is not None:
+            return spec.model_copy(
+                update={"backend_version": version, "image_name": image}
+            )
+    return spec
+
+
 def _normalize_param_format(
     tokens: List[str], target: ParameterFormatEnum
 ) -> List[str]:
@@ -964,6 +990,7 @@ class InferenceServer(ABC):
         if one is running beside it.
         """
         from gpustack.worker.pd_router import (
+            RouterPeersUnavailable,
             apply_managed_router,
             group_peer_addresses,
             is_managed_router,
@@ -1016,16 +1043,23 @@ class InferenceServer(ABC):
             mode and mode.router and mode.router.sglang_kv_events
         )
         if (
-            mode
+            not declared_command
+            and mode
             and mode.router
             and mode.router.peers
             and mode.router.peers.style == PDPeerStyleEnum.SGLANG_WORKER_URLS
         ):
-            from gpustack.worker.sglang_pd_router import validate_sglang_peer_readiness
-
-            validate_sglang_peer_readiness(
-                peers, require_kv_events=requires_sglang_events
+            from gpustack.worker.sglang_pd_router import (
+                SGLangPeerNotReady,
+                validate_sglang_peer_readiness,
             )
+
+            try:
+                validate_sglang_peer_readiness(
+                    peers, require_kv_events=requires_sglang_events
+                )
+            except SGLangPeerNotReady as exc:
+                raise RouterPeersUnavailable(str(exc)) from exc
         from gpustack.schemas.models import find_role
         from gpustack.validation.pd.effective import overridden_parameters
 
@@ -1204,8 +1238,7 @@ class InferenceServer(ABC):
             # an inherited role continues to use the deployment's selection.
             spec = self._model_spec or self._model
             instance = getattr(self, "_model_instance", None)
-            if role := getattr(instance, "role", None):
-                spec = role_effective_model(spec, role)
+            spec = _pd_runner_image_spec(spec, getattr(instance, "role", None))
             runner_image, _ = self._resolve_image(
                 backend=get_backend(spec),
                 spec=spec,

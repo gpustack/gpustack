@@ -1,13 +1,16 @@
+import logging
 import re
 from enum import Enum
-from typing import Any, Dict, Iterator, List, Literal, Optional, Union
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.version import InvalidVersion
+from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.motor_artifacts import MotorRecipeImage
+
+logger = logging.getLogger(__name__)
 
 _PLACEHOLDER = re.compile(
     r"^\{\{[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\}\}$"
@@ -955,6 +958,116 @@ class PDRouter(BaseModel):
         return [port.name for port in self.ports]
 
 
+class PDRouterVariant(BaseModel):
+    """Version-scoped router override for a PD mode."""
+
+    backend_versions: str
+    router: PDRouter
+
+    @field_validator("backend_versions")
+    @classmethod
+    def check_backend_versions(cls, value: str) -> str:
+        from gpustack.utils.version import version_range_relation
+
+        if version_range_relation("0", value) is None:
+            raise ValueError(f"invalid backend_versions range {value!r}")
+        return value
+
+
+_LEADING_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)+)")
+
+
+def _normalize_router_version(version_str: str) -> str:
+    """Match prereleases and custom version keys by their base release."""
+    value = version_str.strip()
+    if value.lower().endswith("-custom"):
+        value = value[:-7]
+    try:
+        return Version(value).base_version
+    except InvalidVersion:
+        match = _LEADING_VERSION_RE.match(value)
+        return match.group(1) if match else value
+
+
+def _runner_image_version(image: str) -> Optional[str]:
+    """Extract the SGLang version from a stock or mirrored runner tag."""
+    from gpustack_runner import DockerImage, parse_image
+
+    image_ref = image.split("@", 1)[0]
+    try:
+        parsed = DockerImage.from_string(image_ref)
+        if parsed is None:
+            parts = parse_image(image_ref)
+            if parts and parts[2] == "runner" and parts[3]:
+                parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
+    except ValueError:
+        return None
+    if parsed is not None and parsed.service == "sglang" and parsed.service_version:
+        return str(parsed.service_version)
+    return None
+
+
+def _non_empty_str(value: Any) -> Optional[str]:
+    return (str(value).strip() or None) if value is not None else None
+
+
+def _first_pd_image_version(*objects: Any) -> Tuple[Optional[str], Optional[str]]:
+    for obj in objects:
+        image = _non_empty_str(getattr(obj, "image_name", None))
+        if image and (version := _runner_image_version(image)):
+            return version, image
+    return None, None
+
+
+def _first_pd_declared_version(*objects: Any) -> Optional[str]:
+    for obj in objects:
+        if version := _non_empty_str(getattr(obj, "backend_version", None)):
+            return version
+    return None
+
+
+def pd_model_backend_selection(model: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Return the router's SGLang version and the image it came from, if any.
+
+    An independent router backend owns its image and version. An inheriting
+    router can also use model-level launch settings. Engine role settings
+    provide a fallback when the router has neither an image nor a version.
+    """
+    selection = getattr(model, "_pd_router_backend_selection", None)
+    if selection is not None:
+        return selection
+    roles = {
+        getattr(role, "name", None): role
+        for role in getattr(model, "roles", None) or []
+    }
+    router = roles.get("router")
+    inherited_model = (
+        None if _non_empty_str(getattr(router, "backend", None)) else model
+    )
+    image = _non_empty_str(getattr(router, "image_name", None)) or _non_empty_str(
+        getattr(inherited_model, "image_name", None)
+    )
+    if image and (version := _runner_image_version(image)):
+        return version, image
+    if version := _first_pd_declared_version(router, inherited_model):
+        return version, None
+    if image:
+        return None, None
+
+    engines = (roles.get("prefill"), roles.get("decode"))
+    version, engine_image = _first_pd_image_version(*engines)
+    if version is not None:
+        return version, engine_image
+    return _first_pd_declared_version(*engines), None
+
+
+def pd_model_backend_version(
+    model: Any, backend_version: Optional[str] = None
+) -> Optional[str]:
+    """Resolve the engine version used to select a PD mode's router variant."""
+    return _non_empty_str(backend_version) or pd_model_backend_selection(model)[0]
+
+
 class PDTensorParallelPairingEnum(str, Enum):
     """Deprecated tensor-parallel policy values retained for PD mode API compatibility."""
 
@@ -1105,6 +1218,10 @@ class PDMode(BaseModel):
     """Required when variants are declared, for unreadable model KV layouts."""
 
     router: Optional[PDRouter] = None
+    router_variants: List[PDRouterVariant] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    """Version-scoped alternatives for deployments without a resolved recipe."""
 
     kv_lease: Optional[PDKVLease] = None
     """Resolved by the loader from the catalog's per-connector registry.
@@ -1131,6 +1248,46 @@ class PDMode(BaseModel):
 
     def role(self, name: str) -> Optional[PDModeRole]:
         return self.roles.get(name)
+
+    def router_for_version(
+        self, backend_version: Optional[str] = None
+    ) -> Optional[PDRouter]:
+        """Return the first router variant matching the backend version."""
+        if backend_version and self.router_variants:
+            from gpustack.utils.version import version_in_range
+
+            normalized = _normalize_router_version(backend_version)
+            for variant in self.router_variants:
+                matched = version_in_range(normalized, variant.backend_versions)
+                if matched is True:
+                    return variant.router
+                if matched is None:
+                    logger.debug(
+                        "Could not parse PD backend version %r (normalized %r) "
+                        "against router variant range %r for mode '%s'; "
+                        "falling back to default router",
+                        backend_version,
+                        normalized,
+                        variant.backend_versions,
+                        self.name,
+                    )
+                    break
+        return self.router
+
+    def router_for_model(
+        self, model: Any, backend_version: Optional[str] = None
+    ) -> Optional[PDRouter]:
+        """Return the router configuration for a model deployment."""
+        if not self.router_variants:
+            return self.router
+        return self.router_for_version(pd_model_backend_version(model, backend_version))
+
+    def all_routers(self) -> Iterator[Tuple[str, PDRouter]]:
+        """Yield the default and versioned routers with their declaration labels."""
+        if self.router is not None:
+            yield "router", self.router
+        for index, variant in enumerate(self.router_variants):
+            yield f"router_variants[{index}]", variant.router
 
     def cache_service(self, provider: str) -> Optional[PDCacheService]:
         return next(
@@ -1184,10 +1341,7 @@ class PDMode(BaseModel):
         {{roles.<role>...}} names a role the mode declares.
         """
         declared_roles = set(self.roles)
-        allocated = {
-            port.name for holder in self._holders_only() for port in holder.ports
-        }
-        for scope, holder in self._holders():
+        for scope, holder, allocated in self._template_holders():
             for occurrence in iter_placeholders(holder):
                 if not _PLACEHOLDER.match(occurrence):
                     raise ValueError(
@@ -1254,51 +1408,46 @@ class PDMode(BaseModel):
         its ``bootstrap_port``, and every request routed to that member would
         hang with nothing anywhere saying why.
         """
-        if self.router is None or not self.router.membership_api.body:
-            return self
-        allocated = {
-            port.name for holder in self._holders_only() for port in holder.ports
-        }
-        for key, template in self.router.membership_api.body.items():
-            for occurrence in iter_placeholders(str(template)):
-                parts = occurrence[2:-2].split(".")
-                if parts[:2] != ["peer", "ports"]:
-                    continue
-                if len(parts) != 3 or parts[2] not in allocated:
-                    raise ValueError(
-                        f"router membership_api.body['{key}']: {occurrence} "
-                        "references a port band nothing in this mode allocates"
-                    )
+        allocated = {port.name for role in self.roles.values() for port in role.ports}
+        for scope, router in self.all_routers():
+            for key, template in (router.membership_api.body or {}).items():
+                for occurrence in iter_placeholders(str(template)):
+                    parts = occurrence[2:-2].split(".")
+                    if parts[:2] == ["peer", "ports"] and (
+                        len(parts) != 3 or parts[2] not in allocated
+                    ):
+                        raise ValueError(
+                            f"{scope} membership_api.body['{key}']: {occurrence} "
+                            "references a port band nothing in this mode allocates"
+                        )
         return self
 
     @model_validator(mode="after")
     def check_json_peer_bands(self) -> "PDMode":
-        if self.router is None or self.router.peers is None:
-            return self
-        for arg in self.router.peers.json_args:
-            for name, field in arg.value.items():
-                role = self.roles.get(field.each)
-                if role is None:
-                    raise ValueError(
-                        f"JSON peer field '{name}' uses undeclared role '{field.each}'"
-                    )
-                for occurrence in iter_placeholders((field.key, field.value)):
-                    parts = occurrence[2:-2].split(".")
-                    if len(parts) == 3 and parts[2] not in role.port_names:
-                        raise ValueError(
-                            f"JSON peer field '{name}' uses role '{field.each}', "
-                            f"which does not allocate port '{parts[2]}'"
-                        )
+        for scope, router in self.all_routers():
+            if router.peers is None:
+                continue
+            for arg in router.peers.json_args:
+                for name, field in arg.value.items():
+                    role = self.roles.get(field.each)
+                    label = f"{scope}: JSON peer field '{name}'"
+                    if role is None:
+                        raise ValueError(f"{label} uses undeclared role '{field.each}'")
+                    for occurrence in iter_placeholders((field.key, field.value)):
+                        parts = occurrence[2:-2].split(".")
+                        if len(parts) == 3 and parts[2] not in role.port_names:
+                            raise ValueError(
+                                f"{label} uses role '{field.each}', which does not "
+                                f"allocate port '{parts[2]}'"
+                            )
         return self
 
-    def _holders(self):
+    def _template_holders(self):
+        role_ports = {port.name for role in self.roles.values() for port in role.ports}
         for name, role in self.roles.items():
-            yield f"role '{name}'", role
-        if self.router is not None:
-            yield "router", self.router
-
-    def _holders_only(self):
-        return [holder for _, holder in self._holders()]
+            yield f"role '{name}'", role, role_ports
+        for scope, router in self.all_routers():
+            yield scope, router, role_ports | {port.name for port in router.ports}
 
 
 class PDFeatureRoleRequirement(BaseModel):
