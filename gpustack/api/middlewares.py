@@ -879,6 +879,10 @@ def _track_streamed_images(request: Request, data: str) -> None:
         payload = json.loads(data.strip())
     except ValueError:
         return
+    _track_image_payload(request, payload)
+
+
+def _track_image_payload(request: Request, payload: Any) -> None:
     if not isinstance(payload, dict):
         return
     # Some backends send ``"error": null`` on every chunk.
@@ -913,17 +917,29 @@ def _streamed_image_count(request: Request) -> Optional[int]:
     return len(finished or ()) + (delivered or 0)
 
 
-def _scan_image_event(request: Request, data: str) -> None:
-    """Track an image stream event that can finish an image or fail it.
-
-    Base64 progress chunks are skipped unparsed.
-    """
-    if (
+def _scan_image_event(request: Request, data: str, *, has_usage: bool) -> Any:
+    """Track final images and errors, skipping base64 progress chunks."""
+    if not (
         '"finish_reason"' in data
         or '"error"' in data
         or _FINAL_IMAGE_FRAME.search(data)
     ):
+        return None
+
+    if not has_usage:
         _track_streamed_images(request, data)
+        return None
+
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        # Only image tracking tolerates non-JSON whitespace. Count the image
+        # if stripping helps, then preserve the usage parser's original error.
+        if data[0].isspace() or data[-1].isspace():
+            _track_streamed_images(request, data)
+        raise
+    _track_image_payload(request, payload)
+    return payload
 
 
 def _keep_image_event_usage(
@@ -976,11 +992,14 @@ async def process_chunk(
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 
+        has_usage = '"usage":' in data
+        response_dict = None
         if operation == OperationEnum.IMAGE_GENERATION:
-            _scan_image_event(request, data)
+            response_dict = _scan_image_event(request, data, has_usage=has_usage)
 
-        if '"usage":' in data:
-            response_dict = json.loads(data)
+        if has_usage:
+            if response_dict is None:
+                response_dict = json.loads(data)
             _capture_pd_coordinator_id(request, response_dict)
             try:
                 response_chunk = response_class(**response_dict)

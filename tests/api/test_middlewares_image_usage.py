@@ -3,7 +3,7 @@
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -496,6 +496,49 @@ async def test_openai_completed_events_count_one_image_each(captured_metrics):
     # Passed through once each, untouched.
     assert len(chunks) == len(events)
     assert [json.loads(c.decode()[len("data: ") :]) for c in chunks] == events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", ["", " \t"])
+async def test_completed_images_with_usage_are_decoded_once_per_event(
+    captured_metrics, monkeypatch, padding
+):
+    # The terminal event and its usage share the same base64 image payload.
+    events = [_openai_completed(), _openai_completed("image_edit.completed")]
+    frames = [padding + json.dumps(event) + padding for event in events]
+    upstream = _SSEStream(frames)
+    upstream.chunks = [b"".join(upstream.chunks)]
+    loads = Mock(wraps=json.loads)
+    monkeypatch.setattr(
+        middlewares, "json", SimpleNamespace(loads=loads, dumps=json.dumps)
+    )
+
+    _, chunks = await _run_image_middleware(
+        ImageRequestParams(n=3, size="1024x1024"), upstream, stream=True
+    )
+
+    assert chunks == upstream.chunks
+    assert [args[0] for args, _ in loads.call_args_list] == frames
+    (metric,) = captured_metrics
+    assert metric.media_count == 2
+    assert metric.completed is True
+
+
+@pytest.mark.asyncio
+async def test_non_json_whitespace_preserves_image_count_but_not_usage(
+    captured_metrics,
+):
+    # Image tracking strips a non-breaking space, but JSON usage parsing rejects it.
+    upstream = _SSEStream(["\u00a0" + json.dumps(_openai_completed())])
+
+    _, chunks = await _run_image_middleware(
+        ImageRequestParams(n=2, size="1024x1024"), upstream, stream=True
+    )
+
+    assert chunks == upstream.chunks
+    (metric,) = captured_metrics
+    assert metric.media_count == 1
+    assert metric.completed is False
 
 
 @pytest.mark.asyncio
