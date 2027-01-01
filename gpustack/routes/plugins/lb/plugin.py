@@ -21,6 +21,7 @@ from gpustack.routes.plugins import (
     RouteReconcileContext,
     register_route_plugin,
 )
+from gpustack.routes.plugins.base import update_derived_route_meta
 from gpustack.routes.plugins.lb.config import LBPolicyConfig
 from gpustack.schemas.model_routes import ModelRoute
 
@@ -183,15 +184,7 @@ class LBPlugin(RoutePlugin):
         current = await ModelRoute.one_by_id(session, route.id)
         if current is None or current.deleted_at is not None:
             return
-        meta = dict(current.meta or {})
-        if mode is None:
-            changed = meta.pop(LB_MODE_META_KEY, None) is not None
-        else:
-            changed = meta.get(LB_MODE_META_KEY) != mode
-            meta[LB_MODE_META_KEY] = mode
-        if not changed:
-            return
-        await current.update(session, {"meta": meta})
+        await update_derived_route_meta(session, current, LB_MODE_META_KEY, mode)
 
     # ---- per-route gateway reconcile (dynamic half) ----
 

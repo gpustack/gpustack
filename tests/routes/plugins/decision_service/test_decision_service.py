@@ -1164,6 +1164,32 @@ class TestRouteDecisionImageInput:
     not written."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("already_refreshed", [False, True])
+    async def test_refresh_merges_only_its_key_under_lock(
+        self, monkeypatch, already_refreshed
+    ):
+        from gpustack.routes.plugins.decision_service.providers import (
+            refresh_decision_image_input,
+        )
+        from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
+
+        original = _Route({})
+        locked = _Route({ASSIGNMENT_KEY: "2026-12-23T00:00:00+00:00"})
+        if already_refreshed:
+            locked.meta["decision_image_input"] = "assets"
+        expected = {**locked.meta, "decision_image_input": "assets"}
+        _wire_route(monkeypatch, original, [_target(provider_id=2)], [_provider(2)])
+
+        async def load(session, route_id, *, for_update=False, refresh=False):
+            assert for_update == refresh
+            return locked if for_update else original
+
+        monkeypatch.setattr(ModelRoute, "one_by_id", load)
+        await refresh_decision_image_input(MagicMock(), original.id)
+        assert original.updates == []
+        assert locked.updates == ([] if already_refreshed else [{"meta": expected}])
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "meta,targets,providers,models,expected",
         [

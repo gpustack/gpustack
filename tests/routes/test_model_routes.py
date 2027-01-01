@@ -36,6 +36,8 @@ from gpustack.schemas.model_routes import (
 )
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.server.bus import Event, EventType
+from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
 import gpustack.server.lora_adapters_discovery as discovery
 
 
@@ -246,6 +248,42 @@ async def test_get_model_routes_stream_applies_state_filter(monkeypatch):
     filter_func = captured["filter_func"]
     assert filter_func(SimpleNamespace(ready_targets=1, targets=1)) is True
     assert filter_func(SimpleNamespace(ready_targets=0, targets=1)) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_class", [ModelRoute, MyModel])
+@pytest.mark.parametrize("local", [True, False])
+async def test_watch_hides_assignment_from_route_and_changes(
+    monkeypatch, target_class, local
+):
+    now = datetime.now(timezone.utc)
+    meta = {"note": "visible", ASSIGNMENT_KEY: now.isoformat()}
+    row = target_class(
+        id=1,
+        name="test",
+        owner_principal_id=1,
+        meta=meta,
+        created_at=now,
+        updated_at=now,
+    )
+    changes = ([meta], [meta]) if local else (meta, meta)
+    event = Event(type=EventType.UPDATED, data=row, changed_fields={"meta": changes})
+
+    async def subscribe(**kwargs):
+        yield event
+
+    monkeypatch.setattr(target_class, "subscribe", subscribe)
+    response = await model_routes._get_model_routes(
+        ctx=_ctx(1, 1, is_admin=True),
+        target_class=target_class,
+        params=ModelRouteListParams(watch=True),
+    )
+    frames = [frame async for frame in response.body_iterator]
+    (frame,) = frames
+    assert ASSIGNMENT_KEY not in frame
+    assert json.loads(frame)["data"]["meta"] == {"note": "visible"}
+    assert "visible" in str(json.loads(frame)["changed_fields"]["meta"])
+    assert ASSIGNMENT_KEY in row.meta and ASSIGNMENT_KEY in str(event.changed_fields)
 
 
 @pytest.mark.asyncio
@@ -1107,7 +1145,7 @@ async def test_update_model_route_notifies_created_model_targets(monkeypatch):
         return route
 
     async def fake_batch_handle_targets(**kw):
-        return 2, []
+        return frozenset(), []
 
     async def fake_all_by_field(session=None, field=None, value=None, **kw):
         # the staged row state once the batch's writes are flushed
@@ -1420,6 +1458,9 @@ async def test_set_fallback_clear_restores_weight_for_lb_split(monkeypatch):
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", fake_one_by_id)
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(ModelRouteTarget, "update", AsyncMock())
+    route = ModelRoute(id=1, name="r1")
+    monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(model_routes.ModelRouteService, "update", AsyncMock())
     monkeypatch.setattr(model_routes, "assert_resource_visible", MagicMock())
     monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
@@ -1763,7 +1804,7 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
         return [existing, created, soft_deleted]
 
     async def fake_batch_handle_targets(**kwargs):
-        return 2, [created]
+        return frozenset(), [created]
 
     async def fake_service_update(self, model_route, source=None, auto_commit=True):
         committed["targets"] = model_route.targets
@@ -1854,6 +1895,7 @@ async def test_update_target_recounts_route_counters(monkeypatch, caplog):
     # the provider->model switch went UNAVAILABLE in this very transaction
     assert existing.state == TargetStateEnum.UNAVAILABLE
     assert committed == {"targets": 1, "ready_targets": 0}
+    assert ASSIGNMENT_KEY in route.meta
     event = json.loads(
         next(
             record.getMessage()

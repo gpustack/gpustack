@@ -43,6 +43,7 @@ from gpustack.server.controllers import (
     notify_model_route_target,
     sync_categories_and_meta,
 )
+from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
 
 
 @pytest_asyncio.fixture
@@ -300,6 +301,35 @@ async def test_model_meta_cannot_forge_a_derived_key(db):
     await sync_categories_and_meta(db, model, _updated(model))
 
     assert (await ModelRoute.one_by_id(db, 1)).meta["lb_mode"] == "weighted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", [{}, {"max_model_len": 16384}])
+async def test_sync_preserves_assignment_change_after_route_was_loaded(db, context):
+    await db.seed(
+        _model(meta={ASSIGNMENT_KEY: "forged", **context}),
+        _route(meta={"max_model_len": 4096}),
+        _target(),
+    )
+    model = await _as_reconcile_does(db, 1)
+    route = await ModelRoute.one_by_id(db, 1)
+    stamp = datetime.now(timezone.utc).isoformat()
+    # The transaction sees the new assignment but its identity map still
+    # holds the snapshot from before the target writer committed.
+    table = ModelRoute.__table__
+    committed = {
+        ASSIGNMENT_KEY: stamp,
+        "n_ctx": 8192,
+        "n_slot": 2,
+        "decision_image_input": "assets",
+    }
+    await db.exec(table.update().where(table.c.id == 1).values(meta=committed))
+    assert ASSIGNMENT_KEY not in route.meta
+
+    await sync_categories_and_meta(db, model, _updated(model))
+    await db.refresh(route)
+    assert route.meta == committed
+    assert route.categories == model.categories
 
 
 def _typesafe_provider() -> ModelProvider:

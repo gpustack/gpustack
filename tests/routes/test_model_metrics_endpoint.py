@@ -153,7 +153,22 @@ def test_owner_gets_runtime_contract_and_server_validated_options(monitoring_api
     assert api.runtime.await_args.kwargs['window_seconds'] == 1800
     assert api.runtime.await_args.kwargs['view'] == 'instances'
     assert api.runtime.await_args.kwargs['statistics'] == ('avg',)
+    assert api.runtime.await_args.kwargs['summary_only'] is False
     assert [i.id for i in api.runtime.await_args.args[1]] == [12]
+
+
+def test_route_picker_requests_only_authorized_deployment_summaries(monitoring_api):
+    api = monitoring_api
+    with TestClient(api.app) as client:
+        response = client.get(
+            '/v2/models/9/metrics?section=llm&window=15m&summary_only=true'
+        )
+    assert response.status_code == 200
+    query = api.runtime.await_args
+    assert [i.id for i in query.args[1]] == [12]
+    assert query.kwargs['summary_only'] is True
+    assert query.kwargs['section'] == 'llm'
+    assert query.kwargs['window_seconds'] == 900
 
 
 @pytest.mark.parametrize('suffix', ['metrics', 'resource-metrics'])

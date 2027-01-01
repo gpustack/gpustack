@@ -30,6 +30,7 @@ from gpustack.routes.plugins import (
 # it (and gpustack.server, which reaches back here through controllers)
 # is imported lazily at call time rather than at module import.
 from gpustack.schemas.model_routes import ModelRouteTarget
+from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
 
 MAPPER_RULE_OWNER = "mapper"
 
@@ -57,6 +58,9 @@ def _ingress_prefix(ctx: RouteReconcileContext) -> str:
 
 class FallbackPlugin(RoutePlugin):
     name = "fallback"
+    # Only target writers can establish the boundary for attributing
+    # metered reports. Preserve it across model sync and route meta edits.
+    route_meta_keys = (ASSIGNMENT_KEY,)
 
     async def reconcile_route(self, ctx: RouteReconcileContext) -> None:
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector

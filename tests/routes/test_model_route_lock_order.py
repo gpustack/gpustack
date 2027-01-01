@@ -15,6 +15,7 @@ counts as the lock it takes on PostgreSQL and MySQL.
 """
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 import pytest
@@ -44,9 +45,11 @@ from gpustack.schemas.model_routes import (
     ModelRouteTargetUpdateItem,
     ModelRouteTargetUpdateWithPlugins,
     ModelRouteUpdate,
+    SetFallbackTargetInput,
     TargetStateEnum,
 )
 from gpustack.schemas.principals import Principal, PrincipalType
+from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
 
 ROUTES = "model_routes"
 TARGETS = "model_route_targets"
@@ -265,11 +268,27 @@ async def _delete_target(session, seeded):
     )
 
 
+async def _set_fallback(session, seeded):
+    await model_routes.set_fallback_target(
+        seeded["target_ids"][0],
+        session,
+        seeded["ctx"],
+        SetFallbackTargetInput(fallback_status_codes=["5xx"]),
+    )
+
+
+_ROUTE_WRITERS = [
+    _update_route,
+    _delete_route,
+    _add_targets,
+    _update_target,
+    _delete_target,
+    _set_fallback,
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "write",
-    [_update_route, _delete_route, _add_targets, _update_target, _delete_target],
-)
+@pytest.mark.parametrize("write", _ROUTE_WRITERS)
 async def test_route_writers_lock_the_route_before_touching_targets(db, write):
     engine, seeded = db
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -286,10 +305,7 @@ async def test_route_writers_lock_the_route_before_touching_targets(db, write):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "write",
-    [_update_route, _delete_route, _add_targets, _update_target, _delete_target],
-)
+@pytest.mark.parametrize("write", _ROUTE_WRITERS)
 async def test_route_writers_lock_before_their_snapshot_is_taken(db, write):
     """MySQL's REPEATABLE READ takes a transaction's snapshot at its first
     plain read. The target reads after the route lock (the route's target
@@ -459,6 +475,68 @@ async def _delete_provider(session, seeded):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write", [_add_targets, _delete_target, _set_fallback, _remove_provider_model]
+)
+async def test_assignment_change_is_committed_with_the_target_write(db, write):
+    engine, seeded = db
+    start = datetime.now(timezone.utc)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await write(session, seeded)
+    events = seeded["recorder"].locking_transaction()
+    assert events.index(("lock", ROUTES)) < events.index(("lock", TARGETS))
+    assert ("update", ROUTES) in events
+    async with AsyncSession(engine) as reader:
+        route = await ModelRoute.one_by_id(reader, seeded["route_id"])
+        assert datetime.fromisoformat(route.meta[ASSIGNMENT_KEY]) >= start
+
+
+@pytest.mark.asyncio
+async def test_assignment_boundary_survives_weight_and_code_edits(db):
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _set_fallback(session, seeded)
+        route = await ModelRoute.one_by_id(session, seeded["route_id"], refresh=True)
+        stamp = route.meta[ASSIGNMENT_KEY]
+        await model_routes.set_fallback_target(
+            seeded["target_ids"][0],
+            session,
+            seeded["ctx"],
+            SetFallbackTargetInput(fallback_status_codes=["4xx", "5xx"]),
+        )
+        await _update_target(session, seeded)
+        await _update_route(session, seeded)
+        await session.refresh(route)
+        assert route.meta[ASSIGNMENT_KEY] == stamp
+
+
+@pytest.mark.asyncio
+async def test_role_swap_and_explicit_meta_edit_share_the_new_boundary(db):
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _set_fallback(session, seeded)
+        start = datetime.now(timezone.utc)
+        result = await model_routes.update_model_route(
+            seeded["route_id"],
+            session,
+            seeded["ctx"],
+            ModelRouteUpdate(
+                name="route-a",
+                targets=[
+                    _target_item(seeded, 0, fallback_status_codes=None),
+                    _target_item(seeded, 1, fallback_status_codes=["5xx"]),
+                ],
+                meta={"note": "operator", ASSIGNMENT_KEY: "forged"},
+            ),
+        )
+        assert ASSIGNMENT_KEY not in result.meta
+    async with AsyncSession(engine) as reader:
+        route = await ModelRoute.one_by_id(reader, seeded["route_id"])
+        assert route.meta["note"] == "operator"
+        assert datetime.fromisoformat(route.meta[ASSIGNMENT_KEY]) >= start
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("write", [_remove_provider_model, _delete_provider])
 async def test_provider_writers_lock_the_provider_before_its_targets(db, write):
     engine, seeded = db
@@ -488,7 +566,7 @@ async def test_provider_delete_locks_before_its_snapshot_is_taken(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("write", [_update_target, _delete_target])
+@pytest.mark.parametrize("write", [_update_target, _delete_target, _set_fallback])
 async def test_target_writers_404_on_a_target_deleted_before_the_lock(
     db, monkeypatch, write
 ):
